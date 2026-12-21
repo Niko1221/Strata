@@ -1265,8 +1265,12 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
 endif()
 
 # ---- strata-glimmer: native GGUF + DFlash-2 engine (engine/src/glimmer), CUDA or HIP ----
-option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA or HIP engine" OFF)
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA or HIP engine" ${STRATA_BUILD_MUSE_GLIMMER})
 if(STRATA_BUILD_GLIMMER AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  if(NOT TARGET strata_quant)
+    set(STRATA_QUANT_NO_GGML ON)
+    strata_quant_layer()
+  endif()
   add_subdirectory(src/glimmer glimmer)
   if(TARGET strata AND TARGET strata_glimmer)
     target_link_libraries(strata PRIVATE strata_glimmer)

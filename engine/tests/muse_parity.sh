@@ -1,5 +1,10 @@
 #!/bin/sh
-# muse_parity.sh — greedy parity of the serve engine against the exactness path.
+# muse_parity.sh — greedy parity of the Muse-Glimmer engines.
+#
+# Two suites, picked with MUSE_CASES (default: all four groups, the gate a release runs).
+#
+# strict chunk tiers — the src/museglimmer serve engine (strata-muse) against the exactness path
+# (strata-muse-ref):
 #
 #   MUSE_MODEL=/path/to/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf \
 #   MUSE_BIN=/path/to/build-muse-cuda ./muse_parity.sh [IDS_FILE]
@@ -13,13 +18,28 @@
 # MUSE_KV passes a KV type to every engine call (e.g. MUSE_KV="--kv q8" on a card where the default FP16 KV does
 # not fit); the reference has its own fixed layout. An engine that dies is reported with its stderr, never as an
 # empty result.
+#
+# kvs — greedy parity checks for the unified strata-glimmer engine (src/glimmer):
+#
+#   MUSE_MODEL=/path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+#   MUSE_DRAFT=/path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+#   MUSE_BIN=/path/to/engine/build ./muse_parity.sh
+#
+#   1) GLIMMER_KV_SPLIT=0 vs GLIMMER_KV_SPLIT=1 exact greedy parity across short,
+#      1025, 2057 (crossing sw_win=2048), and 4105 (crossing the 4096-cell physical
+#      ring selected at capacity=8192 and GLIMMER_PREFILL_CHUNK=256) prompts for
+#      fp16, q8_0, q5_0, and q4_0.
+#   2) fp16 vs q8_0 exact greedy parity at 1025 tokens.
+#
+# Requires a POSIX shell and python3 (on Windows, run under Git Bash or WSL).
 set -eu
 : "${MUSE_MODEL:?set MUSE_MODEL to the pack's GGUF}"
 MUSE_BIN=${MUSE_BIN:-$(dirname "$0")/../../build-muse-cuda}
 MUSE_KV=${MUSE_KV:-}
+MUSE_CHUNK=${MUSE_CHUNK:-256}
 # MUSE_CASES picks groups for iteration: "strict" (reference 1000/2048, the slow ones), "chunk" (2049/2100),
-# "tiers" (--tier-hot 44 and --kv q8). Default: all three, the gate a release runs.
-MUSE_CASES=${MUSE_CASES:-strict chunk tiers}
+# "tiers" (--tier-hot 44 and --kv q8), "kvs" (strata-glimmer KV-split and cross-KV). Default: all four.
+MUSE_CASES=${MUSE_CASES:-strict chunk tiers kvs}
 wants() { case " $MUSE_CASES " in *" $1 "*) return 0 ;; esac; return 1; }
 IDS=${1:-}
 TMP=$(mktemp -d)
@@ -33,6 +53,8 @@ with open(sys.argv[1], "w") as f:
 PY
     IDS=$TMP/ids
 fi
+
+# ---- strict chunk tiers: strata-muse against the strata-muse-ref exactness path ----
 # every engine run keeps its stderr, so a dead engine is a named failure rather than an empty gen line
 eng() {
     out=$("$MUSE_BIN/strata-muse" --model "$MUSE_MODEL" "$@" $MUSE_KV 2>"$TMP/err" | sed -n 's/^gen://p') || true
@@ -69,4 +91,72 @@ for extra in "--tier-hot 44" "--kv q8"; do
     [ "$ref" = "$eng" ] || { echo "MISMATCH $extra: ref [$ref] engine [$eng]"; exit 1; }
     echo "ok $extra:$eng"
 done
+fi
+
+# ---- kvs: unified strata-glimmer KV-split and cross-KV parity ----
+if wants kvs; then
+EXE="$MUSE_BIN/strata-glimmer"
+[ -x "$EXE.exe" ] && EXE="$EXE.exe"
+
+IDS_SHORT="2,100,200,300,400,500,600,700,800,900,1000"
+python3 - "$TMP/ids_1025" "$TMP/ids_2057" "$TMP/ids_4105" <<'PY'
+import sys
+pat = ["100", "200", "300", "400", "500", "600", "700", "800"]
+open(sys.argv[1], "w", encoding="utf-8").write("2," + ",".join(pat * 128))
+open(sys.argv[2], "w", encoding="utf-8").write("2," + ",".join(pat * 257))
+open(sys.argv[3], "w", encoding="utf-8").write("2," + ",".join(pat * 513))
+PY
+IDS_1025=$(cat "$TMP/ids_1025")
+IDS_2057=$(cat "$TMP/ids_2057")
+IDS_4105=$(cat "$TMP/ids_4105")
+
+run_ids() {
+    kv=$1
+    split=$2
+    ids=$3
+    set -- "$EXE" --model "$MUSE_MODEL"
+    if [ -n "${MUSE_DRAFT:-}" ]; then
+        set -- "$@" --draft "$MUSE_DRAFT"
+    fi
+    set -- "$@" --gpus 1 --kv "$kv" --capacity 8192 --temp 0.0 --max-tokens 64 --ids "$ids"
+
+    GLIMMER_PREFILL_CHUNK="$MUSE_CHUNK" GLIMMER_KV_SPLIT="$split" \
+        "$@" >"$TMP/out" 2>"$TMP/err" || {
+        rc=$?
+        echo "strata-glimmer failed (exit $rc) for kv=$kv split=$split; stderr:" >&2
+        tail -n 20 "$TMP/err" >&2
+        return "$rc"
+    }
+    out=$(sed -n 's/^ids: //p' "$TMP/out")
+    if [ -z "$out" ]; then
+        echo "strata-glimmer produced no ids line for kv=$kv split=$split; stderr:" >&2
+        tail -n 20 "$TMP/err" >&2
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -Eq '^[0-9]+( [0-9]+)*$' || {
+        echo "strata-glimmer produced malformed ids line: $out" >&2
+        return 1
+    }
+    printf '%s' "$out"
+}
+
+for kv in fp16 q8_0 q5_0 q4_0; do
+    for name in short 1025 2057 4105; do
+        case "$name" in
+            short) ids="$IDS_SHORT" ;;
+            1025)  ids="$IDS_1025" ;;
+            2057)  ids="$IDS_2057" ;;
+            4105)  ids="$IDS_4105" ;;
+        esac
+        a=$(run_ids "$kv" 0 "$ids")
+        b=$(run_ids "$kv" 1 "$ids")
+        [ "$a" = "$b" ] || { echo "MISMATCH split kv=$kv $name"; exit 1; }
+        echo "ok split kv=$kv $name"
+    done
+done
+
+a=$(run_ids fp16 1 "$IDS_1025")
+b=$(run_ids q8_0 1 "$IDS_1025")
+[ "$a" = "$b" ] || { echo "MISMATCH fp16 vs q8_0 1025"; exit 1; }
+echo "ok fp16 vs q8_0 1025"
 fi

@@ -41,7 +41,8 @@ def run(port, key, case, temp=0, limit=40):
         dict(role='system', content='You are a helpful assistant.')]
     planted = {'swa1': 'two', 'swa3': 'three'}
     if case in planted:
-        # A shared tail long enough to cross the 2048+127 cell ring.
+        # Tests logical sliding-window behavior (~2190 tokens > sw_win=2048);
+        # physical 4096-cell ring wrap requires --capacity 8192 and >4096 tokens.
         history = []
         content = ' one' * 1980 + ' ' + planted[case] + ' four' * 210
         content += ' Repeat only the word between one and four.'
@@ -71,6 +72,7 @@ def run(port, key, case, temp=0, limit=40):
     start = time.monotonic()
     first = kind = None
     answer = reasoning = name = args = ''
+    finish_reason = None
     timing = {}
     with http.urlopen(req, timeout=45) as stream:
         for line in stream:
@@ -84,6 +86,8 @@ def run(port, key, case, temp=0, limit=40):
                 raise RuntimeError('SSE error')
             timing.update(row.get('timings') or {})
             for choice in row.get('choices', []):
+                if choice.get('finish_reason') is not None:
+                    finish_reason = choice['finish_reason']
                 d = choice['delta']
                 answer += d.get('content') or ''
                 reasoning += d.get('reasoning_content') or d.get('reasoning') or ''
@@ -97,13 +101,19 @@ def run(port, key, case, temp=0, limit=40):
         else:
             raise RuntimeError('incomplete stream')
     wanted = dict(red=['red','circle'], blue=['blue','square'], recall=['red'], ready=['ready'])
-    ok = first is not None and all(w in answer.lower() for w in wanted.get(case, []))
-    if case in planted:
-        ok = answer.strip().lower() == planted[case]
     if case == 'tool':
-        ok = name == 'get_weather' and json.loads(args)['city'] == 'Seattle'
+        ok = (finish_reason in ('tool_calls', 'stop') and
+              name == 'get_weather' and json.loads(args)['city'] == 'Seattle')
+    elif case in planted:
+        ok = (finish_reason in ('stop', 'length') and
+              answer.strip().lower() == planted[case])
+    else:
+        ok = (first is not None and
+              finish_reason in ('stop', 'length') and
+              bool(answer.strip()) and
+              all(w in answer.lower() for w in wanted.get(case, [])))
     digest = hashlib.sha256(json.dumps([reasoning, answer, name, args]).encode()).hexdigest()
-    return dict(case=label, temp=temp, first_kind=kind,
+    return dict(case=label, temp=temp, first_kind=kind, finish_reason=finish_reason,
                 answer_hash=hashlib.sha256(answer.encode()).hexdigest(),
                 reason_hash=hashlib.sha256(reasoning.encode()).hexdigest(),
                 answer_chars=len(answer), reason_chars=len(reasoning), wall=round(time.monotonic()-start, 4),

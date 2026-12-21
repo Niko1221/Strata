@@ -1,14 +1,18 @@
-# Muse Glimmer 30B: host-RAM FFN tiering and the sliding-window KV ring
+# Muse Glimmer 30B / 1.5-30B (`strata-glimmer`)
 
-`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA or HIP) runs the dense 52-layer Muse
-Glimmer pack (`muse-glimmer`) in-process: one binary serves it through `strata serve`, the
-generation flags below, and `strata --families` lists `muse-glimmer`. `strata-muse` is the same
-entry point built standalone, and `strata-muse-ref` is the exactness checker; neither is a second
-engine. The same binary can also link the community glimmer subtree, reached with `--glimmer`
-(`-DSTRATA_BUILD_GLIMMER=ON`); the muse-glimmer engine stays the default (see Vision). The commands
-below work with `strata` or `strata-muse`. The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
-leaves barely a gibibyte for K / V. Two things buy that headroom back without changing a single
-number in the forward:
+`strata-glimmer` is the unified CUDA or HIP engine for dense 52-layer Muse Glimmer GGUF packs
+(`muse-glimmer`), with optional DFlash-2 speculative decoding, native CPU/RAM vision encoding
+(`--mmproj`), sliding-window KV ring allocation, continuous batching, and dual-GPU layer splitting.
+`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`) runs the same pack in-process through the
+muse-glimmer engine: one binary serves it via `strata serve` and the generation flags below, and
+`strata --families` lists `muse-glimmer`. `strata-muse` is that entry point built standalone and
+`strata-muse-ref` is its exactness checker; neither is a second engine. The same `strata` binary
+can also link the glimmer subtree, reached with `--glimmer` (`-DSTRATA_BUILD_GLIMMER=ON`); the
+muse-glimmer engine stays the default (see One binary, two engines). The commands below name the
+binary each flag table belongs to.
+
+The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card leaves barely a gibibyte for K / V.
+Two things buy that headroom back without changing a single number in the forward:
 
 - **`--tier-hot N`** keeps attention, embeddings and the FFNs of the first `N` layers in VRAM;
   the FFN tensors (`ffn_gate`, `ffn_up`, `ffn_down`) of layers `N` and past live in pinned host
@@ -19,7 +23,67 @@ number in the forward:
   use normalized Q and K without rotation (NoPE). For this pack those are layers 3, 7, ..., 51
   (zero-based). This applies both when processing the prompt and when decoding the reply.
 
+## Building
+
+`-DSTRATA_BUILD_GLIMMER=ON` builds `strata-glimmer` (the glimmer subtree, `engine/src/glimmer`).
+On this tree the older `-DSTRATA_BUILD_MUSE_GLIMMER=ON` is not deprecated: it builds the
+muse-glimmer engine (`strata-muse`, `strata-muse-ref`, `engine/src/museglimmer`), and
+`STRATA_BUILD_GLIMMER` defaults to its value so one switch lights both.
+
+```sh
+cmake -S engine -B engine/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_GLIMMER=ON \
+  -DSTRATA_BUILD_TESTS=ON
+cmake --build engine/build --target strata-glimmer glimmer_unit_tests
+```
+
+`strata-glimmer` builds for CUDA (`STRATA_ENABLE_CUDA=ON`) or HIP (`STRATA_ENABLE_HIP=ON`,
+`STRATA_HIP_GFX906=OFF`); the HIP sources under `engine/src/glimmer/hip/` are selected by the build
+(see [Staged HIP helpers](#staged-hip-helpers) and the RDNA2 section below).
+
 ## Running it
+
+```sh
+strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N] \
+               [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N] \
+               [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1] \
+               [--image-cache-mib N] [--image-cache-dir DIR] \
+               [--image-cache-disk-mib N] [--image-cache-disk-days N] \
+               [--ids 200000,1,...] [--max-tokens N] [--temp T] \
+               [--serve | --serve-stdio]
+strata-glimmer --export-tokenizer MODEL.gguf DIR
+```
+
+| flag | default | meaning |
+|---|---|---|
+| `--model PATH` | required | target Muse Glimmer GGUF pack |
+| `--draft PATH` | unset | optional DFlash-2 draft GGUF pack |
+| `--gpus 1\|2` | `1` | number of CUDA devices (1 or 2) |
+| `--capacity N` (alias `--max-context`) | `4096` | KV context capacity (engine minimum `64`) |
+| `--kv TYPE` | `fp16` | `fp16` (`f16`), `q8_0` (`q8`), `q5_0` (`q5`), or `q4_0` (`q4`); `fp32` is rejected |
+| `--elastic 0\|1` | `0` | virtual-memory elastic KV mapping (`on`/`true` accepted); disabled when `--batch > 1` |
+| `--kv-init N` | `4096` | initial mapped KV positions when `--elastic 1` (minimum `256`) |
+| `--batch N` | `1` | continuous-batching slot count (clamped `1..64`; `BGEN` uses `fp16` or `q8_0` KV) |
+| `--split-layer N` | `0` (auto) | manual layer split between GPU 0 and GPU 1 when `--gpus 2` |
+| `--mmproj PATH` | unset | optional native CPU/RAM vision projector GGUF (`--mmproj-ram 0\|1` is accepted with parsed default `1`, currently ineffective) |
+| `--image-cache-mib N` | `512` | in-memory image projection cache budget (MiB) |
+| `--image-cache-dir DIR` | unset | optional on-disk image projection cache directory |
+| `--image-cache-disk-mib N` | `2048` | on-disk image projection cache budget (MiB) |
+| `--image-cache-disk-days N` | `30` | on-disk image projection cache retention (days) |
+| `--ids CSV` | unset | comma-separated prompt token IDs for CLI one-shot runs |
+| `--max-tokens N` | `128` | maximum tokens to generate in CLI one-shot runs |
+| `--temp T` | `0` | sampling temperature for CLI one-shot runs |
+| `--serve` | off | stdio line protocol driven by `terminal/serve/` |
+| `--serve-stdio` | off | JSON-line stdio mode (`{"ready":true,"capacity":...,"batch":...}`) |
+| `--export-tokenizer GGUF DIR` | n/a | write the pack's tokenizer metadata into `DIR` |
+
+Supported GGUF weight types in `nc_dequant_supported` include `Q8_0`, `Q2_0`, `Q4_K`, `Q6_K`,
+`Q5_K`, `Q3_K`, `Q2_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, **`IQ3_S`**, `IQ4_XS`, `IQ1_S`,
+and `IQ1_M` (plus unquantized `F32`, `F16`, and `BF16` paths).
+
+The muse-glimmer engine takes its own set of generation flags:
 
 ```sh
 strata-muse --model MODEL.gguf [--max-context 8192] [--kv fp32|fp16|q8|q4] \
@@ -38,23 +102,65 @@ strata-muse --export-tokenizer MODEL.gguf DIR
 | `--serve` | the stdio line protocol serve drives |
 | `--export-tokenizer GGUF DIR` | write the pack's tokenizer metadata into `DIR` as serve reads it; a `DIR` that already has `vocab.json` is left untouched |
 
-Environment: `MUSE_IQ4_SPLIT=0` reads IQ4_XS in the GGUF row layout instead of the row-split
-repack (parity check); `MUSE_DUMP=1` dumps per-layer activations; `MUSE_RAW` and `MUSE_GBENCH`
-are the kernel benches.
+Environment for the muse engine: `MUSE_IQ4_SPLIT=0` reads IQ4_XS in the GGUF row layout instead of
+the row-split repack (parity check); `MUSE_DUMP=1` dumps per-layer activations; `MUSE_RAW` and
+`MUSE_GBENCH` are the kernel benches. The 16 GiB HIP fit flags (`MUSE_HOST_EMBED`, `MUSE_INTERLEAVE`,
+`MUSE_HIP_Q4`, `MUSE_CPU_FFN`, `MUSE_HIP_GRAPH`, `MUSE_PREFILL_DUTY`) are documented in the RDNA2
+section below.
 
-The serve protocol (the Terminal serve integration documents the client side):
+## Environment variables
 
-    READY <ctx> stop
-    PP <done> <total> <ms> <tok/s>      the prompt, chunk by chunk
-    T <id> ...                          the tokens of a request
-    DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <accepted> <proposed> <reuse>
+| variable | default | effect |
+|---|---|---|
+| `GLIMMER_LOW_VRAM` | auto (`<= 17 GiB` total VRAM) | enables low-VRAM defaults (BF16 taps; explicit `GLIMMER_LOW_VRAM=1` sets chunk `256`, while automatic chunk sizing picks `256` <= 13 GiB and `512` for 13..17 GiB) |
+| `GLIMMER_TAPS_BF16` | mirrors `GLIMMER_LOW_VRAM` | stores DFlash-2 tap buffers in BF16 instead of FP32 |
+| `GLIMMER_SELECTOR_HOST` | auto (`<= 17 GiB` total or `<= 4 GiB` free) | maps selector weights from pinned host memory |
+| `GLIMMER_PREFILL_CHUNK` | auto (`256` <= 13 GiB, `512` <= 17 GiB, else `1024`) | prefill chunk size, clamped to `256..8192` |
+| `GLIMMER_NC_DEQ_MIB` | `64` (`48` in low-VRAM mode) | tiled-N dequant scratch budget in MiB (`0` allocates full `I * H * 2 B`) |
+| `GLIMMER_DFLASH_TREE` | `0` | enables DFlash-2 tree verification (single GPU, `fp16` KV, block size 16, greedy or ZE) |
+| `GLIMMER_KV_TC_SPLIT` | `1` | enables Tensor Core Split-KV attention when supported |
+| `GLIMMER_KV_SPLIT` | `1` | enables Split-KV attention (32 query heads, 2 KV heads, head dim 128) |
+| `GLIMMER_KV_SPLITS_T1` | `64` | split count override for `1-tok` decode |
+| `GLIMMER_KV_SPLITS_T16` | unset (auto) | split count override for `16-tok` verification (explicit range `1..64`; explicit `0` clamps to `1`) |
+| `GLIMMER_FUSE_S2_GATE` | `1` | fuses Split-KV stage-2 reduction with sigmoid output gate |
+| `GLIMMER_FUSE_FFN_GU` | `1` | fuses FFN gate and up projections |
+| `GLIMMER_VRAM_REPORT` | `0` | prints per-buffer VRAM allocation breakdown on load |
+| `GLIMMER_SPLIT_LAYER` | `0` (auto) | env override for dual-GPU split layer |
+| `GLIMMER_SPLIT_TARGET_FREE_MIB` | `0` | target free VRAM headroom on GPU 0 when auto-splitting |
+| `GLIMMER_DRAFT_DEVICE` | auto | selects `tail` or `0` for dual-GPU draft placement |
+| `STRATA_PEER_DIRECT_SIGNAL` | `0` | enables mapped host-memory direct signaling for dual-GPU residual handoff |
+| `STRATA_GLIMMER_READ_WINDOWS` | `1` | maximum active-slot decode steps run between incomplete prefill chunks, clamped `0..64` (pending rename to `GLIMMER_READ_WINDOWS` and settings-register alignment) |
 
-`PP`'s second field is the absolute prompt length, not the fresh tokens in this chunk. `DONE`'s
-trailing three fields are the speculative and cache numbers: `<accepted>` and `<proposed>` count
-DFlash verification (both 0 without a drafter) and `<reuse>` counts the prompt tokens taken from the
-cached previous turn, measured independently of DFlash. The finish word is `nonfinite` when a logits
-row was not finite: generation stops there and the cached history is dropped, so no later turn can
-trust it. The Terminal integration parses these as its Muse dialect.
+## Sliding-window KV ring and RoPE
+
+The pack's `attention.sliding_window_pattern` marks 39 of 52 layers as windowed (`sw_win = 2048`)
+and 13 layers as full attention. Only windowed layers apply RoPE to Q and K; full-attention layers
+use normalized Q and K without rotation (NoPE).
+
+For windowed layers, `compute_swa_ring_caps(max_ctx, sw_win, max_write_t)` chooses the smallest
+power-of-two physical ring capacity `>= sw_win + max_write_t`. When that value reaches or exceeds
+`max_ctx`, wrapping is disabled and storage is linear. For example, at `--capacity 8192` and
+`GLIMMER_PREFILL_CHUNK=256`, `2048 + 256 = 2304` rounds up to a **4096-cell** physical ring.
+
+A windowed layer in the muse engine keeps `swa + chunk - 1` cells (at most `--max-context`), a
+position lives at `p % ring`, and the attention kernel masks every row to `[pos + 1 - swa, pos]`
+itself. The extra `chunk - 1` cells are what a batched prefill needs: the whole chunk is appended
+before the rows attend, so the earliest row's window plus the chunk's own rows must all still be in
+the ring. `--chunk 1` shrinks the ring to exactly the window. When a request rewinds to a common
+prefix at position `p`, the earliest row needed is `max(0, p + 1 - swa)`. If that row was evicted,
+the engine reprocesses the prompt from the start. Shortening the previous turn does not recover
+older cache entries. Straight continuations can still reuse their prefix.
+
+Context on the 16 GiB card is VRAM bound, not shared-memory bound: the attention kernel reads a
+row in tiles of 4096 scores and runs an online (flash) softmax over them, so the shared-memory
+footprint is one tile (16 KiB) no matter how long the row is. A row that fits one tile takes the
+plain softmax in the same arithmetic order as before; longer rows rescale the running max and
+denominator per tile. The online path was validated by rebuilding with a 128-position tile (64
+tiles per row at ctx 8192) and getting the same greedy output. What limits context now is the
+full-attention KV: 13 layers of fp16 K / V at 1 KiB per position, plus the 82 MiB of window cells.
+Verified allocations and decodes: 65536 at `--tier-hot 48` (0.77 GiB free), 131072 at 44 (0.75
+GiB), 262144 at 36 (0.71 GiB). The pack's nominal million tokens does not fit this card: the
+full-layer KV alone is ~13.6 GiB even before weights.
 
 ## Streaming the cold FFNs
 
@@ -72,61 +178,96 @@ copy of the same 213 MiB blob measures **7.4 GB/s** on the dell-u2 box (i9-11900
 i.e. ~28 ms per cold layer per token, of which the overlap can only hide the layer's compute
 (~3 ms). The split curve follows from that.
 
-## Host-tiering performance note
-
 Tiering is a capacity feature, not the recommended fast path when all 52 layers fit. The two-blob
 pipeline overlaps the next cold layer's copy with the current layer's compute, but a cold layer's
 213 MiB transfer still costs about 28 ms at the measured 7.4 GB/s host-link rate. The current
 performance baseline is therefore the all-resident `--tier-hot 52` Q8 configuration below, not the
 early naive-FP16 tiering numbers from the first implementation.
 
-## Windowed layers: the ring and the batched prefill
+## Serve protocol (`--serve`)
 
-A windowed layer keeps `swa + chunk - 1` cells (at most `--max-context`), a position lives at
-`p % ring`, and the attention kernel masks every row to `[pos + 1 - swa, pos]` itself. The extra
-`chunk - 1` cells are what a batched prefill needs: the whole chunk is appended before the rows
-attend, so the earliest row's window plus the chunk's own rows must all still be in the ring.
-`--chunk 1` shrinks the ring to exactly the window. When a request rewinds to a common prefix at
-position `p`, the earliest row needed is `max(0, p + 1 - swa)`. If that row was evicted, the
-engine reprocesses the prompt from the start. Shortening the previous turn does not recover
-older cache entries. Straight continuations can still reuse their prefix.
+On startup, `--serve` optionally prints `INFO` capability lines followed by `READY`:
 
-## Context is now VRAM bound, not shared-memory bound
-
-The attention kernel reads a row in tiles of 4096 scores and runs an online (flash) softmax over
-them, so the shared-memory footprint is one tile (16 KiB) no matter how long the row is. A row
-that fits one tile takes the plain softmax in the same arithmetic order as before; longer rows
-rescale the running max and denominator per tile. The online path was validated by rebuilding
-with a 128-position tile (64 tiles per row at ctx 8192) and getting the same greedy output.
-
-What limits context now is the full-attention KV: 13 layers of fp16 K / V at 1 KiB per position,
-plus the 82 MiB of window cells. Verified allocations and decodes: 65536 at `--tier-hot 48`
-(0.77 GiB free), 131072 at 44 (0.75 GiB), 262144 at 36 (0.71 GiB). The pack's nominal million
-tokens does not fit this card: the full-layer KV alone is ~13.6 GiB even before weights.
-
-## Q8 attention and activation reuse
-
-The Q8 fast path uses one warp per cached position for this model's 128-wide heads. Each lane owns
-four adjacent values. A Q8 scale covers 32 values (eight lanes) and is applied **before** the
-cross-lane dot-product reduction. Eight warps keep independent online-softmax states, which are
-merged with log-sum-exp rescaling before the sigmoid output gate. The same kernel handles batched
-prefill as a grid of `(head, query-row)` blocks; the previous tiled kernel remains the fallback for
-other head widths. This changes accumulation order, so it is mathematically equivalent rather than
-bitwise identical. Synthetic greedy prompts can diverge after a near-tie even when the independent
-tool regression and window/chunk parity matrix pass.
-
-Normalized activations are quantized once for projections that share them. Q/K/gate reuse one
-activation in this IQ4_XS pack; its Q5_K V projection keeps the original float-input path. FFN
-gate/up share another. Other tensor types retain the generic fallback.
-
-## Reproduce
-
-```sh
-strata-muse --model MODEL.gguf --max-context 8192 --tier-hot 48 --tokens 200000 --n 16
+```text
+INFO batch_slots=<N> slot_cache=1       # only when --batch > 1
+INFO images=1 vision_reader=cpu         # only when --mmproj is set
+READY <slot_cap> stop
 ```
 
-The load line reports what stayed resident and what was tiered; the decode line reports the
-generated-token count and t/s. In serve mode the same `--tier-hot` line applies.
+Solo `GEN` responses may emit `RESUME <cached_tokens>` before `PP`/`T` lines:
+
+```text
+RESUME <cached_tokens>
+PP <done> <total> <ms> <tok/s>
+T <id>
+DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <proposed> <reuse>
+```
+
+`PP`'s second field is the absolute prompt length, not the fresh tokens in this chunk. `DONE`'s
+trailing three fields are the speculative and cache numbers: `<accepted>` and `<proposed>` (called
+`offered` in the glimmer engine's output) count DFlash verification (both 0 without a drafter) and
+`<reuse>` (`cached` in the glimmer engine) counts the prompt tokens taken from the cached previous
+turn, measured independently of DFlash. The finish word is `nonfinite` on the muse-glimmer engine
+when a logits row was not finite: generation stops there and the cached history is dropped, so no
+later turn can trust it. The Terminal integration parses these as its Muse dialect.
+
+Continuous-batching requests use `BGEN <slot> ...`, `BADM <slot> <active>`, `BT <slot> <id>`,
+`BDONE <slot> <made> <finish> <ms>`, and `BSTOP <slot>`. Send `QUIT` to exit cleanly.
+
+## Vision (`--mmproj`)
+
+Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimmer` (no external
+`llama.cpp` or `mtmd` executable is required). In `--serve` mode, `strata-glimmer` advertises
+`INFO images=1 vision_reader=cpu` and accepts base64-encoded still PNG, JPEG, or WebP images via
+`terminal/serve/`.
+
+The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
+Qwen3.8 vision setup. The encoder in the tree is the community implementation from @cobra91:
+`engine/src/glimmer/glimmer_vision.cpp` reads F32, BF16, Q8_0 and Q4_1 mmproj tensors, decodes the
+picture with stb, and produces `[n_tokens, proj_dim]` rows.
+
+`strata-muse` takes `--mmproj PATH --image PATH`; serve takes an `image_url` part, saves the picture,
+and sends `img=<path>` on its GEN line. One picture per request. The rows enter `forward_batch` as a
+float residual in place of token ids, so the projected tokens run the ordinary layer walk, taps
+included. On the unfiltered pack the CLI reports `image tokens=1024 grid=32x32`, and the same prompt
+generates different tokens with and without the image. Encoded rows are cached by image content hash,
+so a repeated picture does not pay the encode twice.
+
+### Boundary tokens
+
+The model expects its boundary tokens around a picture's rows: 200080 before them and 200081 after
+(`MUSE_IMAGE_START` / `MUSE_IMAGE_END` override). Without the pair, an OCR prompt whose answer is in
+the picture reads "I can't see images" even though the projected rows are in place; with the pair the
+same prompts answer correctly (4217 and 8036 are read back). Both the CLI `--image` path and serve's
+`img=` path feed them. Reported by @dlaszlo on #10562.
+
+### The projector on the card
+
+A CUDA build runs the projector's matrix products on the card. Each weight matrix uploads once as
+BF16, half its f32 footprint; activations convert per call and the bias is added after the product.
+Everything else in the encoder stays on the host.
+
+The first version handed the product to cuBLAS and cuBLASLt. Inside the serving process both returned
+`CUBLAS_STATUS_NOT_SUPPORTED`, while standalone probes of the same calls passed on the same box. The
+projector now uses its own tiled BF16 GEMM in `glimmer_vision.cpp`: 32x32 output tiles with the K
+slices staged in shared memory.
+
+Parity against the CPU reference is an open gate. Until the GPU rows are compared with the CPU
+reference and the difference recorded, this page makes no speed claim for the GPU projector. Capacity
+is the other constraint: the reference mmproj is 3.6 GiB and its attention/FFN matrices upload, while
+the IQ4_XS target at 131k leaves 0.2 GiB free (see above). Tiering target layers or a smaller target
+pack is what makes room for it; the smaller pack is the only one that keeps decode speed (see the
+GGUF section). The CPU path is unchanged and stays the reference.
+
+### Where the port stands
+
+Working: `--mmproj --image` on the CLI, `image_url` to `img=` on serve, the boundary pair, projected
+rows in the forward, the content-hash cache, and the tiled GPU projector in CUDA builds.
+
+Not done: the image is ingested at the head of the sequence, not at an in-prompt marker, so placement
+is not yet a quality gate; `--image` refuses `--dflash` because the drafter's tap history is
+token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from @yidinghan's
+#10054 and @MarrasFederico's #9818; HTTP vision end-to-end confirmation on :8090.
 
 ## Exactness
 
@@ -143,8 +284,8 @@ the independent tool/rewind regression below. The parity matrix covers the windo
 remainders and chunk boundaries; ring wraparound at positions at or beyond `swa + chunk - 1` is
 exercised only by the benchmark depths.
 
-The pack's weight types must be among F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS
-and IQ4_XS.
+The pack's weight types must be among F32, F16, BF16, Q8_0, Q4_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+IQ2_XS, IQ4_XS and Q4_M.
 Any other GGUF type (a mixed UD pack carries IQ3_S `ffn_down` tensors, for example) is refused at
 load with the tensor's name and type instead of stopping the engine on its first reply.
 
@@ -172,6 +313,66 @@ The Muse family also needs the function name on each tool result. During message
 serve matches the result ID to the preceding assistant's call **before** dropping the private
 IDs. Otherwise Muse rejects the next request with `tool message has no name and no matching
 tool_call_id`. Missing or ambiguous IDs are never guessed.
+
+## Speculative decoding and plain decode must share the projection kernels
+
+The verifier forwards its anchor and draft rows through the batched GEMM path, while plain decode used the
+one-row GEMV path. The two accumulate a projection differently in the last bits; across 52 layers that is
+enough to flip a greedy near-tie, so `--dflash` changed the token stream even when they agreed for the first
+few rows (a 2,050-token reproduction diverged at token 45). Plain decode now feeds its token through the same
+one-row `forward_batch`, so both paths decide every token identically: the reproduction matches, a 639-token
+tool prompt matches at draft lengths 2-7, and the natural prompt runs 53.5 s -> 30.1 s isolated at 64 tokens.
+The cost is none beyond the kernels decode already ran.
+
+## Drafter fit at long context
+
+DFlash-2 runs on the CLI when the drafter fits; where it does not is recorded here with numbers.
+
+At 131,072 positions on the 16 GiB card the resident target, q8 KV and workspace leave ~0.2 GiB
+free. The official Q8 drafter is 2.9 GB and the Q4 drafter 1.56 GB, so neither fits; the loader now
+reports the free figure it saw. Tiering target FFN layers to make room costs more than DFlash returns:
+six layers tiered drops decode from 28.5 to 5.6 t/s, and the Q4 drafter still did not fit after that.
+
+A Q2_K/Q3_K drafter (1.01 GB, quantized from the official BF16 pack with the reference converter fork -
+not the runtime) does fit at
+a 3k context. The engine loads it - Q2_K/Q3_K block readers verified bit-exact against
+`strata::quant::dequant_row` on 512-value rows, and quantized selector codebooks are dequantized to
+BF16 at load - but acceptance is 3/106 proposals and decode falls to 4.2 t/s against 28.9 plain at the
+same context. The proposal quality does not survive the quantization.
+
+The drafter work these measurements stand on is the community work merged in this branch: @cobra91's
+DFlash-2 engine and kernels (`engine/src/glimmer`, the reference this engine was checked against) and
+the selector lattice and verify structure carried there. The Q2/Q3 block formats follow the GGUF
+layouts the shared quant library reads.
+
+The vision/drafter VRAM triangle is recorded with numbers in `docs/SINGLE_ENGINE_FEATURES.md`:
+with an IQ2_XS target + mmproj + `--dflash`, a Q8_0 drafter (2.78 GiB) OOMs the GPU projector
+mid-request while Q4_K_M keeps 5.2 GiB free (`muse_impl.cuh`), and combined image + drafter
+requests go from 0% to 30% acceptance (118/396) with a Q4_K_M drafter on a 10k budget.
+
+## GGUF is the only input format
+
+The engine reads the pack as GGUF and nothing else: metadata and tensors through `strata::GgufModel`,
+weights used in their stored layout. No model code is generated per pack, and no format is converted
+at load beyond the optional IQ4_XS row repack (a layout copy of the same bytes for the decode dots).
+
+Weight types the runtime can execute today: F32, F16, BF16, Q8_0, Q4_0, Q2_K, Q3_K, Q4_K, Q5_K,
+Q6_K, IQ2_XS, IQ4_XS, and Q4_M. Q2_K/Q3_K were added for small drafters and their block readers are
+checked bit-for-bit against `strata::quant::dequant_row`. The Q4_0 half-block reader covers the
+GGUF row layout directly. Q4_M (GGUF type id 44) is Muse Glimmer packed INT4 from #10497
+(@javanoo6): the shared reader in `q4m_block.cuh` is host-tested bit-exact in
+`engine/src/museglimmer/tests/q4m_deq_test.cpp`.
+
+What that means for smaller packs: the engine can run any of those types, but there is no weight
+quantizer in the tree yet. Producing a smaller target pack is a strata-native tool still to build:
+`tools/gguf_writer.py` writes GGUF and `quantize_q4_0_ref` in `libstrata` encodes Q4_0, so a
+dequant-to-f32 + Q4_0 requantizer is the first step (Q4_0 is in the runtime's type table now and
+runs). Only the reference converter fork has Muse-aware K-quant encoding, and it is not part of
+the runtime.
+
+Why this matters on the reference card: the IQ4_XS target at 131k leaves 0.2 GiB free; a Q4_0 pack
+(~4.5 bpw) frees several GiB, which is the only lever that both fits the GPU projector and keeps
+decode speed (tiering target layers costs 28.5 -> 5.6 t/s, measured).
 
 ## Current Q8 measurements
 
@@ -229,67 +430,29 @@ candidate measured 164.02 / 154.83 / 150.02 / 142.91 / 130.81 / 111.85 prompt t/
 first pass. The 65k repeat processed its prompt in 585.9 s, compared with 2,187.4 s for the repeated
 baseline.
 
-## Speculative decoding and plain decode must share the projection kernels
+Q8 attention and activation reuse: the Q8 fast path uses one warp per cached position for this
+model's 128-wide heads. Each lane owns four adjacent values. A Q8 scale covers 32 values (eight
+lanes) and is applied **before** the cross-lane dot-product reduction. Eight warps keep independent
+online-softmax states, which are merged with log-sum-exp rescaling before the sigmoid output gate.
+The same kernel handles batched prefill as a grid of `(head, query-row)` blocks; the previous tiled
+kernel remains the fallback for other head widths. This changes accumulation order, so it is
+mathematically equivalent rather than bitwise identical. Synthetic greedy prompts can diverge after
+a near-tie even when the independent tool regression and window/chunk parity matrix pass.
 
-The verifier forwards its anchor and draft rows through the batched GEMM path, while plain decode used the
-one-row GEMV path. The two accumulate a projection differently in the last bits; across 52 layers that is
-enough to flip a greedy near-tie, so `--dflash` changed the token stream even when they agreed for the first
-few rows (a 2,050-token reproduction diverged at token 45). Plain decode now feeds its token through the same
-one-row `forward_batch`, so both paths decide every token identically: the reproduction matches, a 639-token
-tool prompt matches at draft lengths 2-7, and the natural prompt runs 53.5 s -> 30.1 s isolated at 64 tokens.
-The cost is none beyond the kernels decode already ran.
+Normalized activations are quantized once for projections that share them. Q/K/gate reuse one
+activation in this IQ4_XS pack; its Q5_K V projection keeps the original float-input path. FFN
+gate/up share another. Other tensor types retain the generic fallback.
 
-## Vision
+Reproduce:
 
-The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
-Qwen3.8 vision setup. The encoder in the tree is the community implementation from @cobra91:
-`engine/src/glimmer/glimmer_vision.cpp` reads F32, BF16, Q8_0 and Q4_1 mmproj tensors, decodes the
-picture with stb, and produces `[n_tokens, proj_dim]` rows.
+```sh
+strata-muse --model MODEL.gguf --max-context 8192 --tier-hot 48 --tokens 200000 --n 16
+```
 
-`strata-muse` takes `--mmproj PATH --image PATH`; serve takes an `image_url` part, saves the picture,
-and sends `img=<path>` on its GEN line. One picture per request. The rows enter `forward_batch` as a
-float residual in place of token ids, so the projected tokens run the ordinary layer walk, taps
-included. On the unfiltered pack the CLI reports `image tokens=1024 grid=32x32`, and the same prompt
-generates different tokens with and without the image. Encoded rows are cached by image content hash,
-so a repeated picture does not pay the encode twice.
+The load line reports what stayed resident and what was tiered; the decode line reports the
+generated-token count and t/s. In serve mode the same `--tier-hot` line applies.
 
-### Boundary tokens
-
-The model expects its boundary tokens around a picture's rows: 200080 before them and 200081 after
-(`MUSE_IMAGE_START` / `MUSE_IMAGE_END` override). Without the pair, an OCR prompt whose answer is in
-the picture reads "I can't see images" even though the projected rows are in place; with the pair the
-same prompts answer correctly (4217 and 8036 are read back). Both the CLI `--image` path and serve's
-`img=` path feed them. Reported by @dlaszlo on #10562.
-
-### The projector on the card
-
-A CUDA build runs the projector's matrix products on the card. Each weight matrix uploads once as
-BF16, half its f32 footprint; activations convert per call and the bias is added after the product.
-Everything else in the encoder stays on the host.
-
-The first version handed the product to cuBLAS and cuBLASLt. Inside the serving process both returned
-`CUBLAS_STATUS_NOT_SUPPORTED`, while standalone probes of the same calls passed on the same box. The
-projector now uses its own tiled BF16 GEMM in `glimmer_vision.cpp`: 32x32 output tiles with the K
-slices staged in shared memory.
-
-Parity against the CPU reference is an open gate. Until the GPU rows are compared with the CPU
-reference and the difference recorded, this page makes no speed claim for the GPU projector. Capacity
-is the other constraint: the reference mmproj is 3.6 GiB and its attention/FFN matrices upload, while
-the IQ4_XS target at 131k leaves 0.2 GiB free (see above). Tiering target layers or a smaller target
-pack is what makes room for it; the smaller pack is the only one that keeps decode speed (see the
-GGUF section). The CPU path is unchanged and stays the reference.
-
-### Where the port stands
-
-Working: `--mmproj --image` on the CLI, `image_url` to `img=` on serve, the boundary pair, projected
-rows in the forward, the content-hash cache, and the tiled GPU projector in CUDA builds.
-
-Not done: the image is ingested at the head of the sequence, not at an in-prompt marker, so placement
-is not yet a quality gate; `--image` refuses `--dflash` because the drafter's tap history is
-token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from @yidinghan's
-#10054 and @MarrasFederico's #9818; HTTP vision end-to-end confirmation on :8090.
-
-### One binary, two engines
+## One binary, two engines
 
 `strata` links the glimmer subtree as the static library `strata_glimmer`; `strata-glimmer` is a thin
 main over the same objects, and `strata --glimmer` dispatches to the subtree's CLI. The default stays
@@ -301,46 +464,43 @@ carry the CUDA projector. On the IQ2_XS pack `strata --glimmer` and the default 
 same eight greedy tokens. Flags (`--prefill simt|tc`, KV split, `--mmproj`) still select paths inside
 the muse engine; retiring the duplicate waits on the remaining kernel ports.
 
-## Drafter fit at long context
+## Tests
 
-DFlash-2 runs on the CLI when the drafter fits; where it does not is recorded here with numbers.
+- Unit tests: run `glimmer_unit_tests` (registered with CTest when `-DSTRATA_BUILD_TESTS=ON`);
+  `muse_unit_tests` beside it covers the muse engine's block readers, and the CPU host tests
+  (`muse_prefix_test`, `muse_sampling_test`, `muse_tier_test`, `glimmer_prefix_test`) pin the
+  prefix, sampling and tier headers.
+- Greedy Split-KV and KV-mode parity across short, `1025`, `2057`, and `4105` (ring-wrap) prompts,
+  plus the strict reference parity cases (see Exactness), selected with `MUSE_CASES`:
+  ```sh
+  MUSE_MODEL=/path/to/model.gguf MUSE_DRAFT=/path/to/draft.gguf MUSE_BIN=engine/build \
+    ./engine/tests/muse_parity.sh
+  ```
+- Tool-call and cache-rewind regression:
+  ```sh
+  MUSE_MODEL=/path/to/model.gguf MUSE_BIN=engine/build \
+    python3 engine/tests/muse_tools.py
+  ```
+- RDNA2 streaming client probe: `engine/tests/muse_rdna2/client.py`.
+- `engine/tests/muse_hip_greedy.py` compares plain and DFlash runs token for token including a
+  partial final block (it sets `MUSE_HOST_EMBED=1` and `MUSE_HIP_Q4=1`).
 
-At 131,072 positions on the 16 GiB card the resident target, q8 KV and workspace leave ~0.2 GiB
-free. The official Q8 drafter is 2.9 GB and the Q4 drafter 1.56 GB, so neither fits; the loader now
-reports the free figure it saw. Tiering target FFN layers to make room costs more than DFlash returns:
-six layers tiered drops decode from 28.5 to 5.6 t/s, and the Q4 drafter still did not fit after that.
+## Cleanroom and codebook tables
 
-A Q2_K/Q3_K drafter (1.01 GB, quantized from the official BF16 pack with the reference converter fork -
-not the runtime) does fit at
-a 3k context. The engine loads it - Q2_K/Q3_K block readers verified bit-exact against
-`strata::quant::dequant_row` on 512-value rows, and quantized selector codebooks are dequantized to
-BF16 at load - but acceptance is 3/106 proposals and decode falls to 4.2 t/s against 28.9 plain at the
-same context. The proposal quality does not survive the quantization.
+`engine/src/glimmer/nc_iq_tables.hpp` is a thin wrapper reusing Strata's generated, MIT-attributed
+GGUF quant header [`engine/include/strata/quant/strata-quant-common.h`](../engine/include/strata/quant/strata-quant-common.h)
+(licence text: [`engine/third_party/ggml/LICENSE`](../engine/third_party/ggml/LICENSE)).
 
-The drafter work these measurements stand on is the community work merged in this branch: @cobra91's
-DFlash-2 engine and kernels (`engine/src/glimmer`, the reference this engine was checked against) and
-the selector lattice and verify structure carried there. The Q2/Q3 block formats follow the GGUF
-layouts the shared quant library reads.
+## Staged HIP helpers
 
-## GGUF is the only input format
+The helper modules from earlier RDNA2 (`gfx1030`) work live under `engine/src/glimmer/hip/` and are
+selected by the build when `STRATA_ENABLE_HIP=ON` (`hip/glimmer_hip.cu` is the HIP engine source;
+`muse_cpu.cpp` builds only with `-DSTRATA_MUSE_CPU_FFN=ON`):
 
-The engine reads the pack as GGUF and nothing else: metadata and tensors through `strata::GgufModel`,
-weights used in their stored layout. No model code is generated per pack, and no format is converted
-at load beyond the optional IQ4_XS row repack (a layout copy of the same bytes for the decode dots).
-
-Weight types the runtime can execute today: F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
-IQ2_XS, IQ4_XS. Q2_K/Q3_K were added for small drafters and their block readers are checked bit-for-bit
-against `strata::quant::dequant_row`.
-
-What that means for smaller packs: the engine can run any of those types, but there is no weight
-quantizer in the tree yet. Producing a smaller target pack is a strata-native tool still to build:
-`tools/gguf_writer.py` writes GGUF and `quantize_q4_0_ref` in `libstrata` encodes Q4_0, so a
-dequant-to-f32 + Q4_0 requantizer is the first step (add Q4_0 to the runtime's type table and it runs).
-Only the reference converter fork has Muse-aware K-quant encoding, and it is not part of the runtime.
-
-Why this matters on the reference card: the IQ4_XS target at 131k leaves 0.2 GiB free; a Q4_0 pack
-(~4.5 bpw) frees several GiB, which is the only lever that both fits the GPU projector and keeps
-decode speed (tiering target layers costs 28.5 -> 5.6 t/s, measured).
+- `muse_q4_hip.cuh`
+- `muse_cpu.cpp` and `muse_cpu_q8.hpp`
+- `nc_elastic_hip.hpp`
+- [`LICENSE.gufo`](../engine/src/glimmer/hip/LICENSE.gufo) (MIT notice for Gufo DFlash reference)
 
 ## Linux HIP build for 16 GiB RDNA2 cards
 
@@ -413,4 +573,6 @@ CPU FFN path is the tree's cleanroom rewrite in `engine/src/glimmer/hip/muse_cpu
 Not ported from #55: its separate GENI still-image reader (`muse_vision.cpp`) and server
 selection by executable - this engine feeds pictures through `--mmproj` / `img=` with the
 boundary tokens and span rules of the Vision section above, and a second image protocol would
-fork that path. No model files or external worker binaries are included.
+fork that path. Reference works credited in earlier drafts include LeoStehlik/skeptikal-strata
+and Francesco Moca's Gufo extension. No model files, model weights or external worker binaries
+are included or bundled.

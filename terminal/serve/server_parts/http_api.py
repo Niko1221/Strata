@@ -333,7 +333,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -358,7 +358,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
@@ -649,7 +649,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -787,7 +787,7 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
 
 
 #: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
-_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels", "--mmproj")
 
 
 def _say_line(line: str) -> None:
@@ -795,7 +795,7 @@ def _say_line(line: str) -> None:
 
 
 def strip_vision_flags(args) -> list:
-    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels / --mmproj (and their values)."""
     out, items, i = [], [str(a) for a in args or []], 0
     while i < len(items):
         item = items[i]
@@ -804,6 +804,8 @@ def strip_vision_flags(args) -> list:
             i += 2 if nxt is not None and not nxt.startswith("--") else 1
         elif item in _VISION_FLAGS_WITH_VALUE:
             i += 2 if nxt is not None else 1
+        elif any(item.startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE):
+            i += 1
         else:
             out.append(item)
             i += 1
@@ -817,7 +819,11 @@ def vision_policy(cfg: dict, say=None) -> dict:
     if cfg.get("ui_vision_enabled") is not False:
         return cfg
     args = list(cfg.get("args") or [])
-    if not cfg.get("vision") and "--vision" not in args:
+    has_flag = "--vision" in args or any(
+        str(a) in _VISION_FLAGS_WITH_VALUE or any(str(a).startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE)
+        for a in args
+    )
+    if not cfg.get("vision") and not has_flag:
         return cfg
     out = {k: v for k, v in cfg.items() if k != "vision"}
     out["args"] = strip_vision_flags(args)

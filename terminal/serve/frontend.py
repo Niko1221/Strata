@@ -3556,6 +3556,11 @@ class MuseOutputParser(JsonOutputParser):
         return self._dialect.in_reasoning
 
     @property
+    def channel_open(self) -> bool:
+        """The model is inside an open channel (reasoning or answer/commentary)."""
+        return self._dialect.state in ("reasoning", "content")
+
+    @property
     def clean(self) -> bool:
         """A safe place to close the reasoning channel: nothing held, and either between channels or inside
         `to=self` with no partial tag/value waiting."""
@@ -3573,6 +3578,10 @@ class MuseOutputParser(JsonOutputParser):
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
+            elif kind == "literal":
+                out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
+            elif kind == "boundary":
+                self._reset_track()                                  # clear markdown fence state at EOM/EOT
             else:
                 saw = True
                 out.extend(super().feed(chunk))
@@ -3581,10 +3590,10 @@ class MuseOutputParser(JsonOutputParser):
         return out
 
     def feed(self, delta: str) -> list[Event]:
-        return self._dispatch(self._dialect.feed_channels(delta))
+        return self._dispatch(self._dialect.feed_events(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        out = self._dispatch(self._dialect.feed_events("", final=True, reason=reason))
         return out + super().finish(reason)
 
 
