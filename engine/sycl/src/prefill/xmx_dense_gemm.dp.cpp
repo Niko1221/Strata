@@ -343,6 +343,109 @@ void launch_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X,
     });
 }
 class k_es_f16; class k_es_bf16;
+
+// High-occupancy L1/L2-shared Xe2 ESIMD XMX GEMM (0 B spill, 0 B SLM, 0 barriers):
+//   Same proven 16M x 32N per ESIMD thread (MT=2, NT=2 -> 32 GRFs accumulators, ~60 GRFs total),
+//   upgraded to:
+//     1. grf_size<128> (2x EU occupancy = 64 HW threads / Xe2 core, 0 B register spill)
+//     2. Local = 16 (4 M-threads x 4 N-threads = 64M x 128N per WG co-resident on the same Xe2 core -> 4x A + 4x B L1 sharing)
+//     3. PANEL_N = 8 L2 cache swizzle across 64M x 128N WGs (keeps A & W hot in B70's 24 MiB L2)
+//     4. Unconditional per-thread prefetch_2d (2 steps ahead) -> zero cross-thread race.
+template <bool BF16, class Name>
+void launch_esimd_fast(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X, int ldx,
+                       float* Y, int ldy, int N, int Tn, int K, float alpha, float beta) {
+    constexpr int MT = 2, NT = 2;
+    constexpr int TM = MT * 8, TN = NT * 16;   // 16M x 32N per thread
+    constexpr int WGM = 4, WGN = 4, WG = WGM * WGN;
+    constexpr int BM = WGM * TM, BN = WGN * TN;  // 64M x 128N per WG
+    constexpr int kPanelN = 8;
+    constexpr auto PA = BF16 ? es::xmx::dpas_argument_type::bf16 : es::xmx::dpas_argument_type::fp16;
+    const int nbm = (Tn + BM - 1) / BM;
+    const int nbn = (N + BN - 1) / BN;
+    const uint32_t* Au = reinterpret_cast<const uint32_t*>(X);
+    const uint32_t* Wu = reinterpret_cast<const uint32_t*>(W);
+    const unsigned a_w = (unsigned) K * 2 - 1, a_h = (unsigned) Tn - 1, a_p = (unsigned) ldx * 2 - 1;
+    const unsigned b_w = (unsigned) K * 2 - 1, b_h = (unsigned) N - 1, b_p = (unsigned) lda * 2 - 1;
+    const unsigned y_w = (unsigned) N * 4 - 1, y_h = (unsigned) Tn - 1, y_p = (unsigned) ldy * 4 - 1;
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        h.parallel_for<Name>(
+            sycl::nd_range<1>((size_t) nbm * (size_t) nbn * WG, WG),
+            props,
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                using namespace sycl::ext::intel::esimd;
+                const int wg_id = (int) it.get_group(0);
+                const int lid = (int) it.get_local_id(0);
+                const int tm = lid / WGN;
+                const int tn = lid % WGN;
+
+                const int wg_per_full = kPanelN * nbm;
+                const int full_panels = nbn / kPanelN;
+                int bm, bn;
+                if (wg_id < full_panels * wg_per_full) {
+                    const int p = wg_id / wg_per_full;
+                    const int rem = wg_id - p * wg_per_full;
+                    bm = rem / kPanelN;
+                    bn = p * kPanelN + (rem % kPanelN);
+                } else {
+                    const int rem = wg_id - full_panels * wg_per_full;
+                    const int rem_n = nbn - full_panels * kPanelN;
+                    bm = rem / rem_n;
+                    bn = full_panels * kPanelN + (rem % rem_n);
+                }
+                const int m0 = bm * BM + tm * TM;
+                const int n0 = bn * BN + tn * TN;
+                if (m0 >= Tn || n0 >= N) return;
+
+                simd<float, 128> acc[MT][NT];
+#pragma unroll
+                for (int i = 0; i < MT; ++i)
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+
+                sycl::ext::oneapi::experimental::properties pfp{
+                    cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+
+                for (int k = 0; k < K; k += 16) {
+                    const int kd = k >> 1;
+                    simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+                    simd<int, 128> b[NT];
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                        b[j] = bw.template bit_cast_view<int>();
+                    }
+                    if (k + 32 < K) {
+                        const int kp = (k + 32) >> 1;
+                        prefetch_2d<uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+#pragma unroll
+                        for (int j = 0; j < NT; ++j)
+                            prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
+                    }
+#pragma unroll
+                    for (int i = 0; i < MT; ++i) {
+                        simd<uint32_t, 64> au = a.template select<64, 1>(64 * i);
+                        simd<int, 64> ai = au.template bit_cast_view<int>();
+#pragma unroll
+                        for (int j = 0; j < NT; ++j)
+                            acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], b[j], ai);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < MT; ++i)
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        simd<float, 128> v = acc[i][j] * alpha;
+                        if (beta != 0.0f) {
+                            simd<float, 128> o = load_2d<float, 16, 8, 1, false, false>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                            v += o * beta;
+                        }
+                        store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, v);
+                    }
+            });
+    });
+}
+class k_esf_f16; class k_esf_bf16;
 #endif
 
 // the plain kernel: a 16 x 16 output tile per work-group, K in steps of 16 through SLM
@@ -410,8 +513,14 @@ bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint1
     if (xmx_ok && is_bmg) {
         // the ESIMD kernel (about 70 TFLOP/s against 31 for the SLM one in the standalone bench); STRATA_DENSE_GEMM_ESIMD=0 turns it off
         static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return !(v && v[0] == '0'); }();
+        static const bool es_fast = [] { const char* v = std::getenv("STRATA_ES_FAST"); return !(v && v[0] == '0'); }();
         if (es_on && T >= 32 && K % 16 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
             (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(Y) & 63u) == 0 && N >= 16) {
+            if (es_fast && N >= 128 && T >= 64) {
+                if (e == Elem::f16) launch_esimd_fast<false, k_esf_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+                else launch_esimd_fast<true, k_esf_bf16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+                return true;
+            }
             if (e == Elem::f16) launch_esimd<false, k_es_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
             else launch_esimd<true, k_es_bf16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
             return true;

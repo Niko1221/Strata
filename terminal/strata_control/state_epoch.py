@@ -1,18 +1,18 @@
 """The settings epoch of a run config: which generation of Strata's own defaults its engine options were planned with.
 
-An update never rewrites an installed model's run config: the options setup chose at install time stay as they were, so a default that changed since (a KV format, a chunk size, a
-draft depth, a reserve) never reaches an install that was made before it.  Setup writes `"state_epoch"` into every config it writes; `CURRENT` goes up in the same commit as a
-change of defaults that an older config should get.  A config with a lower number (or none) was planned by an older Strata:
+Setup writes `"state_epoch"` into every config it writes; `CURRENT` goes up when a release changes defaults that an older
+install should receive (for example Strata 0.2.37 defaults, epoch 2).  A config with a lower number (or none) was planned
+by an older Strata:
 
-  * `untouched`: its `args` are still exactly what setup wrote (`args_written`), so nothing in them is the person's: preparing the model again (the app: Prepare; the Terminal:
-    setup, `strata launch`) re-plans them from the current defaults, reusing the files on disk, and keeps everything the person set (`user_args`, a reserve, a pinned engine);
-  * otherwise some options were set by hand: they stay, and only the person decides (`strata models reset`).
-
-Nothing here changes a config; it says which ones are old (strata_mcp's strata_models, setup's update) so the app and the Terminal can offer the refresh."""
+  * `untouched`: its `args` are still exactly what setup wrote (`args_written`), so nothing in them was hand-edited by the
+    person: updating or loading the model can safely auto-refresh it from the current defaults, reusing the files on disk
+    with zero downloads, while keeping everything the person set (`user_args`, context choice, vision choice, data folder,
+    a reserve, a pinned engine);
+  * otherwise some options were set by hand: they stay 100% untouched, and only the person decides (`strata models reset`)."""
 from __future__ import annotations
 
 KEY = "state_epoch"
-CURRENT = 1
+CURRENT = 2
 
 
 def stamp(cfg: dict) -> dict:
@@ -35,6 +35,11 @@ def untouched(cfg: dict) -> bool:
     """True when `args` is exactly what setup wrote: nothing in it was added or changed by hand.  A config that has no `args_written` (an older Strata) cannot say: not untouched."""
     written, args = cfg.get("args_written"), cfg.get("args")
     return isinstance(written, list) and isinstance(args, list) and [str(x) for x in written] == [str(x) for x in args]
+
+
+def needs_auto_refresh(cfg: dict) -> bool:
+    """True when a saved config was planned by an older Strata and its `args` were never edited by hand: safe to auto-refresh with current defaults."""
+    return is_stale(cfg) and untouched(cfg)
 
 
 def status(cfg: dict) -> dict:

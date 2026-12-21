@@ -502,6 +502,10 @@ int main(int argc, char** argv) {
     // layers 1, 4 and 5).  Last, so the checks above keep their random data.
     for (int gu : {19, 29, 16, 17, 22, 18, 21})
         for (int dt : {16, 17, 22, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
+    // the same shapes through mode 8's fused gate/up and LDS down kernels (their 16-lane / 8-lane IQ rows where
+    // STRATA_IQ_SUB64 is on: compute capability 8.6 by default, =1 elsewhere), IQ3_XXS / IQ3_S with their staged codebooks
+    for (int gu : {19, 29, 18, 21})
+        for (int dt : {16, 18, 21}) check_grouped_mode8(gu, dt, 2048, 512, s, rng);
     for (int t : {16, 17, 18, 19, 21, 22, 29}) check_mmvq(t, 2048, 67, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);

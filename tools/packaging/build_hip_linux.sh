@@ -4,7 +4,7 @@
 # Run on a Linux box that has ROCm (TheRock Python wheels are enough); the tester packages were built in an Ubuntu 22.04 chroot
 # (glibc 2.35) so they run on every distribution since.  All settings are environment variables:
 #
-#   VARIANT=rx9070     rx9070 (gfx1200 gfx1201) | rx7900 (gfx1100 gfx1101 gfx1102) | rx6000 (gfx1030 gfx1031 gfx1032) | halo (gfx1151) | strixpoint (gfx1150) | igpu (gfx1103 gfx1150) | a name + ARCHS=
+#   VARIANT=rx9070     rx9070 (gfx1200 gfx1201) | rx7900 (gfx1100 gfx1101 gfx1102) | rx6000 (gfx1030 gfx1031 gfx1032) | halo (gfx1151) | strixpoint (gfx1150 gfx1152) | igpu (gfx1103 gfx1150 gfx1152) | a name + ARCHS=
 #   ARCHS="gfx1200;gfx1201"          the code objects (default: the variant's)
 #   SRC=<this checkout>              the Strata source (default: the checkout this script is in)
 #   HP=<ROCm devel root>  CORE=<ROCm core root>  LIBW=<ROCm libraries root>   (TheRock: _rocm_sdk_devel, _rocm_sdk_core, _rocm_sdk_libraries_*)
@@ -24,7 +24,7 @@ HP=${HP:?HP=<ROCm devel root>}
 CORE=${CORE:-$HP}
 LIBW=${LIBW:-$HP}
 OUT=${OUT:-$PWD/work-$V}
-PKGVER=${PKGVER:-0.1.84}
+PKGVER=${PKGVER:-0.1.89}
 COMMIT=${COMMIT:-unknown}
 JOBS=${JOBS:-16}
 case "$V" in
@@ -32,8 +32,8 @@ case "$V" in
   rx7900) ARCHS=${ARCHS:-gfx1100;gfx1101;gfx1102} ;;
   rx6000) ARCHS=${ARCHS:-gfx1030;gfx1031;gfx1032} ;;   # RDNA2: no WMMA (plain kernels), no hipBLASLt kernels; built, not tested on a real RX 6000 card
   halo)   ARCHS=${ARCHS:-gfx1151} ;;
-  strixpoint) ARCHS=${ARCHS:-gfx1150} ;;     # 0.2.34: Radeon 890M / 880M (Strix Point); compile-only on Linux (tested on Windows)
-  igpu)   ARCHS=${ARCHS:-gfx1103;gfx1150} ;;
+  strixpoint) ARCHS=${ARCHS:-gfx1150;gfx1152} ;;   # 0.2.34: Radeon 890M / 880M (Strix Point); + gfx1152 = Radeon 860M / 840M (Krackan Point, same Ryzen AI 300 line, built, not run on one). Compile-only on Linux (tested on Windows)
+  igpu)   ARCHS=${ARCHS:-gfx1103;gfx1150;gfx1152} ;;   # gfx1152 (Krackan Point) built with them, not run by the release team
   *)      ARCHS=${ARCHS:?ARCHS=gfx...} ;;
 esac
 NOTE_EXTRA=""; [ "$V" = rx6000 ] && NOTE_EXTRA=" (built, not tested on a real RX 6000 card)"

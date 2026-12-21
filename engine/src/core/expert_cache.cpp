@@ -500,6 +500,14 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
+int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
+    if (segs_.empty()) return live_slots_;
+    int64_t keep = 0, at = 0;
+    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
+    if (keep >= mapped_segs_) return live_slots_;
+    return slots_within(at);
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
@@ -669,7 +677,19 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    // On HIP (ROCm 7.x / gfx1031), a single hipMemset across thousands of separately hipMemMap'd 2 MiB VMM
+    // chunks faults in __amd_rocclr_fillBufferAligned; zero one VMM chunk at a time and sync.
+    if (vmm_) {
+        const uint64_t G = vmm_granularity();
+        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
+            if (cudaMemset(base_ + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+                err = "ExpertCache: cudaMemset of VMM chunk failed";
+                close();
+                return false;
+            }
+        }
+        (void) cudaDeviceSynchronize();
+    } else if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
