@@ -111,6 +111,12 @@ public:
     bool sam_mode() const { return sam_mode_; }
     size_t sam_state_count() const;
     size_t sam_memory_bytes() const;
+    /// Opt-in causal JSON-schema & source-offset copy proposer (STRATA_DRAFT_COPY=1; unset/0 = off).
+    /// Pure host C++20 (0 B VRAM), lazily armed on JSON structural cues with zero decode/encode calls on prose.
+    static void set_draft_copy_default(bool on);
+    static bool draft_copy_default();
+    void set_draft_copy(bool on) { draft_copy_ = on; }
+    bool draft_copy_enabled() const { return draft_copy_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -155,10 +161,18 @@ public:
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
-    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow
+    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow,
+    /// 6 = draft_copy_schema, 7 = draft_copy_source
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
+    /// Total occupied slots across the 3-gram and 6-gram hash tables (diagnostic/test helper).
+    size_t occupied_slots() const {
+        size_t n = 0;
+        for (const Slot& s : table_) if (s.key != 0) ++n;
+        for (const Slot& s : table6_) if (s.key != 0) ++n;
+        return n;
+    }
 
 private:
     struct Slot {
@@ -169,7 +183,8 @@ private:
     struct ShadowState;
     struct SamEngine;
 
-    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert);
+    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                    std::vector<uint32_t>* touched = nullptr, bool* dense = nullptr);
     uint64_t key3_at(size_t end) const;
     uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
@@ -182,12 +197,17 @@ private:
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
     bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
     bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
+    bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;         // 3-gram index
     std::vector<Slot> table6_;        // 6-gram index (unique matches in long code files!)
+    std::vector<uint32_t> touched3_;  // occupied indices in table_ while sparse (< 12.5% load) for O(n) reset
+    std::vector<uint32_t> touched6_;  // occupied indices in table6_ while sparse (< 12.5% load) for O(n) reset
+    bool dense3_ = false;
+    bool dense6_ = false;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

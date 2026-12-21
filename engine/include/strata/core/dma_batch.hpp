@@ -103,14 +103,19 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
     return cudaSuccess;
 }
 
-/// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`.
+/// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`
+/// (or per-blob `dst2[i]` when `dst2 != nullptr && dst2[i] != 0`).
 inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
-                                     cudaStream_t stream, int batch_mode) {
+                                     cudaStream_t stream, int batch_mode,
+                                     const unsigned long long* dst2 = nullptr) {
     if (n <= 0) return cudaSuccess;
     constexpr size_t cap = 128;
     if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {
-            const cudaError_t e = cudaMemcpyAsync(dst + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
+            uint8_t* d_i = (dst2 != nullptr && dst2[i] != 0)
+                               ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst2[i]))
+                               : (dst != nullptr ? (dst + (size_t) i * bytes) : nullptr);
+            const cudaError_t e = cudaMemcpyAsync(d_i, src[i], bytes, cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;
@@ -118,7 +123,13 @@ inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, in
     void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here ("template argument 2 is invalid")
     const void* s[cap] = {};
     size_t b[cap] = {};
-    for (int i = 0; i < n; ++i) { d[i] = dst + (size_t) i * bytes; s[i] = src[i]; b[i] = bytes; }
+    for (int i = 0; i < n; ++i) {
+        d[i] = (dst2 != nullptr && dst2[i] != 0)
+                   ? reinterpret_cast<void*>(static_cast<uintptr_t>(dst2[i]))
+                   : static_cast<void*>(dst != nullptr ? (dst + (size_t) i * bytes) : nullptr);
+        s[i] = src[i];
+        b[i] = bytes;
+    }
     return copy_blobs(d, s, b, (size_t) n, stream, batch_mode);
 }
 

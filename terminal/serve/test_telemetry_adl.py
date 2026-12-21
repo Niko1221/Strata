@@ -2,9 +2,12 @@
 Monitor uses, and stay inside the Monitor (the server's own VRAM checks keep their reader).  No GPU or driver is needed: on a box
 without atiadlxx.dll every reader reports "unavailable" (ok() False, read() {}) and never raises.  Tests adapted from the PR's
 serve/test_telemetry_adl.py (Lip Wee Yeo)."""
+import ctypes
 import os
 import subprocess
+import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -35,11 +38,15 @@ class OnlyTheMonitor(unittest.TestCase):
     """Strictly additive: only Telemetry's readers change on Windows AMD; free_vram_mib / gpu_vram_mib / the drafter keep _Amd."""
 
     def test_reader_choice(self):
-        with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
+        # sysfs reads nothing on Windows; force that so the test also holds on Linux with a working amdgpu sysfs reader
+        with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win, \
+                mock.patch.object(t._Amd, "ok", return_value=False):
             self.assertIsInstance(t.gpu_reader(0, amd=True), t._Amd)             # the server's checks: unchanged
             win.assert_not_called()
             t.monitor_reader(1, amd=True)                                        # the Monitor: ADL2 when sysfs reads nothing
-            win.assert_called_once_with(1)
+            win.assert_called_once_with(1, None)                                 # no HIP list: the reader keeps the registry's list
+            t.monitor_reader(1, amd=True, hip_names=["AMD Radeon RX 7900 XTX"])
+            self.assertEqual(win.call_args.args, (1, ["AMD Radeon RX 7900 XTX"]))   # the runtime's own list reaches the reader (#7900XTX + RX 550)
         with mock.patch.object(t.os, "name", "posix"), mock.patch.object(t, "_AmdWin") as win:
             self.assertIsInstance(t.monitor_reader(0, amd=True), t._Amd)
             win.assert_not_called()
@@ -97,6 +104,47 @@ class Mapping(unittest.TestCase):
         self.assertIsNone(t._pick_card(adl, 2, []))
         self.assertIsNone(t._pick_card(["AMD Radeon(TM) Graphics"], 0, ["AMD Radeon RX 6900 XT"]))           # no ADL row for the HIP card: no reading
 
+    def test_biggest_card_row_is_the_fallback_when_hip_numbers_do_not_match(self):
+        """#7900XTX beside an older AMD card: HIP skips the old one, so its number points at nothing.  The registry's
+        biggest card is the reading's fallback; an unambiguous name only (two rows of it: no guess)."""
+        adl = ["Radeon RX550/550 Series", "AMD Radeon RX 7900 XTX"]
+        registry = [{"name": "Radeon RX550/550 Series", "vram_bytes": 4 << 30},
+                    {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
+        self.assertEqual(t._biggest_card_row(adl, registry), 1)                       # the 24 GiB card, not the 4 GiB one
+        self.assertIsNone(t._biggest_card_row(adl, []))                              # no registry list: no guess
+        self.assertIsNone(t._biggest_card_row(adl, [{"name": "AMD Radeon RX 7900 XTX", "vram_bytes": None}]))   # no size: no guess
+        two = adl + ["AMD Radeon RX 7900 XTX"]
+        self.assertIsNone(t._biggest_card_row(two, registry))                        # two rows of that name: no guess
+        self.assertEqual(t._biggest_card_row(adl, [{"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]), 1)
+
+    def test_setup_falls_back_to_the_biggest_card_and_says_so(self):
+        """_AmdWin._setup: a HIP number that matches no registry card reads the registry's biggest card, and the reader
+        carries a note saying which card it fell back to (the Monitor's tile then names that card, not a dead one)."""
+        A = t._Adl.AdapterInfo
+        buf = (A * 2)()
+        for k, (name, dev) in enumerate(((b"Radeon RX550/550 Series", b"699f"), (b"AMD Radeon RX 7900 XTX", b"744c"))):
+            buf[k].AdapterName, buf[k].UDID, buf[k].Present = name, b"PCI_VEN_1002&DEV_" + dev + b"&SUBSYS", 1
+        registry = [{"name": "Radeon RX550/550 Series", "vram_bytes": 4 << 30},
+                    {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
+        r = t._AmdWin.__new__(t._AmdWin)
+        r.adl = mock.Mock(ALLOC=1, AdapterInfo=A)
+        r.lib = object()
+        r.ctx = r.adapter = r.dev_code = r.display_name = None
+        r.integrated = False
+        r.note = None
+        r.device = ctypes.c_uint(0)
+        r.data = None
+        r._stall = r._sig = 0
+        r._call = lambda name, *a: (0 if name in ("ADL2_Main_Control_Create", "ADL2_Adapter_NumberOfAdapters_Get",
+                                                  "ADL2_Adapter_AdapterInfo_Get") else 1)
+        with mock.patch.object(t, "_adl_cards", return_value=[(0, "699F", "Radeon RX550/550 Series", False),
+                                                              (1, "744C", "AMD Radeon RX 7900 XTX", False)]):
+            with mock.patch.object(t, "windows_amd_cards", return_value=registry):
+                r._setup(5)                       # HIP number 5: matches nothing in the two-card registry list
+        self.assertEqual(r.adapter, 1)            # the 24 GiB card's row, not the 4 GiB one
+        self.assertEqual(r.display_name, "AMD Radeon RX 7900 XTX")
+        self.assertIn("7900 XTX", r.note)         # the tile says which card it fell back to
+
     def test_hip_device_beyond_a_one_card_list_reads_the_only_card(self):
         # 0.2.17 (#5946): an iGPU + one RX 9070 XT; the run config says "gpu": 1 (HIP counts the iGPU), the registry list holds
         # the one card, ADL lists the one card at row 0: the reading was blank (None), now it is the card's row.
@@ -135,32 +183,110 @@ class Mapping(unittest.TestCase):
         self.assertEqual(t._adl_link(None, None), {"pcie_width": None})                    # an APU: no link at all
         self.assertEqual(t._adl_link((0, 0, 0, 0), None)["pcie_gen_max"], None)
 
+    def test_card_behind_its_own_switch_takes_the_slot_generation_from_bus_speed(self):
+        # RX 9070 XT in a Gen4 slot: Device Manager reports the GPU's Gen5 link to the switch on its own board, PMLog's
+        # BUS_SPEED 3 (= Gen4) the slot; the engine's PCIe probe measured 28 GB/s on that box
+        self.assertEqual(t._adl_link((5, 16, 5, 16, 1), 16, t._bus_gen(3), t._bus_gen(3)),
+                         {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width_max": 16, "pcie_width": 16, "pcie_own_gen": 5})
+        # in a Gen5 slot an idle drop to Gen4 stays the current number, the highest seen is what the link reaches
+        out = t._adl_link((5, 16, 5, 16, 1), 16, 4, 5)
+        self.assertEqual((out["pcie_gen"], out["pcie_gen_max"]), (4, 5))
+        # never more than the card itself can do, and without a BUS_SPEED reading Device Manager's numbers stay
+        self.assertEqual(t._adl_link((4, 16, 4, 16, 1), 16, 5, 5)["pcie_gen_max"], 4)
+        self.assertEqual(t._adl_link((5, 16, 5, 16, 1), 16, None, None)["pcie_gen"], 5)
+
+    def test_card_without_a_switch_keeps_device_manager(self):
+        out = t._adl_link((4, 16, 4, 16, 0), 16, 3, 3)
+        self.assertEqual((out["pcie_gen"], out["pcie_gen_max"]), (4, 4))
+        self.assertNotIn("pcie_own_gen", out)
+
+    def test_bus_speed_counts_from_zero(self):
+        self.assertEqual([t._bus_gen(v) for v in (0, 3, 4)], [1, 4, 5])
+        self.assertIsNone(t._bus_gen(None))
+        self.assertIsNone(t._bus_gen(255))
+
 
 class WindowsAmdCards(unittest.TestCase):
     """The card list _pick_card and hardware_static use, rows measured on a 7900 XTX desktop (0.2.16): its Ryzen iGPU
     carves out exactly 2 GiB, so the old size rule kept it as card 0, and the display class also kept the driver key
-    of a taken-out RX 9070 XT (DirectX AdapterLuid 0).  Neither may take the card's row; an APU alone keeps its own."""
+    of a taken-out RX 9070 XT (DirectX AdapterLuid 0).  Neither may take the card's row; an APU alone keeps its own.
+    And on an RX 6800 PC (#6801) a removed FirePro W5100's keys - which the DirectX list does not name at all - took
+    the card's row: with a live AMD adapter in the list, a key it does not name is stale too."""
 
     ROWS = [{"name": "AMD Radeon(TM) Graphics", "vram_bytes": 2 << 30},
             {"name": "AMD Radeon RX 9070 XT", "vram_bytes": 16 << 30},                     # stale key: not plugged in
             {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
 
     def test_igpu_with_2_gib_and_a_stale_key_leave_the_card(self):
-        with mock.patch.object(t, "_dx_amd_absent", return_value={t._norm_card("AMD Radeon RX 9070 XT")}):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")},
+                                                                 {t._norm_card("AMD Radeon(TM) Graphics"),
+                                                                  t._norm_card("AMD Radeon RX 7900 XTX")})):
             self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)], ["AMD Radeon RX 7900 XTX"])
 
-    def test_apu_alone_and_a_name_directx_does_not_report_change_nothing(self):
+    def test_a_removed_card_the_directx_list_does_not_name_leaves_too(self):
+        rows = [{"name": "AMD FirePro W5100", "vram_bytes": 4 << 30},                      # removed long ago; the list does not know the name at all
+                {"name": "AMD Radeon RX 6800", "vram_bytes": 16 << 30}]
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), {t._norm_card("AMD Radeon RX 6800")})):
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(rows)], ["AMD Radeon RX 6800"])
+
+    def test_apu_alone_keeps_its_own_row(self):
         apu = [{"name": "AMD Radeon(TM) 8060S Graphics", "vram_bytes": 512 << 20}]
-        with mock.patch.object(t, "_dx_amd_absent", return_value=set()):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), {t._norm_card("AMD Radeon(TM) 8060S Graphics")})):
             self.assertEqual([c["name"] for c in t.windows_amd_cards(apu)], ["AMD Radeon(TM) 8060S Graphics"])
-            # name rule alone: the iGPU still goes, and a stale key DirectX does not report as absent stays (as before the fix)
+
+    def test_with_no_live_amd_entry_only_the_names_marked_absent_go(self):
+        apu = [{"name": "AMD Radeon(TM) 8060S Graphics", "vram_bytes": 512 << 20}]
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), set())):            # the list cannot be read, or names no live AMD adapter
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(apu)], ["AMD Radeon(TM) 8060S Graphics"])
+            # nothing to trust: the stale key DirectX does not report as absent stays (as before #6801's fix)
             self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)],
                              ["AMD Radeon RX 9070 XT", "AMD Radeon RX 7900 XTX"])
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")}, set())):
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)], ["AMD Radeon RX 7900 XTX"])
 
     def test_hip_card_0_finds_the_adl_row(self):
-        with mock.patch.object(t, "_dx_amd_absent", return_value={t._norm_card("AMD Radeon RX 9070 XT")}):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")},
+                                                                 {t._norm_card("AMD Radeon(TM) Graphics"),
+                                                                  t._norm_card("AMD Radeon RX 7900 XTX")})):
             hip = [c["name"] for c in t.windows_amd_cards(self.ROWS)]
         self.assertEqual(t._pick_card(["AMD Radeon RX 7900 XTX"], 0, hip), 0)              # was None: the iGPU's name, no ADL row
+
+
+class DxListParsing(unittest.TestCase):
+    """The registry parse behind _dx_amd_lists on a fake winreg, the #6801 PC: the DirectX list names the RX 6800
+    live, an RX 9070 XT with AdapterLuid 0 and no live twin, and nothing about the removed FirePro W5100 at all.
+    Both stale keys leave the card list; the live one stays."""
+
+    def test_absent_and_live_lists_and_the_card_filter(self):
+        entries = {"A0": ("AMD Radeon RX 6800", 0x1002, 0x1A00000001),
+                   "A1": ("AMD Radeon RX 9070 XT", 0x1002, 0),
+                   "A2": ("Microsoft Basic Render Driver", 0x1414, 0)}       # not an AMD entry: never a card
+        subs = list(entries)
+        w = types.ModuleType("winreg")
+        w.HKEY_LOCAL_MACHINE = "HKLM"
+
+        def OpenKey(root, sub):
+            if root == "HKLM":
+                return "DX"
+            return entries[sub]
+
+        def EnumKey(_k, i):
+            if i >= len(subs):
+                raise OSError("no more")
+            return subs[i]
+
+        def QueryValueEx(k, name):
+            desc, vid, luid = k
+            return {"Description": desc, "VendorId": vid, "AdapterLuid": luid}[name], 1
+
+        w.OpenKey, w.EnumKey, w.QueryValueEx = OpenKey, EnumKey, QueryValueEx
+        rows = [{"name": "AMD FirePro W5100", "vram_bytes": 4 << 30},        # removed long ago: the list does not know it
+                {"name": "AMD Radeon RX 6800", "vram_bytes": 16 << 30},
+                {"name": "AMD Radeon RX 9070 XT", "vram_bytes": 16 << 30}]   # the list marks it absent
+        with mock.patch.dict(sys.modules, {"winreg": w}), mock.patch.object(t.os, "name", "nt"):
+            self.assertEqual(t._dx_amd_lists(),
+                             ({t._norm_card("AMD Radeon RX 9070 XT")}, {t._norm_card("AMD Radeon RX 6800")}))
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(rows)], ["AMD Radeon RX 6800"])
 
 
 class Sensors(unittest.TestCase):
@@ -190,6 +316,11 @@ class Sensors(unittest.TestCase):
             apu = self.reader({23: 45}, integrated=True).read()
             self.assertEqual(apu["power"], 45.0)
             self.assertFalse(any(k.startswith("pcie") for k in apu))
+
+    def test_card_behind_a_switch_reads_the_slot_from_bus_speed(self):
+        with mock.patch.object(t, "_dm_link_map", return_value={"1586": (5, 16, 5, 16, 1)}):
+            out = self.reader({73: 300, 40: 3, 41: 16}).read()
+        self.assertEqual((out["pcie_gen"], out["pcie_gen_max"], out["pcie_own_gen"], out["pcie_width"]), (4, 4, 5, 16))
 
 
 class Stall(unittest.TestCase):
@@ -239,9 +370,9 @@ class DmLinkMap(unittest.TestCase):
 
     def test_success_caches_upper_case_codes(self):
         with mock.patch.object(t.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="DEV_744c 4 16 4 16\nDEV_7550 5 8 5 16\njunk\n")
+            run.return_value = mock.Mock(returncode=0, stdout="DEV_744c 4 16 4 16\nDEV_7550 5 16 5 16 1\njunk\n")
             t._dm_link_query()
-        self.assertEqual(t._DM_LINK, {"744C": (4, 16, 4, 16), "7550": (5, 8, 5, 16)})
+        self.assertEqual(t._DM_LINK, {"744C": (4, 16, 4, 16), "7550": (5, 16, 5, 16, 1)})
 
 
 @unittest.skipIf(os.name != "nt", "the ADL reader is Windows only")

@@ -11,6 +11,8 @@
 #include "strata/ling32/ling32_manifest.hpp"
 
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -74,15 +76,32 @@ inline int geti(const json::JVal& o, const char* k, int dflt) { const json::JVal
 inline int64_t geti64(const json::JVal& o, const char* k, int64_t dflt) { const json::JVal* v = o.get(k); return (v && v->t == json::JVal::Num) ? v->i() : dflt; }
 inline double getf(const json::JVal& o, const char* k, double dflt) { const json::JVal* v = o.get(k); return (v && v->t == json::JVal::Num) ? v->f() : dflt; }
 inline std::string gets(const json::JVal& o, const char* k) { const json::JVal* v = o.get(k); return (v && v->t == json::JVal::Str) ? v->s : std::string(); }
+// A tensor's offset, byte count or dimension: the file's number, so a negative or fractional one is refused here, naming the tensor and the
+// field - cast as it was, -16 became an offset of 2^64 - 16.
+inline int64_t count_field(const json::JVal& v, const std::string& tensor, const char* field) {
+    if (v.t != json::JVal::Num || !v.is_int || v.i64 < 0)
+        throw std::runtime_error("tensor " + tensor + ": " + field + " " + (v.t != json::JVal::Num ? std::string("(not a number)") : v.is_int ? std::to_string(v.i64) : std::to_string(v.num)) +
+                                 " is not a count");
+    return v.i64;
+}
 inline void load_table(const json::JVal* arr, std::unordered_map<std::string, TensorInfo>& out) {
     if (!arr || arr->t != json::JVal::Arr) return;
     for (const auto& t : arr->a) {
         TensorInfo ti;
         ti.name = t.at("name").str();
         if (const json::JVal* f = t.get("format")) { ti.fmt_str = f->str(); ti.fmt = ling32::fmt_from_string(ti.fmt_str); }
-        if (const json::JVal* s = t.get("shape")) for (const auto& d : s->a) ti.shape.push_back(d.i());
-        ti.off = (uint64_t)t.at("offset").i();
-        ti.bytes = (uint64_t)t.at("bytes").i();
+        if (const json::JVal* s = t.get("shape")) {
+            int64_t n = 1;   // numel() multiplies the dimensions as int64_t: a shape whose product does not fit is refused here
+            for (const auto& d : s->a) {
+                const int64_t v = count_field(d, ti.name, "shape");
+                if (v != 0 && n > (std::numeric_limits<int64_t>::max)() / v)
+                    throw std::runtime_error("tensor " + ti.name + ": shape has more elements than an int64_t holds");
+                n *= v;
+                ti.shape.push_back(v);
+            }
+        }
+        ti.off = (uint64_t)count_field(t.at("offset"), ti.name, "offset");
+        ti.bytes = (uint64_t)count_field(t.at("bytes"), ti.name, "bytes");
         out[ti.name] = std::move(ti);
     }
 }

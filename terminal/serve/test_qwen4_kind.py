@@ -84,6 +84,35 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "off"}), EXE, announce=False)
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
 
+    def test_explicit_gguf_spec_wins_over_mtp_depth(self):
+        from strata_control import arg_layers
+
+        (self.td / "dense.bin").touch()
+        for depth in ("2", "4"):
+            with self.subTest(depth=depth), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(qwen4_mtp=str(self.td), qwen4_mtp_mode="on", qwen4_mtp_spec=3)
+                arg_layers.layer(cfg, {"--spec": depth})
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertIn("--mtp", args)
+                self.assertEqual(args.count("--spec"), 1)
+                self.assertEqual(args[args.index("--spec") + 1], depth)
+                self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+
+    def test_gguf_batch_mtp_follows_the_active_sidecar(self):
+        (self.td / "dense.bin").touch()
+        for drafting, mode, flags, expected in (
+            ("off", "on", ["--batch-mtp"], 1),
+            ("mtp", "on", ["--batch-mtp"], 1),
+            ("off", "on", [], 0),
+            ("off", "off", ["--batch-mtp"], 0),
+        ):
+            with self.subTest(drafting=drafting, mode=mode, flags=flags), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(qwen4_mtp=str(self.td), qwen4_mtp_mode=mode, drafting=drafting,
+                               parallel=2, user_args=flags)
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertEqual("--mtp" in args, mode == "on")
+                self.assertEqual(args.count("--batch-mtp"), expected)
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
@@ -101,6 +130,44 @@ class Sidecars(unittest.TestCase):
         with with_info({"arch": "x", "images": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
+
+    def test_the_drafters_q4_and_min_p_come_from_the_config(self):
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", F.MTP_MIN_P_CONFIG_KEY: 0.3,
+                          F.MTP_Q4_CONFIG_KEY: "head", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")
+        self.assertEqual(args[args.index("--mtp-q4") + 1], "head")
+        self.assertEqual(args.count("--mtp-q4"), 1)
+        self.assertEqual(args.count("--mtp-draft-vocab"), 1)          # the subset the Q4_0 head reads (drafting.vocab_path)
+        for bad in (1.5, "0.3", True):                                # not a number in [0, 1]: the 0.5 default stands
+            cfg[F.MTP_MIN_P_CONFIG_KEY] = bad
+            with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+                args = server.engine_args(cfg, EXE, announce=False)
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5", bad)
+        cfg[F.MTP_MIN_P_CONFIG_KEY] = 0.5
+        cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"                            # not head | proj | all: no --mtp-q4
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertNotIn("--mtp-q4", args)
+        cfg[F.MTP_Q4_CONFIG_KEY] = "head"                             # a person's own --mtp-q4 beside the config's word: one copy reaches the engine, never two
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--mtp-q4", "proj", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args.count("--mtp-q4"), 1)
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "en"                      # the config's subset name: the shipped en file reaches the engine
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args.count("--mtp-draft-vocab"), 1)
+        self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
+        cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertNotIn("--mtp-draft-vocab", args)
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
@@ -314,11 +381,11 @@ class LoopComing(unittest.TestCase):
             loop.write_bytes(b"x")
             gguf = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
             compact = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "backend": "hip"})          # a tier on AMD: the standalone host (a tier on NVIDIA is on the main route and follows the gguf row)
-            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False}), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):
+            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("gguf", "hip"): False, ("strata", "hip"): False}), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):
                 on = K.extra_args(gguf, gguf["args"], None, announce=False)
                 self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
                 self.assertNotIn("--loop-direct-t1", on)
-                for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "sycl"}):          # (gguf, metal) is ready since the Loop merge
+                for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "sycl"}):          # (gguf, metal) is ready since the Loop merge; (gguf, hip) is patched back to "coming" for this case
                     args = K.extra_args(cfg, cfg["args"], None, announce=False)
                     for flag in F.ENGINE_LOOP_FLAGS:
                         self.assertNotIn(flag, args)

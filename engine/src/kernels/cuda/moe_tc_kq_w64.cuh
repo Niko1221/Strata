@@ -21,6 +21,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/program/batch_window_planner.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -2596,20 +2597,21 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     sm_cnt_out = sm_cache[dev].load(std::memory_order_relaxed);
     if (sm_cnt_out <= 0) sm_cnt_out = 1;
     if (want > 0) return want;
+    if (!strata::program::batch_window_planner::allow_tier2_w64_tc(
+            want, strata::program::batch_window_planner::planner_mode())) return 0;
 #ifdef STRATA_RTX30_CUDA
-    // Default mode 1 on desktop sm_120 (#8211 opt-in) or sm_86 under STRATA_RTX30_Q4=1 fast mode
-    // (measured -17.1% at T=64 on RTX 3090 vs base, rel_rms <= 1e-4; never enabled in _EXACT=1):
-    // 1-launch All-TC (cp.async.cg + swizzled SMEM + persistent grid).
-    if (c == 2) return 1;
+    // Default mode 10 on desktop sm_120 (#8211 opt-in) for Qwen4-35B-A3B (0-ULP exact multiplicity-bucketed
+    // Swap-AB INT8 Tensor Core across all 7 GSQ-RCO/K-quant formats from T>=8 through T=64), falling back to
+    // mode 1 on other shapes; sm_86 under STRATA_RTX30_Q4=1 fast mode keeps mode 1.
+    if (c == 2) return 10;
     if (c == 1 && strata::core::rtx30_q4_fast(dev) &&
         strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_MOE_W64_TC", true)) {
         return 1;
     }
     return 0;
 #else  // not STRATA_RTX30_CUDA: the base text
-    // Default mode 1 on desktop sm_120 (#8211 opt-in): 1-launch All-TC (cp.async.cg + swizzled SMEM + persistent grid),
-    // eliminating all cold DP4A launches and 8,192-16,384 mostly-empty cold CTAs at T>=32!
-    return c == 2 ? 1 : 0;
+    // Default mode 10 on desktop sm_120 (#8211 opt-in): 0-ULP exact multiplicity-bucketed INT8 TC for T>=8..64.
+    return c == 2 ? 10 : 0;
 #endif  // STRATA_RTX30_CUDA
 }
 
@@ -2632,9 +2634,12 @@ static int launch_moe_w64_tc_kq(
     if ((L.up_off & 15u) != 0 || (L.down_off & 15u) != 0) return 0;
     int sm_cnt = 1;
     // STRATA_SM120_PERF=1 sets STRATA_EXP_MODE=8 at startup; allow default auto-dispatch when exp_mode() == 8!
-    const int mode = moe_w64_tc_mode(sm_cnt, exp_mode() == 8);
+    int mode = moe_w64_tc_mode(sm_cnt, exp_mode() == 8);
     (void) sm_cnt;
     if (mode <= 0) return 0;
+    // Mode 10 (0-ULP exact multiplicity-bucketed INT8 TC) targets Qwen4's N=2048, I=512 geometry; on other geometries
+    // fall back cleanly to mode 1 (wide All-TC for Q4_K/Q5_K/Q6_K) when hot_cold_ok or non-2048/512.
+    if (mode == 10 && (L.n_embd != 2048 || L.n_ff != 512)) mode = 1;
     const bool exact_0ulp = (mode == 10 || mode == 11);
     const bool kqp_ext = (mode == 8 || mode == 9 || exact_0ulp);
     if (!moe_w64_tc_type_ok(L.gu_type, kqp_ext) || !moe_w64_tc_type_ok(L.d_type, kqp_ext)) return 0;
@@ -2658,7 +2663,7 @@ static int launch_moe_w64_tc_kq(
                                (L.gu_type == kW64TcQ4K || L.gu_type == kW64TcQ5K || L.gu_type == kW64TcQ6K);
     const bool hot_only = (mode >= 5 && mode != 9 && mode != 11) && !exact_all_tc;
     if (hot_only && !hot_cold_ok) return 0;
-    const int min_ent = exact_0ulp ? 32 : (kqp_ext ? 64 : ((mode == 2 || mode == 4 || mode == 6) ? 384 : 256));
+    const int min_ent = exact_0ulp ? (tc_min_set ? 32 : 192) : (kqp_ext ? 64 : ((mode == 2 || mode == 4 || mode == 6) ? 384 : 256));
     if (cap_entries < min_ent) return 0;
 
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);

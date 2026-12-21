@@ -104,6 +104,15 @@ struct Trit5Table {
 constexpr Trit5Table kT5{};
 
 #if defined(STRATA_SK_NEON_DOTPROD)
+#if defined(__ARM_FEATURE_DOTPROD) || !(defined(__GNUC__) || defined(__clang__))
+#define STRATA_SK_DP_TARGET
+#elif !defined(__clang__) && __GNUC__ < 12
+// GCC 11 (Ubuntu 22.04, JetPack 6): target("+dotprod") does not let arm_neon.h's always_inline vdotq_s32 inline ("target specific option
+// mismatch"); the full spelling does, and still only for these two functions (the run-time check below stays the gate).
+#define STRATA_SK_DP_TARGET __attribute__((target("arch=armv8.2-a+dotprod")))
+#else
+#define STRATA_SK_DP_TARGET __attribute__((target("+dotprod")))
+#endif
 static inline bool sk_has_neon_dp() noexcept {
     static const bool v = []() {
 #if defined(__linux__)
@@ -116,9 +125,7 @@ static inline bool sk_has_neon_dp() noexcept {
     }();
     return v;
 }
-#if !defined(__ARM_FEATURE_DOTPROD) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("+dotprod")))
-#endif
+STRATA_SK_DP_TARGET
 static inline int32_t dot_u8_i8_64_neon_dp(const uint8_t* w, const int8_t* x) noexcept {
     int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
     acc0 = vdotq_s32(acc0, vreinterpretq_s8_u8(vld1q_u8(w + 0)), vld1q_s8(x + 0));
@@ -127,9 +134,7 @@ static inline int32_t dot_u8_i8_64_neon_dp(const uint8_t* w, const int8_t* x) no
     acc1 = vdotq_s32(acc1, vreinterpretq_s8_u8(vld1q_u8(w + 48)), vld1q_s8(x + 48));
     return vaddvq_s32(vaddq_s32(acc0, acc1));
 }
-#if !defined(__ARM_FEATURE_DOTPROD) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("+dotprod")))
-#endif
+STRATA_SK_DP_TARGET
 static inline int32_t dot_i8_i8_64_neon_dp(const int8_t* w, const int8_t* x) noexcept {
     int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
     acc0 = vdotq_s32(acc0, vld1q_s8(w + 0), vld1q_s8(x + 0));
