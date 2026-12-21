@@ -13,13 +13,13 @@
 #include <memory>
 #include <vector>
 
-namespace strata::spec { class SuffixDrafter; }
+namespace strata::spec { class SuffixDrafter; struct ShadowCodec; }
 
 namespace strata::q4lite {
 
 struct LookupCfg {
     int min_match = 0;          // 0 = suffix lookup off; else the last min_match+ tokens must have occurred before (3 or more)
-    int max_t = 16;             // widest verify window (2..16)
+    int max_t = 16;             // widest verify window (2..64)
     int min_len = 1;            // a host window needs at least this many draft tokens
     bool warm = true;           // run every window size once at start (graph capture) so that no request pays for it
     int digit0 = -1;            // numeric progression drafter: token id of '0' ('0'..'9' are consecutive ids); -1 = off
@@ -45,6 +45,12 @@ public:
     void sync(const std::vector<int>& seq);
     // up to max_k draft tokens that continue the history; *src = DraftSrc of the winner, *match = its match length / confidence
     int propose(int max_k, int* out, int* src, int* match);
+    // Optional ShadowSam + feedback wiring (used by offline Wide-64 replay simulator and shadow-enabled hosts).
+    void set_shadow_codec(const strata::spec::ShadowCodec& codec);
+    void set_prompt_len(size_t prompt_len);
+    void observe(int proposed, int accepted);
+    int last_source() const;
+    strata::spec::SuffixDrafter* suffix_drafter() { return sfx_.get(); }
     const LookupCfg& cfg() const { return cfg_; }
 private:
     LookupCfg cfg_;

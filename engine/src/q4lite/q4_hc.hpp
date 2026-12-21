@@ -60,6 +60,10 @@ void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_d
 bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
                           float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s);
 
+// STRATA_R9700_Q4 (gfx1201): 2-slice EXACT (0-ULP to FP32) or 1-slice fused prefill HC read with LDS rot reuse & 256B coalesced h/x IO.
+bool hc_read_prefill_r9700(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                           float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, bool two_slice, cudaStream_t s);
+
 // STRATA_HALO_Q4 fast form: barrier-free WPR=1 (K <= 2048) Q8_1 + v_dot4 dense S8_K GEMVs and fused SwiGLU (N = 1..16).
 void halo_dense_q8_init(int max_n, int max_k);
 void halo_dense_q8_free();

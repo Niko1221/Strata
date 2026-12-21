@@ -106,6 +106,71 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
 
+    # PR #10195 (AMV007): a call glued to the tag after a closing backtick
+    CALL = "<tool_call>\n<function=edit>\n<parameter=filePath>\nf.js\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "edit", "parameters": {"properties": {"filePath": {"type": "string"}}}}]
+
+    def run_calls(self, text, step, tools=None, recover=True):
+        p = OutputParser(thinking=True, tools=self.TOOLS if tools is None else tools, stream_tools=True, recover=recover)
+        ev = []
+        for k in range(0, len(text), step):
+            ev += p.feed(text[k:k + step])
+        ev += p.finish("stop")
+        return ev, p
+
+    def test_a_call_glued_to_the_tag_after_a_backtick_ends_the_thinking(self):
+        """The model ended its reasoning with an inline code span and put the call straight after the tag on the same
+        line: ``plan `var p = fract(uv) * TAU - 250.0;`</think><tool_call>...``; the heuristic took the tag for a quote
+        and both edits stayed in the reasoning, so the turn ended with no tool calls at all.  (The PR's own test, unchanged.)"""
+        call = self.CALL
+        tools = self.TOOLS
+        text = "plan `var p = fract(uv) * TAU - 250.0;`" + END + call + call
+        for step in (1, 2, 7, 100000):
+            p = OutputParser(thinking=True, tools=tools, stream_tools=True, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish("stop")
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit", "edit"], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"),
+                             "plan `var p = fract(uv) * TAU - 250.0;`", step)
+            self.assertEqual((p.rescued, p.refused), (0, 0), step)
+
+    def test_the_glued_call_after_other_quotes_and_without_recovery(self):
+        for before in ('She said "go."', "it is 'x'", "a `b`", "the `x = 1;`"):
+            text = "plan " + before + END + self.CALL
+            for step in (1, 2, 7, 100000):
+                for recover in (True, False):
+                    ev, _ = self.run_calls(text, step, recover=recover)
+                    self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], (before, step, recover))
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan " + before, (before, step))
+
+    def test_the_glued_call_after_a_code_fence(self):
+        text = "draft:\n```js\nvar p = 1;\n```" + END + self.CALL
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], step)
+
+    def test_a_quoted_tag_before_a_tool_call_tag_that_is_text_stays_a_quote(self):
+        # the tag after an opening quote and a `<tool_call>` that no call follows: a quotation of the model's own format, as before the PR
+        text = 'the model writes "' + END + '<tool_call>" and then a block\n' + END + "\n\nanswer"
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.kind for e in ev if e.kind == "tool_call"], [], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "answer", step)
+
+    def test_a_partial_opener_after_the_tag_is_held_until_it_is_known(self):
+        # the text ends inside `<tool_ca` after a quote: no event for it before the next characters; at the end it is the reasoning text it was
+        p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+        ev = p.feed("plan `x`" + END + "<tool_ca")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan `x`")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
+
+    def test_without_declared_tools_nothing_changes(self):
+        text = "plan `x;`" + END + "<tool_call>"
+        for step in (1, 7, 100000):
+            self.assertEqual(split(text, step), {"reasoning": "plan `x;`" + END + "<tool_call>", "content": ""}, step)
+
 
 if __name__ == "__main__":
     unittest.main()

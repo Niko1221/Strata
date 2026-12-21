@@ -34,6 +34,24 @@ inline bool parse_style(const char* text, Style* out) {
 
 inline const char* style_name(Style s) { return s == Style::BlockInput ? "block-input" : "output"; }
 
+/// Default tap style when the caller did not pass `--draft-tap` explicitly:
+///   1. an explicit `cfg tap <style>` in the pack index always wins;
+///   2. otherwise a Qwen4 DFlash2 pack (`cfg source` naming Qwen4/RadixArk, or the Qwen4-35B-A3B trunk geometry
+///      n_embd=2048, n_layers=40) defaults to `block-input` (matching terminal/strata_control/drafting.py QWEN4_TAP);
+///   3. every other pack (including pinned incoai/Flash-Next packs, n_embd=2560, n_layers=48) keeps `output`.
+inline Style resolve_default(const std::string& pack_tap, const std::string& pack_source, int n_embd, int n_layers) {
+    if (!pack_tap.empty()) {
+        Style s = Style::Output;
+        if (parse_style(pack_tap.c_str(), &s)) return s;
+    }
+    std::string lower = pack_source;
+    for (char& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
+    if (lower.find("qwen4") != std::string::npos || lower.find("radixark") != std::string::npos)
+        return Style::BlockInput;
+    if (n_embd == 2048 && n_layers == 40) return Style::BlockInput;
+    return Style::Output;
+}
+
 /// The tensor a target layer id names: the completed output of `requested`, or the block input of the layer after it.
 inline int layer_of(int requested, Style s) { return s == Style::BlockInput ? requested + 1 : requested; }
 

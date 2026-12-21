@@ -106,7 +106,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
-        (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
+        (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
@@ -443,6 +443,25 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.shared_kv) {
+        image.dev_tag = 0;
+        const int64_t n_pages = l.cells / l.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            dst[i]->resize(sizes[i]);
+            if (sizes[i] == 0) continue;
+            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                        return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                            return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
+                        });
+                    }, error)) return false;
+        }
+        dst[4]->resize(sizes[4]);
+        if (sizes[4] > 0 && !dst[4]->visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, static_cast<const uint8_t*>(src[4]) + at, n, error);
+            })) return false;
+        return true;
+    }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
@@ -644,6 +663,26 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    if (from.shared_kv && to.shared_kv && from.shared_kv->arena == to.shared_kv->arena) {
+        cudaStream_t cs = nullptr;
+        const cudaError_t se = conversation_detail::private_stream(cs);
+        if (se != cudaSuccess) { error = std::string("shared_kv_copy stream: ") + cudaGetErrorString(se); return false; }
+        if (from.shared_kv_layer_idx == 0) {
+            const bool ok = prefix_cow_enabled()
+                ? shared_kv_share_prefix(*from.shared_kv, *to.shared_kv, upto, (void*) cs, error)
+                : shared_kv_clone_prefix(*from.shared_kv, *to.shared_kv, upto, (void*) cs, error);
+            if (!ok) return false;
+        }
+        if (lf.pooled > 0) {
+            if (!from.idx_pooled || !to.idx_pooled) { error = "shared_kv_copy: missing idx_pooled"; return false; }
+            const cudaError_t ce = conversation_detail::copy_nonblocking(to.idx_pooled, from.idx_pooled, lf.pooled, queued);
+            if (ce != cudaSuccess) { error = std::string("shared_kv_copy idx_pooled: ") + cudaGetErrorString(ce); return false; }
+        } else if (!queued) {
+            const cudaError_t ce = cudaStreamSynchronize(cs);
+            if (ce != cudaSuccess) { error = std::string("shared_kv_copy sync: ") + cudaGetErrorString(ce); return false; }
+        }
+        return true;
+    }
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
@@ -676,6 +715,27 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.shared_kv) {
+        conversation_park_join();
+        if (st.shared_kv_layer_idx == 0) {
+            shared_kv_release_from(*st.shared_kv, 0, nullptr);
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+        }
+        const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            if (src[i]->size() == 0) continue;
+            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                        });
+                    }, error)) return false;
+        }
+        if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        return true;
+    }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
@@ -722,6 +782,27 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    if (st.shared_kv) {
+        conversation_park_join();
+        if (st.shared_kv_layer_idx == 0) {
+            shared_kv_release_from(*st.shared_kv, 0, nullptr);
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+        }
+        const int64_t n_pages = l.cells / l.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            if (sizes[i] == 0) continue;
+            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                        });
+                    }, error)) return false;
+        }
+        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        return true;
+    }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }

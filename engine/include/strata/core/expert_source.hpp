@@ -259,6 +259,16 @@ public:
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
+    /// The decode window's PCIe share only: whether this miss may be read by the GPU over PCIe (`device_alias` / `blob` give its
+    /// page-locked bytes).  `pinned` for every source but the Q4S one, whose page-locked tier serves the decode misses only
+    /// (the prompt path keeps its own reads of the mapped file).
+    virtual bool pcie_pinned(int64_t layer, int64_t expert) const { return pinned(layer, expert); }
+    /// ONE-ENG: true when the adaptive tier should not swap this expert in because its copy would come from a source that is
+    /// costly under RAM pressure (Q4S with a page-locked tier: an expert the tier does not hold is read from the mapped file).
+    virtual bool swap_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// ONE-ENG: true when the adaptive tier should not evict this expert from VRAM: under RAM pressure (a page-locked tier that leaves
+    /// too little page cache for what it does not hold) an evicted expert the tier does not hold would come back from the drive.
+    virtual bool evict_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 
     /// CS-T: whether `blob(layer, expert)` would be assembled into a short-lived buffer (a native pack read from its
     /// GGUF shards in place, where an expert's gate, up and down rows are three separate slices).  Such a pointer
@@ -962,6 +972,14 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Opt-in host page-cache eviction (STRATA_EVICT_VRAM_PAGE_CACHE=1|auto) for VRAM-resident expert
+    /// byte ranges after GPU upload completes (adapted from the clean-room posix_fadvise(DONTNEED) pattern
+    /// in MIT PcificLtd/perence flat_image.rs). Coalesces contiguous dropped byte spans per mapped file
+    /// descriptor before inward page-alignment, then issues madvise(MADV_DONTNEED) + posix_fadvise(DONTNEED)
+    /// so clean page-cache pages are immediately returned to the OS without disturbing any kept (non-VRAM)
+    /// neighbor pages. Returns bytes evicted (0 when nothing evicted or not Linux).
+    uint64_t evict_vram_resident_page_cache(const std::function<bool(int64_t, int64_t)>& keep,
+                                            uint64_t* coalesced_ranges_out = nullptr);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
@@ -1506,10 +1524,25 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override { return blob(layer, expert); }
-    bool transient(int64_t layer, int64_t expert) const override { (void) layer; (void) expert; return true; }
-    bool pinned(int64_t, int64_t) const override { return false; }
-    const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
-    bool pcie_layer(int64_t) const override { return false; }
+    /// A blob in the page-locked tier (pin_tier) is stable and pinned: the prompt path DMAs it straight from there and the
+    /// adaptive tier's swaps copy it asynchronously; every other blob is assembled from the mapped file as before.
+    bool transient(int64_t layer, int64_t expert) const override { return !pcie_pinned(layer, expert); }
+    bool pinned(int64_t layer, int64_t expert) const override { return pcie_pinned(layer, expert); }
+    /// The page-locked tier (pin_tier): the decode misses the GPU reads over PCIe, each blob laid out as in a cache slot
+    /// (256-byte header, then the body), so the grouped kernel takes its pointer like a VRAM slot's.
+    const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+    bool pcie_layer(int64_t layer) const override;
+    bool pcie_pinned(int64_t layer, int64_t expert) const override;
+    bool swap_skipped(int64_t layer, int64_t expert) const override;
+    bool evict_skipped(int64_t layer, int64_t expert) const override;
+    /// Under RAM pressure (set by the caller after pin_tier): the adaptive swaps evict only experts the tier holds.
+    void set_tier_tight(bool on) { tier_tight_ = on; }
+    bool tier_tight() const { return tier_tight_; }
+    /// Copies the blobs of `pairs` (layer, expert) into one page-locked, mapped host buffer, up to `budget` bytes, in the given
+    /// order.  Returns the bytes pinned (0 when nothing was, with the reason in `err`).  Called once, before the first window.
+    uint64_t pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err);
+    uint64_t tier_bytes() const { return tier_bytes_; }
+    int64_t tier_blobs() const { return tier_blobs_; }
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
     void prefetch(int64_t layer, int64_t expert) override;
     void warm(int64_t layer, const int64_t* experts, int64_t n) override;
@@ -1535,6 +1568,15 @@ private:
     std::mutex stage_mu_;
     std::vector<std::vector<uint8_t>> stage_buf_;
     size_t stage_next_ = 0;
+    // the page-locked tier (pin_tier): one cudaHostAlloc'd mapped buffer; tier_off_[layer * n_expert + expert] is the blob's
+    // offset in it (-1: not in the tier); tier_layer_[layer] != 0 when the layer has any
+    uint8_t* tier_host_ = nullptr;
+    uint8_t* tier_dev_ = nullptr;
+    uint64_t tier_bytes_ = 0;
+    bool tier_tight_ = false;
+    int64_t tier_blobs_ = 0;
+    std::vector<int64_t> tier_off_;
+    std::vector<uint8_t> tier_layer_;
 #if defined(_WIN32)
     void* file_ = nullptr;
     void* mapping_ = nullptr;

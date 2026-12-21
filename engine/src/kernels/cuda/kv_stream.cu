@@ -1,11 +1,14 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/core/host_ranges.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -248,6 +251,421 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+// ================= STRATA_KV_STREAM_FAST=1 (opt-in, 0-ULP bitwise exact) =================
+// Eliminates:
+//   1. STACK:88 local-memory spills in copy_kernel / copy_groups_kernel (via compile-time FlatRuns<N_RUNS>).
+//   2. 4 serial PCIe round-trips per missed block (issues all N_RUNS array loads concurrently in 1 wave).
+//   3. Runtime signed integer divisions (qi[i] / page_size) and 75% idle threads in resolve_body
+//      (via 128-bit int4 vectorized page lookup + pow2 bitshifts + redundant slot_stamp write skip).
+//   4. Undersized grid launches on wide GPUs (scales copy_x from cached SM count, e.g. 170 on RTX 5090).
+
+bool kv_stream_fast_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_STREAM_FAST");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+int kv_stream_sm_count() {
+    static std::atomic<int> sms_of[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return 96;
+    }
+    int v = sms_of[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int s = 96;
+        if (cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || s <= 0) {
+            cudaGetLastError();
+            s = 96;
+        }
+        v = s;
+        sms_of[dev].store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+int pow2_shift(int v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int sh = 0;
+    while (v > 1) { v >>= 1; ++sh; }
+    return sh;
+}
+
+template <typename T>
+__device__ __forceinline__ T ld_ro(const T* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    return __ldcs(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    __stcs(p, v);
+#else
+    *p = v;
+#endif
+}
+
+template <int N_RUNS>
+struct FlatRuns {
+    const uint8_t* src[N_RUNS];
+    uint8_t* dst[N_RUNS];
+    int len[N_RUNS];
+};
+
+template <int N_RUNS>
+struct KvCopyGroupsFlat {
+    const int32_t* ctl[kKvResolveMaxGroups];
+    const int32_t* miss_block[kKvResolveMaxGroups];
+    const int32_t* miss_slot[kKvResolveMaxGroups];
+    FlatRuns<N_RUNS> runs[kKvResolveMaxGroups];
+    int ng;
+};
+static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit");
+
+__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
+    const int sl = m.page_table[b];
+    if (sl >= 0) {
+        if (m.slot_stamp[sl] != epoch) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        }
+    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+        m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+    }
+}
+
+__device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                  const int32_t* __restrict__ steps, int n_q, int cap,
+                                                  int page_shift, int page_size) {
+    __shared__ int s_nmiss, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) s_nmiss = 0;
+    __syncthreads();
+
+    int lookups = 0;
+    // Per-row 16-byte alignment peeling enables 128-bit int4 vectorized lookups for ANY cap (including production cap=2051).
+    const bool fast_vec4 = (page_shift == 2) && (((uintptr_t) ids & 3u) == 0);
+    if (fast_vec4) {
+        const int w0 = ld_ro(steps + kStepWidth);
+        bool same_w = (w0 > 0);
+        for (int q = 1; same_w && q < n_q; ++q) {
+            if (ld_ro(steps + q * kStepCount + kStepWidth) != w0) same_w = false;
+        }
+        if (same_w) {
+            const int stride4 = (w0 + 3) >> 2;
+            int s4_shift = -1;
+            if ((stride4 & (stride4 - 1)) == 0) {
+                int t = stride4;
+                s4_shift = 0;
+                while (t > 1) { t >>= 1; ++s4_shift; }
+            }
+            const int s4_mask = stride4 - 1;
+            const int total4 = n_q * stride4;
+            for (int idx = threadIdx.x; idx < total4; idx += RT) {
+                const int q = (s4_shift >= 0) ? (idx >> s4_shift) : (idx / stride4);
+                const int j = (s4_shift >= 0) ? (idx & s4_mask) : (idx - q * stride4);
+                const int32_t* qi = ids + (long long) q * cap;
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                if (j == 0 && head > 0) {
+                    const int hend = head < w0 ? head : w0;
+                    int prev_b = -1;
+                    for (int i = 0; i < hend; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                    }
+                }
+                const int base = head + (j << 2);
+                if (base + 3 < w0) {
+                    const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                    const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                    const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    if (b0 == b1 && b1 == b2 && b2 == b3) {
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                    } else {
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
+                        if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
+                        if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                    }
+                } else if (base < w0) {
+                    int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    for (int i = base; i < w0; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                    }
+                }
+            }
+        } else {
+            for (int q = 0; q < n_q; ++q) {
+                const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+                if (width <= 0) continue;
+                const int32_t* qi = ids + (long long) q * cap;
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                const int stride4 = (width + 3) >> 2;
+                for (int j = threadIdx.x; j < stride4; j += RT) {
+                    if (j == 0 && head > 0) {
+                        const int hend = head < width ? head : width;
+                        int prev_b = -1;
+                        for (int i = 0; i < hend; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
+                    }
+                    const int base = head + (j << 2);
+                    if (base + 3 < width) {
+                        const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                        const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                        const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        if (b0 == b1 && b1 == b2 && b2 == b3) {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        } else {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                            if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
+                            if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
+                            if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                        }
+                    } else if (base < width) {
+                        int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        for (int i = base; i < width; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const bool pow2 = (page_shift >= 0);
+        for (int q = 0; q < n_q; ++q) {
+            const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+            if (width <= 0) continue;
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int id = ld_ro(qi + i);
+                const int b = pow2 ? (id >> page_shift) : (id / page_size);
+                if (i > 0) {
+                    const int prev = ld_ro(qi + i - 1);
+                    const int pb = pow2 ? (prev >> page_shift) : (prev / page_size);
+                    if (pb == b) continue;
+                }
+                ++lookups;
+                probe_block_fast(m, b, epoch, s_nmiss);
+            }
+        }
+    }
+
+    // Block-wide lookup sum via 32-lane warp reduction (zero shared-memory atomic contention).
+    for (int o = 16; o > 0; o >>= 1) lookups += __shfl_down_sync(0xffffffffu, lookups, o);
+    if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = lookups;
+    __syncthreads();
+    int total_lookups = 0;
+    if (threadIdx.x < 32) {
+        int v = warp_sums[threadIdx.x];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        total_lookups = v;
+    }
+
+    const int need = s_nmiss;
+    if (need == 0) {
+        if (threadIdx.x == 0) {
+            m.ctl[0] = epoch;
+            m.ctl[2] = 0;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[1] += (unsigned long long) total_lookups;
+            c[2] += 1ull;
+        }
+        return;
+    }
+    // Fence warp 0's read of warp_sums[0..31] above before warps 1..31 overwrite warp_sums in block_scan.
+    __syncthreads();
+
+    const int n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        int j = hand + (int) threadIdx.x;
+        if (j >= n) j -= n;
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand += cut;
+        if (hand >= n) hand -= n;
+        __syncthreads();
+    }
+
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) { m.page_table[b] = -1; continue; }
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        if (old >= 0) m.page_table[old] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need) m.ctl[3] += 1;
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) total_lookups;
+        c[2] += 1ull;
+    }
+}
+
+__global__ void __launch_bounds__(RT) resolve_fast_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                          const int32_t* __restrict__ steps, int n_q, int cap,
+                                                          int page_shift, int page_size) {
+    resolve_body_fast(m, ids, steps, n_q, cap, page_shift, page_size);
+}
+
+__global__ void __launch_bounds__(RT) resolve_groups_fast_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
+                                                                 const int32_t* __restrict__ steps, int cap,
+                                                                 int page_shift, int page_size) {
+    const unsigned g = blockIdx.x;
+    if ((int) g >= mg.ng) return;
+    const KvStreamMap m = mg.map[g];
+    const int first = mg.first[g];
+    const int n_q = mg.ntok[g];
+    resolve_body_fast(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_shift,
+                      page_size);
+}
+
+template <int N_RUNS, int BLOCK>
+__device__ __forceinline__ void copy_flat_body(const int32_t* __restrict__ ctl,
+                                               const int32_t* __restrict__ miss_block,
+                                               const int32_t* __restrict__ miss_slot,
+                                               const FlatRuns<N_RUNS>& r) {
+    const int need = ctl[2];
+    if (need <= 0) return;
+    bool fits_one_wave = true;
+    #pragma unroll
+    for (int a = 0; a < N_RUNS; ++a)
+        if ((r.len[a] >> 4) > BLOCK) fits_one_wave = false;
+    if (fits_one_wave) {
+        for (int k = blockIdx.x; k < need; k += gridDim.x) {
+            const long long b = miss_block[k], sl = miss_slot[k];
+            uint4 vals[N_RUNS];
+            #pragma unroll
+            for (int a = 0; a < N_RUNS; ++a) {
+                const int n16 = r.len[a] >> 4;
+                if ((int) threadIdx.x < n16)
+                    vals[a] = ld_cs_u4(reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]) + threadIdx.x);
+            }
+            #pragma unroll
+            for (int a = 0; a < N_RUNS; ++a) {
+                const int n16 = r.len[a] >> 4;
+                if ((int) threadIdx.x < n16)
+                    st_cs_u4(reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]) + threadIdx.x, vals[a]);
+            }
+        }
+        return;
+    }
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = miss_block[k], sl = miss_slot[k];
+        #pragma unroll
+        for (int a = 0; a < N_RUNS; ++a) {
+            const uint4* sp = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dp = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            const int n16 = r.len[a] >> 4;
+            int i = threadIdx.x;
+            for (; i + BLOCK < n16; i += 2 * BLOCK) {
+                const uint4 v0 = ld_cs_u4(sp + i);
+                const uint4 v1 = ld_cs_u4(sp + i + BLOCK);
+                st_cs_u4(dp + i, v0);
+                st_cs_u4(dp + i + BLOCK, v1);
+            }
+            for (; i < n16; i += BLOCK) st_cs_u4(dp + i, ld_cs_u4(sp + i));
+        }
+    }
+}
+
+template <int N_RUNS, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_fast_kernel(const int32_t* __restrict__ ctl,
+                                                          const int32_t* __restrict__ miss_block,
+                                                          const int32_t* __restrict__ miss_slot,
+                                                          FlatRuns<N_RUNS> r) {
+    copy_flat_body<N_RUNS, BLOCK>(ctl, miss_block, miss_slot, r);
+}
+
+template <int N_RUNS, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_groups_fast_kernel(KvCopyGroupsFlat<N_RUNS> cg) {
+    const unsigned g = blockIdx.y;
+    if ((int) g >= cg.ng) return;
+    copy_flat_body<N_RUNS, BLOCK>(cg.ctl[g], cg.miss_block[g], cg.miss_slot[g], cg.runs[g]);
+}
+
+template <int N_RUNS>
+void launch_copy_fast(const KvStreamMap& m, const Runs& r, unsigned grid, cudaStream_t cs) {
+    FlatRuns<N_RUNS> fr{};
+    int max16 = 0;
+    for (int a = 0; a < N_RUNS; ++a) {
+        fr.src[a] = r.src[a];
+        fr.dst[a] = r.dst[a];
+        fr.len[a] = r.len[a];
+        if ((r.len[a] >> 4) > max16) max16 = r.len[a] >> 4;
+    }
+    if (max16 <= 128)
+        copy_fast_kernel<N_RUNS, 128><<<grid, 128, 0, cs>>>(m.ctl, m.miss_block, m.miss_slot, fr);
+    else
+        copy_fast_kernel<N_RUNS, 256><<<grid, 256, 0, cs>>>(m.ctl, m.miss_block, m.miss_slot, fr);
+}
+
+template <int N_RUNS>
+void launch_copy_groups_fast(const KvCopyGroups& cg, unsigned copy_x, cudaStream_t cs) {
+    KvCopyGroupsFlat<N_RUNS> fg{};
+    fg.ng = cg.ng;
+    int max16 = 0;
+    for (int i = 0; i < cg.ng; ++i) {
+        fg.ctl[i] = cg.ctl[i];
+        fg.miss_block[i] = cg.miss_block[i];
+        fg.miss_slot[i] = cg.miss_slot[i];
+        for (int a = 0; a < N_RUNS; ++a) {
+            fg.runs[i].src[a] = cg.runs[i].src[a];
+            fg.runs[i].dst[a] = cg.runs[i].dst[a];
+            fg.runs[i].len[a] = cg.runs[i].len[a];
+            if ((cg.runs[i].len[a] >> 4) > max16) max16 = cg.runs[i].len[a] >> 4;
+        }
+    }
+    const dim3 grid(copy_x, (unsigned) fg.ng);
+    if (max16 <= 128)
+        copy_groups_fast_kernel<N_RUNS, 128><<<grid, 128, 0, cs>>>(fg);
+    else
+        copy_groups_fast_kernel<N_RUNS, 256><<<grid, 256, 0, cs>>>(fg);
+}
+
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -281,9 +699,23 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const Runs r = runs_of(slots, host, fmt, s);
+    if (kv_stream_fast_enabled()) {
+        const int ps = (int) s.page_size;
+        resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps);
+        check("resolve fast");
+        const unsigned grid = (unsigned) std::min(std::max(kv_stream_sm_count(), 96), 256);
+        if (r.n == 4) launch_copy_fast<4>(m, r, grid, cs);
+        else if (r.n == 3) launch_copy_fast<3>(m, r, grid, cs);
+        else if (r.n == 2) launch_copy_fast<2>(m, r, grid, cs);
+        else copy_kernel<<<96, 128, 0, cs>>>(m, r);
+        check("copy fast");
+        return;
+    }
+    resolve_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, 128, 0, cs>>>(m, r);
     check("copy");
 }
 
@@ -323,6 +755,25 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
+    if (kv_stream_fast_enabled()) {
+        const int ps = (int) s.page_size;
+        resolve_groups_fast_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, pow2_shift(ps), ps);
+        check("resolve groups fast");
+        const int n0 = cg.runs[0].n;
+        bool same_n = true;
+        for (int i = 1; i < g.ng; ++i)
+            if (cg.runs[i].n != n0) same_n = false;
+        const int sms = kv_stream_sm_count();
+        const unsigned copy_x = g.ng <= 1
+            ? (unsigned) std::min(std::max(sms, 96), 256)
+            : (unsigned) std::min(std::max(64, sms / g.ng), 128);
+        if (same_n && n0 == 4) launch_copy_groups_fast<4>(cg, copy_x, cs);
+        else if (same_n && n0 == 3) launch_copy_groups_fast<3>(cg, copy_x, cs);
+        else if (same_n && n0 == 2) launch_copy_groups_fast<2>(cg, copy_x, cs);
+        else copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+        check("copy groups fast");
+        return;
+    }
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
@@ -341,8 +792,8 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            if (strata::core::copy_split_async(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a],
+                                               (size_t) (run * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
                 check("ring restore");
         b += run;
     }
@@ -353,8 +804,8 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::copy_split_async(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]),
+                                           (cudaStream_t) stream) != cudaSuccess)
             check("stage");
 }
 
@@ -363,8 +814,8 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
+                                           (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
             check("unstage");
 }
 

@@ -340,7 +340,7 @@ class EngineArguments(unittest.TestCase):
         self.assertEqual(self.apply(c).drafter, "dflash2", "a drafter chosen by name is the person's later word")
 
     def test_another_model_is_left_alone(self):
-        c = self.cfg(model_name="qwen3.8-flash-next-coder-iq3_xxs")
+        c = self.cfg(model_name="qwen3.8-flash-next-nvfp4-nvfp4")          # (the Coder under Auto on a measured card runs DFlash2: test_drafting_coder_named.py)
         d = self.apply(c)
         self.assertEqual((d.drafter, d.note, c["args"]), ("mtp", "", self.args))
         c = self.cfg(model_name="qwen3.8-flash-next-swift-iq2_xs", drafting="dflash2", args=[*self.args, "--draft", "dflash2", "--draft-model", "/p"])   # (the Coder named: test_drafting_coder_named.py)
@@ -529,6 +529,8 @@ class UnslothAndTheOtherFlashNextFiles(unittest.TestCase):
                 for mode in (None, "auto", "dflash2"):
                     if mode == "dflash2" and "-coder-" in name:
                         continue                                    # #5240: the Coder named DFlash2 runs it (test_drafting_coder_named.py)
+                    if "-coder-" in name and drafting.auto_dflash2_named(backend, archs, name):
+                        continue                                    # the Coder under Auto on a measured card runs DFlash2 (AUTO_DFLASH2_NAMED, test_drafting_coder_named.py)
                     with tempfile.TemporaryDirectory() as tmp:
                         cfg, data, mtp = self.run_config(name, tmp, mode)
                         original = list(cfg["args"])
@@ -1076,7 +1078,10 @@ class TheDownloadPlanListsIt(unittest.TestCase):
                 self.assertIn("mtp", kinds, "the MTP is chosen: its layer is the download, DFlash2's is not")
                 self.assertNotIn("mtp", [p["kind"] for p in auto.download_plan()["parts"]], "one drafter per run: a new install fetches only the one it will use")
                 other = Runner(S.LaunchSettings(family="coder", model="IQ1_M", context=32768, vision="off"), catalog=catalog(HW_12))
-                self.assertNotIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder is the MTP: not offered")
+                if drafting.auto_dflash2_named("cuda", ["sm_120"], family="coder"):          # the RTX 5070 (sm_120) is a measured card: Auto on the Coder is DFlash2 there
+                    self.assertIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder on a measured card: DFlash2's drafter is the download")
+                else:
+                    self.assertNotIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder is the MTP: not offered")
 
 
 if __name__ == "__main__":

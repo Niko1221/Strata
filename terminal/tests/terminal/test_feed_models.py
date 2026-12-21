@@ -301,6 +301,42 @@ class UpdaterKeepsTheList(Signed):
         self.assertFalse(feed_models.cache_file().exists())
 
 
+    def test_an_update_check_keeps_a_feed_that_holds_a_q4_lite_engine_even_without_models(self):
+        """rel0230 FAIL 4 on the Terminal: `strata update --check` left no kept feed when the feed had no model list (the signature was only filled for a feed with models), so a PC with no Qwen4 engine yet could not
+        judge the engine it will install (the Intel tiers)."""
+        updater, ctx = self.ctx(self.feed("f1", 5, shape_engines={"packages": [engine(shape="q4_lite", backend="sycl", variant="port", platform="windows-x86_64", archs=["bmg-g31"], features=["strata_tiers"])]}))
+        with mock_acquire():
+            loaded = updater.open_feed(ctx, updater.State(self.components))
+        self.assertTrue(loaded.signature)
+        self.assertTrue(feed_models.cache_file().is_file())
+        kept = feed_models._read_cache(None, self.trusted)
+        self.assertEqual([(p.shape, p.variant, p.features) for p in kept.shape_engines], [("q4_lite", "port", ("strata_tiers",))])
+
+    def test_keep_feed_reads_the_feed_once_keeps_it_and_never_raises(self):
+        from unittest import mock
+        source = self.feed("f1", 5, shape_engines={"packages": [engine(shape="q4_lite")]})
+        with mock.patch("strata_control.signing.load_trusted_keys", return_value=self.trusted), mock.patch("strata_control.acquisition.is_forbidden", return_value=False):
+            self.assertFalse(feed_models.cache_file().exists())
+            self.assertTrue(feed_models.keep_feed(source))
+            self.assertTrue(feed_models.cache_file().is_file())
+            self.assertTrue(feed_models.keep_feed(str(self.root / "gone")), "a young kept feed is not read again (the source is not touched)")
+            os_utime = __import__("os").utime
+            old = feed_models.cache_file()
+            os_utime(old, (1, 1))                                                     # an old copy is read again when the network allows
+            self.assertTrue(feed_models.keep_feed(source))
+            self.assertGreater(old.stat().st_mtime, 1000)
+
+    def test_keep_feed_with_nothing_kept_and_no_network_is_false_and_silent(self):
+        from unittest import mock
+        with mock.patch("strata_control.signing.load_trusted_keys", return_value=self.trusted):
+            with mock.patch("strata_control.acquisition.is_forbidden", return_value=True):
+                self.assertFalse(feed_models.keep_feed(str(self.root / "gone")))
+            with mock.patch("strata_control.acquisition.is_forbidden", return_value=False):
+                self.assertFalse(feed_models.keep_feed(str(self.root / "gone")))            # unreachable: nothing kept, no error
+        with mock.patch.dict("os.environ", {"STRATA_FEED_MODELS": "0"}):
+            self.assertFalse(feed_models.keep_feed(str(self.root / "gone")))
+
+
 def mock_acquire():
     from unittest import mock
     return mock.patch("strata_control.updater.require_acquisition", lambda what: None)

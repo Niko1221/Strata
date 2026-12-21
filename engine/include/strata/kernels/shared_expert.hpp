@@ -24,6 +24,37 @@ namespace strata::kernels {
 /// Configure before session capture; captured graphs retain their selected kernels.
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
+
+/// Pre-allocate scratch + barrier for R9700 64-CTA cooperative Router+Shared mega-kernel (call outside graph capture).
+void shared_expert_coop_init_r97();
+
+/// R9700 (gfx1201) 64-CTA cooperative persistent Router + SharedScalarGate + VRAM-Sorted RoutePlan +
+/// SharedGU + SwiGLU+Q8 + SharedDown(scaled) mega-kernel (T=4..32, replaces 5 launches with 1!).
+struct RouterSharedCoopArgsR97 {
+    const float* x = nullptr;                  // [n_tok, 2048] FP32
+    const void* x_q8_1 = nullptr;              // [n_tok, 64] Q8_1 (already produced by HC1)
+    const uint16_t* w_router = nullptr;        // [256, 2048] BF16
+    const uint16_t* w_sgi = nullptr;           // [1, 2048] BF16
+    const void* w_sh_gate = nullptr;           // [512, 2048] Q8_0
+    const void* w_sh_up = nullptr;             // [512, 2048] Q8_0
+    const void* w_sh_down = nullptr;           // [2048, 512] Q8_0
+    float* logits = nullptr;                   // [n_tok, 256]
+    int32_t* ids = nullptr;                    // [n_tok, 8]
+    float* weights = nullptr;                  // [n_tok, 8]
+    const int32_t* res_layer = nullptr;        // [256]
+    const uint8_t* cache_base = nullptr;
+    const unsigned long long* slot_off = nullptr;
+    long long blob = 0;
+    int32_t* plan = nullptr;
+    long long capx = 0;
+    uint32_t* plan_err = nullptr;
+    float* sh_g = nullptr;                     // [n_tok]
+    float* sh_gate = nullptr;                  // [n_tok, 512]
+    float* sh_up = nullptr;                    // [n_tok, 512]
+    void* sh_hq = nullptr;                     // [n_tok, 16] Q8_1 scratch
+    float* sh_out = nullptr;                   // [n_tok, 2048] (already scaled by sigmoid(sh_g))
+};
+bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* stream);
 bool shared_expert_native_bf16_enabled();
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)

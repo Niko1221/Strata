@@ -80,6 +80,7 @@ test('the This computer card follows the same rule: on Strix Halo Q8_0 now says 
   assert.equal(before.spillGb, 0, 'the shared pool counted twice said it all fits');
   assert.ok(now.vramUseGb + now.ramUseGb <= 63.6 + 64, 'never more than the memory there is');
   const models = readFileSync(resolve(root, 'src/components/NativeModels.tsx'), 'utf8');
-  assert.match(models, /fit=\{selectedSize \? fitOn\(selectedSize, labelHardware,/);
+  assert.match(models, /fit: selectedSize \? fitOn\(selectedSize, labelHardware,/);          // through withWordTable (the chosen Qwen4 word table adds its RAM): lib/qwen4.ts
+  assert.match(models, /fit=\{q4Figures\.fit \?\? null\}/);
   assert.match(models, /vram_gb: cardRoomGb\(\[card \?\? pcGpu\]/);
 });

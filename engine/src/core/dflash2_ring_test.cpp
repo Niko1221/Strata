@@ -23,6 +23,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+static void set_env_var(const char* name, const char* val) { _putenv_s(name, val); }
+static void unset_env_var(const char* name) { _putenv_s(name, ""); }
+#else
+static void set_env_var(const char* name, const char* val) { setenv(name, val, 1); }
+static void unset_env_var(const char* name) { unsetenv(name); }
+#endif
+
 using strata::core::Dflash2Drafter;
 
 namespace {
@@ -191,10 +199,10 @@ int main(int argc, char** argv) {
     }
     {   // ---- 5 evicted
         std::printf("5 evicted (stash budget 0)\n");
-        setenv("STRATA_DF2_LOG_MIB", "0", 1);
+        set_env_var("STRATA_DF2_LOG_MIB", "0");
         Dflash2Drafter d;
         if (!fresh(d)) return 2;
-        unsetenv("STRATA_DF2_LOG_MIB");
+        unset_env_var("STRATA_DF2_LOG_MIB");
         if (!feed(d, dev, 1, 0, P, err)) return 2;
         const std::vector<int32_t> idsB = ids_of(2, 3000);
         bool cold = false;

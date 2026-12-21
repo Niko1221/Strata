@@ -27,7 +27,7 @@ import stage_tuning  # noqa: E402
 PACKAGES = {
     ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1201"}),
     ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1151"}),
-    ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, set()),                    # no table for 1.2.0 on RDNA4 (docs/AMD_HIP.md)
+    ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, {"gfx1201"}),              # the R9700 work's gfx1201 table for 1.2.0 (c14c976c62); "auto" leaves it unused (AUTO_ARCHS), "on" uses it
     ("linux-x86_64", "rx7900"): (("gfx1100", "gfx1101", "gfx1102"), 100200, {"gfx1100"}),
     ("linux-x86_64", "halo"): (("gfx1151",), 100401, {"gfx1151"}),
     # 0.2.2 RX 6000 packages: hipBLASLt ships no gfx1030 / gfx1031 kernels at any version, so no table, plain hipBLAS
@@ -295,7 +295,8 @@ class PackageContents(TempDir):
     def test_the_missing_report_names_the_architectures_without_a_table(self):
         left = ht.missing_report(("gfx1100", "gfx1101", "gfx1102"), 100200, TABLES)
         self.assertEqual(sorted(left), ["gfx1101", "gfx1102"])
-        self.assertEqual(ht.missing_report(("gfx1201",), 100200, TABLES), {"gfx1201": [100202, 100500]})
+        self.assertEqual(ht.missing_report(("gfx1201",), 100401, TABLES), {"gfx1201": [100200, 100202, 100500]})
+        self.assertEqual(ht.missing_report(("gfx1201",), 100200, TABLES), {})
 
     def test_every_table_in_the_repo_has_a_header_that_matches_its_name(self):
         tables = ht.tables_in(TABLES)
@@ -326,7 +327,7 @@ class PackageContents(TempDir):
         stage = self.root / "stage"
         stage.mkdir()
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
-            stage_tuning.main(["--stage", str(stage), "--archs", "gfx1201", "--version", "100200", "--expect", "gfx1201"])
+            stage_tuning.main(["--stage", str(stage), "--archs", "gfx1201", "--version", "100401", "--expect", "gfx1201"])          # no gfx1201 table for 1.4.1
         self.assertIn("gfx1201", str(caught.exception))
 
     def test_stage_tuning_refuses_a_rocm_whose_version_it_cannot_read(self):
@@ -417,7 +418,7 @@ class SetupFindsThePackageTable(TempDir):
             os.environ.pop(ht.SWITCH, None)
             self.assertEqual(setup.hipblaslt_table("gfx1201", [], 100500, [pkg / "tuning"]), pkg / "tuning" / "gfx1201-hipblaslt-100500.txt")
             self.assertEqual(setup.hipblaslt_table("gfx1201", [], 100500), TABLES / "gfx1201-hipblaslt-100500.txt")
-            self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100200, [pkg / "tuning"]))      # no table for 1.2.0: warned, plain
+            self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100401, [pkg / "tuning"]))      # no table for 1.4.1: warned, plain
             os.environ[ht.SWITCH] = "off"
             self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100500, [pkg / "tuning"]))
         self.assertTrue(any("no hipBLASLt tuning table" in str(line) for line in seen))

@@ -73,6 +73,15 @@ int main() {
         const auto s1 = tp::stage_layers(flash, tp::Style::Output, 12, 28, 48);
         check(s1 == ids({15, 25}) && tp::slot0(flash, tp::Style::Output, 12, 48) == 1, "Flash-Next split: stage 1 keeps 15,25 at slot0 1");
     }
+    {
+        // 5: resolve_default auto-detection when --draft-tap is omitted
+        check(tp::resolve_default("block-input", "", 2560, 48) == tp::Style::BlockInput, "resolve_default: explicit pack cfg tap block-input wins");
+        check(tp::resolve_default("output", "RadixArk/Qwen4-35B-A3B-Dflash2", 2048, 40) == tp::Style::Output, "resolve_default: explicit pack cfg tap output overrides Qwen4");
+        check(tp::resolve_default("", "RadixArk/Qwen4-35B-A3B-Dflash2", 2048, 40) == tp::Style::BlockInput, "resolve_default: RadixArk Qwen4 source selects block-input");
+        check(tp::resolve_default("", "", 2048, 40) == tp::Style::BlockInput, "resolve_default: Qwen4 geometry (2048, 40 layers) selects block-input");
+        check(tp::resolve_default("", "incoai/Qwen3.8-Flash-Next-DFlash2", 2560, 48) == tp::Style::Output, "resolve_default: Flash-Next keeps output");
+        check(tp::resolve_default("", "", 2560, 48) == tp::Style::Output, "resolve_default: generic 48-layer model keeps output");
+    }
     if (g_fail != 0) std::printf("tap_plan_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -456,8 +456,8 @@ class Dflash2ForEveryModel(unittest.TestCase):
         for model in OFFERED:
             cfg, fetched, df2 = self._install(model, sidecar="missing")
             self.assertEqual(df2, [model])
-            self.assertEqual(cfg["drafting"], "off", model)
-            self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "off", model)
+            self.assertNotEqual(cfg["drafting"], "off", model)                  # 0.2.32: the choice is kept; the start decides (no file = `--draft off`), so a later fetch turns it back on
+            self.assertNotIn("--draft", cfg["args"], model)
             self.assertNotIn("--dspark", cfg["args"], model)
 
     def test_drafter_off_fetches_nothing_extra(self):
@@ -473,7 +473,8 @@ class Dflash2ForEveryModel(unittest.TestCase):
     def test_the_persons_own_files_use_a_sidecar_beside_them_or_run_without_a_drafter(self):
         for model in ("UD-Q4_K_XL", "GSQ-RCO-IQ3_S", "SQ-15"):
             cfg, fetched, df2 = self._install(model, own=True, sidecar="missing")
-            self.assertEqual(cfg["drafting"], "off", model)
+            self.assertNotEqual(cfg["drafting"], "off", model)                  # 0.2.32: decided at the start (no sidecar = `--draft off`)
+            self.assertNotIn("--draft", cfg["args"], model)
             self.assertEqual(df2, [model])
 
     def test_update_fetches_it_for_every_installed_inkling_model(self):

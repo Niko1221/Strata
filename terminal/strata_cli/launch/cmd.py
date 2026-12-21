@@ -88,6 +88,17 @@ def _positive_float(value: str) -> float:
     return v
 
 
+DISK_NOTICE_START = "The download is "
+
+
+def drop_disk_notice_when_nothing_to_download(notes: list, left_gb: float | None) -> list:
+    """The settings check works out a model's whole download against the free disk; when the model is already on this computer (nothing left to fetch, the plan says
+    "Nothing to download") that line is wrong and is dropped (QA0234 boxia: "Nothing to download" beside "The download is 38 GB and the disk has N GB free")."""
+    if left_gb is None or left_gb >= 0.05:
+        return notes
+    return [n for n in notes if not str(n.text).startswith(DISK_NOTICE_START)]
+
+
 def _disk_free(catalog) -> float | None:
     """Free GB on the drive of the data folder (None when it cannot be told)."""
     try:
@@ -140,8 +151,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
-                        "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
-                        "gpu / cpu choose one; off turns pictures off")
+                        "'on' picks the reader by your graphics memory (NemoChonk: CPU under 40 GB discrete, GPU on 40 GB+ and unified memory; "
+                        "other families: CPU under 24 GB, GPU from 24 GB); gpu / cpu choose one; off turns pictures off")
+    g.add_argument("--vision-mode", type=_choice("a picture device", ("cpu", "gpu")), metavar="cpu|gpu",
+                   help="choose where the picture encoder runs (cpu or gpu; alias for --vision cpu|gpu so users on 20 GB+ cards can move NemoChonk vision to GPU anytime)")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -169,9 +182,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
-                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
-                        "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
+    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8|default|bf16",
+                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. Compact / Balanced / Ultra: q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
+                        "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
+                        "The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
                    help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
@@ -355,7 +369,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk")):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -371,6 +385,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.kv = a.kv
     if a.vision:
         s.vision = a.vision
+    if getattr(a, "vision_mode", None) and s.vision not in ("off", "no"):
+        s.vision = a.vision_mode
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:
@@ -533,6 +549,24 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
         s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
                                     s.vision not in ("off", "no"))["build"]
+    if s.family == "nemochonk" and not s.model and not s.model_path:
+        from strata_control import nemochonk_fit
+        cards = comp.usable_gpus
+        mac = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
+        unified = bool(mac or any(card.get("uma") for card in cards))
+        vrams = [] if unified else [float(card.get("vram_gb") or 0.0) for card in cards if card.get("vram_gb")]
+        ram_avail = hw.get("ram_available_gb")
+        if ram_avail is None and hw.get("os"):
+            try:
+                from strata_control import split_engine
+                tot, avail = split_engine.ram_gib()
+                if avail > 0 and (not comp.ram_gb or abs(float(comp.ram_gb) - tot) <= 2.0):
+                    ram_avail = avail
+            except Exception:                                    # noqa: BLE001
+                ram_avail = None
+        s.model = nemochonk_fit.recommend(vrams, comp.ram_gb or 0, unified=unified, mac=mac,
+                                          vision=s.vision not in ("off", "no"),
+                                          ram_available_gib=ram_avail)
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -591,8 +625,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
@@ -610,6 +644,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)
@@ -643,6 +678,19 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
+    """An error notice when the cards named for this launch (--gpu with two or more cards, or two or more roles that are on) are AMD cards of different engine families: no single engine
+    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known)."""
+    if str(comp.engine_vendor or "").lower() != "amd":
+        return None
+    named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
+    if len(named) < 2:
+        return None
+    from strata_control import qwen4_fit
+    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
+    return S.Notice("error", words[0], words[1]) if words else None
+
+
 def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     """Cards of another make than the engine drives: never offered, never mixed into a split. Said in plain words: a named card of the other
     make is refused with the reason, and a better card of the other make is mentioned once (recommend, never force)."""
@@ -663,6 +711,9 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                                     f"A model cannot be split across {make} and {omake} cards. {gpu_fit.SECOND_MODEL_SENTENCE}",
                                     f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + f"), or install the {omake} "
                                     "build of Strata to use that card."))
+    refusal = split_across_card_families(s, comp)
+    if refusal is not None:
+        out.append(refusal)
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
         have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
@@ -1065,6 +1116,12 @@ def run_launch(a: argparse.Namespace) -> int:
                     backend_note = (f"The engine for {made} cards is used, now and next time. "
                                     "`strata launch --backend auto` goes back to the PC's own choice.")
         try:
+            from strata_control import feed_models, intel_app
+            if intel_app.engine_is_intel():              # only an Intel PC needs it: the SYCL tier list is the one decision that waits for the feed's engine (the other backends use the release's own default)
+                feed_models.keep_feed()                   # read once, kept like the app's update check keeps it
+        except Exception:                                 # noqa: BLE001 - the list works without it
+            pass
+        try:
             catalog = Catalog()
         except CatalogUnavailable as e:
             catalog = None
@@ -1075,7 +1132,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
@@ -1126,6 +1183,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.plan:
             runner.look_up_feed = True                       # the plan asks the signed feed whether the small tuned drafter is listed (it lists the size the launch fetches)
             plan = runner.plan()
+            notes = drop_disk_notice_when_nothing_to_download(notes, (plan.get("download") or {}).get("gb"))
             plan["warnings"] = [n.line() for n in notes]
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "plan": plan}))
@@ -1155,6 +1213,11 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  same as   {S.flags_text(s)}")
                 _say("Nothing was changed.")
             return 0
+        try:
+            left = sum(float(p.gb) for p in runner.model_state().parts)       # what this start still fetches (0 when the model is all here)
+        except Exception:                                                     # noqa: BLE001 - the notice stays when the state cannot be read
+            left = None
+        notes = drop_disk_notice_when_nothing_to_download(notes, left)
         for n in notes:
             if not machine:
                 _say(f"[!] {n.line()}")
@@ -1282,6 +1345,17 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
+def _connect_vision(url: str, model: str) -> bool:
+    from strata_cli.client import ClientError, Endpoint
+    from strata_cli.launch.harness import server_root
+
+    try:
+        health = Endpoint(server_root(url), timeout=1.0).get("/health")
+    except (ClientError, ValueError):
+        return False
+    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+
+
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
     machine = a.output == "json"
@@ -1309,7 +1383,7 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context)
+    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:

@@ -64,7 +64,7 @@ class ProbeRetry(unittest.TestCase):
     def test_parallel_download_uses_the_probe(self):
         text = (ROOT / "setup.py").read_text(encoding="utf-8")
         at = text.index("def parallel_download(")
-        self.assertIn("if not _probe_ranges(src):", text[at:at + 800])
+        self.assertIn("if not _probe_ranges(src):", text[at:at + 2400])        # (the header grew by the progress / cancel / quiet arguments, W1-16)
 
 
 if __name__ == "__main__":
