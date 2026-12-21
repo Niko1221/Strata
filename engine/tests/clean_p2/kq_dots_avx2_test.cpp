@@ -66,9 +66,9 @@ int main(int argc, char** argv) {
                 ap[t] = acts[t].data();
             }
             std::vector<float> res(nt, 0.f);
-            if (k.w == Type::Q4_K) kq::q4k_dot((const block_q4_K*)w.data(), nb, ap.data(), nt, res.data());
-            else if (k.w == Type::Q5_1) kq::q5_1_dot_nt((const block_q5_1*)w.data(), nb, ap.data(), nt, res.data());
-            else kq::q8_0_dot_nt((const block_q8_0*)w.data(), nb, ap.data(), nt, res.data());
+            if (k.w == Type::Q4_K) kq::q4k_dot(w.data(), nb, ap.data(), nt, res.data());
+            else if (k.w == Type::Q5_1) kq::q5_1_dot_nt(w.data(), nb, ap.data(), nt, res.data());
+            else kq::q8_0_dot_nt(w.data(), nb, ap.data(), nt, res.data());
             for (int t = 0; t < nt; ++t) {
                 float one = 0;
                 single->fn(n, &one, w.data(), ap[t]);

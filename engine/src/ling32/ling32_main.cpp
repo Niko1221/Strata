@@ -1697,7 +1697,11 @@ int cmd_vision_encode(int argc, char** argv) {
 #error "LING32_VERSION is defined by engine/src/ling32/CMakeLists.txt (the shared engine version); there is no literal version in the sources"
 #endif
 
+#ifdef STRATA_UNIFIED_ENTRYPOINT
+int strata_ling32_run(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
 #ifdef STRATA_L32_PROJECT_CUDA
     constexpr bool project_cuda = true;
 #else

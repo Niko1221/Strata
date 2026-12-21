@@ -1,4 +1,4 @@
-"""Run a fixed greedy Muse-Glimmer smoke benchmark through the native line protocol."""
+"""Run a fixed greedy Muse or DeepSeek-V4.1 smoke benchmark through the native line protocol."""
 import argparse
 import json
 import math
@@ -9,6 +9,15 @@ import struct
 import subprocess
 import sys
 
+if __package__:
+    from . import muse_dsv41 as deepseek
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import muse_dsv41 as deepseek
+    finally:
+        sys.path.pop(0)
+
 
 Q8_PRESET = "moe4-q8_0"
 Q8_ROUTE = Q8_PRESET + "-julietta"
@@ -16,14 +25,17 @@ Q8_DRAFT = Q8_PRESET + "-draft"
 Q8_BOTH = Q8_ROUTE + "-draft"
 Q8_KEYS = (Q8_PRESET, Q8_ROUTE, Q8_DRAFT, Q8_BOTH)
 PRESET_ENV = {"dense": "STRATA_MUSE_DENSE", "moe4": "STRATA_MUSE_MOE4",
+              deepseek.PRESET: "STRATA_MUSE_DSV41_1214",
               **dict.fromkeys(Q8_KEYS, "STRATA_MUSE_MOE4_Q8_0")}
 
 
 def configure_target(parser, *, required):
     choice = parser.add_mutually_exclusive_group(required=required)
-    choice.add_argument("--model-path", type=Path)
+    choice.add_argument("--model-path", type=Path,
+                        help="Muse GGUF, DeepSeek-V4.1 pack directory, ds4.txt or indexed Flash-1214 GGUF shard")
     choice.add_argument("--preset", choices=tuple(PRESET_ENV),
-                        help="local Muse model, e.g. moe4-q8_0 uses STRATA_MUSE_MOE4_Q8_0")
+                        help="local presets include moe4-q8_0 (STRATA_MUSE_MOE4_Q8_0) "
+                             "and dsv41-1214 (STRATA_MUSE_DSV41_1214)")
     parser.add_argument("--qsa-index", help="shared Muse QSA path (default STRATA_MUSE_QSA_INDEX or adjacent muse.qsa), auto or off")
 
 
@@ -70,6 +82,8 @@ def configure_julietta(parser):
     # Compatibility depends on the target, which may appear after either flag.
     parser.add_argument("--julietta-layer0", type=Path, metavar="FILE",
                         help="Q8_0 MGJQ8001 orders all 4 experts. Q4_K MGJT0001 selects 3.")
+    parser.add_argument("--expert-overlay", type=Path, metavar="FILE",
+                        help="Windows direct load of verified Muse MoE-4 Q8_0 expert stacks")
     parser.add_argument("--julietta-engram", type=Path, metavar="FILE",
                         help="compiled MGENGR01 reader for verified greedy Muse proposals")
     parser.add_argument("--julietta-draft", type=Path, metavar="FILE",
@@ -89,7 +103,26 @@ def prepare_target(args, *, chat=False):
     if not args.model_path:
         raise ValueError("Provide --model-path or configure --preset")
     args.model_path = Path(args.model_path)
+    args.dsv41_pack = deepseek.resolve_pack(args.model_path, required=preset == deepseek.PRESET)
+    if args.dsv41_pack:
+        if preset and preset != deepseek.PRESET:
+            raise ValueError("A Muse-Glimmer preset cannot name a DeepSeek pack")
+        deepseek.validate_options(args)
+        return
     q8 = is_q8(args, args.model_path)
+    overlay = getattr(args, "expert_overlay", None)
+    if q8 and not overlay and os.getenv("STRATA_MUSE_Q8_OVERLAY"):
+        overlay = Path(os.environ["STRATA_MUSE_Q8_OVERLAY"])
+        if not overlay.is_absolute():
+            raise ValueError("STRATA_MUSE_Q8_OVERLAY requires an absolute path")
+    if overlay:
+        if not q8:
+            raise ValueError("--expert-overlay requires a Muse MoE-4 Q8_0 target")
+        overlay = overlay.expanduser().resolve(strict=True)
+        sidecar = overlay.with_suffix(overlay.suffix + ".sha256")
+        if not overlay.is_file() or overlay.suffix.lower() != ".gguf" or not sidecar.is_file():
+            raise ValueError("Missing Muse expert overlay or checksum manifest")
+        args.expert_overlay = overlay
     # Resolve the route and proposal independently. Never borrow a Q4
     # sidecar implicitly, even if both model presets are configured.
     for target, field, key in ((Q8_ROUTE, "julietta_layer0", "STRATA_MUSE_JULIETTA_Q8_LAYER0"),
@@ -182,7 +215,7 @@ def validate_julietta_draft(args):
     raise ValueError("--julietta-draft requires an MGDRAFT1 file")
 
 
-def parse_result(stdout):
+def parse_result(stdout, *, deepseek_prompt=None):
     lines = stdout.splitlines()
     tokens = [int(line.split()[1]) for line in lines if line.startswith("T ")]
     done = [line.split() for line in lines if line.startswith("DONE ")]
@@ -193,9 +226,11 @@ def parse_result(stdout):
     pp, tg = map(float, done[0][3:5])
     if not (0 < pp < float("inf") and 0 < tg < float("inf")):
         raise ValueError("Invalid engine timings")
-    # The first token comes from prefill. Only three decode steps are timed.
-    return dict(prompt=[15, 198], tokens=tokens, prefill_ms=pp, decode_ms=tg,
-                prefill_tps=round(2000 / pp, 4), decode_tps=round(3000 / tg, 4))
+    # Muse times three decode steps. ds4_main.cpp reports all four emitted tokens.
+    timed = len(tokens) if deepseek_prompt is not None else len(tokens) - 1
+    return dict(prompt=deepseek_prompt if deepseek_prompt is not None else [15, 198],
+                tokens=tokens, prefill_ms=pp, decode_ms=tg,
+                prefill_tps=round(2000 / pp, 4), decode_tps=round(1000 * timed / tg, 4))
 
 
 def completion(stdout, tokenizer, count):
@@ -207,6 +242,29 @@ def completion(stdout, tokenizer, count):
             or any(x.startswith("ERR ") for x in lines)):
         raise ValueError("Incomplete text generation")
     return {"tokens": tokens, "text": tokenizer.decode(tokens[:-1] if done[0][5] == "stop" else tokens)}
+
+
+def cards(engine, selector, *, env=None):
+    result = subprocess.run([str(engine), "--list-devices"], capture_output=True, text=True,
+                            check=True, timeout=45, errors="replace", env=env)
+    visible = {}
+    for line in (result.stdout + result.stderr).splitlines():
+        match = re.fullmatch(r"device (\d+): (.+) \(sm_\d+\) PCI ([\da-fA-F:.]+)", line.strip())
+        if match:
+            ordinal, name, bus = match.groups()
+            visible[ordinal] = dict(cuda=int(ordinal), name=name, bus=bus.lower())
+    if not visible:
+        raise ValueError("PCI-aware CUDA engine required")
+    selected = []
+    for token in (selector or ",".join(list(visible)[:2])).lower().split(","):
+        key = re.sub(r"^0000(?=[\da-f]{4}:)", "", token.strip())
+        matches = [v for k, v in visible.items() if k == key or v["bus"] == key]
+        if len(matches) != 1 or matches[0] in selected:
+            raise ValueError("Invalid or duplicate GPU")
+        selected.append(matches[0])
+    if not 1 <= len(selected) <= 2:
+        raise ValueError("Select one or two GPUs")
+    return selected
 
 
 def gpu_flags(args):
@@ -236,9 +294,50 @@ def run(args):
     return guarded_run(_run, args)
 
 
+def _deepseek_bench(args, engine):
+    tok, _ = deepseek.tokenizer(args.dsv41_pack)
+    if args.prompt_env:
+        args.prompt = os.environ.pop("STRATA_MUSE_INPUT", "")
+    if args.prompt is None:
+        user_id = tok.special_tokens.get("<｜User｜>")
+        if user_id is None:
+            raise ValueError("Expected the DeepSeek user marker")
+        ids, limit = [0, user_id], 4
+    else:
+        ids, limit = tok.encode(args.prompt), 32
+        if not 1 <= len(ids) <= 8192:
+            raise ValueError("Text must contain 1 to 8192 tokens")
+    selector = str(args.device) if args.device is not None else args.gpus
+    selected = cards(engine, selector, env=deepseek.environment())
+    with deepseek.session(engine, args.dsv41_pack, selected, timeout=1800) as (proc, ready):
+        proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
+        proc.stdin.flush()
+        lines = [ready]
+        for line in proc.stdout:
+            if line.startswith(("STAT ", "NOTE ", "INFO ", "PP ")):
+                continue
+            if not line.startswith(("T ", "DONE ")) or len(lines) > limit + 1:
+                raise ValueError("Invalid DeepSeek generation frame")
+            if line.startswith("T ") and (not line[2:].strip().isdecimal() or int(line[2:]) >= len(tok.tokens)):
+                raise ValueError("DeepSeek token outside vocabulary")
+            lines.append(line)
+            if line.startswith("DONE "):
+                break
+        stdout = "".join(lines)
+        if args.prompt is None:
+            result = parse_result(stdout, deepseek_prompt=ids)
+        else:
+            result = completion(stdout, tok, len(ids))
+    result["device_args"] = ["--gpus", ",".join(str(c["cuda"]) for c in selected)]
+    print(json.dumps(result))
+    return 0
+
+
 def _run(args):
     try:
         prepare_target(args)
+        if args.dsv41_pack:
+            return deepseek.checked_run(args, _deepseek_bench)
         if args.julietta_draft is not None:
             args.julietta_draft = validate_julietta_draft(args)
         model = args.model_path.resolve(strict=True)
@@ -265,7 +364,7 @@ def _run(args):
         index = qsa_value(args, model)
         if index is not None:
             cmd.extend(["--qsa-index", index])
-        for key in ("julietta_layer0", "julietta_draft", "julietta_engram", "vram_budget_mib"):
+        for key in ("julietta_layer0", "julietta_draft", "julietta_engram", "expert_overlay", "vram_budget_mib"):
             value = getattr(args, key, None)
             if value is not None:
                 cmd.extend(["--" + key.replace("_", "-"), str(value)])
@@ -287,7 +386,7 @@ def _run(args):
         result["device_args"] = flags
         print(json.dumps(result))
         return 0
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

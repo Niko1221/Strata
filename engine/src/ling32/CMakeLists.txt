@@ -36,6 +36,33 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
+set(_ling32_cpu_srcs
+  ling32_file.cpp
+  ling32_selfcheck.cpp
+  ling32_cpu_expert.cpp
+  ling32_vision.cpp)
+set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_mla_exp_hip.cu ling32_model.cu ling32_spec.cu ling32_engine.cu ling32_tier_store.cu ling32_vision_gpu.cu ling32_mla_exp.cu)
+if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
+  # Use the reader, direct-file API, SIMD codecs and MLA kernel already in the engine.
+  add_library(strata_ling32 STATIC ling32_main.cpp ${_ling32_cpu_srcs} ${_ling32_gpu_srcs})
+  if(NOT TARGET strata_hy4_flash)
+    target_sources(strata_ling32 PRIVATE ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
+  endif()
+  target_include_directories(strata_ling32 PRIVATE ${engine_root}/include ${engine_root}/q38/include ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_definitions(strata_ling32 PRIVATE STRATA_UNIFIED_ENTRYPOINT=1 LING32_HAVE_CUDA=1
+    STRATA_L32_PROJECT_CUDA=1 LING32_VERSION=STRATA_VERSION)
+  set_target_properties(strata_ling32 PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES CUDA_RUNTIME_LIBRARY Shared)
+  target_compile_options(strata_ling32 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>)
+  target_link_libraries(strata_ling32 PRIVATE strata_kernels strata_kernels_cpu strata_quant strata_zstd_dec CUDA::cudart Threads::Threads)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    set_source_files_properties(ling32_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
+  if(NOT STRATA_BUILD_LING32)
+    return()
+  endif()
+  set(LING32_VENDORED_ZSTD ON)
+endif()
+
 # --- zstd: the system one, else the bundled decoder (the reader only decompresses) ---
 # LING32_VENDORED_ZSTD=ON always takes the bundled decoder: a release package must not need libzstd.so.1 on the user's PC (the packaging scripts set it)
 option(LING32_VENDORED_ZSTD "Link the bundled zstd decoder even when the system has libzstd (release packages)" OFF)
@@ -63,10 +90,7 @@ add_library(ling32_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
-  ling32_file.cpp
-  ling32_selfcheck.cpp
-  ling32_cpu_expert.cpp
-  ling32_vision.cpp)
+  ${_ling32_cpu_srcs})
 target_include_directories(ling32_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(ling32_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
@@ -204,7 +228,7 @@ if(LING32_SYCL)
   add_executable(ling32_mm_test ${_tests_dir}/ling32_mm_test.cu)   # picture input: M-RoPE in the MLA layers and the embedding override (needs the vision golden dir: run by hand)
   target_link_libraries(ling32_mm_test PRIVATE ling32_gpu)
 elseif(LING32_CUDA OR LING32_HIP)
-  set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_mla_exp_hip.cu ling32_model.cu ling32_spec.cu ling32_engine.cu ling32_tier_store.cu ling32_vision_gpu.cu ling32_mla_exp.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
+  list(APPEND _ling32_gpu_srcs ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
   if(LING32_HIP)
     set(CMAKE_HIP_STANDARD 17)
     enable_language(HIP)

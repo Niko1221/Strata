@@ -227,8 +227,23 @@
 #if defined(STRATA_HAVE_NEMOCHONK)
 #include "strata/nemochonk/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_UNIFIED_LING32)
+int strata_ling32_run(int argc, char** argv);
+#endif
+#if defined(STRATA_HAVE_UNIFIED_INKLING)
+int strata_inkling_run(int argc, char** argv);
+#endif
+#if defined(STRATA_HAVE_UNIFIED_HY4)
+int strata_hy4_run(int argc, char** argv);
+#endif
+#if defined(STRATA_HAVE_UNIFIED_ERGO)
+int strata_ergo_run(int argc, char** argv);
+#endif
 #if defined(STRATA_HAVE_DSV41)
 int strata_dsv41_run(int argc, char** argv);
+#if defined(STRATA_HAVE_MUSE_GLIMMER) && defined(_WIN32)
+#include "../muse_glimmer/muse_io_guard.hpp"
+#endif
 #endif
 #if defined(STRATA_HAVE_MUSE_GLIMMER)
 // src/muse_glimmer/forward.hpp declares the family's entry point; the module has no public header yet.
@@ -4312,16 +4327,163 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
+// A capability query is stateless. No model files or GPU context are needed.
+namespace {
+struct CompiledFamily {
+    const char* name;
+    int (*run)(int, char**);
+};
+constexpr CompiledFamily compiled_families[] = {
+    {"qwen4exp", nullptr},
+#if defined(STRATA_HAVE_QWEN35)
+    {"qwen35moe", strata::qwen35::run},
+#endif
+#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_HY4_FLASH)
+    {"hy_v4_flash", strata::hy4_flash::run},
+#endif
+#if defined(STRATA_ENABLE_Q38) && defined(STRATA_HAVE_QWEN35)
+    {"qwen35", strata::qwen38::run},
+#endif
+#if defined(STRATA_HAVE_NEMOCHONK)
+    {"nemochonk", strata::nemochonk::run},
+#endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    {"muse-glimmer", strata::muse_glimmer::run},
+#endif
+#if defined(STRATA_HAVE_DSV41)
+    {"deepseek41", strata_dsv41_run},
+#endif
+#if defined(STRATA_HAVE_UNIFIED_LING32)
+    {"ling32", strata_ling32_run},
+#endif
+#if defined(STRATA_HAVE_UNIFIED_HY4)
+    {"hy4", strata_hy4_run},
+#endif
+#if defined(STRATA_HAVE_UNIFIED_INKLING)
+    {"inkling2", strata_inkling_run},
+#endif
+#if defined(STRATA_HAVE_UNIFIED_ERGO)
+    {"ergo", strata_ergo_run},
+#endif
+};
+bool is_q4_lite_geometry() {
+    return !std::strcmp(strata::core::kGeometryName, "q4_lite");
+}
+void print_compiled_families() {
+    const char* sep = "";
+    for (const auto& family : compiled_families) {
+        std::printf("%s%s", sep, family.name);
+        sep = " ";
+    }
+    if (is_q4_lite_geometry()) std::printf(" q4_lite");
+    std::printf("\n");
+}
+}  // namespace
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
 #endif
+    // Strip the selector before calling the family's normal entry point. Preserve
+    // argv[0], which is used by some engines to locate sibling resources.
+    if (argc > 1 && !std::strcmp(argv[1], "--family")) {
+        if (argc < 3) {
+            std::fprintf(stderr, "strata: --family requires an identifier from --families\n");
+            return 2;
+        }
+        const std::string selected(argv[2]);
+        const CompiledFamily* handler = nullptr;
+        for (const auto& item : compiled_families) if (selected == item.name) handler = &item;
+        if (!handler && !(selected == "q4_lite" && is_q4_lite_geometry())) {
+            std::fprintf(stderr, "strata: family '%s' is not compiled in this engine. Run --families.\n", selected.c_str());
+            return 2;
+        }
+        if (argc == 4 && !std::strcmp(argv[3], "--families")) {
+            print_compiled_families();
+            return 0;
+        }
+        argv[2] = argv[0];
+        argv += 2;
+        argc -= 2;
+        if (handler && handler->run) {
+#if defined(STRATA_HAVE_MUSE_GLIMMER) && defined(STRATA_HAVE_DSV41) && defined(_WIN32)
+            // Calls through --dsv41 have a launcher-held guard. The explicit
+            // --family route may also be used without a controlling process.
+            std::unique_ptr<strata::muse_glimmer::MuseIoGuard> guard;
+            if (selected == "deepseek41") {
+                guard.reset(new strata::muse_glimmer::MuseIoGuard());
+                if (!*guard) return 75;
+            }
+#endif
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            return handler->run(argc, argv);
+        }
+    }
 #if defined(STRATA_HAVE_DSV41)
-    // Older Control versions pass a DSV41 pack directly. Other families
-    // also use --pack, so require a DSV41 descriptor or an explicit selector.
     if (argc > 1 && std::strcmp(argv[1], "--dsv41") == 0)
         return strata_dsv41_run(argc - 1, argv + 1);
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    // Muse's --model takes a pack as well as a GGUF. Dispatch the pack before
+    // opening a GGUF header. The Terminal also resolves indexed 1214 shards
+    // and translates PCI bus IDs against --list-devices before using --dsv41.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--model") && std::strcmp(argv[i], "--native")) continue;
+        std::error_code ec;
+        auto path = std::filesystem::path(argv[i + 1]);
+        if (path.empty() || path.extension() == ".gguf") break;
+        if (path.filename() == "ds4.txt") path = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        if (!std::filesystem::is_regular_file(path / "ds4.txt", ec)) break;
+        std::string pack = path.string();
+        char pack_arg[] = "--pack", context_arg[] = "--max-context", ids_arg[] = "--ids", devices_arg[] = "--gpus";
+        std::vector<char*> args(argv, argv + argc);
+        args[i] = pack_arg;
+        args[i + 1] = pack.data();
+        bool have_devices = false;
+        for (int j = 1; j < argc; ++j) {
+            if (j == i || j == i + 1) continue;
+            const std::string flag(args[j]);
+            if (flag == "--model" || flag == "--native" || flag == "--pack") {
+                std::fprintf(stderr, "Muse MoE: select a single DeepSeek pack\n");
+                return 2;
+            }
+            if (flag == "--ctx") args[j] = context_arg;
+            if (flag == "--tokens") args[j] = ids_arg;
+            if (flag == "--gpus" || flag == "--device") {
+                const std::string ids = j + 1 < argc ? args[j + 1] : "";
+                std::set<int> ordinals;
+                std::istringstream list(ids);
+                std::string item;
+                bool valid = !have_devices && !ids.empty() && ids.back() != ',';
+                while (valid && std::getline(list, item, ',')) {
+                    int id = -1;
+                    const auto end = item.data() + item.size();
+                    const auto parsed = std::from_chars(item.data(), end, id);
+                    valid = parsed.ec == std::errc{} && parsed.ptr == end && id >= 0 && ordinals.insert(id).second;
+                }
+                if (!valid || (flag == "--device" && ordinals.size() != 1)) {
+                    std::fprintf(stderr, "Muse MoE: native DeepSeek --gpus needs CUDA ordinals (use strata muse for PCI IDs)\n");
+                    return 2;
+                }
+                have_devices = true;
+                args[j] = devices_arg;
+            }
+        }
+#if defined(_WIN32)
+        strata::muse_glimmer::MuseIoGuard io;
+        if (!io) return 75;
+        // Keep the ordinal order reported by the Muse --list-devices probe.
+        if (!std::getenv("CUDA_DEVICE_ORDER")) {
+            _putenv_s("CUDA_DEVICE_ORDER", "FASTEST_FIRST");
+            SetEnvironmentVariableA("CUDA_DEVICE_ORDER", "FASTEST_FIRST");
+        }
+#endif
+        args.push_back(nullptr);
+        return strata_dsv41_run(argc, args.data());
+    }
+#endif
+    // Older Control versions pass a DSV41 pack directly. Other families
+    // also use --pack, so require a DSV41 descriptor or an explicit selector.
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--pack") != 0) continue;
         std::error_code ec;
@@ -4392,31 +4554,7 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-            // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
-            // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
-            // setup and `strata launch` take as "a model of this family can be downloaded and served".
-#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe hy_v4_flash");
-#elif defined(STRATA_HY4_FLASH_RUNS)
-            std::printf("qwen4exp hy_v4_flash");
-#elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe");
-#else
-            std::printf("qwen4exp");
-#endif
-#if defined(STRATA_ENABLE_Q38)
-            std::printf(" qwen35");  // fork dense Q38 (same GGUF arch string)
-#endif
-#if defined(STRATA_HAVE_NEMOCHONK)
-            std::printf(" nemochonk");
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-            std::printf(" muse-glimmer");
-#endif
-#if defined(STRATA_HAVE_DSV41)
-            std::printf(" deepseek41");
-#endif
-            std::printf("\n");
+            print_compiled_families();
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);

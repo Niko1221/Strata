@@ -2642,7 +2642,7 @@ int strata_dsv41_run(int argc, char** argv) {
             o.verbose = true;
             std::fprintf(stderr, "ds4: build %s (%s)\n", DS4_BUILD_ID, STRATA_VERSION);
         } else if (a == "--version") {
-            std::printf("strata-dsv41 %s build %s (hakua zero-ggml cuda13.5 p2p-si mhc lightcone-v2.3)\n", STRATA_VERSION, DS4_BUILD_ID);
+            std::printf("strata-dsv41 %s build %s\n", STRATA_VERSION, DS4_BUILD_ID);
             return 0;
         } else if (a == "--p2p-si-info") {
 #if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)

@@ -357,11 +357,11 @@ def parser() -> argparse.ArgumentParser:
             item.add_argument("--if-source-sha256", metavar="SHA256",
                               help="require the candidate run-config bytes shown in a restart recipe plan")
     from strata_cli import muse_chat
-    muse_chat.configure(sp.add_parser("muse", help="Muse-Glimmer resident text chat"))
+    muse_chat.configure(sp.add_parser("muse", help="Muse MoE text chat and local DeepSeek-V4.1 pack checks"))
     bench = sp.add_parser("bench", help="explicit serving benchmark with local JSON evidence")
     bench_sp = bench.add_subparsers(dest="bench_command", required=True)
     from strata_cli import muse_bench
-    muse_bench.configure(bench_sp.add_parser("muse", help="run four greedy tokens on a local Muse-Glimmer GGUF"))
+    muse_bench.configure(bench_sp.add_parser("muse", help="run four greedy tokens on a local Muse-Glimmer GGUF or DeepSeek-V4.1 pack"))
     bench_run = bench_sp.add_parser("run", help="the standard benchmark (docs/BENCHMARK_PROTOCOL.md), or a serving suite")
     bench_source = bench_run.add_mutually_exclusive_group(required=True)
     bench_source.add_argument("--profile", help="saved serving profile or installed run config")
@@ -2547,7 +2547,7 @@ def main(argv: list[str] | None = None) -> int:
         from strata_cli import muse_chat
         try:
             return muse_chat.run(a)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"Muse: {exc}", file=sys.stderr)
             return 1
     if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):

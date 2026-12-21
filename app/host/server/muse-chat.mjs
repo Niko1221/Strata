@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { modelArgs, placementArgs, busy } from './muse-bench.mjs';
+import { modelArgs, placementArgs, busy, dsv41, workerEnv } from './muse-bench.mjs';
 
 let current;
 let failed;
@@ -24,10 +24,11 @@ export function stop() {
 export function start(key, {local, chosen, qsa}, launch = spawn) {
   if (current || busy()) throw Error('Muse unavailable');
   const args = ['-I','-B',join(dirname(local.STRATA_MUSE_SCRIPT),'muse_chat.py'),'serve',
-    ...modelArgs(key, local, qsa), ...placementArgs(local, chosen)];
-  const child = launch(local.STRATA_MUSE_PYTHON,args,{env:local,windowsHide:true});
+    ...(key === dsv41 ? ['--engine',local.STRATA_MUSE_ENGINE] : []),
+    ...modelArgs(key, local, qsa), ...placementArgs(local, chosen, key)];
+  const child = launch(local.STRATA_MUSE_PYTHON,args,{env:workerEnv(key,local),windowsHide:true});
   const detail = (key.includes('-julietta') ? ' · Julietta 4/4' : '') + (key.endsWith('-draft') ? ' · Julietta draft' : '');
-  const model = key.startsWith('moe4-q8_0') ? 'Muse-Glimmer 1.5 30B · MoE-4 Q8_0 · isichan-ai' + detail
+  const model = key === dsv41 ? 'DeepSeek V4.1 Flash · 1214' : key.startsWith('moe4-q8_0') ? 'Muse-Glimmer 1.5 30B · MoE-4 Q8_0 · isichan-ai' + detail
     : 'Muse-Glimmer 30B · ' + key;
   const info = {key,cards:chosen,phase:'loading',turns:0};
   const job = current = {child,info,model};

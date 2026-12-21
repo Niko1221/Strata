@@ -22,9 +22,11 @@ else:
 
 
 def configure(parser):
-    parser.add_argument("mode", choices=["chat", "serve"], help="interactive chat or JSON Lines on stdin/stdout")
+    parser.add_argument("mode", choices=["chat", "serve", "info"],
+                        help="interactive chat, JSON Lines, or a local DeepSeek pack check without loading weights")
     muse.configure_target(parser, required=False)
-    for flag in ("engine", "gpus", "nvme-dir"):
+    parser.add_argument("--nvme-dir")
+    for flag in ("engine", "gpus"):
         key = flag.replace("-", "_").upper()
         parser.add_argument("--" + flag, default=os.getenv("STRATA_MUSE_" + key))
     muse.configure_julietta(parser)
@@ -35,30 +37,11 @@ def configure(parser):
     return parser
 
 
-def cards(engine, selector):
-    result = subprocess.run([str(engine), "--list-devices"], capture_output=True, text=True,
-                            check=True, timeout=45, errors="replace")
-    visible = {}
-    for line in (result.stdout + result.stderr).splitlines():
-        match = re.fullmatch(r"device (\d+): (.+) \(sm_\d+\) PCI ([\da-fA-F:.]+)", line.strip())
-        if match:
-            ordinal, name, bus = match.groups()
-            visible[ordinal] = dict(cuda=int(ordinal), name=name, bus=bus.lower())
-    if not visible:
-        raise ValueError("PCI-aware CUDA engine required")
-    selected = []
-    for token in (selector or ",".join(list(visible)[:2])).lower().split(","):
-        key = re.sub(r"^0000(?=[\da-f]{4}:)", "", token.strip())
-        matches = [v for k, v in visible.items() if k == key or v["bus"] == key]
-        if len(matches) != 1 or matches[0] in selected:
-            raise ValueError("Invalid or duplicate GPU")
-        selected.append(matches[0])
-    if not 1 <= len(selected) <= 2:
-        raise ValueError("Select one or two GPUs")
-    return selected
+cards = muse.cards
 
 
 def prompt_ids(tokenizer, template, messages, limit):
+    deepseek = getattr(tokenizer, "pre", None) == "deepseek3"
     if not isinstance(messages, list) or not messages or len(messages) > 512:
         raise ValueError("Invalid history")
     normalized = []
@@ -68,9 +51,23 @@ def prompt_ids(tokenizer, template, messages, limit):
         text = item.get("content")
         if not isinstance(text, str) or len(text) > 65536:
             raise ValueError("Text turns only")
-        normalized.append(dict(role=item["role"], content=text.replace("<|", "<\u200b|")))
+        if deepseek:
+            text = re.sub(r"<(?=｜|/?think>)", "<\u200b", text)
+        else:
+            text = text.replace("<|", "<\u200b|")
+        normalized.append(dict(role=item["role"], content=text))
     if normalized[-1]["role"] != "user" or sum(len(m["content"]) for m in normalized) > 100000:
         raise ValueError("Invalid last turn or history too long")
+    if deepseek:
+        text = template.render(normalized, thinking_mode="chat", enable_thinking=False, add_generation_prompt=True)
+        if not text.startswith(muse.deepseek.BOS) or not text.endswith("<｜Assistant｜></think>"):
+            raise ValueError("Expected the DeepSeek-V4.1 chat template")
+        ids = tokenizer.encode(text, parse_special=True)
+        if not ids or ids[0] != 0 or ids.count(0) != 1:
+            raise ValueError("Invalid DeepSeek beginning of text")
+        if len(ids) + limit > muse.deepseek.CONTEXT:
+            raise ValueError("History exceeds the 8224-token context. Start a new conversation.")
+        return ids
     bos = "<|begin_of_text|>"
     text = template.render(bos_token=bos, messages=normalized, reasoning_effort="low", add_generation_prompt=True)
     if not text.endswith("<|start|>assistant"):
@@ -108,10 +105,12 @@ def generate(proc, tokenizer, ids, limit, stops, send):
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     count = 0
     ended = False
-    controls = {value for key, value in tokenizer.special_tokens.items() if key.startswith("<|")}
+    deepseek = getattr(tokenizer, "pre", None) == "deepseek3"
+    prefix = "<｜" if deepseek else "<|"
+    controls = {value for key, value in tokenizer.special_tokens.items() if key.startswith(prefix)}
     for line in proc.stdout:
         parts = line.split()
-        if not parts or parts[0] == "PP":
+        if not parts or parts[0] == "PP" or (deepseek and parts[0] in ("STAT", "NOTE", "INFO")):
             continue
         if parts[0] == "T":
             if len(parts) != 2 or not parts[1].isdecimal() or count >= limit:
@@ -134,16 +133,22 @@ def generate(proc, tokenizer, ids, limit, stops, send):
                     or (parts[5] == "length" and count != limit)
                     or (parts[5] == "stop" and count == 0)):
                 raise RuntimeError("Incomplete Muse response")
+            if deepseek and parts[5] == "cancel" and not ended:
+                raise RuntimeError("DeepSeek generation cancelled before completion")
+            reused = int(parts[8]) if deepseek and len(parts) >= 9 else 0
+            if not 0 <= reused <= len(ids):
+                raise RuntimeError("Invalid reused prompt count")
             pp, tg = map(float, parts[3:5])
             if not all(math.isfinite(t) and t >= 0 for t in (pp, tg)):
                 raise RuntimeError("Invalid Muse timing")
             tail = decoder.decode(b"", final=True)
             if tail:
                 send(dict(type="delta", text=tail))
+            timed = count if deepseek else count - 1
             return dict(type="done", tokensIn=len(ids), tokensOut=count, reason="stop" if ended else parts[5],
                         durationMs=round((time.monotonic() - started)*1000),
-                        prefillTps=round(1000*len(ids)/pp, 3) if pp else 0,
-                        tps=round(1000*(count-1)/tg, 3) if tg and count > 1 else 0)
+                        prefillTps=round(1000*(len(ids)-reused)/pp, 3) if pp else 0,
+                        tps=round(1000*timed/tg, 3) if tg and timed > 0 else 0)
         elif parts[0] == "ERR":
             raise RuntimeError("Muse generation failed")
         else:
@@ -158,12 +163,13 @@ def engine_command(args, engine, model, selected):
         cmd.append("--vram-only")
     else:
         cmd.extend(["--ram-budget-mib", str(12288 if args.ram_budget_mib is None else args.ram_budget_mib)])
-        if args.nvme_dir:
-            cmd.extend(["--nvme-dir", args.nvme_dir])
+        nvme = args.nvme_dir or os.getenv("STRATA_MUSE_NVME_DIR")
+        if nvme:
+            cmd.extend(["--nvme-dir", nvme])
     index = muse.qsa_value(args, model)
     if index is not None:
         cmd.extend(["--qsa-index", index])
-    for flag in ("vram_budget_mib", "julietta_layer0", "julietta_draft", "julietta_engram"):
+    for flag in ("vram_budget_mib", "julietta_layer0", "julietta_draft", "julietta_engram", "expert_overlay"):
         value = getattr(args, flag, None)
         if value is not None:
             cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -189,10 +195,16 @@ def _run(args):
         raise ValueError("Provide --engine and 1–1024 output tokens")
     if args.julietta_draft is not None:
         args.julietta_draft = muse.validate_julietta_draft(args)
-    machine = args.mode == "serve"
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
+    if args.mode == "info":
+        if not args.dsv41_pack:
+            raise ValueError("Muse info needs a DeepSeek-V4.1 Flash pack or indexed 1214 shard")
+        output(muse.deepseek.probe(Path(args.engine).expanduser().resolve(strict=True), args.dsv41_pack))
+        return 0
+    if args.dsv41_pack:
+        return muse.deepseek.checked_run(args, _deepseek_chat)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
     from gguf_reader import GGUFFile
     from strata_tokenizer import Tokenizer
@@ -215,56 +227,7 @@ def _run(args):
     try:
         if not proc.stdout.readline().startswith("READY "):
             raise RuntimeError("Muse did not become ready")
-        turns = 0
-        history = []
-        last = None
-
-        def status(kind):
-            return dict(type=kind, pid=proc.pid, cards=sensors(selected), turns=turns, last=last)
-
-        output(status("ready"))
-        if not machine:
-            print("Muse-Glimmer  /status  /new  /quit", flush=True)
-        for line in sys.stdin:
-            if proc.poll() is not None:
-                raise RuntimeError("Muse engine exited")
-            try:
-                request = json.loads(line) if machine else {"message": line.strip()}
-                if not isinstance(request, dict):
-                    raise ValueError("Expected an object")
-                action = request.get("action", "chat") if machine else line.strip()
-                if action == ("quit" if machine else "/quit"):
-                    break
-                if action == ("status" if machine else "/status"):
-                    output(status("status"))
-                    continue
-                if not machine and action == "/new":
-                    history.clear()
-                    continue
-                if machine and action != "chat":
-                    raise ValueError("Unknown action")
-                messages = request.get("messages") if machine else history + [dict(role="user", content=line.strip())]
-                ids = prompt_ids(tokenizer, template, messages, args.max_tokens)
-            except (TypeError, ValueError) as exc:
-                output(dict(type="error", message=str(exc)))
-                continue
-            chunks = []
-
-            def send(frame):
-                chunks.append(frame["text"])
-                if machine:
-                    output(frame)
-                else:
-                    print(frame["text"], end="", flush=True)
-
-            last = generate(proc, tokenizer, ids, args.max_tokens, stops, send)
-            turns += 1
-            if machine:
-                output({**last, "turns": turns, "pid": proc.pid})
-            else:
-                print(flush=True)
-                history = messages + [dict(role="assistant", content="".join(chunks))]
-        return 0
+        return _interact(args, proc, selected, tokenizer, template, stops)
     finally:
         proc.stdin.close()
         try:
@@ -274,5 +237,73 @@ def _run(args):
             proc.wait(timeout=10)
 
 
+def _deepseek_chat(args, engine):
+    tokenizer, template = muse.deepseek.tokenizer(args.dsv41_pack)
+    # Validate the template before starting a model or asking CUDA for the device list.
+    prompt_ids(tokenizer, template, [dict(role="user", content="Hi")], args.max_tokens)
+    selected = cards(engine, args.gpus, env=muse.deepseek.environment())
+    with muse.deepseek.session(engine, args.dsv41_pack, selected) as (proc, _):
+        return _interact(args, proc, selected, tokenizer, template, {1})
+
+
+def _interact(args, proc, selected, tokenizer, template, stops):
+    machine = args.mode == "serve"
+    turns = 0
+    history = []
+    last = None
+
+    def status(kind):
+        return dict(type=kind, pid=proc.pid, cards=sensors(selected), turns=turns, last=last)
+
+    output(status("ready"))
+    if not machine:
+        name = "DeepSeek-V4.1 Flash" if args.dsv41_pack else "Muse-Glimmer"
+        print(name + "  /status  /new  /quit", flush=True)
+    for line in sys.stdin:
+        if proc.poll() is not None:
+            raise RuntimeError("Muse engine exited")
+        try:
+            request = json.loads(line) if machine else {"message": line.strip()}
+            if not isinstance(request, dict):
+                raise ValueError("Expected an object")
+            action = request.get("action", "chat") if machine else line.strip()
+            if action == ("quit" if machine else "/quit"):
+                break
+            if action == ("status" if machine else "/status"):
+                output(status("status"))
+                continue
+            if not machine and action == "/new":
+                history.clear()
+                continue
+            if machine and action != "chat":
+                raise ValueError("Unknown action")
+            messages = request.get("messages") if machine else history + [dict(role="user", content=line.strip())]
+            ids = prompt_ids(tokenizer, template, messages, args.max_tokens)
+        except (TypeError, ValueError) as exc:
+            output(dict(type="error", message=str(exc)))
+            continue
+        chunks = []
+
+        def send(frame):
+            chunks.append(frame["text"])
+            if machine:
+                output(frame)
+            else:
+                print(frame["text"], end="", flush=True)
+
+        last = generate(proc, tokenizer, ids, args.max_tokens, stops, send)
+        turns += 1
+        if machine:
+            output({**last, "turns": turns, "pid": proc.pid})
+        else:
+            print(flush=True)
+            history = messages + [dict(role="assistant", content="".join(chunks))]
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(run(configure(argparse.ArgumentParser()).parse_args()))
+    try:
+        raise SystemExit(run(configure(argparse.ArgumentParser()).parse_args()))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Muse: {exc}", file=sys.stderr)
+        raise SystemExit(1)

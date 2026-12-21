@@ -37,3 +37,11 @@ Windows 用候補の配布物を確認してから `docs/data/hakua-v0.13.1.SHA2
 - 公開済み v0.13.0a にある全体 ZIP と内部のポータブル ZIP の SHA-256 を個別に検査し、固定された Node、Harness、ライセンス通知だけを取り出す。Host、Control、Tauri の実行ファイルは現行ソースからビルドする。
 - Python はハッシュ付きロックに一致するパッケージだけを受け入れる。Control が記録する実行パッケージとビルド時に除去した pip を分けた。起動検査には Muse の CLI、ベンチマーク、ファイル排他、PCI、トークナイザーの確認を含む。
 - Windows シェルのコンパイル、GPU エンジンのリンク入力の検査、実際の配布パッケージ認定を区別する。シェルのコンパイルだけで配布を許可しない。
+
+## 統合エンジンと Muse MoE
+
+- GitHub の [Windows 版シェルの先行ビルド](https://github.com/zapabob/Strata/actions/runs/50871581870) は `76d365c89` で成功した。実際に同梱した Python で Control 0.13.1、28モデルと7ファミリーを確認した。後から追加した経路を含む配布用ビルドは別に検証する。
+- [先行 CUDA ビルド](https://github.com/zapabob/Strata/actions/runs/50868571158) は両OSでリンクまで進み、バイナリ検査で失敗した。DSV4.1 のバージョン表示に含まれた文字列が検出され、シンボル検査は陰性だった。バージョン表示を製品とビルド ID に限定し、検査規則を維持した。
+- `STRATA_UNIFIED_FAMILIES=ON` で Ling、Hy4 形式、Inkling、Ergo のエントリーを共通実行ファイルに追加する。実際に組み込まれたファミリーを `--families` で確認し、`--family <id>` で起動できる。専用形状の q4_lite は形状一致時だけ列挙する。対象は Windows と Ubuntu の CUDA 13.5。
+- Muse MoE の DSV4.1-Flash-1214 はローカルの専用パックを選択する。モデルを配置する前に構成を調べ、Muse 用の語彙や QSA・Julietta を混ぜない。GUI からはホストで設定したプリセットだけを利用する。Host の Muse 関連26件と Terminal の模擬パック試験18件が通過した。実モデルの推論結果とは区別する。
+- Windows のパッケージャーは MSVC の実リンク入力を Ninja のビルドグラフと照合し、統合版と依存ライブラリのダイジェストを記録する。実際にその処理を通過した成果物だけを配布候補にする。

@@ -10,7 +10,8 @@
 namespace strata::muse_glimmer {
 namespace {
 namespace q8_prompt {
-constexpr int max_rows = 8;
+constexpr int max_rows = 128;
+constexpr int verify_rows = 8;
 constexpr int hidden = 6656;
 constexpr int width = 4992;
 constexpr int experts = 4;
@@ -44,10 +45,11 @@ inline Admission admit(int requested, bool verify, uint64_t free_bytes, uint64_t
     const auto room = free_bytes - fixed;
     const auto limit = requested > max_rows ? max_rows : requested;
     for (int rows = limit; rows >= 2; --rows) {
+        if (rows > 8 && (rows & (rows - 1))) continue;
         const uint64_t workspace = uint64_t(rows) * per_row;
         if (room < workspace) continue;
-        const uint64_t snapshots = sizeof(float) * ((max_rows - 1) * vocab + indexes * max_rows * 128);
-        return {rows, verify && rows == max_rows && room - workspace >= snapshots};
+        const uint64_t snapshots = sizeof(float) * ((verify_rows - 1) * vocab + indexes * verify_rows * 128);
+        return {rows, verify && rows >= verify_rows && room - workspace >= snapshots};
     }
     return {};
 }

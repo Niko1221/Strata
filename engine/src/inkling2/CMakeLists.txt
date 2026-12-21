@@ -109,7 +109,6 @@ endif()
 
 # Core Inkling-2-Mini + .strata v1.1 + Official HF safetensors + Community GGUF static library
 add_library(strata_inkling_core STATIC
-  ${_ink_engine_root}/src/artifact/strata_reader.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_loop.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_cpu_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
@@ -130,9 +129,15 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(strata_inkling_core PUBLIC Threads::Threads)
 
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-  target_link_libraries(strata_inkling_core PUBLIC OpenMP::OpenMP_CXX)
+if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
+  # Reuse the packaged reader. The unified runtime does not ship libgomp or VCOMP.
+  target_link_libraries(strata_inkling_core PRIVATE strata_kernels_cpu)
+else()
+  target_sources(strata_inkling_core PRIVATE ${_ink_engine_root}/src/artifact/strata_reader.cpp)
+  find_package(OpenMP QUIET)
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(strata_inkling_core PUBLIC OpenMP::OpenMP_CXX)
+  endif()
 endif()
 
 # #6618: Keep base startup/control TUs strictly free of AVX2/FMA/F16C so CPUs without AVX2
@@ -237,6 +242,12 @@ if(STRATA_ENABLE_CUDA)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
   add_subdirectory(cuda)
+endif()
+if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
+  add_library(strata_inkling STATIC ink_main.cpp)
+  target_compile_definitions(strata_inkling PRIVATE STRATA_UNIFIED_ENTRYPOINT=1 INKLING_VERSION=STRATA_VERSION
+    INKLING_ENABLE_CUDA=1 INKLING_ENABLE_EP_CUDA=1)
+  target_link_libraries(strata_inkling PRIVATE strata_inkling_core strata_inkling_ep_cuda strata_inkling_cuda)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)
   add_subdirectory(hip)

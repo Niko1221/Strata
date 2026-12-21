@@ -121,7 +121,15 @@ int run_self_test() {
 
 }  // namespace
 
+#ifdef STRATA_UNIFIED_ENTRYPOINT
+int strata_ergo_run(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+        std::printf("strata-ergo %s\n", STRATA_VERSION);
+        return 0;
+    }
+#else
 int main(int argc, char** argv) {
+#endif
     strata::trunk_project::Session projection;
     if (!projection.parse(argc, argv)) return 2;
     using namespace strata::ergo;

@@ -132,8 +132,8 @@ export function Sidebar({ containerRef }: {
     const modelQuant = remoteChosen?.connection.name ?? nativeSecond ?? current?.quant ?? tr('View model versions');
     const modelState = projectedModelState(nativeCurrent, monitor, !!current || !!remoteChosen);
     const chip = sidebarModel({ modelName, modelQuant, modelState, family: nativeFamily?.title ?? current?.family }, !!remoteChosen,
-        resident ? { label: museLabel(resident.key), phase: resident.phase, phaseLabel: phaseName(resident), cards: resident.cards } :
-        muse?.busy ? { label: museLabel(muse.key), phase: 'generating', phaseLabel: museText('実行中', 'Running'), cards: muse.cards } : null);
+        resident ? { label: museLabel(resident.key), deepseek: resident.key === 'dsv41-1214', phase: resident.phase, phaseLabel: phaseName(resident), cards: resident.cards } :
+        muse?.busy ? { label: museLabel(muse.key), deepseek: muse.key === 'dsv41-1214', phase: 'generating', phaseLabel: museText('実行中', 'Running'), cards: muse.cards } : null);
     // The model is busy with a chat that is not the one in front of the person: the chip says which one (a title, or how many).
     const awayChats = [...working].filter(id => !(location.route === 'chat' && id === activeSession));
     const awayTitle = awayChats.length === 1 ? sessions.find(s => s.id === awayChats[0]) : undefined;

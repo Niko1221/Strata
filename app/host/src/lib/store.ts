@@ -1,4 +1,4 @@
-import { getMuseChat } from './muse-run';
+import { getMuseChat, museTitle, museText } from './muse-run';
 import { workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';
@@ -2629,7 +2629,7 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
       );
   const muse = !previewRemote && !reattach ? getMuseChat() : null;
   if (muse && (muse.phase !== 'ready' || !muse.pid || resume || planStart || options.webSearch || pendingChatPhotos(sessionId).length)) {
-    pushToast('info','Muse-Glimmer','常駐中のMuseには通常のテキストを送信してください。');
+    pushToast('info',museTitle(muse.key),museText('常駐中のモデルには通常のテキストを送信してください。','Send plain text to the resident model.'));
     return;
   }
   const previewModel = state.library?.loaded ?? state.library?.current ?? null;

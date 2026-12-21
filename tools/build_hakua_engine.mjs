@@ -1,45 +1,290 @@
-/** Build the Windows release engine and bind its binary to the exact native sources. */
-import {spawnSync} from 'node:child_process';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
-import {resolve,join,relative} from 'node:path';
-import {nativeSources,sha256,ggmlIdentity} from '../app/host/scripts/release-integrity.mjs';
-const root=resolve(import.meta.dirname,'..');
-const build=process.argv[2] && resolve(process.argv[2]);
-if(!build)throw new Error('Usage: node tools/build_hakua_engine.mjs <configured-build-directory> [parallelism]');
-const parallel=Number(process.argv[3]??2);
-if(!Number.isSafeInteger(parallel)||parallel<1||parallel>16)throw new Error('Invalid parallelism');
-const cachePath=join(build,'CMakeCache.txt');
-const cache=readFileSync(cachePath,'utf8');
-const get=key=>new RegExp('^'+key+':[^=]+=(.*)$','m').exec(cache)?.[1]?.trim();
-if(process.platform!=='win32'||get('STRATA_PORTABLE')!=='ON'||get('STRATA_ENABLE_CUDA')!=='ON')throw new Error('Configure a Windows portable CUDA build first');
-if(resolve(get('CMAKE_HOME_DIRECTORY')??'')!==resolve(root,'engine'))throw new Error('The build belongs to a different source checkout');
-const before=nativeSources(resolve(root,'engine')),cacheHash=sha256(cachePath),dependency=get('STRATA_GGML_DIR');
-const ggml=ggmlIdentity(root,dependency);
-const result=spawnSync('cmake',['--build',build,'--config','Release','--parallel',String(parallel)],{cwd:root,stdio:'inherit',windowsHide:true});
-if(result.error)throw result.error;
-if(result.status!==0)process.exit(result.status??1);
-if(JSON.stringify(before)!==JSON.stringify(nativeSources(resolve(root,'engine')))||cacheHash!==sha256(cachePath)||JSON.stringify(ggml)!==JSON.stringify(ggmlIdentity(root,dependency)))throw new Error('Build inputs changed while compiling; rebuild');
-const exe=join(build,'Release','strata.exe');
-if(!existsSync(exe))throw new Error('The fresh engine executable is missing');
-const version=/project\(strata VERSION ([\d.]+)/.exec(readFileSync(join(root,'engine','CMakeLists.txt'),'utf8'))?.[1];
-const probe=spawnSync(exe,['--version'],{encoding:'utf8',windowsHide:true,timeout:15000});
-if(probe.status!==0||!new RegExp('(^|\\s)'+version.replaceAll('.','\\.')+'(\\s|$)').test(probe.stdout??''))throw new Error('Built executable reports the wrong version');
-let cudaSpillBaseline;
-const baseline=get('STRATA_CUDA_SPILL_BASELINE');
-if(baseline) {
- const path=resolve(baseline),name=relative(root,path).replaceAll('\\','/');
- if(name.startsWith('../')||name==='..'||name.includes(':'))throw new Error('CUDA resource baseline must be inside the source checkout');
- const listed=spawnSync('ctest',['--test-dir',build,'-C','Release','-R','^cuda_spill_guard$','--show-only=json-v1'],{encoding:'utf8',windowsHide:true});
- if(listed.status!==0)throw new Error('Cannot identify the CUDA resource test');
- const tests=JSON.parse(listed.stdout).tests;
- if(tests?.length!==1||tests[0].name!=='cuda_spill_guard')throw new Error('The CUDA resource guard is missing');
- const command=tests[0].command;
- if(!Array.isArray(command)||resolve(command[1]??'')!==join(root,'tools','check_cuda_spills.py')||!command.includes('--baseline')||resolve(command[command.indexOf('--baseline')+1]??'')!==path)throw new Error('Unexpected CUDA resource guard command');
- const checked=spawnSync(command[0],command.slice(1),{cwd:root,stdio:'inherit',windowsHide:true});
- if(checked.error)throw checked.error;
- if(checked.status!==0)throw new Error('CUDA resource qualification failed or was skipped');
- cudaSpillBaseline={path:name,sha256:sha256(path)};
+/** Windows release builder. Use <build> 5 --native-only <new-component-dir>
+ * in a VS x64 developer shell after configuring the unified cuda-compile preset.
+ * The output digest is for review. It never supplies the review pin to the gate.
+ */
+import {execFileSync,spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmdirSync,writeFileSync} from 'node:fs';
+import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {files,ggmlIdentity,nativeSources,sha256,verifyEngine,verifyNativeBuild} from '../app/host/scripts/release-integrity.mjs';
+import {auditNative,nativeProfile} from '../app/desktop/scripts/native-only.mjs';
+import {checkLane} from '../app/desktop/scripts/windows-engine.mjs';
+
+const self=fileURLToPath(import.meta.url),root=resolve(dirname(self),'..'),engine=join(root,'engine');
+const text=file=>readFileSync(file,'utf8');
+const slash=name=>name.replaceAll('\\','/');
+const inside=(dir,path)=>{
+  const name=relative(dir,path);
+  return !isAbsolute(name)&&name!=='..'&&!name.startsWith('..'+sep);
+};
+const output=(exe,args)=>execFileSync(exe,args,{cwd:root,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:16*1024*1024}).trim();
+const run=(exe,args,env=process.env)=>execFileSync(exe,args,{cwd:root,env,stdio:'inherit',windowsHide:true});
+const writeJSON=(file,data)=>writeFileSync(file,JSON.stringify(data,null,2)+'\n');
+const forbidden=/ggml|llama|mmq|strata_kq|prismml|turboquant|local-backends|fetchcontent|externalproject|https?:\/\//i;
+const flags={
+  CMAKE_GENERATOR:'Ninja',CMAKE_BUILD_TYPE:'Release',CMAKE_CUDA_ARCHITECTURES:'86-real;120-real',
+  STRATA_PORTABLE:'ON',STRATA_ENABLE_CUDA:'ON',STRATA_NATIVE_EXPERTS:'ON',STRATA_OWN_CPU_QUANT:'ON',
+  STRATA_BUILD_TESTS:'OFF',STRATA_BUILD_CONVERSATION_TESTS:'OFF',STRATA_CUDA_RUBIN_DIST:'OFF',
+  STRATA_BUILD_HY4_FLASH:'ON',STRATA_ENABLE_Q38:'ON',STRATA_BUILD_DSV41:'ON',
+  STRATA_BUILD_MUSE_GLIMMER:'ON',STRATA_BUILD_NEMOCHONK:'ON',STRATA_UNIFIED_FAMILIES:'ON',STRATA_GEOMETRY:'flash_next'
+};
+
+export function checkNativeConfig(get,commit){
+  if(!/^[a-f0-9]{40}$/.test(commit)||get('STRATA_BUILD_ID')!==commit)
+    throw Error('STRATA_BUILD_ID must be the complete source commit');
+  for(const [key,value] of Object.entries(flags))if(get(key)!==value)throw Error('Native build requires '+key+'='+value);
+  for(const key of ['STRATA_GGML_DIR','STRATA_ORACLE_GGML_DIR','STRATA_GEOMETRY_FILE','CMAKE_TOOLCHAIN_FILE',
+    'CMAKE_C_COMPILER_LAUNCHER','CMAKE_CXX_COMPILER_LAUNCHER','CMAKE_CUDA_COMPILER_LAUNCHER'])
+    if(get(key))throw Error('Unexpected native build override: '+key);
+  for(const key of ['CMAKE_EXE_LINKER_FLAGS','CMAKE_CXX_FLAGS','CMAKE_C_FLAGS','CMAKE_CUDA_FLAGS']){
+    for(const suffix of ['','_RELEASE']){
+      const value=get(key+suffix)??'';
+      if(forbidden.test(value)||/(?:^|\s)[/-](?:defaultlib|libpath|wholearchive|FI|DSTRATA_)|@/i.test(value))
+        throw Error('Unreviewed native flags: '+key+suffix);
+    }
+  }
+  for(const key of ['STRATA_MMQ','STRATA_ENABLE_HIP','STRATA_ENABLE_SYCL','STRATA_HIP_GFX906','BUILD_SHARED_LIBS'])
+    if(get(key)&&get(key)!=='OFF')throw Error('Unexpected native build switch: '+key);
+  if((get('CMAKE_CUDA_RUNTIME_LIBRARY')??'Shared')!=='Shared')throw Error('Expected shared CUDA runtime');
+  return get('CMAKE_CUDA_ARCHITECTURES').split(';').map(x=>x.replace(/-real$/,''));
 }
-const record={schema:1,version,entrypoint:relative(join(build,'Release'),exe),sha256:sha256(exe),sources:before,recipe:{portable:true,cudaArchs:get('CMAKE_CUDA_ARCHITECTURES'),spin8:get('STRATA_ENABLE_SPIN8'),ggmlCommit:ggml.commit,ggml,...(cudaSpillBaseline?{cudaSpillBaseline}:{})}};
-writeFileSync(join(build,'Release','native-build.json'),JSON.stringify(record,null,2)+'\n');
-console.log('Native build identity recorded: '+version+' '+record.sha256);
+
+// nativeSources is the exact map verified by the desktop gate. The unified
+// engine also compiles two sibling trees and embeds a binary profile.
+function sourceIdentity(get){
+  const git=(...args)=>output('git',args);
+  const commit=git('rev-parse','HEAD');
+  if((process.env.GITHUB_SHA&&process.env.GITHUB_SHA!==commit)||commit!==get('STRATA_BUILD_ID')||
+      git('status','--porcelain','--untracked-files=all','--','engine','terminal/data/spin8/reference.profile','tools/build_hakua_engine.mjs'))
+    throw Error('Native sources must match the requested clean commit');
+  const extra=['engine/dsv41','engine/q38','engine/third_party/zstd-dec','engine/third_party/ggml','engine/third_party/stb'].flatMap(dir=>files(join(root,dir)));
+  extra.push(join(root,'terminal/data/spin8/reference.profile'));
+  return {sourceCommit:commit,engineTree:git('rev-parse','HEAD:engine'),
+    supplementalSources:Object.fromEntries(extra.map(path=>[slash(relative(root,path)),sha256(path)]))};
+}
+
+// Only examine commands reachable from the requested executable. The project
+// has optional downloads for tests that are not part of the release graph.
+function commandDigest(build,get){
+  const commands=output(get('CMAKE_MAKE_PROGRAM'),['-C',build,'-t','commands','strata.exe']);
+  if(!commands||/https?:\/\/|fetchcontent|externalproject|[\\/]_deps[\\/]|[\\/]strata-ggml[\\/]|\b(?:git(?:\.exe)?\s+clone|curl|wget|invoke-webrequest)\b/i.test(commands))
+    throw Error('Unexpected dependency in the active Ninja graph');
+  return createHash('sha256').update(commands).digest('hex');
+}
+
+// Ninja reports what CMake asked the final linker to read. MSVC's LINKREPRO
+// captures the bytes it actually read, including implicit CRT and SDK inputs.
+const cudaLib=/^(?:cuda(?:_driver)?|nvcuda|cudart|cublas(?:lt)?|cudadevrt)\.lib$/i;
+export function linkPlan(build,toolkit,graph){
+  const inputs=new Map();
+  // Ninja's double-pipe rows are ordering constraints, not linker inputs.
+  for(const m of graph.matchAll(/^[ \t]+(?:\|[ \t]+)?([^|\s].*?\.(?:lib|obj))[ \t]*\r?$/gim)){
+    const path=realpathSync(resolve(build,m[1])),name=basename(path).toLowerCase();
+    if(forbidden.test(path))throw Error('Disallowed link input: '+path);
+    if(inputs.has(name)&&inputs.get(name).path!==path)throw Error('Ambiguous link input: '+name);
+    if(inside(build,path)&&/^(?:(?:strata_\w+|q38_spin8)\.lib|generate\.cpp\.obj)$/.test(name))
+      inputs.set(name,{path,name:'build/'+slash(relative(build,path))});
+    else if(inside(toolkit,path)&&cudaLib.test(name))
+      inputs.set(name,{path,name:'cuda/'+slash(relative(toolkit,path))});
+    else throw Error('Unapproved Ninja link input: '+path);
+  }
+  for(const name of ['generate.cpp.obj','strata_engine.lib','strata_quant.lib','strata_pf_own.lib','strata_hy4_flash.lib',
+    'strata_dsv41.lib','strata_q38.lib','strata_muse_glimmer.lib','strata_nemochonk.lib',
+    'strata_ling32.lib','strata_hy4.lib','strata_inkling.lib','strata_inkling_core.lib','strata_inkling_cuda.lib',
+    'strata_inkling_ep_cuda.lib','strata_inkling_cuda_sm120.lib','strata_ergo.lib','strata_ergo_cuda.lib','strata_zstd_dec.lib',
+    'cudart.lib','cublas.lib'])
+    if(!inputs.has(name))throw Error('Missing unified link input: '+name);
+  return inputs;
+}
+
+export function linkEvidence(repro,plan,systemDirs,toolkit){
+  const captured=files(repro,()=>false);
+  const responses=captured.filter(path=>/\.rsp$/i.test(path));
+  if(!responses.length)throw Error('Missing MSVC link reproduction response file');
+  let target=false;
+  for(const file of responses){
+    const bytes=readFileSync(file);
+    const args=bytes.toString(bytes.includes(0)?'utf16le':'utf8');
+    if(/\bstrata\.exe\b/i.test(args))target=true;
+    if(forbidden.test(args))throw Error('Disallowed linker argument in MSVC response');
+  }
+  if(!target)throw Error('MSVC link response is not for strata.exe');
+  const inputs=[],seen=new Set();
+  for(const file of captured){
+    const name=basename(file),key=name.toLowerCase();
+    if(forbidden.test(name))throw Error('Disallowed MSVC link input: '+name);
+    if(!/\.(?:obj|lib|res|manifest|def|exp|o|a)$/i.test(name))continue;
+    const sha=sha256(file);
+    const expected=plan.get(key);
+    if(expected){
+      if(sha!==sha256(expected.path))throw Error('Changed link input: '+name);
+      seen.add(key);
+      inputs.push({name:expected.name,sha256:sha});
+    }else if(toolkit&&cudaLib.test(name)&&['lib/x64','lib'].some(dir=>{
+      const path=join(toolkit,dir,name);
+      return existsSync(path)&&sha256(path)===sha;
+    })){
+      inputs.push({name:'cuda/'+name,sha256:sha});
+    }else if(/\.lib$/i.test(name)&&systemDirs.some(dir=>existsSync(join(dir,name))&&sha256(join(dir,name))===sha)){
+      inputs.push({name:'msvc-sdk/'+name,sha256:sha});
+    }else if(/\.(res|manifest)$/i.test(name)){
+      inputs.push({name:'resource/'+name,sha256:sha});
+    }else throw Error('Unexpected MSVC link input: '+name);
+  }
+  for(const name of plan.keys())if(!seen.has(name))throw Error('MSVC did not capture '+name);
+  if(!seen.size||!inputs.some(x=>x.name.startsWith('msvc-sdk/')))throw Error('Incomplete MSVC link reproduction');
+  return {method:'MSVC /LINKREPRO',complete:true,ggml:false,llamaCpp:false,mmq:false,
+    responseSHA256:responses.map(sha256),inputs:inputs.sort((a,b)=>a.name.localeCompare(b.name))};
+}
+
+function prepareNative(build,component,get){
+  nativeProfile(['--native-only']);
+  if(existsSync(component)||inside(root,realpathSync(dirname(component))))
+    throw Error('Use a new component directory outside this checkout');
+  const history=join(build,'.ninja_log');
+  if(existsSync(join(build,'strata.exe'))||existsSync(join(build,'strata_engine.lib'))||
+    (existsSync(history)&&/\.(?:obj|lib|exe)\t/i.test(text(history))))
+    throw Error('Native provenance requires a freshly configured Ninja build');
+  const source=sourceIdentity(get),archs=checkNativeConfig(get,source.sourceCommit);
+  for(const name of ['LINK','_LINK_','CL','_CL_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS'])
+    if(process.env[name])throw Error('Unexpected compiler or linker environment: '+name);
+  const toolkit=realpathSync(get('CUDAToolkit_ROOT'));
+  const nvcc=realpathSync(get('CMAKE_CUDA_COMPILER'));
+  if(!inside(toolkit,nvcc)||!/^nvcc\.exe$/i.test(basename(nvcc))||
+    !/^cl\.exe$/i.test(basename(get('CMAKE_CXX_COMPILER')))||!/^link\.exe$/i.test(basename(get('CMAKE_LINKER'))))
+    throw Error('Expected MSVC and the selected CUDA toolkit');
+  const compiler=/release 13\.5,\s+V(13\.5\.\d+)/.exec(output(nvcc,['--version']))?.[1];
+  if(!compiler)throw Error('Expected CUDA 13.5 nvcc');
+  const systemRoots=['VCToolsInstallDir','WindowsSdkDir','UniversalCRTSdkDir'].map(key=>process.env[key]).filter(Boolean).map(p=>realpathSync(p));
+  const systemDirs=(process.env.LIB??'').split(';').filter(dir=>dir&&existsSync(dir))
+    .map(dir=>realpathSync(dir)).filter(dir=>systemRoots.some(parent=>inside(parent,dir)));
+  if(!systemDirs.length)throw Error('Run under the x64 MSVC developer shell');
+  const repro=join(build,'hakua-link');
+  mkdirSync(repro);
+  return {source,archs,toolkit,repro,systemDirs,compiler,commandsSHA256:commandDigest(build,get)};
+}
+
+function stageNative(build,component,record,native){
+  const {toolkit,archs}=native;
+  const payload=join(build,'hakua-payload');
+  mkdirSync(payload);
+  mkdirSync(join(payload,'licenses'));
+  copyFileSync(join(build,'strata.exe'),join(payload,'strata.exe'));
+  writeJSON(join(payload,'native-build.json'),record);
+  const licenses={
+    'Strata-MIT.txt':'LICENSE',
+    'quantization-layouts-MIT.txt':'engine/third_party/ggml/LICENSE',
+    'q38-formats.txt':'engine/q38/src/LICENSE-formats.txt',
+    'turbo-dialects.txt':'engine/q38/src/tqcodec/DIALECT_LICENSE.txt',
+    'sha256.txt':'engine/q38/src/spin8/third_party/sha256/LICENSE',
+    'rotate-bits.md':'engine/q38/src/spin8/third_party/sha256/rotate-bits/LICENSE.md',
+    'libstrix-NOTICE.md':'engine/third_party/libstrix/NOTICE.md'
+  };
+  for(const [name,path] of Object.entries(licenses))copyFileSync(join(root,path),join(payload,'licenses',name));
+  // The toolkit overlay can replace a component's original LICENSE. Prefer
+  // the notices retained from the exact redistributed component archives.
+  const notices=join(toolkit,'release-licenses');
+  if(existsSync(notices)){
+    for(const path of files(notices,()=>false)){
+      const name=basename(path);
+      if(/^(?:cuda_cudart|libcublas)-(?:EULA|LICENSE)[\w.-]*\.(?:txt|md)$/i.test(name))
+        copyFileSync(path,join(payload,'licenses','NVIDIA-'+name));
+    }
+  }
+  for(const name of ['EULA.txt','LICENSE.txt','LICENSE']){
+    const path=join(toolkit,name),dest=join(payload,'licenses','NVIDIA-'+name.replace(/\.txt$/i,'')+'.txt');
+    if(existsSync(path)&&!existsSync(dest))copyFileSync(path,dest);
+  }
+  const search=[join(toolkit,'bin','x64'),join(toolkit,'bin')];
+  if(process.env.VCToolsRedistDir)search.push(join(process.env.VCToolsRedistDir,'x64','Microsoft.VC143.CRT'));
+  const staging=mkdtempSync(join(dirname(component),'.hakua-'));
+  run('python',['-B','tools/packaging/package_engine.py','--src',payload,'--tree','--out',staging,'--version',record.version,
+    '--platform','windows-x86_64','--backend','cuda','--variant','cuda13','--build-id',record.sourceCommit,
+    '--min-driver','nvidia=580.65',...archs.flatMap(a=>['--arch','sm_'+a]),...search.flatMap(dir=>['--search',dir])]);
+  const folder=join(staging,record.version+'-windows-x86_64-cuda-cuda13');
+  const manifest=verifyEngine(folder,record.version);
+  verifyNativeBuild(folder,engine,manifest);
+  checkLane(manifest,record.recipe,'cuda13');
+  if(process.env.STRATA_NATIVE_MANIFEST_SHA256)
+    auditNative(folder,manifest,record,process.env.STRATA_NATIVE_MANIFEST_SHA256);
+  if(manifest.build_id!==record.sourceCommit||sha256(join(folder,'native-build.json'))!==sha256(join(payload,'native-build.json')))
+    throw Error('Staged proof does not match the build');
+  if(output(join(folder,'strata.exe'),['--version'])!=='strata '+record.version)throw Error('Wrong packaged version');
+  renameSync(folder,component);
+  rmdirSync(staging);
+  console.log(JSON.stringify({folder:component,version:record.version,sourceCommit:record.sourceCommit,
+    engineSHA256:record.sha256,manifestSHA256:sha256(join(component,'engine-component.json'))}));
+}
+
+function main(args){
+  const [dir,jobs='2',mode,target]=args;
+  const nativeOnly=mode==='--native-only';
+  if(!dir||(!nativeOnly&&process.env.STRATA_NATIVE_ONLY==='1')||(args.length>2&&(!nativeOnly||!target||args.length!==4)))
+    throw Error('Usage: node tools/build_hakua_engine.mjs <configured-build-directory> [parallelism [--native-only <new-component-directory>]]');
+  const build=realpathSync(dir),parallel=Number(jobs);
+  if(!Number.isSafeInteger(parallel)||parallel<1||parallel>16)throw Error('Invalid parallelism');
+  const cachePath=join(build,'CMakeCache.txt'),cache=text(cachePath);
+  const get=key=>new RegExp('^'+key+':[^=]+=(.*)$','m').exec(cache)?.[1]?.trim();
+  if(process.platform!=='win32'||get('STRATA_PORTABLE')!=='ON'||get('STRATA_ENABLE_CUDA')!=='ON')throw Error('Configure a Windows portable CUDA build first');
+  if(realpathSync(get('CMAKE_HOME_DIRECTORY')??'')!==realpathSync(engine))throw Error('The build belongs to a different source checkout');
+  const before=nativeSources(engine),cacheHash=sha256(cachePath),dependency=get('STRATA_GGML_DIR');
+  const component=nativeOnly&&resolve(target);
+  const native=nativeOnly&&prepareNative(build,component,get);
+  const ggml=!nativeOnly&&ggmlIdentity(root,dependency);
+  const inputs=nativeOnly&&[join(build,'build.ninja'),join(build,'CMakeFiles','rules.ninja')];
+  const planHash=nativeOnly&&inputs.map(sha256);
+  run('cmake',['--build',build,'--config','Release','--parallel',String(parallel),...(nativeOnly?['--target','strata']:[])],
+    nativeOnly?{...process.env,LINK:'/LINKREPRO:"'+native.repro+'" /LINKREPROTARGET:strata.exe'}:process.env);
+  if(JSON.stringify(before)!==JSON.stringify(nativeSources(engine))||cacheHash!==sha256(cachePath)||
+    (nativeOnly?(JSON.stringify(native.source)!==JSON.stringify(sourceIdentity(get))||
+       JSON.stringify(planHash)!==JSON.stringify(inputs.map(sha256))):
+       JSON.stringify(ggml)!==JSON.stringify(ggmlIdentity(root,dependency))))
+    throw Error('Build inputs changed while compiling; rebuild');
+  const folder=nativeOnly?build:join(build,'Release'),exe=join(folder,'strata.exe');
+  if(!existsSync(exe))throw Error('The fresh engine executable is missing');
+  const version=/project\(strata VERSION ([\d.]+)/.exec(text(join(engine,'CMakeLists.txt')))?.[1];
+  const probe=spawnSync(exe,['--version'],{encoding:'utf8',windowsHide:true,timeout:15000});
+  if(probe.status!==0||!new RegExp('(^|\\s)'+version.replaceAll('.','\\.')+'(\\s|$)').test(probe.stdout??''))throw Error('Built executable reports the wrong version');
+  let cudaSpillBaseline;
+  const baseline=get('STRATA_CUDA_SPILL_BASELINE');
+  if(baseline) {
+   const path=resolve(baseline),name=relative(nativeOnly?engine:root,path).replaceAll('\\','/');
+   if(name.startsWith('../')||name==='..'||name.includes(':'))throw new Error('CUDA resource baseline must be inside the source checkout');
+   const listed=spawnSync('ctest',['--test-dir',build,'-C','Release','-R','^cuda_spill_guard$','--show-only=json-v1'],{encoding:'utf8',windowsHide:true});
+   if(listed.status!==0)throw new Error('Cannot identify the CUDA resource test');
+   const tests=JSON.parse(listed.stdout).tests;
+   if(tests?.length!==1||tests[0].name!=='cuda_spill_guard')throw new Error('The CUDA resource guard is missing');
+   const command=tests[0].command;
+   if(!Array.isArray(command)||resolve(command[1]??'')!==join(root,'tools','check_cuda_spills.py')||!command.includes('--baseline')||resolve(command[command.indexOf('--baseline')+1]??'')!==path)throw new Error('Unexpected CUDA resource guard command');
+   const checked=spawnSync(command[0],command.slice(1),{cwd:root,stdio:'inherit',windowsHide:true});
+   if(checked.error)throw checked.error;
+   if(checked.status!==0)throw new Error('CUDA resource qualification failed or was skipped');
+   cudaSpillBaseline={path:name,sha256:sha256(path)};
+  }
+  const record={schema:1,version,entrypoint:relative(folder,exe),sha256:sha256(exe),sources:before};
+  if(nativeOnly){
+    const families=output(exe,['--families']).split(/\s+/);
+    const runners={ling32:'ling32',hy4:'hy4',inkling2:'inkling',ergo:'ergo'};
+    for(const name of ['qwen35moe','qwen35','hy_v4_flash','nemochonk','muse-glimmer','deepseek41',...Object.keys(runners)])
+      if(!families.includes(name))throw Error('Missing unified engine family: '+name);
+    for(const [family,prefix] of Object.entries(runners)){
+      if(output(exe,['--family',family,'--version'])!=='strata-'+prefix+' '+version)
+        throw Error('Wrong unified entry point or version: '+family);
+    }
+    const graph=output(get('CMAKE_MAKE_PROGRAM'),['-C',build,'-t','query','strata.exe']);
+    const plan=linkPlan(build,native.toolkit,graph);
+    record.linkProvenance=linkEvidence(native.repro,plan,native.systemDirs,native.toolkit);
+    for(const check of ['check_no_ggml.py','check_no_mmq.py'])run('python',['-B',join('tools',check),exe]);
+    Object.assign(record,native.source,{recipe:{nativeOnly:true,autoAcquire:false,externalDependencies:false,
+      portable:true,cudaArchs:native.archs.join(';'),cudaToolkit:'13.5',nvcc:native.compiler,flags,
+      jobs:parallel,families,cacheSHA256:cacheHash,ninjaSHA256:planHash,commandsSHA256:native.commandsSHA256,...(cudaSpillBaseline?{cudaSpillBaseline}:{})}});
+    stageNative(build,component,record,native);
+  }else{
+    record.recipe={portable:true,cudaArchs:get('CMAKE_CUDA_ARCHITECTURES'),spin8:get('STRATA_ENABLE_SPIN8'),
+      ggmlCommit:ggml.commit,ggml,...(cudaSpillBaseline?{cudaSpillBaseline}:{})};
+    writeJSON(join(folder,'native-build.json'),record);
+    console.log('Native build identity recorded: '+version+' '+record.sha256);
+  }
+}
+if(process.argv[1]&&resolve(process.argv[1])===self)main(process.argv.slice(2));

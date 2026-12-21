@@ -1633,6 +1633,14 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/expert-catalog' && method==='GET') {
     return json(res,200,[...expertFields,...expertSwitches].map(({id,label,group})=>({id,label,group})));
   }
+  if(path==='/api/muse/dsv41/info' && method==='POST') {
+    res.removeHeader('access-control-allow-origin');
+    if (!localReferenceControl(req)) return error(res,403,'Local model only');
+    if (!museBench.presets().includes(museBench.dsv41)) return error(res,404,'DeepSeek preset unavailable');
+    if (museChat.active() || museBench.busy()) return error(res,409,'Stop the active model first');
+    try { return json(res,200,await museBench.deepSeekPackInfo()); }
+    catch { return error(res,400,'Check the local DeepSeek pack and engine.'); }
+  }
   if(path==='/api/muse/chat') {
     res.removeHeader('access-control-allow-origin');
     if (!localReferenceControl(req)) return error(res,403,'Local Muse only');
@@ -1649,6 +1657,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets());
   if(path==='/api/benchmarks/muse' && method==='POST'){
     const {key,prompt,options}=await readBody(req);
+    if (key===museBench.dsv41 && !localReferenceControl(req)) return error(res,403,'Local model only');
     if(!museBench.presets().includes(key)) return json(res,400,{error:'Unknown Muse-Glimmer preset'});
     let selection;
     if (options !== undefined) {

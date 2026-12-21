@@ -23,6 +23,7 @@
 #include "direct_read.hpp"
 #include "muse_io_guard.hpp"
 #include "muse_file_guard.hpp"
+#include "muse_expert_overlay.hpp"
 #include <cstdlib>
 #include "muse_glimmer_cuda.hpp"
 #include <filesystem>
@@ -68,8 +69,19 @@ public:
 #endif
     }
 
+#ifdef _WIN32
+    const std::vector<int64_t>& attach_overlay(const core::ModelGeometry& g, const std::string& path,
+                                               const MuseFileGuard& files) {
+        if (!direct_ || files.shards().size() != 2)
+            throw std::runtime_error("Muse expert overlay requires direct reads and both protected files");
+        overlay_ = std::make_shared<expert_overlay::Overlay>(
+            model_, g, path, files.shards()[0], files.shards()[1], *direct_);
+        return overlay_->layers();
+    }
+#endif
     void finish_upload() {
 #ifdef _WIN32
+        if (overlay_) overlay_->finish();
         direct_.reset();
 #endif
     }
@@ -81,18 +93,27 @@ public:
         int64_t cols = (int64_t) t->shape[0];
         int64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= (int64_t) t->shape[i];
-        const uint8_t* base = model_.shard(shard).tensor_data(*t);
         const uint32_t type = t->type;
         const size_t row_bytes = row_bytes_of(type, cols);
-        auto scratch = std::make_shared<std::vector<float>>((size_t) cols);
         Mat m;
         m.rows = rows;
         m.cols = cols;
         // the raw view: a GPU backend reads the row blocks in their GGUF form
-        m.raw = base;
         m.raw_type = type;
         m.raw_row_bytes = row_bytes;
 #ifdef _WIN32
+        if (auto* stack = overlay_ ? overlay_->find(name) : nullptr) {
+            if (!direct_) throw std::runtime_error("Muse expert overlay upload is already closed");
+            m.raw = overlay_->file().tensor_data(*stack->tensor);
+            m.stream_raw = [reader = direct_, overlay = overlay_, stack]
+                           (size_t at, size_t count, const Mat::Consume& sink) {
+                overlay->upload(*reader, *stack, at, count, sink);
+            };
+            m.row = [](int64_t) -> const float* {
+                throw std::runtime_error("Muse expert overlay requires a checked raw upload");
+            };
+            return m;
+        }
         // Preserve Q8_0 blocks during VRAM uploads and host staging. Both
         // formats use the same guarded shard handle and bounded reader.
         if (direct_ && (type == 12 || type == static_cast<uint32_t>(quant::Type::Q8_0))) {
@@ -108,6 +129,9 @@ public:
             };
         }
 #endif
+        const uint8_t* base = model_.shard(shard).tensor_data(*t);
+        m.raw = base;
+        auto scratch = std::make_shared<std::vector<float>>((size_t) cols);
         m.row = [base, row_bytes, cols, type, scratch](int64_t r) -> const float* {
             return decode_row(type, base + (size_t) r * row_bytes, cols, scratch->data());
         };
@@ -187,6 +211,7 @@ private:
 
 #ifdef _WIN32
     std::shared_ptr<DirectRead> direct_;
+    std::shared_ptr<expert_overlay::Overlay> overlay_;
 #endif
     const GgufModel& model_;
     mutable std::map<std::string, std::vector<float>> vecs_;
@@ -589,6 +614,7 @@ void usage() {
                 "                          [--qsa-index FILE|auto|off] (default: STRATA_MUSE_QSA_INDEX or adjacent muse.qsa)\n"
                 "                          [--vram-budget-mib N] [--reserve-mib N] [--ram-budget-mib N]\n"
                 "                          [--nvme-dir DIR] [--print-placement]\n"
+                "                          [--expert-overlay PATH.gguf]\n"
                 "  the Muse-Glimmer (muse-glimmer) reference path: the prompt's ids run through the model one at a\n"
                 "  time, then N tokens (default 0, greedy).  --model may name any shard of a split model.\n"
                 "  GPU selectors accept CUDA ordinals or PCI IDs, e.g. --gpus 0000:04:00.0,0000:01:00.0\n"
@@ -599,6 +625,8 @@ void usage() {
                 "  keeps N MiB free beside them (default 1024), --ram-budget-mib N is the host RAM for the\n"
                 "  streamed weights (a quarter pinned, the rest pageable) and --nvme-dir DIR holds the overflow\n"
                 "  spill file.  --print-placement prints the decision table and exits without serving.\n"
+                "  --expert-overlay reads selected Q8_0 MoE-4 stacks from PATH.gguf on Windows CUDA.\n"
+                "  PATH.gguf.sha256 is checked during upload. A placement preview only checks metadata.\n"
                 "  --trace-logits writes every teacher-forced row with --tokens, --n 0 and --dump-logits FILE\n"
                 "  --julietta-draft FILE proposes greedy tokens in CUDA --serve and verifies them on the target\n"
                 "  --julietta-engram FILE adds MGENGR01 proposals to batched greedy CUDA --serve\n"
@@ -613,7 +641,7 @@ void usage() {
 }  // namespace
 
 int run(int argc, char** argv) {
-    std::string model_path, dump, engram_path;
+    std::string model_path, dump, engram_path, overlay_path;
     std::vector<int64_t> tokens;
     int64_t max_new = 0, device = -1, ctx_flag = 0;
     int second = -1;
@@ -689,6 +717,14 @@ int run(int argc, char** argv) {
                 std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices or PCI bus IDs\n");
                 return 2;
             }
+        } else if (a == "--expert-overlay") {
+            if (!overlay_path.empty()) {
+                std::fprintf(stderr, "--expert-overlay may only be specified once\n");
+                return 2;
+            }
+            overlay_path = next("--expert-overlay");
+            if (overlay_path.empty()) return 2;
+            placement_flags = true;
         } else if (a == "--julietta-engram") {
             engram_path = next("--julietta-engram");
             if (engram_path.empty()) return 2;
@@ -772,6 +808,19 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "--qsa-index needs a CUDA device\n");
             return 2;
         }
+        if (!overlay_path.empty()) {
+#if defined(_WIN32) && defined(STRATA_HAVE_MUSE_GLIMMER_CUDA) && !defined(STRATA_USE_HIP)
+            const char* load = std::getenv("STRATA_MUSE_DIRECT_LOAD");
+            if ((device < 0 && !placement.print_placement) || (load && !std::strcmp(load, "0")) ||
+                _wcsicmp(std::filesystem::path(overlay_path).extension().c_str(), L".gguf")) {
+                std::fprintf(stderr, "--expert-overlay requires a .gguf file, direct loading and CUDA\n");
+                return 2;
+            }
+#else
+            std::fprintf(stderr, "--expert-overlay requires Windows CUDA\n");
+            return 2;
+#endif
+        }
         if (placement.host_map_embedding) {
 #if defined(_WIN32) && defined(STRATA_HAVE_MUSE_GLIMMER_CUDA) && !defined(STRATA_USE_HIP)
             const char* direct_load = std::getenv("STRATA_MUSE_DIRECT_LOAD");
@@ -794,7 +843,7 @@ int run(int argc, char** argv) {
 #ifdef _WIN32
         MuseIoGuard io_guard;
         if (!io_guard) return 75;
-        MuseFileGuard files;
+        MuseFileGuard files, overlay_files;
         const auto paths = strata::gguf_split_paths(model_path);
         for (const auto& shard : paths) {
             if (!files.protect(shard)) {
@@ -829,7 +878,7 @@ int run(int argc, char** argv) {
         bool direct = false;
 #ifdef _WIN32
         const char* choice = std::getenv("STRATA_MUSE_DIRECT_LOAD");
-        direct = device >= 0 && (!choice || std::strcmp(choice, "0") != 0);
+        direct = (device >= 0 || !overlay_path.empty()) && (!choice || std::strcmp(choice, "0") != 0);
         // The unpadded Q8_0 MoE-4 has a partial 256-value tile. Avoid
         // unbudgeted resident uploads and buffered weight reads on Windows.
         if (device >= 0 && cfg.g.n_expert == 4 && cfg.g.n_expert_used == 4 && cfg.g.n_ff % 256 != 0) {
@@ -844,6 +893,18 @@ int run(int argc, char** argv) {
         }
 #endif
         GgufWeights weights(model, direct);
+#ifdef _WIN32
+        if (!overlay_path.empty()) {
+            if (!overlay_files.protect(overlay_path) || !overlay_files.protect(overlay_path + ".sha256")) {
+                const DWORD error = GetLastError();
+                std::fprintf(stderr, "Muse expert overlay or .sha256 busy or inaccessible (Windows %lu)\n", error);
+                return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 2 : 75;
+            }
+            placement.overlay_layers = weights.attach_overlay(cfg.g, overlay_path, overlay_files);
+            std::fprintf(stderr, "Muse expert overlay: %zu layers, %s\n", placement.overlay_layers.size(),
+                         placement.print_placement ? "preview only, payload unchecked" : "checking during upload");
+        }
+#endif
         if (second >= 0 && placement.print_placement) {
             std::fprintf(stderr, "--print-placement requires a single device\n");
             return 2;

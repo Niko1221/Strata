@@ -30,6 +30,7 @@ export type SidebarModel = {
   family?: string;
 };
 type MuseModel = {
+  deepseek?: boolean;
   label: string;
   phase: 'loading' | 'ready' | 'generating' | 'stopping' | 'error';
   phaseLabel: string;
@@ -45,7 +46,7 @@ export function sidebarModel(base: SidebarModel, remote: boolean, muse: MuseMode
   const cards = muse.cards.map(card => 'GPU ' + (card.index + 1)).join(' → ');
   const detail = [muse.phaseLabel, cards].filter(Boolean).join(' · ');
   return {
-    modelName: 'Muse-Glimmer · ' + muse.label,
+    modelName: muse.deepseek ? muse.label : 'Muse-Glimmer · ' + muse.label,
     modelQuant: detail,
     modelState: { status, loaded: muse.phase === 'ready' || muse.phase === 'generating', phaseLine: detail },
   };

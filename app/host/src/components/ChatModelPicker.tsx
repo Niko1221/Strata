@@ -1,4 +1,4 @@
-import { useMuseChat, museLabel, phaseName, museControl, museText } from '../lib/muse-run';
+import { useMuseChat, museTitle, phaseName, museControl, museText } from '../lib/muse-run';
 import { tr } from '../lib/i18n';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useId, useRef, useState } from 'react';
@@ -17,7 +17,7 @@ export function ChatModelPicker() {
     const resident = useMuseChat();
     const library = useStore(s => s.library), hardware = useStore(s => s.hardware), engine = useStore(s => s.engine);
     const providers = useStore(s => s.providers), remote = useStore(s => s.remoteModel), streaming = useStore(s => s.streaming);
-    const localMuse = resident && !remote ? "Muse-Glimmer · "+museLabel(resident.key)+" · "+phaseName(resident) : null;
+    const localMuse = resident && !remote ? museTitle(resident.key)+" · "+phaseName(resident) : null;
     const connection = providers?.connections.find(c => c.id === remote?.connectionId);
     const apiModel = connection?.models.find(m => m.id === remote?.modelId);
     const lifecycle = useLifecycle();
@@ -96,8 +96,8 @@ export function ChatModelPicker() {
     return <>
     <button ref={trigger} className="chat-model-badge chat-model-picker" aria-label={tr("Choose model: {0}", [localMuse ?? apiModel?.name ?? current?.label ?? (running?.local ? running.name : running?.family) ?? 'No model loaded'])} title={tr(apiModel ? `${connection?.name} · ${apiModel.id}` : 'View and switch models')} disabled={pending || (!library && !providers && !native)} aria-haspopup="menu" aria-expanded={open} onClick={() => { setApiTab(!!remote); setError(''); setOpen(v => !v); }}><Icon name={apiModel ? 'link' : modelFamilyIcon(running?.family ?? groups[0]?.family)} size={16}/><span>{tr(localMuse ?? apiModel?.name ?? current?.label ?? (running?.local ? running.name : running?.family) ?? groups[0]?.family ?? 'No model loaded')}</span><Icon name="chevron" size={12}/></button>
     {tr(open ? <FloatingMenu anchor={trigger.current} title={tr("Models")} width={380} onClose={() => setOpen(false)}>
-      {resident && <><button className="menu__item" disabled={streaming || resident.phase!=='ready'} onClick={()=>{selectRemoteModel(null);setOpen(false);}}>Muse-Glimmer · {museLabel(resident.key)}</button>
-      <button className="menu__item" disabled={streaming} onClick={()=>{void museControl('stop');setOpen(false);}}>{museText('Museを停止して解放','Unload Muse')}</button></>}
+      {resident && <><button className="menu__item" disabled={streaming || resident.phase!=='ready'} onClick={()=>{selectRemoteModel(null);setOpen(false);}}>{museTitle(resident.key)}</button>
+      <button className="menu__item" disabled={streaming} onClick={()=>{void museControl('stop');setOpen(false);}}>{museText('ローカルモデルを停止して解放','Unload local model')}</button></>}
       <div role="group" aria-label={tr('Models')} style={{display:'flex'}}>
         <button className="menu__item" role="menuitemradio" aria-checked={!apiTab} onClick={() => setApiTab(false)}>{tr('Local server')}{!apiTab && <Icon name="check"/>}</button>
         <button className="menu__item" role="menuitemradio" aria-checked={apiTab} onClick={() => setApiTab(true)}>API{apiTab && <Icon name="check"/>}</button>

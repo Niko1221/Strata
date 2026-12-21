@@ -1,10 +1,14 @@
 import { useSyncExternalStore } from 'react';
 import { api } from './client';
 import { currentLanguage } from './i18n';
-import { Q8_LABEL, Q8_PRESET, Q8_ROUTE, Q8_DRAFT, Q8_BOTH } from './muse-variant';
+import { DSV41, DSV41_LABEL, Q8_LABEL, Q8_PRESET, Q8_ROUTE, Q8_DRAFT, Q8_BOTH } from './muse-variant';
 
 export const museText = (ja: string, en: string) => currentLanguage() === 'ja' ? ja : en;
+export function museTitle(key: string) {
+  return key === DSV41 ? DSV41_LABEL : 'Muse-Glimmer · ' + museLabel(key);
+}
 export function museLabel(key: string) {
+  if (key === DSV41) return DSV41_LABEL;
   if (key === Q8_PRESET) return Q8_LABEL;
   if (key === Q8_BOTH) return Q8_LABEL + ' · Julietta 4/4 + ' + museText('提案', 'draft');
   if (key === Q8_ROUTE) return Q8_LABEL + ' · Julietta 4/4';

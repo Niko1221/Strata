@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,7 @@ struct MatFootprint {
     int64_t layer = -1;
     uint64_t bytes = 0;
     bool resident_only = false;
+    bool overlay = false;  // optional expert backing, use remaining VRAM after the trunk
 };
 
 /// The byte budgets a plan fills.  A negative VRAM budget means unbounded (everything resident:
@@ -138,6 +140,7 @@ inline PlacementPlan plan_matrix_placement(const std::vector<MatFootprint>& foot
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t z) {
         if (footprints[a].resident_only != footprints[z].resident_only)
             return footprints[a].resident_only;
+        if (footprints[a].overlay != footprints[z].overlay) return !footprints[a].overlay;
         if (footprints[a].bytes != footprints[z].bytes) return footprints[a].bytes > footprints[z].bytes;
         return a < z;
     });
@@ -175,6 +178,20 @@ inline PlacementPlan plan_matrix_placement(const std::vector<MatFootprint>& foot
     for (int t = 0; t < kTierCount; ++t)
         p.ms_per_token += (double) p.tier_bytes[t] / (1024.0 * 1024.0 * 1024.0) * tier_ms_per_gib((Tier) t, c);
     return p;
+}
+
+// Preserve the ordinary plan unless the operator explicitly split expert
+// stacks. Keep global and attention weights ahead of those stacks while
+// allowing any surplus VRAM to hold experts. No expert is disabled.
+inline void mark_overlay(std::vector<MatFootprint>& feet, std::span<const int64_t> layers) {
+    if (layers.empty()) return;
+    for (auto& item : feet) {
+        if (item.layer < 0 || !std::binary_search(layers.begin(), layers.end(), item.layer)) continue;
+        const auto prefix = "blk." + std::to_string(item.layer) + ".ffn_";
+        item.overlay = item.name == prefix + "gate_exps.weight" ||
+                       item.name == prefix + "up_exps.weight" ||
+                       item.name == prefix + "down_exps.weight";
+    }
 }
 
 // Use the existing four-pass staging calculation. A mapped table

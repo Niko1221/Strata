@@ -48,6 +48,7 @@
 #include "muse_graph.cuh"
 #include "muse_julietta.cuh"
 #include "muse_q8_batch.cuh"
+#include "muse_q8_exact.cuh"
 
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -540,7 +541,8 @@ public:
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
                 const bool q8_route = l == 0 && routed && FF == 4992;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-                if (!L.fixed_route.experts.empty() && !L.compact && L.down_exps.source_q8 &&
+                if (!L.fixed_route.experts.empty() && !L.compact &&
+                    (L.down_exps.source_q8 || (L.down_exps.type == 8 && q8_prompt::enabled("STRATA_MUSE_F16_BATCH"))) &&
                     FF > 0 && FF <= 5120 && FF % 32 == 0 && (sm_ == 86 || sm_ == 120) &&
                     !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
                     !std::getenv("STRATA_MUSE_SEPARATE_DOWN")) {
@@ -549,7 +551,7 @@ public:
                 }
 #endif
                 if (q8_route) {
-                    if (!L.q8_group || !L.gate_exps.source_q8 || !L.up_exps.source_q8)
+                    if (!L.q8_group || !L.down_exps.source_q8 || !L.gate_exps.source_q8 || !L.up_exps.source_q8)
                         throw std::runtime_error("Julietta Q8_0 needs grouped mechanical experts on SM86 or SM120");
                     load_julietta_q8(placement->julietta_layer0);
                     L.julietta_q8 = true;
@@ -643,25 +645,30 @@ public:
                 std::fprintf(stderr, "CUDA %d Muse prefill requested %d rows, admitted %d\n",
                              dev_, requested, batch_);
         }
-        // RAM staging in a batch requires an eligible Q8 shard. Check the source
-        // tag of every matrix on this shard before sharing any staged weight.
+        // Staged Dense and fixed 4/4 shards can share transfers across rows.
+        // Explicitly opt in to the legacy F16-to-Q8 conversion separately.
+        // Its rounded bytes cannot qualify a native Q8 router.
         bool q8_verify = false;
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-        static_assert(q8_prompt::max_rows == int(kMaxVerifyRows));
-        if (q8_prompt::enabled("STRATA_MUSE_Q8_BATCH") && batch_ == 1 &&
-            (sm_ == 86 || sm_ == 120) && g.n_expert == 4 && g.n_expert_used == 4 &&
+        static_assert(q8_prompt::max_rows == int(kMaxPrefillRows));
+        static_assert(q8_prompt::verify_rows == int(kMaxVerifyRows));
+        const bool f16_batch = q8_prompt::enabled("STRATA_MUSE_F16_BATCH");
+        const bool dense_batch = g.n_expert <= 1 && FF <= 4*q8_prompt::width;
+        const bool split_batch = g.n_expert == 4 && g.n_expert_used == 4 && FF <= q8_prompt::width;
+        if ((q8_prompt::enabled("STRATA_MUSE_Q8_BATCH") || f16_batch) && batch_ == 1 &&
+            (sm_ == 86 || sm_ == 120) && (dense_batch || split_batch) &&
             N >= 256 && N <= q8_prompt::hidden && N % 256 == 0 && D <= 128 &&
             QW <= 4096 && KVW <= 256 && V <= INT32_MAX / q8_prompt::max_rows &&
-            FF > 0 && FF <= q8_prompt::width && FF % 32 == 0 && FF % 256 != 0 &&
+            FF > 0 && FF % 32 == 0 &&
             (!evolve || std::strcmp(evolve, "0") != 0) &&
             !std::getenv("STRATA_MUSE_SERIAL_PREFILL") && !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
             !std::getenv("STRATA_MUSE_GLIMMER_DUMP") && !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
             std::all_of(layers_.begin() + first_, layers_.begin() + last_, [](const Layer& l) {
-                return l.moe && l.q8_group && !l.compact && !l.paired && !l.julietta &&
-                       l.fixed_route.experts.size() == 4;
+                return !l.moe || (l.q8_group && !l.compact && !l.paired && !l.julietta &&
+                                  l.fixed_route.experts.size() == 4);
             }) &&
-            std::all_of(stream_order_.begin(), stream_order_.end(), [](const TieredMat* m) {
-                return m->source_q8 && m->type == 8 &&
+            std::all_of(stream_order_.begin(), stream_order_.end(), [f16_batch](const TieredMat* m) {
+                return (m->type == 12 || (m->type == 8 && (m->source_q8 || f16_batch))) &&
                        (m->tier == Tier::kVram || m->tier == Tier::kRamPinned || m->tier == Tier::kRam);
             })) {
             size_t available = 0, total = 0;
@@ -680,6 +687,10 @@ public:
 #endif
         const int B = batch_;
         constexpr int verify_rows = int(kMaxVerifyRows);
+        q8_imma_ = B >= verify_rows && (sm_ == 86 || sm_ == 120) &&
+            q8_prompt::enabled("STRATA_MUSE_Q8_IMMA") &&
+            std::any_of(stream_order_.begin(), stream_order_.end(),
+                        [](const TieredMat* m) { return m->type == 8; });
         // Streamed Q8 runners require explicit admission for the extra
         // verification head and per-token snapshots of the open QSA page.
         const auto* lookup = std::getenv("STRATA_MUSE_LOOKUP");
@@ -846,6 +857,14 @@ public:
             rl_ = alloc((size_t) g.n_expert);
             moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff) * (q8_prompt_ ? B : 1));
             moe_acc_ = (double*) alloc_bytes((size_t) g.n_embd * sizeof(double));
+        }
+        if (q8_imma_ && q8_prompt_ && g.n_expert == 4) {
+            // Do not overcommit a stage-constrained card. Retain the existing
+            // warp-per-expert DP4A path if there is no extra output workspace.
+            size_t available=0, total=0;
+            const size_t need=q8_exact::down4_floats(B,int(N));
+            cuda_check(cudaMemGetInfo(&available,&total), "Q8 verification workspace");
+            if (need && available >= need*sizeof(float) + (66u<<20)) q8_workspace_=alloc(need);
         }
         cuda_check(cudaGetLastError(), "the setup");
     }
@@ -1371,7 +1390,7 @@ private:
                 k_compact_swiglu<<<blocks_of(width), kThreads, 0, stream>>>(moe_fg_, moe_up_, compact_fg_, width);
                 gemv_t(L.down_exps, compact_fg_, fd_);
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-            } else if (q8_prompt_ && rows > 1) {
+            } else if (q8_prompt_ && L.moe && rows > 1) {
                 // Gate/up rows are [token][expert][FF]. fg_ is already
                 // B*19968 for fused MoE and the single-row scratch stays
                 // unchanged. Quantize h once and stage each matrix once.
@@ -1384,9 +1403,14 @@ private:
                 k_swiglu<<<blocks_of(count), kThreads, 0, stream>>>(moe_fg_, fg_, count);
                 kernels::quantize_q8_1_rows(moe_fg_, rows * 4, FF, xq_, stream);
                 const auto& dn = use(L.down_exps);
-                q8_prompt::down_rows<<<dim3(unsigned(N), rows), dim3(32, 4), 0, stream>>>(
-                    static_cast<const uint16_t*>(dn.raw), reinterpret_cast<const uint32_t*>(xq_),
-                    L.julietta_q8 ? jt_batch_orders_ : nullptr, fd_, int(FF / 32), int(N));
+                const auto mode = sm_ == 86 ? q8_exact::Mode::direct : q8_exact::Mode::wide;
+                if (L.julietta_q8 || !q8_workspace_ ||
+                    !q8_exact::down4(dn.raw,xq_,fd_,int(FF),int(N),sm_,stream,rows,q8_workspace_,
+                                     q8_exact::down4_floats(batch_,int(N)),mode)) {
+                    q8_prompt::down_rows<<<dim3(unsigned(N),rows), dim3(32,4), 0, stream>>>(
+                        static_cast<const uint16_t*>(dn.raw), reinterpret_cast<const uint32_t*>(xq_),
+                        L.julietta_q8 ? jt_batch_orders_ : nullptr, fd_, int(FF / 32), int(N));
+                }
                 cuda_check(cudaGetLastError(), "Muse Q8_0 prompt down");
                 done(L.down_exps);
                 prefetch_next();
@@ -1700,6 +1724,7 @@ private:
                 feet.push_back(m);
         }
         if (!o.julietta_layer0.empty()) account_julietta(feet, cfg_.g.n_ff == 4992);
+        mark_overlay(feet,o.overlay_layers);
         const TierBudget budget = budget_of(o, dev_);
         int64_t stage = 0;
         auto best = model_placement(feet, budget, o, cfg_, w, dev_, first_ == 0, stage);
@@ -2062,7 +2087,7 @@ private:
             if (!kernels::embed_type_supported(t.type) || cols % 256 != 0)
                 throw std::runtime_error("Muse-Glimmer CUDA: token_embd.weight is ggml type " + std::to_string(t.type) +
                                          ", which iq_embed_rows does not take");
-            emb_row_bytes_ = m.raw_row_bytes;
+            emb_row_bytes_ = requantized.empty() ? m.raw_row_bytes : size_t(cols / 32) * 34;
             void* tok = nullptr;
             cuda_check(cudaMalloc(&tok, kMaxPrefillRows * sizeof(int32_t)), "cudaMalloc for the token id");
             owned_.emplace_back(tok);
@@ -2179,6 +2204,16 @@ private:
             if (shared_cols) *shared_cols = W.cols;
         }
         const auto* ptr = (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols);
+        if (q8_imma_ && W.type == 8 && batch >= 8 && batch % 8 == 0 &&
+            q8_exact::project(ptr, xq_, y, int(W.cols), int(nrows), sm_, stream, batch,
+                              sm_ == 86 ? q8_exact::Mode::direct : q8_exact::Mode::wide)) {
+            if (!q8_logged_) {
+                cuda_check(cudaGetLastError(), "Q8_0 IMMA projection");
+                std::fprintf(stderr, "CUDA %d Muse Q8_0 IMMA active, %d rows\n", dev_, batch);
+                q8_logged_ = true;
+            }
+            return;
+        }
         // One activation transform for all Q/K/V/gate products. Attention
         // scores use the same storage only after the projections finish.
         const size_t work = pack_space();
@@ -2272,6 +2307,8 @@ private:
     float* value_batch_ = nullptr;
     int batch_ = 1;
     bool q8_prompt_ = false;
+    bool q8_imma_ = false, q8_logged_ = false;
+    float* q8_workspace_ = nullptr;
     bool history_enabled_ = false;
     int32_t* queued_ids_ = nullptr;
     bool serial_draft_ = false;
@@ -2667,6 +2704,7 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
             return {};
         }
         auto feet = footprints_of(cfg, weights);
+        mark_overlay(feet,placement.overlay_layers);
         if (!placement.julietta_layer0.empty()) {
             if (cfg.g.n_embd != 6656 || (cfg.g.n_ff != 5120 && cfg.g.n_ff != 4992) || cfg.g.n_layers != 52 ||
                 cfg.g.n_expert != 4 || cfg.g.n_expert_used != 4)
@@ -2674,7 +2712,7 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
             account_julietta(feet, cfg.g.n_ff == 4992);
         }
         check_mapped_options(placement);
-        if (!placement.host_map_embedding)
+        if (!placement.host_map_embedding && placement.overlay_layers.empty())
             return placement_table(plan_matrix_placement(feet, budget_of(placement, device)));
         uint64_t pending_index = 0;
         if (!placement.qsa_path.empty()) {

@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/backends.yml
+      - tools/build_hakua_engine.mjs
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -35,6 +36,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/backends.yml
+      - tools/build_hakua_engine.mjs
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -93,7 +95,7 @@ jobs:
           set -euo pipefail
           cmake -S engine --preset cuda-compile -B build \
             '-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real' -DSTRATA_BUILD_ID="$GITHUB_SHA" \
-            -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON \
+            -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
           cmake --build build --target strata --parallel 5
       - name: Check the binary without loading a model
@@ -106,7 +108,14 @@ jobs:
           test "$(build/strata --version)" = "strata $version"
           build/strata --dsv41 --version | grep -F "strata-dsv41 $version "
           build/strata --families | tee build/families.txt
-          for family in muse-glimmer deepseek41; do grep -w "$family" build/families.txt; done
+          for family in muse-glimmer deepseek41 hy4 inkling2 ling32 ergo; do
+            grep -w "$family" build/families.txt
+            build/strata --family "$family" --families | cmp - build/families.txt
+          done
+          for family in hy4 inkling2 ling32 ergo; do
+            build/strata --family "$family" --version | grep -F " $version"
+          done
+          if build/strata --family unknown-test --families; then exit 1; fi
           (cd build && sha256sum strata > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -130,6 +139,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
       - name: Prepare pinned CUDA 13.5.1 toolkit without a driver
         shell: pwsh
         run: |
@@ -150,6 +162,17 @@ jobs:
             if ((Get-FileHash -LiteralPath $zip).Hash -ne $archive.sha256) { throw "Invalid CUDA download $component" }
             tar -xf $zip --strip-components 1 -C $root
             if ($LASTEXITCODE) { throw "Extraction failed for $component" }
+            if ($component -in 'cuda_cudart','libcublas') {
+              $licenses = Join-Path $root 'release-licenses'
+              New-Item -ItemType Directory -Path $licenses -Force | Out-Null
+              $members = @(tar -tf $zip | Where-Object { $_ -match '^[^/]+/(LICENSE|EULA)(\.txt|\.md)?$' })
+              if (!$members.Count) { throw "No license in $component" }
+              foreach ($member in $members) {
+                $name = Split-Path -Leaf $member
+                if ($name -notmatch '\.(txt|md)$') { $name += '.txt' }
+                Copy-Item -LiteralPath (Join-Path $root (Split-Path -Leaf $member)) -Destination (Join-Path $licenses "$component-$name")
+              }
+            }
             Remove-Item -LiteralPath $zip
           }
           "CUDA_PATH=$root" >> $env:GITHUB_ENV
@@ -163,25 +186,42 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           nvcc --version | findstr /C:"release 13.5," || exit /b 1
-          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON || exit /b 1
-          cmake --build build --target strata --parallel 5 || exit /b 1
+          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON || exit /b 1
+          node tools/build_hakua_engine.mjs build 5 --native-only "%RUNNER_TEMP%\hakua-native" || exit /b 1
+      - name: Report the Windows link inputs for diagnosis
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path build/hakua-link) { Get-ChildItem build/hakua-link -Recurse -File | Select-Object FullName,Length }
+          if (Test-Path build/build.ninja) { ninja -C build -t query strata.exe }
       - name: Check the binary without loading a model
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/check_no_ggml.py build/strata.exe
-          python tools/check_no_mmq.py build/strata.exe
+          $component = Join-Path $env:RUNNER_TEMP 'hakua-native'
+          $pin = (Get-FileHash -LiteralPath "$component/engine-component.json").Hash.ToLowerInvariant()
+          $runtimeHash = (Get-FileHash -LiteralPath "$component/strata.exe").Hash
+          if ((Get-FileHash -LiteralPath 'build/strata.exe').Hash -ne $runtimeHash) { throw 'Packaged binary differs' }
+          "Component manifest SHA-256 $pin" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Component manifest SHA-256 $pin"
           $version = (Get-Content VERSION -Raw).Trim()
           if ((& .\build\strata.exe --version) -cne "strata $version") { throw 'Wrong engine version' }
           if ((& .\build\strata.exe --dsv41 --version) -cnotlike "strata-dsv41 $version *") { throw 'Wrong DeepSeek version' }
           $families = & .\build\strata.exe --families
           $families | Tee-Object -FilePath build/families.txt
-          foreach ($family in 'muse-glimmer','deepseek41','qwen35') {
+          foreach ($family in 'muse-glimmer','deepseek41','qwen35','hy4','inkling2','ling32','ergo') {
+            if ((& .\build\strata.exe --family $family --families) -cne $families) { throw "Dispatch rejected $family" }
             if (($families -split '\s+') -cnotcontains $family) { throw "Missing family $family" }
           }
           $sha = (Get-FileHash build/strata.exe).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$pwd/build/SHA256SUMS", "$sha  strata.exe`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hakua-cuda-component-windows
+          path: ${{ runner.temp }}/hakua-native/
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: hakua-windows-x64-cuda135-${{ github.sha }}

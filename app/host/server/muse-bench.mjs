@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 let running = false;
 
+export const dsv41 = 'dsv41-1214';
 const q8 = 'moe4-q8_0';
 const q8Route = q8 + '-julietta';
 const q8Draft = q8 + '-draft';
@@ -39,12 +40,16 @@ export function presets(env = process.env) {
     }
   }
   if (keys.includes('moe4') && !q8Name(env.STRATA_MUSE_MOE4) && configured(env.STRATA_MUSE_JULIETTA_LAYER0)) keys.push('julietta');
+  const deepseek = env.STRATA_MUSE_DSV41_1214;
+  if (configured(deepseek) && ![table,env.STRATA_MUSE_DENSE,env.STRATA_MUSE_MOE4]
+    .some(path => configured(path) && identity(path) === identity(deepseek))) keys.push(dsv41);
   return [...keys, ...draftKeys];
 }
 
 // Both entry points share the configured Muse index. A manual off choice wins.
 export function modelArgs(key, env, useQsa = true) {
   if (!presets(env).includes(key)) throw new Error('Unknown Muse-Glimmer preset');
+  if (key === dsv41) return ['--model-path', env.STRATA_MUSE_DSV41_1214];
   const dense = key === 'dense' || key === 'dense-draft';
   const model = q8Key(key) ? env.STRATA_MUSE_MOE4_Q8_0 : dense ? env.STRATA_MUSE_DENSE : env.STRATA_MUSE_MOE4;
   const args = ['--model-path', model];
@@ -60,11 +65,35 @@ export function modelArgs(key, env, useQsa = true) {
   return args;
 }
 
-export function placementArgs(env, chosen) {
+// The DeepSeek runner owns its tokenizer, sparse attention and expert layout.
+// Keep the PCI order. A saved Muse-only budget or sidecar is never a DS option.
+export function workerEnv(key, env) {
+  if (key !== dsv41) return env;
+  return Object.fromEntries(Object.entries(env).filter(([name]) =>
+    !/^STRATA_MUSE_(?:QSA_|JULIETTA_|VRAM_|RAM_|NVME_|EXPERT_OVERLAY|DRAFT|LOOKUP|VERIFY_PIPELINE)/i.test(name)));
+}
+
+export async function deepSeekPackInfo(env = process.env, launch = execute) {
+  if (running) throw Error('Another model operation is active');
+  const args = ['-I','-B',join(dirname(env.STRATA_MUSE_SCRIPT),'muse_chat.py'),'info',
+    '--engine',env.STRATA_MUSE_ENGINE,...modelArgs(dsv41,env)];
+  running = true;
+  try {
+    const {stdout} = await launch(env.STRATA_MUSE_PYTHON,args,
+      {env:workerEnv(dsv41,env),windowsHide:true,timeout:45000,maxBuffer:1024*1024});
+    const {loadable,missing,short} = JSON.parse(stdout);
+    if (typeof loadable !== 'boolean' || ![missing,short].every(v => Number.isSafeInteger(v) && v>=0)
+      || (loadable && (missing || short))) throw Error('Invalid DeepSeek file report');
+    return {loadable,missing,short};
+  } finally { running = false; }
+}
+
+export function placementArgs(env, chosen, key) {
   const args = [];
   const gpus = chosen?.map(c => c.bus).join(',') || env.STRATA_MUSE_GPUS;
   if (gpus) args.push('--gpus', gpus);
   else if (env.STRATA_MUSE_DEVICE) args.push('--device', env.STRATA_MUSE_DEVICE);
+  if (key === dsv41) return args;
   if (env.STRATA_MUSE_VRAM_BUDGET_MIB) args.push('--vram-budget-mib', env.STRATA_MUSE_VRAM_BUDGET_MIB);
   if (env.STRATA_MUSE_VRAM_ONLY === '1') args.push('--vram-only');
   else {
@@ -77,13 +106,13 @@ export function placementArgs(env, chosen) {
 export async function benchmark(key, prompt = '', env = process.env, launch = execute, useQsa = true) {
   if (running) throw new Error('Muse-Glimmer benchmark already running');
   const args = ['-I', env.STRATA_MUSE_SCRIPT, '--engine', env.STRATA_MUSE_ENGINE,
-    ...modelArgs(key, env, useQsa), ...placementArgs(env)];
+    ...modelArgs(key, env, useQsa), ...placementArgs(env, undefined, key)];
   if (typeof prompt !== 'string' || prompt.length > 12000 || prompt.includes('\0')) throw new Error('Invalid prompt');
   if (prompt) args.push('--prompt-env');
   running = true;
   try {
     // Respect options removed by museSelection (notably a stale VRAM-only flag).
-    const child = {...env, STRATA_MUSE_INPUT:prompt};
+    const child = {...workerEnv(key,env), STRATA_MUSE_INPUT:prompt};
     const {stdout} = await launch(env.STRATA_MUSE_PYTHON, args, { windowsHide:true, env:child });
     return JSON.parse(stdout);
   } finally {

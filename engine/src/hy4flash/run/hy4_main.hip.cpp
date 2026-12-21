@@ -339,7 +339,11 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
     return 0;
 }
 
+#ifdef STRATA_UNIFIED_ENTRYPOINT
+int strata_hy4_run(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
 #if defined(__linux__) && !HY4_CUDA
     // Must run before any worker thread is created: hipHostRegister on Linux HIP creates KFD userptr mappings that
     // kernel.numa_balancing=1 otherwise invalidates, stalling AMD GPU queues for 77-236 s (numa_balancing.hpp).

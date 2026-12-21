@@ -82,7 +82,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const families = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);
     if (museOptions.length) {
         const index = families.findIndex(f => f.family === MUSE_GLIMMER_FAMILY);
-        const entry = {family:MUSE_GLIMMER_FAMILY,title:'Muse-Glimmer 1.5 30B',about:'',experimental:false,images:false,available:true,sizes:[]};
+        const entry = {family:MUSE_GLIMMER_FAMILY,title:museOptions.includes('dsv41-1214') ? 'Muse MoE / DeepSeek V4.1' : 'Muse-Glimmer 1.5 30B',about:'',experimental:false,images:false,available:true,sizes:[]};
         if (index < 0) families.push(entry);
         else families[index] = entry;
     }

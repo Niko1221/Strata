@@ -1049,7 +1049,11 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     return rc;
 }
 
+#ifdef STRATA_UNIFIED_ENTRYPOINT
+int strata_inkling_run(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
 #ifdef INKLING_ENABLE_CUDA
     constexpr bool project_cuda = true;
 #else
