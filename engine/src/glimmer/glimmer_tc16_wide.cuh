@@ -636,7 +636,7 @@ template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 890)
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS or IQ3_S");
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
@@ -1653,7 +1653,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 890)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = 1;
@@ -3462,14 +3462,18 @@ inline bool launch_tc16_wide_splitk(int qtype, const void* weights, const void* 
     switch (qtype) {
     case 10: LAUNCH_SK16(wide::k_tc16_q2k_wide); break;
     case 11: LAUNCH_SK16(wide::k_tc16_q3k_wide); break;
-    case 16: LAUNCH_SK16(wide::k_tc16_iq2xxs_wide); break;
+    case 16:
+        if (tc16_current_sm_version() == 89) return false;
+        LAUNCH_SK16(wide::k_tc16_iq2xxs_wide); break;
     case 17: LAUNCH_SK16(wide::k_tc16_iq2xs_wide); break;
     case 18:
+        if (tc16_current_sm_version() == 89) return false;
         if (T <= 8) pdl::launch(wide::k_tc16_iq3_wide<18, 1, 1, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk);
         else        pdl::launch(wide::k_tc16_iq3_wide<18, 1, 2, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk);
         break;
     case 19: LAUNCH_SK16(wide::k_tc16_iq1s_wide); break;
     case 21:
+        if (tc16_current_sm_version() == 89) return false;
         if (T <= 8) pdl::launch(wide::k_tc16_iq3_wide<21, 1, 1, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk);
         else        pdl::launch(wide::k_tc16_iq3_wide<21, 1, 2, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk);
         break;
@@ -3665,13 +3669,13 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
     case 14:
         LAUNCH_W_MAX32_1P64(wide::k_tc16_q6k_wide);
     case 16:
-        if (!k512) return false;
+        if (!k512 || tc16_current_sm_version() == 89) return false;
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xxs_wide);
     case 17:
         if (!k512) return false;
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xs_wide);
     case 18:
-        if (!k512) return false;
+        if (!k512 || tc16_current_sm_version() == 89) return false;
         if (bm >= 32) {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<18, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
             else              pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
@@ -3686,7 +3690,7 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
         if (!k512) return false;
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq1s_wide);
     case 21:
-        if (!k512) return false;
+        if (!k512 || tc16_current_sm_version() == 89) return false;
         if (bm >= 32) {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<21, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
             else              pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);

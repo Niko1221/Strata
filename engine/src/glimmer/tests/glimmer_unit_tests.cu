@@ -3243,6 +3243,380 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
     std::printf("[PASS] test_cpu_ffn_and_shared_kv_pool\n");
 }
 
+// ============================================================================
+// Test 12: Ada Lovelace sm_89 Dedicated Kernels (NVFP4 e2m1x16 GEMV + TC,
+//          Q4_K 3-stage/fused-SwiGLU/Split-K, IQ3/IQ2_XXS K=512, Q4_K GPU embed,
+//          non-TMA attn_prompt_sm89 & TC paged batched decode across FP16/Q8_0/Q4_1/NVFP4)
+// ============================================================================
+static void test_ada_sm89_kernels(const cudaDeviceProp& prop) {
+    if (!(prop.major == 8 && prop.minor == 9)) {
+        std::printf("[SKIP] test_ada_sm89_kernels (requires sm_89, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+
+    SplitMix64 rng(0xADA89001ULL);
+
+    // 12a. Ada NVFP4 e2m1x16_bf16x2_scaled GEMV (T=1, 2, 3) + W4 TC GEMM (T=4, 16, 32)
+    {
+        constexpr int K = 512, N = 64;
+        const float gscale = 1.25f;
+        const auto w_raw = make_valid_quant_bytes(40, K, N, rng);
+        auto w_f32 = cpu_dequant_mat_all(40, w_raw, N, K);
+        for (float& v : w_f32) v *= gscale;
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+
+        std::vector<float> h_x(32 * K);
+        std::vector<__nv_bfloat16> h_x_bf16(32 * K);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = rng.uniform(-0.8f, 0.8f);
+            h_x_bf16[i] = __float2bfloat16(h_x[i]);
+        }
+        DeviceBuf<float> d_x(h_x.size()), d_y(32 * N);
+        DeviceBuf<__nv_bfloat16> d_x_bf16(h_x_bf16.size());
+        d_x.upload(h_x);
+        d_x_bf16.upload(h_x_bf16);
+
+        for (int T : {1, 2, 3}) {
+            d_y.poison_nan();
+            CHECK_TRUE(ada_sm89::launch_ada_nvfp4_gemv(d_w.ptr, d_x_bf16.ptr, d_y.ptr, K, N, T, gscale, nullptr),
+                       "launch_ada_nvfp4_gemv failed T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_sub, "ada_nvfp4_gemv");
+            check_matmul_parity_rel(w_f32, h_x, y_sub, T, N, K, 0.15, 0.02,
+                                    "ada_nvfp4_gemv T=" + std::to_string(T));
+        }
+
+        DeviceBuf<kern::Q81BlockRaw> d_q8(32 * (K / 32));
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xq_f32 = cpu_dequant_q8_1_mat(d_q8.download(), 32, K);
+
+        for (int T : {4, 16, 32}) {
+            d_y.poison_nan();
+            CHECK_TRUE(ada_sm89::launch_ada_nvfp4_w4_tc_gemm(d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, gscale, nullptr),
+                       "launch_ada_nvfp4_w4_tc_gemm failed T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_sub, "ada_nvfp4_w4_tc_gemm");
+            check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, T, N, K, 0.25, 0.04,
+                                    "ada_nvfp4_w4_tc_gemm T=" + std::to_string(T));
+        }
+
+        // Microbenchmark NVFP4 e2m1x16 GEMV vs generic Q8_1 GEMV at real FFN shape (K=6656, N=19968, T=1)
+        {
+            constexpr int BK = 6656, BN = 19968;
+            const auto bw = make_valid_quant_bytes(40, BK, BN, rng);
+            DeviceBuf<uint8_t> d_bw(bw.size());
+            d_bw.upload(bw);
+            std::vector<float> bx(BK);
+            std::vector<__nv_bfloat16> bx_bf(BK);
+            for (int i = 0; i < BK; ++i) { bx[i] = rng.uniform(-0.5f, 0.5f); bx_bf[i] = __float2bfloat16(bx[i]); }
+            DeviceBuf<float> d_bx(BK), d_by(BN);
+            DeviceBuf<__nv_bfloat16> d_bx_bf(BK);
+            DeviceBuf<kern::Q81BlockRaw> d_bq8(BK / 32);
+            d_bx.upload(bx); d_bx_bf.upload(bx_bf);
+            glimmer_quantize_q8_1(d_bx.ptr, d_bq8.ptr, BK, 1, nullptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&e0));
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&e1));
+            for (int i = 0; i < 5; ++i) {
+                glimmer_gemv_q8_1(40, d_bw.ptr, d_bq8.ptr, d_by.ptr, BK, BN, 1, nullptr);
+                ada_sm89::launch_ada_nvfp4_gemv(d_bw.ptr, d_bx_bf.ptr, d_by.ptr, BK, BN, 1, 1.0f, nullptr);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            constexpr int kIters = 40;
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < kIters; ++i) glimmer_gemv_q8_1(40, d_bw.ptr, d_bq8.ptr, d_by.ptr, BK, BN, 1, nullptr);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e1));
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_old = 0.0f;
+            GLIMMER_CUDA_CHECK(cudaEventElapsedTime(&ms_old, e0, e1));
+
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < kIters; ++i) ada_sm89::launch_ada_nvfp4_gemv(d_bw.ptr, d_bx_bf.ptr, d_by.ptr, BK, BN, 1, 1.0f, nullptr);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e1));
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_ada = 0.0f;
+            GLIMMER_CUDA_CHECK(cudaEventElapsedTime(&ms_ada, e0, e1));
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            const double bytes = static_cast<double>(bw.size());
+            std::printf("[ada_sm89] NVFP4 T=1 (6656x19968): old_q8_gemv=%.3fms (%.1f GB/s) vs ada_e2m1x16=%.3fms (%.1f GB/s, %.2fx)\n",
+                        ms_old / kIters, bytes / (ms_old / kIters * 1e6),
+                        ms_ada / kIters, bytes / (ms_ada / kIters * 1e6),
+                        ms_old / std::max(1e-6f, ms_ada));
+        }
+    }
+
+    // 12b. Ada INT8 TC dispatch (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS), Split-K (Q4_K, Q8_0), Fused Gate+Up->SwiGLU->Q8_1, GPU Q4_K Embed
+    {
+        constexpr int K = 1024, N = 64;
+        std::vector<float> h_x(32 * K);
+        for (float& v : h_x) v = rng.uniform(-0.7f, 0.7f);
+        DeviceBuf<float> d_x(h_x.size()), d_y(32 * N), d_scratch(8 * 32 * N);
+        d_x.upload(h_x);
+        DeviceBuf<kern::Q81BlockRaw> d_q8(32 * (K / 32));
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xq_f32 = cpu_dequant_q8_1_mat(d_q8.download(), 32, K);
+
+        for (int qt : {12, 16, 18, 21}) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            for (int T : {4, 16, 32}) {
+                d_y.poison_nan();
+                CHECK_TRUE(ada_sm89::launch_ada_tc_dispatch(qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, 0, nullptr),
+                           "launch_ada_tc_dispatch failed qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto y_all = d_y.download();
+                std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+                check_all_finite(y_sub, "ada_tc_dispatch");
+                check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, T, N, K, 0.35, 0.05,
+                                        "ada_tc_dispatch qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            }
+        }
+
+        // Q4_K Split-K and Q8_0 Split-K
+        for (int qt : {8, 12}) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            d_y.poison_nan();
+            const bool ok = (qt == 8)
+                ? ada_sm89::launch_ada_tc_q8_0_splitk(d_w.ptr, d_q8.ptr, d_y.ptr, d_scratch.ptr, 8u * 32u * N, K, N, 16, nullptr)
+                : ada_sm89::launch_ada_tc_q4k_splitk(d_w.ptr, d_q8.ptr, d_y.ptr, d_scratch.ptr, 8u * 32u * N, K, N, 16, nullptr);
+            CHECK_TRUE(ok, "ada splitk failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(16) * N);
+            check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, 16, N, K, 0.25, 0.04, "ada_splitk qt=" + std::to_string(qt));
+        }
+
+        // Fused Q4_K Gate+Up->SwiGLU->Q8_1
+        {
+            constexpr int FF = 256, T = 16;
+            const auto wg = make_valid_quant_bytes(12, K, FF, rng);
+            const auto wu = make_valid_quant_bytes(12, K, FF, rng);
+            const auto wg_f = cpu_dequant_mat_all(12, wg, FF, K);
+            const auto wu_f = cpu_dequant_mat_all(12, wu, FF, K);
+            DeviceBuf<uint8_t> d_wg(wg.size()), d_wu(wu.size());
+            d_wg.upload(wg); d_wu.upload(wu);
+            DeviceBuf<kern::Q81BlockRaw> d_out_q8(T * (FF / 32));
+            CHECK_TRUE(ada_sm89::launch_ada_tc_q4k_ffn_gu_swiglu_q8_1(d_wg.ptr, d_wu.ptr, d_q8.ptr, d_out_q8.ptr, K, FF, T, nullptr),
+                       "launch_ada_tc_q4k_ffn_gu_swiglu_q8_1 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got_f = cpu_dequant_q8_1_mat(d_out_q8.download(), T, FF);
+            double sum_e2 = 0.0, sum_r2 = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int n = 0; n < FF; ++n) {
+                    double rg = 0.0, ru = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = h_xq_f32[static_cast<size_t>(t) * K + k];
+                        rg += wg_f[static_cast<size_t>(n) * K + k] * xv;
+                        ru += wu_f[static_cast<size_t>(n) * K + k] * xv;
+                    }
+                    const double ref = (rg / (1.0 + std::exp(-rg))) * ru;
+                    const double e = got_f[static_cast<size_t>(t) * FF + n] - ref;
+                    sum_e2 += e * e;
+                    sum_r2 += ref * ref;
+                }
+            }
+            const double rel = std::sqrt(sum_e2 / std::max(1e-12, sum_r2));
+            CHECK_TRUE(rel <= 0.03, "ada fused ffn_gu_swiglu_q8_1 rel_err=" + std::to_string(rel));
+        }
+
+        // GPU Q4_K Embedding Gather (raw & RMSNorm, including pad=-1)
+        {
+            constexpr int V = 32, H = 512, T = 4;
+            const auto emb_raw = make_valid_quant_bytes(12, H, V, rng);
+            const auto emb_f = cpu_dequant_mat_all(12, emb_raw, V, H);
+            DeviceBuf<uint8_t> d_emb(emb_raw.size());
+            d_emb.upload(emb_raw);
+            const std::vector<int32_t> h_ids = {3, 17, 0, -1};
+            DeviceBuf<int32_t> d_ids(T);
+            d_ids.upload(h_ids);
+            DeviceBuf<float> d_out(T * H);
+            for (bool do_rms : {false, true}) {
+                d_out.poison_nan();
+                CHECK_TRUE(ada_sm89::launch_ada_gather_embed_q4k(d_emb.ptr, d_ids.ptr, d_out.ptr, T, H, V, do_rms, 1e-5f, nullptr),
+                           "launch_ada_gather_embed_q4k failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got = d_out.download();
+                for (int t = 0; t < T; ++t) {
+                    const int id = h_ids[t];
+                    double ss = 0.0;
+                    if (id >= 0 && do_rms) {
+                        for (int c = 0; c < H; ++c) {
+                            const double v = emb_f[static_cast<size_t>(id) * H + c];
+                            ss += v * v;
+                        }
+                    }
+                    const double inv = (id >= 0 && do_rms) ? (1.0 / std::sqrt(ss / H + 1e-5)) : 1.0;
+                    for (int c = 0; c < H; ++c) {
+                        const double ref = (id >= 0) ? (emb_f[static_cast<size_t>(id) * H + c] * inv) : 0.0;
+                        const double err = std::fabs(got[static_cast<size_t>(t) * H + c] - ref);
+                        CHECK_TRUE(err < 1e-3, "ada_gather_embed_q4k mismatch err=" + std::to_string(err));
+                    }
+                }
+            }
+        }
+    }
+
+    // 12c. Ada Non-TMA attn_prompt_sm89 & TC paged batched decode across FP16, Q8_0, Q4_1, NVFP4
+    {
+        constexpr int n_head = 32, n_kv = 2, head_dim = 128, T_pf = 96;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        std::vector<float> h_q(T_pf * n_head * head_dim), h_k(T_pf * n_kv * head_dim), h_v(T_pf * n_kv * head_dim);
+        for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_k) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_v) x = rng.uniform(-0.6f, 0.6f);
+        DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_o_ada(h_q.size()), d_o_ref(h_q.size());
+        d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+        DeviceBuf<float> d_qn(head_dim), d_kn(head_dim);
+        d_qn.upload(std::vector<float>(head_dim, 1.0f));
+        d_kn.upload(std::vector<float>(head_dim, 1.0f));
+        DeviceBuf<int> d_pos(1);
+        d_pos.upload(std::vector<int>{0});
+
+        auto kv_stride_for = [&](kern::KvCacheFmt fmt) -> size_t {
+            if (fmt == kern::KvCacheFmt::Fp16) return static_cast<size_t>(n_kv * head_dim * 2);
+            if (fmt == kern::KvCacheFmt::Q8_0) return static_cast<size_t>(n_kv * (head_dim / 32) * 34);
+            if (fmt == kern::KvCacheFmt::Q4_1) return static_cast<size_t>(kern::kv_q4_1_stride(n_kv, head_dim));
+            return static_cast<size_t>(kern::kv_nvfp4_stride(n_kv, head_dim));
+        };
+        auto write_kv_rows = [&](kern::KvCacheFmt fmt, const float* dk, const float* dv,
+                                 uint8_t* ck, uint8_t* cv, int n_rows) {
+            if (fmt == kern::KvCacheFmt::Fp16) {
+                kern::k_qk_norm_rope_kv<<<dim3(n_kv, n_rows), head_dim / 2>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    reinterpret_cast<__half*>(ck), reinterpret_cast<__half*>(cv),
+                    d_pos.ptr, n_rows, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0, false);
+            } else if (fmt == kern::KvCacheFmt::Q8_0) {
+                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, n_rows), head_dim / 2>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    reinterpret_cast<int8_t*>(ck), reinterpret_cast<int8_t*>(cv),
+                    d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            } else if (fmt == kern::KvCacheFmt::Q4_1) {
+                kern::k_qk_norm_rope_kv_q4_1<<<dim3(n_kv, n_rows), 64>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    ck, cv, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            } else {
+                kern::k_qk_norm_rope_kv_nvfp4<<<dim3(n_kv, n_rows), 64>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    ck, cv, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            }
+        };
+
+        const kern::KvCacheFmt fmts[4] = {
+            kern::KvCacheFmt::Fp16, kern::KvCacheFmt::Q8_0, kern::KvCacheFmt::Q4_1, kern::KvCacheFmt::NvFp4
+        };
+        for (kern::KvCacheFmt fmt : fmts) {
+            const size_t rb = kv_stride_for(fmt);
+            DeviceBuf<uint8_t> d_ck(static_cast<size_t>(T_pf) * rb), d_cv(static_cast<size_t>(T_pf) * rb);
+            d_ck.zero(); d_cv.zero();
+            write_kv_rows(fmt, d_k.ptr, d_v.ptr, d_ck.ptr, d_cv.ptr, T_pf);
+            d_o_ada.poison_nan(); d_o_ref.poison_nan();
+            CHECK_TRUE(ada_attn::launch_ada_attn_prompt_sm89(
+                static_cast<int>(fmt), d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ada.ptr,
+                d_pos.ptr, T_pf, n_head, n_kv, head_dim, 0, 0, scale, prop.major, prop.minor, nullptr),
+                "launch_ada_attn_prompt_sm89 failed");
+            if (fmt == kern::KvCacheFmt::Fp16) {
+                kern::k_gqa_attention_fp16_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, reinterpret_cast<const __half*>(d_ck.ptr), reinterpret_cast<const __half*>(d_cv.ptr),
+                    d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else if (fmt == kern::KvCacheFmt::Q8_0) {
+                kern::k_gqa_attention_q8_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, reinterpret_cast<const int8_t*>(d_ck.ptr),
+                    reinterpret_cast<const int8_t*>(d_cv.ptr),
+                    d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else if (fmt == kern::KvCacheFmt::Q4_1) {
+                kern::k_gqa_attention_q4_1_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else {
+                kern::k_gqa_attention_nvfp4_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto o_ada = d_o_ada.download();
+            const auto o_ref = d_o_ref.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < o_ada.size(); ++i) {
+                CHECK_TRUE(std::isfinite(o_ada[i]), "ada_attn_prompt_sm89 non-finite");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(o_ada[i]) - static_cast<double>(o_ref[i])));
+            }
+            CHECK_TRUE(max_diff <= 2e-2, "ada_attn_prompt_sm89 vs ref diff=" + std::to_string(max_diff));
+        }
+
+        // Batched paged decode parity (B=8, incl. slot=-1 pad, SWA + Paged global, with attn_gate)
+        constexpr int B = 8, page_tok = 64, max_pages = 4, swa_cap = 128;
+        std::vector<int32_t> h_sids = {0, 1, 2, 3, 4, 5, -1, -1};
+        std::vector<int32_t> h_spos = {31, 63, 75, 10, 90, 48, -1, -1};
+        std::vector<int32_t> h_pt(B * max_pages, 0);
+        for (int s = 0; s < B; ++s) {
+            for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = s * max_pages + p;
+        }
+        DeviceBuf<int32_t> d_sids(B), d_spos(B), d_pt(B * max_pages);
+        d_sids.upload(h_sids); d_spos.upload(h_spos); d_pt.upload(h_pt);
+        std::vector<float> h_qb(B * n_head * head_dim), h_gb(B * n_head * head_dim);
+        for (float& x : h_qb) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_gb) x = rng.uniform(-1.0f, 1.0f);
+        DeviceBuf<float> d_qb(h_qb.size()), d_gb(h_gb.size()), d_ob_ada(h_qb.size()), d_ob_ref(h_qb.size());
+        d_qb.upload(h_qb); d_gb.upload(h_gb);
+
+        for (kern::KvCacheFmt fmt : fmts) {
+            const size_t rb = kv_stride_for(fmt);
+            // Global paged KV test
+            const size_t total_rows = static_cast<size_t>(B * max_pages * page_tok);
+            DeviceBuf<uint8_t> d_pk(total_rows * rb), d_pv(total_rows * rb);
+            // Fill KV cache with valid quantized rows at pos=0 (replicated across pages)
+            DeviceBuf<float> d_kf(static_cast<size_t>(page_tok) * n_kv * head_dim);
+            DeviceBuf<float> d_vf(static_cast<size_t>(page_tok) * n_kv * head_dim);
+            d_kf.upload(std::vector<float>(h_k.begin(), h_k.begin() + static_cast<size_t>(page_tok) * n_kv * head_dim));
+            d_vf.upload(std::vector<float>(h_v.begin(), h_v.begin() + static_cast<size_t>(page_tok) * n_kv * head_dim));
+            write_kv_rows(fmt, d_kf.ptr, d_vf.ptr, d_pk.ptr, d_pv.ptr, page_tok);
+            for (int pg = 1; pg < B * max_pages; ++pg) {
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_pk.ptr + static_cast<size_t>(pg) * page_tok * rb, d_pk.ptr,
+                                              static_cast<size_t>(page_tok) * rb, cudaMemcpyDeviceToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_pv.ptr + static_cast<size_t>(pg) * page_tok * rb, d_pv.ptr,
+                                              static_cast<size_t>(page_tok) * rb, cudaMemcpyDeviceToDevice));
+            }
+            for (bool is_swa : {false, true}) {
+                d_ob_ada.poison_nan(); d_ob_ref.poison_nan();
+                const int sw_w = is_swa ? 64 : 0;
+                const int s_cap = is_swa ? swa_cap : 0;
+                CHECK_TRUE(ada_attn::launch_ada_attn_batched_decode_sm89(
+                    static_cast<int>(fmt), d_qb.ptr, d_pk.ptr, d_pv.ptr, d_gb.ptr, d_ob_ada.ptr,
+                    d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_tok,
+                    B, n_head, n_kv, head_dim, sw_w, s_cap, scale, prop.major, prop.minor, nullptr),
+                    "launch_ada_attn_batched_decode_sm89 failed");
+                kernels::launch_gqa_paged_batched_decode(
+                    fmt, d_qb.ptr, d_pk.ptr, d_pv.ptr, d_gb.ptr, d_ob_ref.ptr,
+                    d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_tok,
+                    B, n_head, n_kv, head_dim, sw_w, s_cap, scale, false, nullptr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto oa = d_ob_ada.download();
+                const auto orf = d_ob_ref.download();
+                double max_diff = 0.0;
+                for (size_t i = 0; i < oa.size(); ++i) {
+                    CHECK_TRUE(std::isfinite(oa[i]), "ada_attn_batched_decode non-finite");
+                    max_diff = std::max(max_diff, std::fabs(static_cast<double>(oa[i]) - static_cast<double>(orf[i])));
+                }
+                CHECK_TRUE(max_diff <= 2e-2, "ada_attn_batched_decode diff=" + std::to_string(max_diff));
+            }
+        }
+    }
+
+    std::printf("[PASS] test_ada_sm89_kernels\n");
+}
+
 } // namespace
 
 int main() {
@@ -3273,6 +3647,7 @@ int main() {
         test_host_selector_vs_gpu();
         test_suffix_peek_commit();
         test_cpu_ffn_and_shared_kv_pool(tmp);
+        test_ada_sm89_kernels(prop);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;
