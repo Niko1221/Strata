@@ -3,9 +3,11 @@
 #include "glimmer_engine.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +15,7 @@
 #include <deque>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -35,7 +38,7 @@ public:
     }
     bool next(std::string& out) {
         std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
+        cv_.wait(lk, [this] { return !q_.empty() || eof_ || quit_seen_; });
         if (q_.empty()) return false;
         out = std::move(q_.front());
         q_.pop_front();
@@ -48,7 +51,7 @@ public:
     bool poll_control(std::string& out) {
         std::lock_guard<std::mutex> lk(m_);
         if (q_.empty()) return false;
-        if (q_.front() != "STOP" && q_.front() != "QUIT") return false;
+        if (q_.front() != "STOP") return false;
         out = std::move(q_.front());
         q_.pop_front();
         return true;
@@ -59,19 +62,26 @@ private:
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            const bool is_quit = (line == "QUIT");
             {
                 std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(line);
+                q_.push_back(std::move(line));
+                if (is_quit) quit_seen_ = true;
             }
-            cv_.notify_one();
+            cv_.notify_all();
+            if (is_quit) return;
         }
-        eof_ = true;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            eof_ = true;
+        }
         cv_.notify_all();
     }
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::string> q_;
-    std::atomic<bool> eof_{false};
+    bool eof_ = false;
+    bool quit_seen_ = false;
 };
 
 std::string json_str(const std::string& s) {
@@ -259,6 +269,60 @@ struct ServeRequest {
     std::vector<int32_t> ids;
 };
 
+bool is_strict_json_number(const std::string& s) {
+    if (s.empty()) return false;
+    size_t i = 0;
+    if (s[i] == '-') {
+        ++i;
+        if (i >= s.size()) return false;
+    }
+    if (s[i] == '0') {
+        ++i;
+    } else if (s[i] >= '1' && s[i] <= '9') {
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    } else {
+        return false;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    }
+    return i == s.size();
+}
+
+bool parse_strict_float(const std::string& s, float& out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    size_t idx = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+    if (idx + 1 < s.size() && s[idx] == '0' && (s[idx + 1] == 'x' || s[idx + 1] == 'X')) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double d = std::strtod(s.c_str(), &end);
+    if (errno != 0 || end != s.c_str() + s.size() || !std::isfinite(d)) return false;
+    if (std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) return false;
+    const float f = static_cast<float>(d);
+    if (!std::isfinite(f)) return false;
+    out = f;
+    return true;
+}
+
+bool parse_strict_int(const std::string& s, int& out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size()) return false;
+    if (v < static_cast<long long>(INT_MIN) || v > static_cast<long long>(INT_MAX)) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -278,7 +342,35 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         else if (k == "top_p") r.smp.top_p = static_cast<float>(std::atof(v.c_str()));
         else if (k == "top_k") r.smp.top_k = std::atoi(v.c_str());
         else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "ignore_eos") r.ignore_eos = (v == "1");
+        else if (k == "penalty_repeat") {
+            float fv = 0.0f;
+            if (!parse_strict_float(v, fv) || fv <= 0.0f) {
+                err = "invalid penalty_repeat (must be finite and > 0)";
+                return false;
+            }
+            r.smp.penalty_repeat = fv;
+        } else if (k == "penalty_freq") {
+            float fv = 0.0f;
+            if (!parse_strict_float(v, fv)) {
+                err = "invalid penalty_freq (must be finite)";
+                return false;
+            }
+            r.smp.penalty_freq = fv;
+        } else if (k == "penalty_present") {
+            float fv = 0.0f;
+            if (!parse_strict_float(v, fv)) {
+                err = "invalid penalty_present (must be finite)";
+                return false;
+            }
+            r.smp.penalty_present = fv;
+        } else if (k == "penalty_last_n") {
+            int iv = 0;
+            if (!parse_strict_int(v, iv)) {
+                err = "invalid penalty_last_n (must be an int32 integer)";
+                return false;
+            }
+            r.smp.penalty_last_n = iv;
+        } else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
         else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
         else if (k == "image" && !v.empty()) r.images.push_back(v);
@@ -337,8 +429,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 std::fflush(stdout);
                 continue;
             }
-            engine.prefill_tokens(pids.data(), static_cast<int>(pids.size()), pos0);
-            std::printf("PREFILL_OK %d\n", pos0 + static_cast<int>(pids.size()));
+            try {
+                engine.prefill_tokens(pids.data(), static_cast<int>(pids.size()), pos0);
+                std::printf("PREFILL_OK %d\n", pos0 + static_cast<int>(pids.size()));
+            } catch (const CudaError&) {
+                throw;
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
+            }
             std::fflush(stdout);
             continue;
         }
@@ -351,14 +449,19 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 std::fflush(stdout);
                 continue;
             }
-            int n_tok = 0;
-            std::string verr;
-            if (!engine.encode_and_ingest_image(ipath, pos0, n_tok, verr)) {
-                std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
-                continue;
+            try {
+                int n_tok = 0;
+                std::string verr;
+                if (!engine.encode_and_ingest_image(ipath, pos0, n_tok, verr)) {
+                    std::printf("ERR %s\n", verr.c_str());
+                } else {
+                    std::printf("IMG_OK %d\n", n_tok);
+                }
+            } catch (const CudaError&) {
+                throw;
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
             }
-            std::printf("IMG_OK %d\n", n_tok);
             std::fflush(stdout);
             continue;
         }
@@ -392,8 +495,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 std::fflush(stdout);
                 continue;
             }
-            engine.ingest_embeddings(buf.data(), n_tok, pos0);
-            std::printf("IMG_OK %d\n", n_tok);
+            try {
+                engine.ingest_embeddings(buf.data(), n_tok, pos0);
+                std::printf("IMG_OK %d\n", n_tok);
+            } catch (const CudaError&) {
+                throw;
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
+            }
             std::fflush(stdout);
             continue;
         }
@@ -427,7 +536,6 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         }
 
         bool cancelled = false;
-        bool quit = false;
         long long produced = 0;
         bool hit_eos = false;
         auto control = [&]() -> bool {
@@ -435,108 +543,227 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             bool stop = false;
             while (in->poll_control(ctl)) {
                 stop = true;
-                if (ctl == "QUIT") quit = true;
             }
-            if (in->eof()) { stop = true; quit = true; }
             if (stop) cancelled = true;
             return stop;
         };
 
+        const auto t_req_start = std::chrono::steady_clock::now();
+        auto req_elapsed_ms = [&]() -> double {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+        };
+        auto emit_pp = [&](int done, int total, int cached_n) {
+            const double elapsed_ms = req_elapsed_ms();
+            const int worked = std::max(0, done - cached_n);
+            const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
+            std::printf("PP %d %d %.1f %.1f\n", done, total, elapsed_ms, tok_s);
+            std::fflush(stdout);
+        };
+        auto finish_img_cancel = [&]() {
+            engine.invalidate_cache();
+            std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 0\n",
+                        static_cast<int>(r.ids.size()), req_elapsed_ms());
+            std::fflush(stdout);
+        };
+
         RunStats stats;
         std::vector<int32_t> gen_ids = r.ids;
+        std::vector<int32_t> text_hist;
+        const std::vector<int32_t>* pen_prompt_ptr = nullptr;
         int gen_pos0 = r.pos0_override;
-        if (!r.images.empty()) {
-            if (!engine.has_mmproj()) {
-                std::printf("ERR no_mmproj\n");
-                std::fflush(stdout);
-                continue;
-            }
-            // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
-            // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
-            constexpr int32_t kPatchId = 200092;
-            constexpr int32_t kImgStartId = 200080;
-            constexpr int32_t kImgEndId = 200081;
-            int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
-            size_t img_idx = 0;
-            std::vector<int32_t> seg;
-            bool img_err = false;
-            for (size_t i = 0; i < r.ids.size(); ++i) {
-                if (r.ids[i] == kPatchId && img_idx < r.images.size()) {
-                    seg.push_back(kImgStartId);
-                    engine.prefill_tokens(seg.data(), static_cast<int>(seg.size()), cur_pos);
-                    cur_pos += static_cast<int>(seg.size());
-                    seg.clear();
-
-                    int n_img = 0;
-                    std::string verr;
-                    if (!engine.encode_and_ingest_image(r.images[img_idx++], cur_pos, n_img, verr)) {
-                        std::printf("ERR %s\n", verr.c_str());
-                        std::fflush(stdout);
-                        img_err = true;
-                        break;
-                    }
-                    cur_pos += n_img;
-                    seg.push_back(kImgEndId);
-                } else {
-                    seg.push_back(r.ids[i]);
-                }
-            }
-            if (img_err) continue;
-            if (img_idx == 0) {
-                // Fallback if caller sent image=<path> without <|patch|> placeholder: prepend image before ids.
-                const int32_t is_tok = kImgStartId;
-                engine.prefill_tokens(&is_tok, 1, cur_pos++);
-                int n_img = 0;
-                std::string verr;
-                if (!engine.encode_and_ingest_image(r.images[0], cur_pos, n_img, verr)) {
-                    std::printf("ERR %s\n", verr.c_str());
+        int prior_pp_done = 0;
+        double prep_ms = 0.0;
+        struct ReqInvalidateGuard {
+            GlimmerEngine& eng;
+            bool active = false;
+            ~ReqInvalidateGuard() { if (active) eng.invalidate_cache(); }
+            void arm() { active = true; }
+            void disarm() { active = false; }
+        } img_inv_guard{engine};
+        try {
+            if (!r.images.empty()) {
+                if (!engine.has_mmproj()) {
+                    std::printf("ERR no_mmproj\n");
                     std::fflush(stdout);
                     continue;
                 }
-                cur_pos += n_img;
-                seg.insert(seg.begin(), kImgEndId);
-            }
-            gen_ids = std::move(seg);
-            gen_pos0 = cur_pos;
-            if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
-                std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
-                            r.max_new,
-                            static_cast<long long>(gen_pos0) + static_cast<long long>(gen_ids.size()) + r.max_new,
-                            capacity);
-                std::fflush(stdout);
-                continue;
-            }
-        }
-        bool emitted_resume = false;
-        engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
-            [&](const std::vector<int32_t>& delta) -> bool {
-                if (control()) return false;
-                if (!emitted_resume && stats.cached_tokens > 0) {
-                    std::printf("RESUME %d\n", stats.cached_tokens);
-                    emitted_resume = true;
+                // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
+                // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
+                constexpr int32_t kPatchId = 200092;
+                constexpr int32_t kImgStartId = 200080;
+                constexpr int32_t kImgEndId = 200081;
+                text_hist.reserve(r.ids.size());
+                for (int32_t id : r.ids) {
+                    if (id != kPatchId) text_hist.push_back(id);
                 }
-                for (int32_t id : delta) {
-                    std::printf("T %d\n", static_cast<int>(id));
-                    ++produced;
-                    if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
-                        hit_eos = true;
+                pen_prompt_ptr = &text_hist;
+                int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                size_t img_idx = 0;
+                std::vector<int32_t> seg;
+                bool img_err = false;
+                bool img_cancelled = false;
+                for (size_t i = 0; i < r.ids.size(); ++i) {
+                    if (r.ids[i] == kPatchId && img_idx < r.images.size()) {
+                        seg.push_back(kImgStartId);
+                        if (control()) { img_cancelled = true; break; }
+                        const int seg_n = static_cast<int>(seg.size());
+                        const int rem_after_seg = std::max(1, static_cast<int>(r.ids.size() - i));
+                        img_inv_guard.arm();
+                        engine.prefill_tokens(seg.data(), seg_n, cur_pos, [&](int cdone, int /*ctotal*/) -> bool {
+                            if (control()) return false;
+                            const int cur_done = prior_pp_done + cdone;
+                            const int cur_total = prior_pp_done + seg_n + rem_after_seg;
+                            emit_pp(cur_done, cur_total, 0);
+                            return !control();
+                        });
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += seg_n;
+                        prior_pp_done += seg_n;
+                        seg.clear();
+
+                        if (control()) { img_cancelled = true; break; }
+                        int n_img = 0;
+                        std::string verr;
+                        const int rem_after_img = std::max(1, static_cast<int>(r.ids.size() - i));
+                        if (!engine.encode_and_ingest_image(
+                                r.images[img_idx++], cur_pos, n_img, verr,
+                                [&](int cdone, int ctotal) -> bool {
+                                    if (control()) return false;
+                                    const int cur_done = prior_pp_done + cdone;
+                                    const int cur_total = prior_pp_done + ctotal + rem_after_img;
+                                    emit_pp(cur_done, cur_total, 0);
+                                    return !control();
+                                })) {
+                            if (cancelled) {
+                                img_cancelled = true;
+                                break;
+                            }
+                            std::printf("ERR %s\n", verr.c_str());
+                            std::fflush(stdout);
+                            img_err = true;
+                            break;
+                        }
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += n_img;
+                        prior_pp_done += n_img;
+                        seg.push_back(kImgEndId);
+                    } else {
+                        seg.push_back(r.ids[i]);
                     }
                 }
-                std::fflush(stdout);
-                return !control();
-            }, gen_pos0);
+                if (img_cancelled) {
+                    finish_img_cancel();
+                    img_inv_guard.disarm();
+                    continue;
+                }
+                if (img_err) continue;
+                if (img_idx == 0) {
+                    // Fallback if caller sent image=<path> without <|patch|> placeholder: prepend image before ids.
+                    if (control()) {
+                        finish_img_cancel();
+                        img_inv_guard.disarm();
+                        continue;
+                    }
+                    const int rem_fallback = std::max(1, static_cast<int>(r.ids.size()) + 1);
+                    const int32_t is_tok = kImgStartId;
+                    img_inv_guard.arm();
+                    engine.prefill_tokens(&is_tok, 1, cur_pos++);
+                    prior_pp_done += 1;
+                    if (control()) {
+                        finish_img_cancel();
+                        img_inv_guard.disarm();
+                        continue;
+                    }
+                    emit_pp(prior_pp_done, prior_pp_done + rem_fallback, 0);
+                    int n_img = 0;
+                    std::string verr;
+                    if (!engine.encode_and_ingest_image(
+                            r.images[0], cur_pos, n_img, verr,
+                            [&](int cdone, int ctotal) -> bool {
+                                if (control()) return false;
+                                const int cur_done = prior_pp_done + cdone;
+                                const int cur_total = prior_pp_done + ctotal + rem_fallback;
+                                emit_pp(cur_done, cur_total, 0);
+                                return !control();
+                            })) {
+                        if (cancelled) {
+                            finish_img_cancel();
+                            img_inv_guard.disarm();
+                            continue;
+                        }
+                        std::printf("ERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (cancelled) {
+                        finish_img_cancel();
+                        img_inv_guard.disarm();
+                        continue;
+                    }
+                    cur_pos += n_img;
+                    prior_pp_done += n_img;
+                    seg.insert(seg.begin(), kImgEndId);
+                }
+                gen_ids = std::move(seg);
+                gen_pos0 = cur_pos;
+                if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
+                    std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
+                                r.max_new,
+                                static_cast<long long>(gen_pos0) + static_cast<long long>(gen_ids.size()) + r.max_new,
+                                capacity);
+                    std::fflush(stdout);
+                    continue;
+                }
+                prep_ms = req_elapsed_ms();
+            }
+            bool emitted_resume = false;
+            engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
+                [&](const std::vector<int32_t>& delta) -> bool {
+                    if (control()) return false;
+                    if (!emitted_resume && stats.cached_tokens > 0) {
+                        std::printf("RESUME %d\n", stats.cached_tokens);
+                        emitted_resume = true;
+                    }
+                    for (int32_t id : delta) {
+                        std::printf("T %d\n", static_cast<int>(id));
+                        ++produced;
+                        if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
+                            hit_eos = true;
+                        }
+                    }
+                    std::fflush(stdout);
+                    return !control();
+                }, gen_pos0,
+                [&](int done, int total, double /*elapsed_ms*/) -> bool {
+                    if (control()) return false;
+                    if (!emitted_resume && stats.cached_tokens > 0) {
+                        std::printf("RESUME %d\n", stats.cached_tokens);
+                        emitted_resume = true;
+                    }
+                    emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
+                    return !control();
+                }, pen_prompt_ptr);
 
-        if (!emitted_resume && stats.cached_tokens > 0) {
-            std::printf("RESUME %d\n", stats.cached_tokens);
-            emitted_resume = true;
+            if (!cancelled) img_inv_guard.disarm();
+
+            if (!emitted_resume && stats.cached_tokens > 0) {
+                std::printf("RESUME %d\n", stats.cached_tokens);
+                emitted_resume = true;
+            }
+            const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
+            const double prompt_ms = !r.images.empty()
+                                         ? (prep_ms + stats.pp_s * 1000.0)
+                                         : (stats.pp_s * 1000.0);
+            const double decode_ms = stats.decode_s * 1000.0;
+            std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
+                        produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish,
+                        stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+        } catch (const CudaError&) {
+            throw;
+        } catch (const std::exception& e) {
+            std::printf("ERR %s\n", e.what());
         }
-        const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-        const double prompt_ms = stats.pp_s * 1000.0;
-        const double decode_ms = stats.decode_s * 1000.0;
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %d\n",
-                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish, stats.cached_tokens);
         std::fflush(stdout);
-        if (quit) return 0;
     }
     return 0;
 }
@@ -562,6 +789,175 @@ bool parse_int_array(const std::string& json, const std::string& key, std::vecto
         p = next;
     }
     return !out.empty();
+}
+
+bool json_skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return i < s.size();
+}
+
+bool json_parse_hex4(const std::string& s, size_t& i, uint32_t& out) {
+    if (i + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+        const char ch = s[i++];
+        v <<= 4;
+        if (ch >= '0' && ch <= '9') v |= static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') v |= static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') v |= static_cast<uint32_t>(ch - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+void json_append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool json_parse_string(const std::string& s, size_t& i, std::string& out) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '\\') {
+            if (i >= s.size()) return false;
+            const char e = s[i++];
+            switch (e) {
+            case '"':  out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/'); break;
+            case 'b':  out.push_back('\b'); break;
+            case 'f':  out.push_back('\f'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!json_parse_hex4(s, i, cp)) return false;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u') return false;
+                    i += 2;
+                    uint32_t low = 0;
+                    if (!json_parse_hex4(s, i, low) || low < 0xDC00u || low > 0xDFFFu) return false;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return false;
+                }
+                json_append_utf8(out, cp);
+                break;
+            }
+            default:
+                return false;
+            }
+        } else if (c == '"') {
+            return true;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool json_skip_value(const std::string& s, size_t& i) {
+    if (!json_skip_ws(s, i)) return false;
+    if (s[i] == '"') {
+        std::string tmp;
+        return json_parse_string(s, i, tmp);
+    }
+    if (s[i] == '{' || s[i] == '[') {
+        const char open = s[i];
+        const char close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        ++i;
+        while (i < s.size() && depth > 0) {
+            if (s[i] == '"') {
+                std::string tmp;
+                if (!json_parse_string(s, i, tmp)) return false;
+            } else if (s[i] == '{' || s[i] == '[') {
+                ++depth;
+                ++i;
+            } else if (s[i] == '}' || s[i] == ']') {
+                --depth;
+                ++i;
+                if (depth == 0 && s[i - 1] != close) return false;
+            } else {
+                ++i;
+            }
+        }
+        return depth == 0;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           !std::isspace(static_cast<unsigned char>(s[i]))) {
+        ++i;
+    }
+    return true;
+}
+
+// Parse a top-level JSON object key whose value must satisfy strict JSON number grammar
+// and be followed by ',' or '}'.
+bool get_json_num_token(const std::string& json, const std::string& key, std::string& out, bool& bad_syntax) {
+    bad_syntax = false;
+    size_t i = 0;
+    if (!json_skip_ws(json, i) || json[i] != '{') return false;
+    ++i;
+    while (json_skip_ws(json, i)) {
+        if (json[i] == '}') return false;
+        std::string k;
+        if (!json_parse_string(json, i, k)) {
+            bad_syntax = true;
+            return false;
+        }
+        if (!json_skip_ws(json, i) || json[i] != ':') {
+            bad_syntax = true;
+            return false;
+        }
+        ++i;
+        if (!json_skip_ws(json, i)) {
+            bad_syntax = true;
+            return false;
+        }
+        const size_t val_start = i;
+        if (!json_skip_value(json, i)) {
+            bad_syntax = true;
+            return false;
+        }
+        const size_t val_end = i;
+        if (!json_skip_ws(json, i) || (json[i] != ',' && json[i] != '}')) {
+            if (k == key) {
+                bad_syntax = true;
+                return false;
+            }
+            bad_syntax = true;
+            return false;
+        }
+        if (k == key) {
+            out = json.substr(val_start, val_end - val_start);
+            if (!is_strict_json_number(out)) {
+                bad_syntax = true;
+                return false;
+            }
+            return true;
+        }
+        if (json[i] == '}') return false;
+        ++i;
+    }
+    return false;
 }
 
 bool get_json_num(const std::string& json, const std::string& key, double& out) {
@@ -718,6 +1114,60 @@ int main(int argc, char** argv) {
                 if (get_json_num(line, "top_k", v)) opts.top_k = static_cast<int>(v);
                 if (get_json_num(line, "top_p", v)) opts.top_p = static_cast<float>(v);
                 if (get_json_num(line, "min_p", v)) opts.min_p = static_cast<float>(v);
+                std::string raw_tok;
+                bool bad_json = false;
+                const bool has_pr = get_json_num_token(line, "penalty_repeat", raw_tok, bad_json);
+                if (bad_json) {
+                    std::cout << "{\"error\":\"invalid penalty_repeat\"}" << std::endl;
+                    continue;
+                }
+                if (has_pr) {
+                    float fv = 0.0f;
+                    if (!parse_strict_float(raw_tok, fv) || fv <= 0.0f) {
+                        std::cout << "{\"error\":\"invalid penalty_repeat\"}" << std::endl;
+                        continue;
+                    }
+                    opts.penalty_repeat = fv;
+                }
+                const bool has_pf = get_json_num_token(line, "penalty_freq", raw_tok, bad_json);
+                if (bad_json) {
+                    std::cout << "{\"error\":\"invalid penalty_freq\"}" << std::endl;
+                    continue;
+                }
+                if (has_pf) {
+                    float fv = 0.0f;
+                    if (!parse_strict_float(raw_tok, fv)) {
+                        std::cout << "{\"error\":\"invalid penalty_freq\"}" << std::endl;
+                        continue;
+                    }
+                    opts.penalty_freq = fv;
+                }
+                const bool has_pp = get_json_num_token(line, "penalty_present", raw_tok, bad_json);
+                if (bad_json) {
+                    std::cout << "{\"error\":\"invalid penalty_present\"}" << std::endl;
+                    continue;
+                }
+                if (has_pp) {
+                    float fv = 0.0f;
+                    if (!parse_strict_float(raw_tok, fv)) {
+                        std::cout << "{\"error\":\"invalid penalty_present\"}" << std::endl;
+                        continue;
+                    }
+                    opts.penalty_present = fv;
+                }
+                const bool has_pln = get_json_num_token(line, "penalty_last_n", raw_tok, bad_json);
+                if (bad_json) {
+                    std::cout << "{\"error\":\"invalid penalty_last_n\"}" << std::endl;
+                    continue;
+                }
+                if (has_pln) {
+                    int iv = 0;
+                    if (!parse_strict_int(raw_tok, iv)) {
+                        std::cout << "{\"error\":\"invalid penalty_last_n\"}" << std::endl;
+                        continue;
+                    }
+                    opts.penalty_last_n = iv;
+                }
                 if (get_json_num(line, "seed", v)) opts.seed = static_cast<uint64_t>(v);
                 const bool stream = get_json_bool(line, "stream", false);
                 const bool feedback = get_json_bool(line, "feedback", false);

@@ -290,7 +290,7 @@ class MuseDialect:
                     return False                                 # wait for closing tag or channel boundary
                 block = self.buf[:j + len(close)]
                 self.buf = self.buf[j + len(close):]
-                calls = calls_in(block)
+                calls = calls_in(block, self.is_string)
                 if calls:
                     for c in calls:
                         out.append(("content", c))

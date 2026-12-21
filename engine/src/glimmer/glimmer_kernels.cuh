@@ -4383,4 +4383,23 @@ __global__ void k_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t wan
     }
 }
 
+// Sparse repeat / frequency / presence penalty update matching strata::qwen35::apply_penalties.
+// Each (row, tok_id) pair in a single launch must be unique.
+__global__ void k_apply_penalties_sparse(float* __restrict__ logits, int vocab,
+                                         const int32_t* __restrict__ rows,
+                                         const int32_t* __restrict__ tok_ids,
+                                         const int32_t* __restrict__ counts,
+                                         int n_entries,
+                                         float repeat, float freq, float present) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (idx >= n_entries) return;
+    const int id = tok_ids[idx];
+    const int c = counts[idx];
+    if (id < 0 || id >= vocab || c <= 0) return;
+    const int row = rows[idx];
+    float& v = logits[static_cast<size_t>(row) * vocab + id];
+    if (repeat != 1.0f) v = (v > 0.0f) ? (v / repeat) : (v * repeat);
+    v -= static_cast<float>(c) * freq + present;
+}
+
 } // namespace strata::glimmer::kernels
