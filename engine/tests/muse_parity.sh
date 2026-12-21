@@ -57,10 +57,35 @@ fi
 # ---- strict chunk tiers: strata-muse against the strata-muse-ref exactness path ----
 # every engine run keeps its stderr, so a dead engine is a named failure rather than an empty gen line
 eng() {
-    out=$("$MUSE_BIN/strata-muse" --model "$MUSE_MODEL" "$@" $MUSE_KV 2>"$TMP/err" | sed -n 's/^gen://p') || true
+    if "$MUSE_BIN/strata-muse" --model "$MUSE_MODEL" "$@" $MUSE_KV >"$TMP/eng.out" 2>"$TMP/eng.err"; then
+        rc=0
+    else
+        rc=$?
+        echo "the engine exited $rc; its stderr:" >&2
+        sed 's/^/  /' "$TMP/eng.err" | tail -20 >&2
+        return "$rc"
+    fi
+    out=$(sed -n 's/^gen://p' "$TMP/eng.out")
     if [ -z "$out" ]; then
         echo "the engine wrote no gen line; its stderr:" >&2
-        sed 's/^/  /' "$TMP/err" | tail -20 >&2
+        sed 's/^/  /' "$TMP/eng.err" | tail -20 >&2
+        return 1
+    fi
+    printf '%s' "$out"
+}
+refgen() {
+    if "$MUSE_BIN/strata-muse-ref" --model "$MUSE_MODEL" "$@" >"$TMP/ref.out" 2>"$TMP/ref.err"; then
+        rc=0
+    else
+        rc=$?
+        echo "the reference engine exited $rc; its stderr:" >&2
+        sed 's/^/  /' "$TMP/ref.err" | tail -20 >&2
+        return "$rc"
+    fi
+    out=$(sed -n 's/^gen://p' "$TMP/ref.out")
+    if [ -z "$out" ]; then
+        echo "the reference engine wrote no gen line; its stderr:" >&2
+        sed 's/^/  /' "$TMP/ref.err" | tail -20 >&2
         return 1
     fi
     printf '%s' "$out"
@@ -68,7 +93,7 @@ eng() {
 if wants strict; then
 for n in 1000 2048; do
     cut -d, -f1-$n "$IDS" > "$TMP/p"
-    ref=$("$MUSE_BIN/strata-muse-ref" --model "$MUSE_MODEL" --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096 2>/dev/null | sed -n 's/^gen://p')
+    ref=$(refgen --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
     eng=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
     [ "$ref" = "$eng" ] || { echo "MISMATCH at $n tokens: ref [$ref] engine [$eng]"; exit 1; }
     echo "ok $n:$ref"
@@ -86,7 +111,7 @@ fi
 if wants tiers; then
 cut -d, -f1-1000 "$IDS" > "$TMP/p"
 for extra in "--tier-hot 44" "--kv q8"; do
-    ref=$("$MUSE_BIN/strata-muse-ref" --model "$MUSE_MODEL" --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096 2>/dev/null | sed -n 's/^gen://p')
+    ref=$(refgen --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
     eng=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256 $extra)
     [ "$ref" = "$eng" ] || { echo "MISMATCH $extra: ref [$ref] engine [$eng]"; exit 1; }
     echo "ok $extra:$eng"
