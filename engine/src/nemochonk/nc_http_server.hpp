@@ -1522,6 +1522,8 @@ inline int run_openai_http_server(NcEngine& eng,
             ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
         const double mtp_pct = st.mtp_drafted > 0
             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
+        const uint64_t draft_n = st.mtp_drafted + st.lookup_drafted;
+        const uint64_t draft_n_acc = st.mtp_accepted + st.lookup_accepted;
 
         std::ostringstream tail;
         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
@@ -1535,7 +1537,11 @@ inline int run_openai_http_server(NcEngine& eng,
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
              << ",\"vram_hit_pct\":" << hit_pct
-             << ",\"mtp_accept_pct\":" << mtp_pct << "}";
+             << ",\"mtp_accept_pct\":" << mtp_pct
+             << ",\"draft_n\":" << draft_n
+             << ",\"draft_n_accepted\":" << draft_n_acc
+             << ",\"lookup_drafted\":" << st.lookup_drafted
+             << ",\"lookup_accepted\":" << st.lookup_accepted << "}";
 
         if (stream) {
             if (client_alive) {

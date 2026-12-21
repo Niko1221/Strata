@@ -5636,6 +5636,26 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
+    bool has_kquant_moe = false;
+    if (impl_->is_gguf) {
+        auto is_kq_moe_prefix = [](const NcGgufDir& src, const std::string& bp) {
+            const auto* tu = src.find(bp + ".ffn_up_exps.weight");
+            const auto* td = src.find(bp + ".ffn_down_exps.weight");
+            return (tu && nc_qtype_is_kquant_expert(tu->qtype)) ||
+                   (td && nc_qtype_is_kquant_expert(td->qtype));
+        };
+        for (int li = 0; li < (int)cfg_.blocks.size() && !has_kquant_moe; ++li) {
+            has_kquant_moe = is_kq_moe_prefix(impl_->gguf, "blk." + std::to_string(li));
+        }
+        if (!has_kquant_moe && opts.load_mtp) {
+            if (impl_->has_mtp_gguf) {
+                has_kquant_moe = is_kq_moe_prefix(impl_->mtp_gguf, impl_->mtp_gguf_bpref);
+            } else if (cfg_.gguf_mtp_block >= 0) {
+                has_kquant_moe = is_kq_moe_prefix(impl_->gguf, "blk." + std::to_string(cfg_.gguf_mtp_block));
+            }
+        }
+    }
+
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -5716,7 +5736,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 (size_t)6 * (size_t)(max_act_k / 64) * sizeof(NcBlockQ8_1_G64));
             if (!(g.d_act_q8 = g.dev_alloc<uint8_t>(act_b, err))) return false;
         }
-        if (impl_->is_gguf) {
+        if (impl_->is_gguf && has_kquant_moe) {
             if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
@@ -6288,7 +6308,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(p.d_group_pkt       = p.dev_alloc<GpuGroupPacket>(PeerCtx::GROUP_PKT_RING, err))) return false;
         if (!(p.d_blocks_finished = p.dev_alloc<int>(1, err))) return false;
         NC_CUDA_CHECK(cudaMemset(p.d_blocks_finished, 0, sizeof(int)));
-        if (impl_->is_gguf) {
+        if (impl_->is_gguf && has_kquant_moe) {
             if (!(p.d_moe_lat_q8   = p.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
             if (!(p.d_moe_glat_q8  = p.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(p.d_moe_inter_q8 = p.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
@@ -7620,8 +7640,18 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                                   gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
                                                   gl.d_argmax_id, gl.d_argmax_val, gl.stream);
                 } else {
-                    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-                    nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                    static const int mtp_short_v = []() {
+                        const char* e = std::getenv("STRATA_NC_MTP_SHORT_VOCAB");
+                        return e ? std::atoi(e) : 0;
+                    }();
+                    NcLinearWeight mtp_out_w = gl.output_w;
+                    int mtp_V = cfg_.vocab_size;
+                    if (mtp_short_v >= 1024 && mtp_short_v < cfg_.vocab_size) {
+                        mtp_V = std::min(cfg_.vocab_size, (mtp_short_v + 31) & ~31);
+                        mtp_out_w.N = mtp_V;
+                    }
+                    nc_linear_f32(gl.cublas, gl.d_final_h, mtp_out_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                    nc_argmax_f32(gl.d_logits, mtp_V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
                 }
                 int pred = 0;
                 cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
