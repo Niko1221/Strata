@@ -529,7 +529,7 @@ struct Engine {
     // measured on NVIDIA pool cards only (sp-pp-pool): the HIP builds keep the old prefill unless NCX_PP_CHUNK / NCX_PP_DEFER=1 ask for it
     int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 0; }();
 #else
-    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 4096; }();  // 0 / <= Tmax: off
+    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 8192; }();  // 0 / <= Tmax: off
 #endif
     bool pp_on = false;
 #if defined(STRATA_USE_HIP)
@@ -2277,16 +2277,17 @@ void Engine::setup_experts() {
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
-            const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
+            const size_t cpu_t = (size_t)std::max(8, std::max(Tmax, pp_max));
+            const size_t cpu_p = (size_t)std::min<size_t>(cpu_t * TOPK, 8192u);  // 24 MiB VRAM for hybrid CPU+GPU prefill tail experts
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
-            h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+            h_ycpu.assign(cpu_p * LAT, 0.f);
             // Pin h_lat and h_ycpu on BOTH CUDA and HIP so phase-1 D2H does not serialize mixer/shared_expert enqueue
             (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
             (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
-            d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_t * TOPK);
+            d_ycpu = dalloc<float>(cpu_p * LAT);
+            d_cpidx = dalloc<int>(cpu_p);
             if (cpu_mapped) {
                 const size_t nm = (size_t)8 * TOPK;
                 if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
@@ -3478,6 +3479,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
+    const bool use_cpu_pp = !decode_like && cpool && T >= 32 && (size_t)T * LAT <= h_lat.size() &&
+                            (std::getenv("NCX_CPU_PP") ? std::atoi(std::getenv("NCX_CPU_PP")) != 0 : (link_gbs > 0.0 && link_gbs < 20.0));
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
@@ -3490,7 +3493,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || use_cpu_pp) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
@@ -3559,6 +3562,46 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
+        }
+    }
+    if (use_cpu_pp && !missing.empty()) {
+        struct Cand { int e; int cnt; double t_cpu; double t_pcie; };
+        std::vector<Cand> cands;
+        cands.reserve(missing.size());
+        const double bw_gbs = (link_gbs > 1.0) ? link_gbs : 12.0;
+        const double pair_ms = std::getenv("NCX_CPU_PP_PAIR_MS") ? std::atof(std::getenv("NCX_CPU_PP_PAIR_MS")) : 0.036;
+        double rem_pcie_ms = 0.0;
+        for (int e : missing) {
+            const int g = base_g + e;
+            const double t_pcie = (double)pack.experts[(size_t)g].bytes / (bw_gbs * 1e6);
+            rem_pcie_ms += t_pcie;
+            if (source_home(g) == HOME_PINNED) {
+                const int cnt = (int)by_e[(size_t)e].size();
+                cands.push_back({e, cnt, pair_ms * (double)cnt, t_pcie});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.cnt < b.cnt; });
+        const int max_cp = (int)(h_ycpu.size() / LAT);
+        const double gpu_floor_ms = 0.15 * rem_pcie_ms;
+        double cpu_ms = 0.0;
+        int cpu_pairs = 0;
+        std::vector<uint8_t> on_cpu(NEXP, 0);
+        for (const Cand& c : cands) {
+            const double next_cpu = cpu_ms + c.t_cpu;
+            const double next_gpu = std::max(rem_pcie_ms - c.t_pcie, gpu_floor_ms);
+            if (cpu_pairs + c.cnt <= max_cp && next_cpu <= next_gpu) {
+                cpu_list.push_back(c.e);
+                on_cpu[(size_t)c.e] = 1;
+                cpu_ms = next_cpu;
+                cpu_pairs += c.cnt;
+                rem_pcie_ms -= c.t_pcie;
+            }
+        }
+        if (!cpu_list.empty()) {
+            std::vector<int> keep;
+            keep.reserve(missing.size() - cpu_list.size());
+            for (int e : missing) if (!on_cpu[(size_t)e]) keep.push_back(e);
+            missing.swap(keep);
         }
     }
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
