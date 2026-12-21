@@ -738,12 +738,21 @@ struct Engine {
     bool pipe_next = false;           // prefill: more of the prompt follows, so go on with it while the next stage reads this chunk
     std::future<void> nxt_job;        // the last job given to the next stage without waiting for it
     void split_drain() { if (nxt_job.valid()) nxt_job.get(); }
+    // DMTP-5: the drafter reads the final hidden rows of the prompt. In a pipelined prefill they come from the next stage, one chunk later.
+    uint16_t* h_fin[2] = {};          // pinned, used in turn like h_hand
+    bf16* d_fin = nullptr;            // the previous chunk's rows, uploaded by split_handoff
+    int fin_under_way = 0, fin_rows = 0;  // rows the next stage is computing / rows in d_fin
+    size_t vram_experts() const {     // experts of this engine's blocks that sit in its VRAM
+        if (!tier.full) return (size_t)std::max(0, tier.nslots - tier.nscratch);
+        return (size_t)NEXP * (size_t)std::count_if(L.begin(), L.end(), [](const Layer& l) { return l.ffn == 2; });
+    }
+    void split_commit(int rows, int new_pos);
     size_t used_base = 0;             // device memory in use before this stage loaded: --vram-gib / --split-vram-gib cap a stage's own share
     bool split_on() const { return stage_lb > 0 || stage_le >= 0; }
     bool owns(int i) const { return i >= stage_lb && (stage_le < 0 || i < stage_le); }
     int stage_end() const { return stage_le < 0 ? (int)L.size() : stage_le; }
     bool split_handoff(int T);
-    void split_run_stage(int T, float* h, bool back);
+    void split_run_stage(int T, float* h, bool back, uint16_t* fin);
     bool peer_staged = false, peer_pool = false;
     std::vector<uint8_t> peer_own1;
     int peer_expert_count = 0;
@@ -1684,12 +1693,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     embed_t = need("tok_embeddings.weight");
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
+    final_norm = up_bf16("norm.weight", 1, H);
+    readout = up_f32("wide_residual_readout.read_logit", 3);
     if (stage_lb == 0) {  // a later stage neither embeds nor predicts
         emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
         CK(cudaMallocHost(&h_emb_raw, (size_t)std::max(tmax, pp_max) * emb_row_bytes));
         lm_head = up_q("output.weight", VOCAB, H);
-        final_norm = up_bf16("norm.weight", 1, H);
-        readout = up_f32("wide_residual_readout.read_logit", 3);
     }
     {
         std::vector<uint16_t> ones(LAT, f2bf(1.0f));
@@ -4698,13 +4707,21 @@ void Engine::forward(const int* ids, int T) {
 // prefill (pipe_next) nothing comes back: the next stage reads this chunk while this stage reads the following one. Returns true in that case.
 bool Engine::split_handoff(int T) {
     const size_t nb = (size_t)T * R * H * 4;
-    const bool back = !pipe_next;
+    const bool back = !pipe_next, hist = record_hist;
     float* h = h_hand[hand_b];
+    uint16_t* fin = pipe_next ? h_fin[hand_b] : nullptr;
     hand_b ^= 1;
     CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     split_drain();  // at most one chunk is under way: the next stage has finished the previous one, so the other buffer is free again
-    nxt_job = nxt_w->submit([this, T, h, back] { nxt->split_run_stage(T, h, back); });
+    fin_rows = fin_under_way;
+    if (fin_rows) CK(cudaMemcpyAsync(d_fin, h_fin[hand_b], (size_t)fin_rows * H * 2, cudaMemcpyHostToDevice, st));
+    fin_under_way = fin ? T : 0;
+    nxt_job = nxt_w->submit([this, T, h, back, fin, hist] {
+        nxt->record_hist = hist;  // a verify window: every stage keeps what gdp_commit needs
+        nxt->split_run_stage(T, h, back, fin);
+        nxt->record_hist = false;
+    });
     if (!back) { pos += T; return true; }
     split_drain();
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
@@ -4712,12 +4729,25 @@ bool Engine::split_handoff(int T) {
 }
 
 // Layer split, next stage, on its thread: the streams in, this stage's blocks, the streams out.
-void Engine::split_run_stage(int T, float* h, bool back) {
+void Engine::split_run_stage(int T, float* h, bool back, uint16_t* fin) {
     const size_t nb = (size_t)T * R * H * 4;
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
     forward(nullptr, T);
     if (back) CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
+    if (fin) {
+        nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, false, nullptr);
+        CK(cudaMemcpyAsync(fin, d_final_h, (size_t)T * H * 2, cudaMemcpyDeviceToHost, st));
+    }
     CK(cudaStreamSynchronize(st));
+}
+
+// Layer split, after a verify window: the next stage keeps the first `rows` rows too (its next job sees the committed state).
+void Engine::split_commit(int rows, int new_pos) {
+    Engine* n = nxt;
+    nxt_job = nxt_w->submit([n, rows, new_pos] {
+        ncx::launch_gdp_commit(n->mtp.d_gdp_commit, n->mtp.n_gdp_commit, rows, GDP_HEADS, -1e30f, n->st);
+        n->pos = new_pos;
+    });
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
@@ -4978,12 +5008,11 @@ int main(int argc, char** argv) {
     }
     if (split_k > 0) {
         const char* no = cmd != "serve" ? "another command than serve" : peer_dev_arg != -1 ? "--peer-device" : !vision_pack.empty() ? "--vision"
-                       : !dmtp_path.empty() ? "--dmtp5" : spec_arg > 0 ? "--spec 1" : conv_cache_mib_arg > 0 ? "--conversation-cache-mib" : nullptr;
+                       : conv_cache_mib_arg > 0 ? "--conversation-cache-mib" : nullptr;
 #if defined(STRATA_USE_HIP)
         no = "the HIP build";
 #endif
         if (no) { std::fprintf(stderr, "--layer-split does not support %s\n", no); return 2; }
-        spec_arg = 0;
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
@@ -5102,20 +5131,27 @@ int main(int argc, char** argv) {
         n->vram_cap_gib = split_vram_gib;
         n->ram_gib = ram_gib_arg;
         n->cpu_threads = cpu_experts_arg;
+        n->want_hist = e.want_hist;
         e.nxt_w = std::make_unique<SplitWorker>(split_dev);
         bool ok = false;
         e.nxt_w->run([&] { ok = n->load(model, ctx, tmax); });
         if (!ok) return 1;
         if (n->arch.cls != e.arch.cls) { std::fprintf(stderr, "--layer-split needs two GPUs of the same architecture (the kernel choice is per process)\n"); return 2; }
         for (float*& h : e.h_hand) CK(cudaHostAlloc((void**)&h, (size_t)tmax * R * H * 4, cudaHostAllocPortable));
+        if (!dmtp_path.empty()) {
+            for (uint16_t*& h : e.h_fin) CK(cudaHostAlloc((void**)&h, (size_t)tmax * H * 2, cudaHostAllocPortable));
+            e.d_fin = e.dalloc<bf16>((size_t)tmax * H);
+        }
         e.nxt = n;
     }
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
-        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
+        const double covered = e.nxt ? (double)(e.vram_experts() + e.nxt->vram_experts()) / (double)std::max<size_t>(1, e.pack.experts.size())
+                             : e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
+        if (g_serve_spec && e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         std::string conv_identity;
         if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model and drafter files
