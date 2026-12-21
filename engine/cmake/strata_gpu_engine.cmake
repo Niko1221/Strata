@@ -1338,6 +1338,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(ple_iq4nl_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
+  if(STRATA_ENABLE_CUDA AND STRATA_HAVE_Q4S_BUILD)
+    add_executable(photon_causal_prefix_test src/kernels/photon_causal_prefix_test.cpp)
+    target_include_directories(photon_causal_prefix_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(photon_causal_prefix_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME photon_causal_prefix_test COMMAND photon_causal_prefix_test)
+    set_tests_properties(photon_causal_prefix_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)

@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <mutex>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -191,20 +193,99 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
 }
+static bool hc_cos_debug_host() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HC_COS_DEBUG");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+static float hc_shrink_alpha_host() {
+    static const float a = [] {
+        const char* v = std::getenv("STRATA_HC_SHRINK");
+        if (v == nullptr || v[0] == '\0') return 0.0f;
+        const float x = std::atof(v);
+        return (x > 0.0f && x <= 1.0f) ? x : 0.0f;
+    }();
+    return a;
+}
+
+// The diagnostic uses one bounded slot per device. A stream capture must
+// never record the readback or clear another request's in-flight sums.
+constexpr int64_t HC_COS_DBG_T = 32768;
+__device__ float hc_cos_dbg[3 * HC_COS_DBG_T];
+
+struct MixDiagnostic {
+    float* sums = nullptr;
+    int64_t rows;
+    cudaStream_t stream;
+    std::unique_lock<std::mutex> lock;
+
+    MixDiagnostic(int64_t t, void* st) : rows(t), stream((cudaStream_t)st) {
+        if (!hc_cos_debug_host() || t < 1 || t > HC_COS_DBG_T) return;
+        cudaStreamCaptureStatus capture{};
+        if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return;
+        static std::mutex owner;
+        lock = std::unique_lock<std::mutex>(owner);
+        void* ptr = nullptr;
+#if defined(__HIPCC__)
+        if (hipGetSymbolAddress(&ptr, HIP_SYMBOL(hc_cos_dbg)) != hipSuccess) return;
+#else
+        if (cudaGetSymbolAddress(&ptr, hc_cos_dbg) != cudaSuccess) return;
+#endif
+        if (ptr && cudaMemsetAsync(ptr, 0, sizeof(float) * rows * 3, stream) == cudaSuccess)
+            sums = static_cast<float*>(ptr);
+    }
+
+    void report(const char* path) const {
+        if (!sums) return;
+        std::vector<float> v(size_t(rows) * 3);
+        if (cudaMemcpyAsync(v.data(), sums, sizeof(float) * v.size(), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) return;
+        double sum = 0.0, minimum = 1.0;
+        int below = 0;
+        for (int64_t i = 0; i < rows; ++i) {
+            const double dot = v[3*i], orig = v[3*i+1], changed = v[3*i+2];
+            const double cos = orig > 0 && changed > 0 ? dot / std::sqrt(orig * changed) :
+                               (orig == changed ? 1.0 : 0.0);
+            sum += cos;
+            if (cos < minimum) minimum = cos;
+            if (cos < 0.9) ++below;
+        }
+        std::fprintf(stderr, "[hc-cos] %s T=%lld alpha=%.3f cos mean=%.5f min=%.5f below0.9=%d\n",
+                     path, (long long)rows, hc_shrink_alpha_host(), sum/rows, minimum, below);
+    }
+};
+
+// STRATA_HC_SHRINK blends the original gated average toward the
+// unweighted stream average. Alpha zero preserves the original FMA order.
+__device__ __forceinline__ float hc_mix_adjust(float value, float sum, float alpha, float* stats, int64_t t) {
+    const float adjusted = alpha > 0.0f ? fmaf(alpha, sum / float(HC), (1.0f-alpha)*value) : value;
+    if (stats) {
+        atomicAdd(stats+3*t, value*adjusted);
+        atomicAdd(stats+3*t+1, value*value);
+        atomicAdd(stats+3*t+2, adjusted*adjusted);
+    }
+    return adjusted;
+}
+
+template<bool Adjust>
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
-                                int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+                                int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo, float alpha, float* stats) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    float s = 0.0f, sum = 0.0f;
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
         s = fmaf(x, sigm(g[j]), s);
+        if constexpr (Adjust) sum += x;
     }
     s /= (float) HC;
+    if constexpr (Adjust) s = hc_mix_adjust(s, sum, alpha, stats, t);
     if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
@@ -1242,19 +1323,23 @@ __global__ void gr_silu4_kernel(const float4* __restrict__ lo, uint2* __restrict
     const uint16_t h3 = act16(x3 / (1.0f + __expf(-x3)));
     lo16[i] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
 }
+template<bool Adjust>
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
-                              uint16_t* __restrict__ mixed16_lo) {
+                              uint16_t* __restrict__ mixed16_lo, float alpha, float* stats) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    float s = 0.0f, sum = 0.0f;
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        s = fmaf(xn[j], sigm(g[j]), s);
+        const float x = xn[j];
+        s = fmaf(x, sigm(g[j]), s);
+        if constexpr (Adjust) sum += x;
     }
     s /= (float) HC;
+    if constexpr (Adjust) s = hc_mix_adjust(s, sum, alpha, stats, t);
     if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
@@ -1301,20 +1386,23 @@ __global__ void gr_norm_rs_rb16_kernel(const uint16_t* __restrict__ R16, const f
         o[d] = f16img ? hf(x) : act16(x);
     }
 }
+template<bool Adjust>
 __global__ void gr_mix_r_rb16_kernel(const uint16_t* __restrict__ R16, const float* __restrict__ rs,
                                     const float* __restrict__ w, const float* __restrict__ g, float* __restrict__ mixed,
-                                    uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+                                    uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T, float alpha, float* stats) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    float s = 0.0f, sum = 0.0f;
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
         const float x = __uint_as_float((uint32_t) R16[j] << 16) * rs[t * HC + c] * w[c * N + d];
         s = fmaf(x, sigm(g[j]), s);
+        if constexpr (Adjust) sum += x;
     }
     s /= (float) HC;
+    if constexpr (Adjust) s = hc_mix_adjust(s, sum, alpha, stats, t);
     if (mixed) mixed[i] = s;
     if (mixed16) mixed16[i] = act16(s);
     if (mixed_h) mixed_h[i] = hf(s);
@@ -4639,14 +4727,14 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
-template <bool R16 = false>
+template <bool R16, bool Adjust = false>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
                                                               const void* __restrict__ R_raw, const float* __restrict__ rs,
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
-                                                              int64_t T) {
+                                                              int64_t T, float alpha, float* stats) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
@@ -4767,6 +4855,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     }
     // Stream-pipelined epilogue: double-buffer R[c] via 128B-coalesced cp.async.cg, keeping exact gr_mix_r_kernel order
     float smv[2][2][2][2];
+    float um[2][2][2][2] = {};
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -4811,6 +4900,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                     const float x0 = r2.x * rsc_eff * w2_reg[s].x, x1 = r2.y * rsc_eff * w2_reg[s].y;   // gr_mix_r_kernel's order
                     smv[mt][h][s][0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[mt][h][s][0]);
                     smv[mt][h][s][1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[mt][h][s][1]);
+                    if constexpr (Adjust) {
+                        um[mt][h][s][0] += x0;
+                        um[mt][h][s][1] += x1;
+                    }
                 }
             }
     }
@@ -4823,8 +4916,14 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int col = wn * 16 + s * 8 + (lane & 3) * 2;
-                const float v0 = smv[mt][h][s][0] / (float) HC;
-                const float v1 = smv[mt][h][s][1] / (float) HC;
+                float v0 = smv[mt][h][s][0] / (float) HC;
+                float v1 = smv[mt][h][s][1] / (float) HC;
+                if constexpr (Adjust) {
+                    const int64_t t = t0 + r;
+                    float* valid = t < T ? stats : nullptr;
+                    v0 = hc_mix_adjust(v0, um[mt][h][s][0], alpha, valid, t);
+                    v1 = hc_mix_adjust(v1, um[mt][h][s][1], alpha, valid, t);
+                }
                 if (mixed) {
                     const int sw_f = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
                     *reinterpret_cast<float2*>(&sm.out.sF[r][sw_f]) = make_float2(v0, v1);
@@ -4992,7 +5091,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
 #if defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
-        if (T > 0 && strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MIX4", false) &&
+        if (T > 0 && !hc_cos_debug_host() && hc_shrink_alpha_host() == 0.0f &&
+            strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MIX4", false) &&
             (((uintptr_t) R | (uintptr_t) w_norm | (uintptr_t) gated) & 15u) == 0 &&
             (mixed == nullptr || (((uintptr_t) mixed) & 15u) == 0) &&
             (mixed16 == nullptr || (((uintptr_t) mixed16) & 7u) == 0) &&
@@ -5005,8 +5105,17 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
         }
     }
 #endif
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h, mixed16_lo);
+    const float alpha = hc_shrink_alpha_host();
+    if (alpha > 0.0f || hc_cos_debug_host()) {
+        MixDiagnostic debug(T, stream);
+        gr_mix_r_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                          mixed_h, mixed16_lo, alpha, debug.sums);
+        check("gr_mix_r adjusted");
+        debug.report("gr_mix_r");
+        return;
+    }
+    gr_mix_r_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                          mixed_h, mixed16_lo, 0.0f, nullptr);
     check("gr_mix_r");
 }
 bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_norm, const uint16_t* wd,
@@ -5093,8 +5202,17 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return good;
     });
     if (!ok) return false;
+    const float alpha = hc_shrink_alpha_host();
+    if (alpha > 0.0f || hc_cos_debug_host()) {
+        MixDiagnostic debug(T, stream);
+        gr_upmix_cuda_kernel<false, true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, alpha, debug.sums);
+        check("gr_upmix adjusted");
+        debug.report("gr_upmix");
+        return true;
+    }
     gr_upmix_cuda_kernel<false><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, 0.0f, nullptr);
     check("gr_upmix");
     return true;
 #endif
@@ -5126,8 +5244,17 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
         return good;
     });
     if (!ok) return false;
+    const float alpha = hc_shrink_alpha_host();
+    if (alpha > 0.0f || hc_cos_debug_host()) {
+        MixDiagnostic debug(T, stream);
+        gr_upmix_cuda_kernel<true, true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+        lo16, w_up, R16, rs, w_norm, mixed, mixed16, mixed_h, T, alpha, debug.sums);
+        check("gr_upmix_r16 adjusted");
+        debug.report("gr_upmix_r16");
+        return true;
+    }
     gr_upmix_cuda_kernel<true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R16, rs, w_norm, mixed, mixed16, mixed_h, T);
+        lo16, w_up, R16, rs, w_norm, mixed, mixed16, mixed_h, T, 0.0f, nullptr);
     check("gr_upmix_r16");
     return true;
 #endif
@@ -5619,7 +5746,15 @@ void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t*
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    gr_mix_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
+    const float alpha = hc_shrink_alpha_host();
+    if (alpha > 0.0f || hc_cos_debug_host()) {
+        MixDiagnostic debug(T, stream);
+        gr_mix_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo, alpha, debug.sums);
+        check("gr_mix adjusted");
+        debug.report("gr_mix");
+        return;
+    }
+    gr_mix_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo, 0.0f, nullptr);
     check("gr_mix");
 }
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
@@ -5639,7 +5774,15 @@ void gr_norm_rs_rb16(const uint16_t* R16, const float* w_norm, float eps, float*
     check("gr_norm_rs_rb16");
 }
 void gr_mix_r_rb16(const uint16_t* R16, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
-    gr_mix_r_rb16_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R16, rs, w_norm, gated, mixed, mixed16, mixed_h, T);
+    const float alpha = hc_shrink_alpha_host();
+    if (alpha > 0.0f || hc_cos_debug_host()) {
+        MixDiagnostic debug(T, stream);
+        gr_mix_r_rb16_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R16, rs, w_norm, gated, mixed, mixed16, mixed_h, T, alpha, debug.sums);
+        check("gr_mix_r_rb16 adjusted");
+        debug.report("gr_mix_r_rb16");
+        return;
+    }
+    gr_mix_r_rb16_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R16, rs, w_norm, gated, mixed, mixed16, mixed_h, T, 0.0f, nullptr);
     check("gr_mix_r_rb16");
 }
 void gr_write_rb16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {

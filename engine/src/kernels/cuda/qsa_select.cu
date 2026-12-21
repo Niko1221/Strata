@@ -5973,6 +5973,13 @@ constexpr int kPhotonL1 = 16;                    // 16 blocks = 64 tokens
 constexpr int kPhotonL2 = 16;                    // 16 L1 nodes = 256 blocks = 1024 tokens
 constexpr int kPhotonL2Blocks = kPhotonL1 * kPhotonL2;
 
+// The shared hierarchy can include keys completed by later queries in this window.
+// Use only complete L2 nodes for this query, including when it is the sole row.
+// The remaining [end, n_bid) blocks get exact scores without bounds or shortcuts.
+__device__ __forceinline__ int64_t photon_coarse_end(int64_t n_bid) {
+    return (n_bid / kPhotonL2Blocks) * kPhotonL2Blocks;
+}
+
 struct PhotonLayout {
     int64_t max_l1, max_l2;
     uint64_t off_c1, off_e1, off_r1, off_c2, off_e2, off_r2;
@@ -6331,6 +6338,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) photon_l2_score_kernel(const
     const int64_t n_l2 = (n_bid + kPhotonL2Blocks - 1) / kPhotonL2Blocks;
     const int64_t s = (int64_t) blockIdx.x * SCORE_WARPS + warp;
     if (s >= n_l2 || s >= max_l2) return;
+    if (s * kPhotonL2Blocks >= photon_coarse_end(n_bid)) {
+        if (lane == 0) {
+            ub2_out[qi * max_l2 + s] = INFINITY;
+            lb2_out[qi * max_l2 + s] = -1.0f;
+        }
+        return;
+    }
 
     const float4 c4 = *reinterpret_cast<const float4*>(c2 + s * IDX_DIM + lane * 4);
     const float4 e4 = *reinterpret_cast<const float4*>(e2 + s * IDX_DIM + lane * 4);
@@ -6511,6 +6525,14 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) photon_l1_score_kernel(const
     const int64_t n_l1 = (n_bid + kPhotonL1 - 1) / kPhotonL1;
     const int64_t g = (int64_t) blockIdx.x * SCORE_WARPS + warp;
     if (g >= n_l1 || g >= max_l1) return;
+    // Even a complete child of a partial parent must bypass the parent's prune.
+    if (g * kPhotonL1 >= photon_coarse_end(n_bid)) {
+        if (lane == 0) {
+            ub1_out[qi * max_l1 + g] = INFINITY;
+            lb1_out[qi * max_l1 + g] = -1.0f;
+        }
+        return;
+    }
 
     const float tau2 = tau2_in[qi];
     const float tol2 = fmaxf(1e-5f, 1e-5f * fabsf(tau2));
@@ -6614,7 +6636,9 @@ __global__ void __launch_bounds__(256) photon_l1_thresh_compact_kernel(const flo
     const int64_t qi = blockIdx.x;
     const int64_t n_bid = steps[qi * kStepCount + kStepNBid];
     const int64_t n_l1 = (n_bid + kPhotonL1 - 1) / kPhotonL1;
-    const int64_t n_full = n_bid / kPhotonL1;
+    // Only this prefix may contribute to the threshold. Compaction below
+    // unconditionally keeps all groups past it, up to this query's n_l1.
+    const int64_t n_full = photon_coarse_end(n_bid) / kPhotonL1;
     const int m_need = (int) ((cap_blocks + kPhotonL1 - 1) / kPhotonL1);
     const int tid = threadIdx.x;
 
@@ -6774,6 +6798,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) photon_fine_score_kernel(con
     constexpr int64_t kPhotonSinkBlocks = 2;
     constexpr int64_t kPhotonLocalBlocks = 16;
     constexpr int64_t kPhotonMidBlocks = 2048;
+    const int64_t coarse_end = photon_coarse_end(n_bid);
 
     for (int64_t task = warp_global; task < total_tasks; task += grid_warps) {
         int64_t b = 0;
@@ -6786,7 +6811,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) photon_fine_score_kernel(con
         }
         if (b >= max_blocks) continue;
 
-        const bool is_protected = (b < kPhotonSinkBlocks) || (b + kPhotonLocalBlocks >= n_bid);
+        const bool is_protected = b >= coarse_end || (b < kPhotonSinkBlocks) || (b + kPhotonLocalBlocks >= n_bid);
         if (b < n_bid && !is_protected && router_eps > 0.0f) {
             const int64_t g = b / kPhotonL1;
             const float ub1 = ub1_in[qi * max_l1 + g];
