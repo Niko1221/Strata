@@ -154,7 +154,7 @@ struct DFlash {
     DFlash(const DFlash&) = delete;
     DFlash& operator=(const DFlash&) = delete;
     ~DFlash() {
-        for (auto p : allocations) cudaFree(p);
+        for (auto p : allocations) (void) cudaFree(p);   // destructor: nothing to report to; HIP marks the type nodiscard
     }
 
     [[noreturn]] static void fail(const std::string& msg) {
