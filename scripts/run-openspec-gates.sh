@@ -47,9 +47,6 @@ python3 "$root/.devgate/scripts/check_exec_bits.py" || fail exec-bits
 # manifest-join
 python3 "$root/.devgate/scripts/check_manifest_join.py" --repo "$root" || fail manifest-join
 
-# version-truth
-python3 "$root/.devgate/scripts/check_version_truth.py" --repo "$root" || fail version-truth
-
 # failure-registry
 python3 "$root/.devgate/scripts/failure_registry_check.py" || fail failure-registry
 

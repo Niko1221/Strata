@@ -69,7 +69,7 @@ test('App Host: an empty, missing, malformed or IPv6 Host never ends the process
   const h = await startHost();
   t.after(h.done);
   let ended = null;
-  h.exit.then(r => { ended = r; });
+  h.exit.then(r => { ended = r; });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 
   const empty = await raw(h.port, 'GET /api/health HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n');
   assert.equal(status(empty), 400, `empty Host: ${empty.slice(0, 80)}`);

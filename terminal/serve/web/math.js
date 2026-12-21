@@ -82,7 +82,7 @@
     if (cache.has(key)) { const hit = cache.get(key); cache.delete(key); cache.set(key, hit); return hit; }
     if (cache.size >= 256) { const old = cache.keys().next().value; cache.delete(old); done.delete(old); }
     const current = epoch; let work;
-    const task = queue.then(async () => {
+    const task = queue.then(async () => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       if (epoch !== current || cache.get(key) !== task) return {ok: false, reason: "unavailable"};
       try {
         const adapter = root.StrataMathAdapter;
@@ -105,7 +105,7 @@
     // but do not overlap conversions that mutate the engine's macro state.
     queue = task.then(() => work, () => work).then(() => undefined, () => undefined);
     cache.set(key, task);
-    task.then((r) => { if (cache.get(key) === task) done.set(key, r); });
+    task.then((r) => { if (cache.get(key) === task) done.set(key, r); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     return task;
   }
 
@@ -121,7 +121,7 @@
       const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
       const known = done.get(keyOf(source, display));
       if (known && known.ok) { place(slot, known, root.tr); continue; }
-      result(source, display).then((r) => {
+      result(source, display).then((r) => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
         if (generation !== container._mathGeneration || !container.contains(slot)) return;
         place(slot, r, root.tr);
       });

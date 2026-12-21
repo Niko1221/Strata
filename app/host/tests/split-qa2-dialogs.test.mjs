@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
+const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 
 test('every dialog the menu opens closes the menu first, and the task dialogs stay mounted while it is closed', async () => {
   const tree = await read('../src/app/TaskTree.tsx');

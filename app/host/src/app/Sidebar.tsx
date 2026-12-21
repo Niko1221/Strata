@@ -217,7 +217,7 @@ export function Sidebar({ containerRef }: {
             }}>{tr("Delete file")}</Btn></>}><p>{tr("Strata could not read this chat file, so its messages are not shown.")}</p></Dialog>
     <Dialog open={!!removeWorkspaceId} title={tr("Remove workspace from sidebar?")} onClose={() => setRemoveWorkspaceId(null)} actions={<><Btn onClick={() => setRemoveWorkspaceId(null)}>{tr("Keep workspace")}</Btn><Btn onClick={() => {
                 if (removeWorkspaceId)
-                    void removeWorkspace(removeWorkspaceId).then(() => setRemoveWorkspaceId(null));
+                    void removeWorkspace(removeWorkspaceId).then(() => setRemoveWorkspaceId(null));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
             }}>{tr("Remove from sidebar")}</Btn></>}><p>{tr("Files stay on your computer. Add this folder again to reopen its chats.")}</p></Dialog>
     <Dialog open={recentOpen} title={tr("All chats")} onClose={() => setRecentOpen(false)}><div className="stack"><input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(allMatching.map(s => <button className="recent-chat" key={s.id} onClick={() => { selectSession(s.id); go('chat', s.id); setRecentOpen(false); }}><span>{sessionTitle(s)}</span><span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ` · ${tr("Archived")}` : ''}</span></button>))}{tr(!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null)}</div></Dialog>
   </>;

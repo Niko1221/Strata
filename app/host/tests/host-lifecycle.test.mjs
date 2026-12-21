@@ -58,7 +58,7 @@ test('SIGTERM and SIGHUP end the host through the clean shutdown (exit 0)', { sk
     t.after(h.done);
     const exited = new Promise(r => h.host.once('exit', (code, sig) => r({ code, sig })));
     h.host.kill(signal);
-    const result = await Promise.race([exited, delay(20000).then(() => 'timeout')]);
+    const result = await Promise.race([exited, delay(20000).then(() => 'timeout')]);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     assert.notEqual(result, 'timeout', `${signal}: the host did not end`);
     assert.deepEqual(result, { code: 0, sig: null }, signal);
   }

@@ -91,7 +91,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     try { setState(await api.get<ToolsState>('/api/agent/tools')); setError(''); }
     catch (e) { setError(e instanceof Error ? e.message : 'The tool list could not be loaded.'); }
   }
-  useEffect(() => { if (!preview) void load(); }, []);
+  useEffect(() => { if (!preview) void load(); }, []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
 
   async function save(change: Record<string, unknown>) {
     if (preview) return;

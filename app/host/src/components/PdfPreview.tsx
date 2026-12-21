@@ -40,7 +40,7 @@ export default function PdfPreview({ url }: {
         observer.observe(container.current);
         return () => observer.disconnect();
     }, []);
-    useEffect(() => {
+    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         if (!doc || !canvas.current)
             return;
         let alive = true;

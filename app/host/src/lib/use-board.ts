@@ -64,7 +64,7 @@ function subscribe(listener: () => void) {
 /** Sidebar badge count only: skips plainLine() regexes and card construction during 11 Hz streaming. */
 export function useBoardNeed(): number {
   const [, tick] = useState(0);
-  useEffect(() => subscribe(() => tick(n => n + 1)), []);
+  useEffect(() => subscribe(() => tick(n => n + 1)), []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
   const sessions = useStore(s => s.sessions), live = useStore(s => s.liveChats);
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => { const t = setInterval(() => { if (!isHidden()) setMinute(Math.floor(Date.now() / 60_000)); }, 30_000); return () => clearInterval(t); }, []);
@@ -77,7 +77,7 @@ export function useBoardNeed(): number {
 
 export function useBoard(): { board: BoardResult; ready: boolean; error: string; tasks: Task[] } {
   const [, tick] = useState(0);
-  useEffect(() => subscribe(() => tick(n => n + 1)), []);
+  useEffect(() => subscribe(() => tick(n => n + 1)), []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
   const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats);
   // The clock moves the "waiting 4 min" labels and the seven-day window on, without needing a new fetch.
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));

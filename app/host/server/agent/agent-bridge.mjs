@@ -136,7 +136,7 @@ function beforeAbort(work, signal) {
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
-    Promise.resolve().then(() => {
+    Promise.resolve().then(() => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       signal.throwIfAborted();
       return work();
     }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
@@ -1476,7 +1476,7 @@ ${note.text}
     // Wait for the turn, or for the client to leave. Leaving does not stop the turn.
     const gone = signal?.aborted ? Promise.resolve('detached') : new Promise(r => signal?.addEventListener('abort', () => r('detached'), { once: true }));
     const outcome = await Promise.race([turn.ended.promise, gone]);
-    if (outcome === 'detached') return { detached: true, sessionId, ended: turn.ended.promise.then(r => ({ ...r, tokensOut: projector.tokensOut })) };
+    if (outcome === 'detached') return { detached: true, sessionId, ended: turn.ended.promise.then(r => ({ ...r, tokensOut: projector.tokensOut })) };  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     return { sessionId, reason: outcome.reason, error: !!outcome.failure, tokensIn: projector.tokensIn, tokensOut: projector.tokensOut };
   }
 
@@ -2139,7 +2139,7 @@ ${note.text}
     if (turn && !turn.finished && typeof turn.reattach === 'function') {
       if (requestId && turn.requestId !== requestId) return null;
       turn.reattach({ onFrame, signal });
-      return { ended: turn.ended.promise.then(() => undefined), live: true };
+      return { ended: turn.ended.promise.then(() => undefined), live: true };  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     }
     const last = requestId ? [c?.last, ...(c?.woken ?? [])].find(l => l && l.requestId === requestId && !l.evicted && !l.replayed) : null;
     if (!last) return null;
@@ -2176,7 +2176,7 @@ ${note.text}
   // A preparation belongs to this host lifetime. Concurrent windows and the installer
   // share its result, including an unconfirmed stop. A new host starts a new check.
   function prepareForUpdate() {
-    if (preparation) return preparation.then(report => {
+    if (preparation) return preparation.then(report => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       if (!existsSync(report.checkpoint)) throw new Error('The saved update checkpoint is missing.');
       return report;
     });

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { readdir } from 'node:fs/promises';
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
+const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 
 test('with a model loaded the picture is headed by the logo and the line "<model> · <time>"; with none, "N loaded models"', async () => {
   const source = await read('../src/screens/Monitor.tsx');

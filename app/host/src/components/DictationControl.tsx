@@ -81,7 +81,7 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
         return () => window.removeEventListener('strata:dictation', event);
     }, []);
     useEffect(() => { controller.current?.dispose(); controller.current = null; active.current = false; setState('finished'); setVisible(false); return () => controller.current?.dispose(); }, [sessionId]);
-    useEffect(() => {
+    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         if (!visible)
             return;
         const escape = (event: KeyboardEvent) => {

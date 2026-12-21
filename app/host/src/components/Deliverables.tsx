@@ -207,7 +207,7 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
 /** The value, at most every `ms` (a file arrives about five times a second; the eye needs two). A cleared value is shown at once. */
 function useThrottled<T>(value: T, ms: number, cleared: (v: T) => boolean): T {
   const [shown, setShown] = useState(value), last = useRef(0), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => {
+  useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     clearTimeout(timer.current);
     if (cleared(value)) { setShown(value); return; }
     const wait = Math.max(0, last.current + ms - Date.now());

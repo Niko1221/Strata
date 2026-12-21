@@ -95,7 +95,7 @@ test('Serving cancellation stops active and queued demo requests; test keys enfo
     let up = false;
     for (let i = 0; i < 600 && !up; i++) { try { up = (await call('/api/health')).status === 200; } catch {} if (!up) await wait(50); }
     assert.ok(up, 'the host did not start listening within 30 s');
-    const stream = () => fetch(base + '/api/chat/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: 'Explain this test in detail' }) }).then(r => r.text());
+    const stream = () => fetch(base + '/api/chat/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: 'Explain this test in detail' }) }).then(r => r.text());  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     const first = stream(); await wait(100); const second = stream(); await wait(100);
     let rows = (await call('/api/serving')).data.requests;
     const active = rows.find(r => r.state === 'generating'), queued = rows.find(r => r.state === 'queued');

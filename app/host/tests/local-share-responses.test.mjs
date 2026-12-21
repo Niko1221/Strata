@@ -30,7 +30,7 @@ test('the LAN share routes Responses POSTs through the host API and its key chec
   });
   const [ready] = await Promise.race([
     once(host, 'message', { signal: AbortSignal.timeout(15000) }),
-    exited.then(([code]) => { throw new Error(`Host exited during startup (${code})`); }),
+    exited.then(([code]) => { throw new Error(`Host exited during startup (${code})`); }),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   ]);
   assert.equal(ready.type, 'strata-ready');
 

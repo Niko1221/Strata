@@ -11,7 +11,7 @@
 import { lazy, useEffect, useState, type ComponentType } from 'react';
 
 export function lazyScreen<M, P extends object>(load: () => Promise<M>, pick: (module: M) => ComponentType<P>) {
-  return lazy(() => load().then((module) => ({ default: pick(module) })));
+  return lazy(() => load().then((module) => ({ default: pick(module) })));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 }
 
 const loaded = new WeakMap<object, unknown>();

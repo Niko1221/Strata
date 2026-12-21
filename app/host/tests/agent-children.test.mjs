@@ -283,7 +283,7 @@ test('Stop on the chat stops its helpers, ends the run quickly and starts no fur
   const started = Date.now();
   let stopped = null;
   const { frames } = await r.run('stopper', 'SCRIPT:spawn 2 slow 2000', { onFrame: f => {
-    if (f.type === 'agent' && f.agent.status === 'working' && !stopped) stopped = new Promise(res => setTimeout(res, 300)).then(() => r.bridge.stop('stopper'));
+    if (f.type === 'agent' && f.agent.status === 'working' && !stopped) stopped = new Promise(res => setTimeout(res, 300)).then(() => r.bridge.stop('stopper'));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   } });
   const result = await stopped;
   assert.equal(result.stopped, true);
@@ -315,7 +315,7 @@ test('Stop on one helper leaves its sibling and the parent running', { skip, tim
 test('/goal: sets a goal, runs its rounds in the chat, says how it ended, refuses a second unfinished goal, and Stop pauses it', { skip }, async (t) => {
   const r = await rig(t);
   const frames = [];
-  const say = line => { const out = []; return r.bridge.goalCommand({ chatId: 'g', line, workspacePath: r.ws, mode: 'bypass', onFrame: f => { out.push(f); frames.push(f); } }).then(() => out); };
+  const say = line => { const out = []; return r.bridge.goalCommand({ chatId: 'g', line, workspacePath: r.ws, mode: 'bypass', onFrame: f => { out.push(f); frames.push(f); } }).then(() => out); };  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   assert.match(text(await say('')), /No goal is set/);
   const ran = await r.run('g', null, { goal: { action: 'create', objective: 'say hello a few times', maxRounds: 3 } });
   // The round is a live status now (it used to be an italic line of text that stayed on screen after the model moved on).

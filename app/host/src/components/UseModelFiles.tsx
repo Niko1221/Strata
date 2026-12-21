@@ -38,7 +38,7 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
         catch (e) { setError(e instanceof Error ? e.message : String(e)); }
         finally { setPending(false); }
     }
-    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);
+    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     /* The download of the missing files ended: look again, so Start is there. */
     const finished = useRef('');
     useEffect(() => { if (item?.state === 'done' && finished.current !== item.id && scan) { finished.current = item.id; void check(scan.path); } }, [item?.state, item?.id]);

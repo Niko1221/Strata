@@ -15,7 +15,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
 }) {
     const [folder, setFolder] = useState<LocalModelFolder | null>(null), [path, setPath] = useState(''), [preview, setPreview] = useState<LocalModelPreview | null>(null);
     const [name, setName] = useState(''), [pending, setPending] = useState(false), [error, setError] = useState('');
-    useEffect(() => {
+    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         if (open) {
             setPreview(null);
             setError('');

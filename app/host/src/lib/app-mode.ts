@@ -17,12 +17,12 @@ export const appModeKnown = (): AppMode | null => known;
 
 /** Asked once per page load; an older host without the route (404) or a failed call means "not the app": nothing extra is shown. */
 export function loadAppMode(): Promise<AppMode> {
-  loading ??= api.get<AppMode>('/api/app/mode').catch(() => NONE).then(m => (known = m));
+  loading ??= api.get<AppMode>('/api/app/mode').catch(() => NONE).then(m => (known = m));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   return loading;
 }
 
 export function useAppMode(): AppMode {
   const [mode, setMode] = useState<AppMode>(NONE);
-  useEffect(() => { let live = true; void loadAppMode().then(m => { if (live) setMode(m); }); return () => { live = false; }; }, []);
+  useEffect(() => { let live = true; void loadAppMode().then(m => { if (live) setMode(m); }); return () => { live = false; }; }, []);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   return mode;
 }

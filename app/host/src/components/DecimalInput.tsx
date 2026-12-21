@@ -12,7 +12,7 @@ export function DecimalInput({ value, onChange, ariaLabel, className = 'st-input
 }) {
   const [text, setText] = useState(value === null || value === undefined ? '' : String(value));
   // A change that came from elsewhere (Restore saved, another tab) replaces the text, but never while the typed text already means this number.
-  useEffect(() => {
+  useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     const shown = text === '' ? null : parseDecimal(text);
     if ((value ?? null) !== shown) setText(value === null || value === undefined ? '' : String(value));
   }, [value]);

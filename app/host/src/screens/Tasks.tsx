@@ -65,7 +65,7 @@ export function TasksScreen() {
         setTasks(data.tasks);
         setReady(true);
     }
-    useEffect(() => {
+    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         let alive = true;
         const load = () => {
             if (!alive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'))

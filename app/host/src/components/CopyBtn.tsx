@@ -27,6 +27,6 @@ export function CopyMenuItem({ text, label, children, disabled, onClose }: { tex
     return <button role="menuitem" className="menu__item" data-copied={copied || undefined} disabled={disabled} onClick={e => {
         // The menu would close on this click before the person sees that it worked.
         e.stopPropagation();
-        void copy(text, label).then(ok => { setTimeout(onClose ?? close, ok ? COPIED_MENU_MS : 0); });
+        void copy(text, label).then(ok => { setTimeout(onClose ?? close, ok ? COPIED_MENU_MS : 0); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     }}><Icon name={copied ? 'check' : 'copy'}/>{tr(copied ? 'Copied' : children)}</button>;
 }

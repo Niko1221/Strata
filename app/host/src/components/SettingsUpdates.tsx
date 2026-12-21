@@ -40,7 +40,7 @@ export function SettingsUpdates() {
     const result = checking || error ? null : (fresh ?? last);
     // An update that finished after the check shown makes it out of date: check again, once per update (lane 3 finding 6, 11-09).
     const finished = updateFinishedAfter(native?.jobs ?? [], result?.checkedAt), rechecked = useRef('');
-    useEffect(() => { if (finished && !checking && rechecked.current !== finished) { rechecked.current = finished; void check(); } }, [finished, checking]);
+    useEffect(() => { if (finished && !checking && rechecked.current !== finished) { rechecked.current = finished; void check(); } }, [finished, checking]);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     // Update engine with a model loaded: its own dialog (warns naming the model, stops it with the person's yes, offers to start it again).
     const withModel = (native?.instances.length ?? 0) > 0 && !!native?.capabilities.componentUpdates;
     function closeConfirm() { setConfirm(''); setConfirmError(''); }

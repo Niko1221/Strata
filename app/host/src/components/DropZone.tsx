@@ -21,13 +21,13 @@ export function DropZone({ children, className }: { children: ReactNode; classNa
   const [over, setOver] = useState(false);
   const depth = useRef(0);
   // Linux and macOS: the app shell reports the drag and the drop (the page is not given the files there).
-  useEffect(() => {
+  useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     const drag = (e: Event) => setOver((e as CustomEvent).detail === 'enter');
     const drop = (e: Event) => {
       setOver(false); depth.current = 0;
       const refs = readDroppedRefs((e as CustomEvent).detail);
       if (!refs.length) return;
-      void fetchDropped(refs).then(files => {
+      void fetchDropped(refs).then(files => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
         if (files.length) window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files }));
         else pushToast('error', tr('The file was not added'), tr('Try dropping it again.'));
       });

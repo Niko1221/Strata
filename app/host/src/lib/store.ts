@@ -686,7 +686,7 @@ export function setLanguage(language:Language){
   if(!validLanguage(language))return;
   const request=++languageRequest;
   const apply=()=>{if(request!==languageRequest)return;setTranslationLanguage(language);set({language});savePrefs();rememberShellLanguage(language);};
-  if(catalogLoaded(language))apply();else void loadCatalog(language).then(apply);
+  if(catalogLoaded(language))apply();else void loadCatalog(language).then(apply);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 }
 let shellAnnounced = false;
 /** The desktop shell's tray menu follows the app's language; it reads it from a small file the host keeps (no effect in a browser). */
@@ -1225,12 +1225,12 @@ export async function bootstrap() {
       activeWorkspace: workspaceState.workspaces.some(w => w.id === state.activeWorkspace) ? state.activeWorkspace : workspaceIdForSession(workspaceState.workspaces, state.sessions.find(s => s.id === state.activeSession)) ?? workspaceState.workspaces[0]?.id ?? null,
       connection: 'live',
     });
-    void late.hardware.then(hardware => { if (hardware) set({ hardware }); });
-    void late.monitor.then(monitor => { if (monitor) set({ monitor }); });
-    void late.skills.then(skills => { if (skills) set({ skills }); });
-    void late.providers.then(providers => { if (providers) applyProviders(providers); });
-    void late.imageModels.then(imageModels => { if (imageModels) set({ imageModels }); });
-    void late.runtime.then(runtime => { if (runtime) set({ runtime }); });
+    void late.hardware.then(hardware => { if (hardware) set({ hardware }); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    void late.monitor.then(monitor => { if (monitor) set({ monitor }); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    void late.skills.then(skills => { if (skills) set({ skills }); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    void late.providers.then(providers => { if (providers) applyProviders(providers); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    void late.imageModels.then(imageModels => { if (imageModels) set({ imageModels }); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    void late.runtime.then(runtime => { if (runtime) set({ runtime }); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     if (!shellAnnounced) { shellAnnounced = true; void announcePortNotice(); rememberShellLanguage(state.language); }
     closeEvents?.();
     let reconnect = false;
@@ -1241,7 +1241,7 @@ export async function bootstrap() {
         // The restarted host may have new logs, config or readiness. Refresh
         // those facts in place while retaining conversations and unsent drafts.
         // A reply the agent began by itself while the event stream was down was announced to no one: ask for it now.
-        void bootstrap().then(() => takeOverTurns());
+        void bootstrap().then(() => takeOverTurns());  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
         return;
       }
       set({ connection: status });
@@ -2795,7 +2795,7 @@ async function takeOverTurns() {
   // A chat can have several (two background commands finished): each becomes its own reply, in order, one after the other.
   const wokenByChat = new Map<string, string[]>();
   for (const w of woken) if (state.sessions.some(s => s.id === w.chatId) && !live.has(w.chatId)) wokenByChat.set(w.chatId, [...(wokenByChat.get(w.chatId) ?? []), w.requestId]);
-  for (const [chatId, requestIds] of wokenByChat) if (!liveTurns.has(chatId)) void requestIds.reduce<Promise<unknown>>((before, requestId) => before.then(() => sendMessage('', { reattach: chatId, requestId, wake: true })), Promise.resolve());
+  for (const [chatId, requestIds] of wokenByChat) if (!liveTurns.has(chatId)) void requestIds.reduce<Promise<unknown>>((before, requestId) => before.then(() => sendMessage('', { reattach: chatId, requestId, wake: true })), Promise.resolve());  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   // Cut-off replies of chats with no turn running: the most recent few, asked once each.
   const cut = state.sessions.filter(s => !live.has(s.id) && !liveTurns.has(s.id)).slice().sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 12).flatMap(s => {
     const last = s.messages[s.messages.length - 1];

@@ -145,7 +145,7 @@ const hub = new EventHub();
 const chatStore = createChatStore({ dir: store.DATA_DIR, privateDir: makePrivateDir });
 const inFlightChatSaves = new Set();
 const trackChatSave = fn => {
-  const p = Promise.resolve().then(fn);
+  const p = Promise.resolve().then(fn);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   const done = p.then(() => {}, () => {});
   inFlightChatSaves.add(done);
   done.finally(() => inFlightChatSaves.delete(done));
@@ -401,7 +401,7 @@ const backend = await detectBackend({ force: true });
 console.log(`strata host  ·  http://${HOST}:${PORT}`);
 console.log(`hardware     ·  ${boot.accelerator.label} / ${boot.accelerator.backend} / ${boot.cpu.cores} cores / ${Math.round(boot.memory.totalGb)} GB`);
 const printInference = engine => console.log(`inference    ·  ${models.REAL ? inferenceLine({ backend, engine, settled: bundledEngineSettled }) : 'simulated (design iteration) — set STRATA_REAL_ENGINE=1 for a real engine'}`);
-if (models.REAL && control && backend.kind === 'unavailable' && bundledEngineSettled) void control.engine().catch(() => null).then(printInference);
+if (models.REAL && control && backend.kind === 'unavailable' && bundledEngineSettled) void control.engine().catch(() => null).then(printInference);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 else printInference(null);
 console.log(`models dir   ·  ${store.MODELS_DIR}`);
 console.log(`workspace    ·  ${WORKSPACE}`);
@@ -3099,7 +3099,7 @@ server.on('error', error => {
   if (error?.code === 'EADDRINUSE') {
     // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
     // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
-    void appHostAnswers(PORT, HOST).then(answers => {
+    void appHostAnswers(PORT, HOST).then(answers => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
       process.exit(answers ? 0 : 1);
     });

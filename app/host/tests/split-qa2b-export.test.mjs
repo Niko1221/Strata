@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
+const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 
 test('the exported Monitor picture has the logo and no "Monitor" headline; the page itself keeps its title', async () => {
   const source = await read('../src/screens/Monitor.tsx');

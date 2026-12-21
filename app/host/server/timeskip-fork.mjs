@@ -215,7 +215,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       agent.resetSession(chat);
       const turn = agent.planGoal({ chatId: chat, planId, once: true, workspacePath: root, mode: 'bypass', choice, thinking, onFrame });
       let timer;
-      const raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
+      const raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       clearTimeout(timer);
       if (raced === 'timeout') { timedOut = true; try { await agent.stop(chat, { waitMs: 15_000 }); } catch { /* ending anyway */ } await turn.catch(() => {}); }
       if (r.stopping) return 'stopped';

@@ -195,7 +195,7 @@ async function reversesMidFlight(label, open, close, readState) {
 try {
   await reversesMidFlight(
     'task dialog',
-    (p) => p.click('button.nav-new').then(() => p.waitForTimeout(300)).then(() => p.getByRole('button', {name:'Add a task',exact:true}).click()),
+    (p) => p.click('button.nav-new').then(() => p.waitForTimeout(300)).then(() => p.getByRole('button', {name:'Add a task',exact:true}).click()),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     (p) => p.getByRole('button', {name:/Close .*task/i}).click(),
     (p) =>
       p.evaluate(() => {

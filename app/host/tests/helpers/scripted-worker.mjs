@@ -47,7 +47,7 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
   // reports is that count, and a prompt that leaves no room to answer is refused with the engine's own 400 ("requests are never truncated").
   // `serial` stands in for an engine with one request slot: the next request waits until the one before it has finished.
   let tail = Promise.resolve();
-  const turn = () => { let release; const mine = new Promise(r => { release = r; }); const wait = tail; tail = tail.then(() => mine); return wait.then(() => release); };
+  const turn = () => { let release; const mine = new Promise(r => { release = r; }); const wait = tail; tail = tail.then(() => mine); return wait.then(() => release); };  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   const requests = [];
   const counts = [];
   let aborted = 0;

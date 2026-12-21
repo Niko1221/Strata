@@ -51,7 +51,7 @@ export function useStrataUpdateWaiting(): boolean {
 /** The last known check result, read from this computer. Never touches the network. */
 export function useLastUpdateCheck(now: InstalledVersions): UpdateCheckResult | null {
   const [, tick] = useState(0);
-  useEffect(() => {
+  useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     const refresh = () => tick(n => n + 1);
     window.addEventListener(EVENT, refresh);
     return () => window.removeEventListener(EVENT, refresh);

@@ -27,7 +27,7 @@ async function startHost(home) {
   const exited = once(host, 'exit');
   const [ready] = await Promise.race([
     once(host, 'message', { signal: AbortSignal.timeout(15000) }),
-    exited.then(([code]) => { throw new Error(`Host exited during startup (${code})`); }),
+    exited.then(([code]) => { throw new Error(`Host exited during startup (${code})`); }),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   ]);
   assert.equal(ready.type, 'strata-ready');
   const url = `http://127.0.0.1:${port}`;

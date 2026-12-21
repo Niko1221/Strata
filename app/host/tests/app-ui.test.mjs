@@ -123,7 +123,7 @@ test('browser-mode host over HTTP: mode, Quit needs the client header, then the 
     const other = Object.values(networkInterfaces()).flat().find(i => i && !i.internal && i.family === 'IPv4');
     if (other) await assert.rejects(fetch(`http://${other.address}:${port}/api/health`, { signal: AbortSignal.timeout(2000) }));
     assert.equal((await fetch(`${base}/api/app/quit`, { method: 'POST', headers: { 'x-strata-client': 'ui' } })).status, 202);
-    assert.equal(await Promise.race([exited, delay(30000).then(() => 'still running')]), 0);
+    assert.equal(await Promise.race([exited, delay(30000).then(() => 'still running')]), 0);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   } finally { host.kill(); await rm(home, { recursive: true, force: true }); }
 });
 

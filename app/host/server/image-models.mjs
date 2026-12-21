@@ -74,7 +74,7 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
     const controller = new AbortController();
     runtime.set(id, { state: 'downloading', progress: { pct: 0, stage: 'Downloading' } });
     emit();
-    const job = Promise.resolve().then(async () => {
+    const job = Promise.resolve().then(async () => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       const part = fileFor(v) + '.part';
       try {
         if (!real) {

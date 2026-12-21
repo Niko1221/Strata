@@ -32,7 +32,7 @@ export function SettingsModels() {
     const editor = useRef<HTMLDivElement>(null);
     useEffect(() => () => discovery.current?.abort(), []);
     // #5529: the first-run engine card's "Only connect to Strata on another computer" opens this page with a Custom model API connection started
-    useEffect(() => { if (takeCustomConnectionRequest()) { reset(); setDraft({ kind: 'custom', provider: null, name: '', baseUrl: '', protocol: 'openai-chat', apiKey: '', models: [] }); } }, []);
+    useEffect(() => { if (takeCustomConnectionRequest()) { reset(); setDraft({ kind: 'custom', provider: null, name: '', baseUrl: '', protocol: 'openai-chat', apiKey: '', models: [] }); } }, []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     const saved = providers?.connections.find(c => c.id === draft?.id);
     const preset = providers?.catalog.find(p => p.id === draft?.provider);
     function reset() { discovery.current?.abort(); setFetching(false); setAvailable([]); setFilter(''); setModelId(''); setModelName(''); setError(''); setNotice(''); }

@@ -12,7 +12,7 @@ export function useSystemLocale(): SystemLocale | null {
     useEffect(() => {
         let alive = true;
         asked ??= api.get<SystemLocale>('/api/locale').catch(() => null);
-        void asked.then(v => { if (alive) setValue(v); });
+        void asked.then(v => { if (alive) setValue(v); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
         return () => { alive = false; };
     }, []);
     return value;

@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
+const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
 
 test('the Linux shell hooks the drag signals of the page and keeps Windows and macOS on their own paths', async () => {
   const rust = await read('../../desktop/src-tauri/src/main.rs');

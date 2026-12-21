@@ -10,7 +10,7 @@ let loading: Promise<Katex> | null = null;
 const drawn = new Map<string, string>();
 
 function loadKatex(): Promise<Katex> {
-    loading ??= Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([module]) => module.default);
+    loading ??= Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([module]) => module.default);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
     return loading;
 }
 

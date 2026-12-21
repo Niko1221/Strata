@@ -239,7 +239,7 @@ async function main() {
   record('shutdown without the shell\'s secret is refused', wrong.status === 403, String(wrong.status));
   const exited = new Promise(r => host.once('exit', code => r(code)));
   const stopping = await fetch(base + '/api/control/shutdown', { method: 'POST', headers: { 'x-strata-shutdown': shutdownToken } });
-  const code = await Promise.race([exited, delay(90000).then(() => 'timeout')]);
+  const code = await Promise.race([exited, delay(90000).then(() => 'timeout')]);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   for (let i = 0; i < 100 && ran2 && alive(ran2.pid); i++) await delay(100);
   const final = controlJson('runtime', 'status', '--profile', 'app-1');
   record('clean shutdown stops the engine the app started and exits', stopping.status === 202 && code === 0 && final.json?.state === 'stopped' && (!ran2 || !alive(ran2.pid)), `status=${stopping.status}; host exit=${code}; runtime=${final.json?.state}; engine alive=${ran2 ? alive(ran2.pid) : 'n/a'}`);

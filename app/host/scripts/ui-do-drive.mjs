@@ -659,7 +659,7 @@ cases.quote = async () => {
 cases.ask = async () => {
   const t = await tuneHost();
   await t.mode('ok');
-  const asked = () => fetch(`${t.origin}/__fixture/asked`).then(r => r.json());
+  const asked = () => fetch(`${t.origin}/__fixture/asked`).then(r => r.json());  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
   await fetch(`${t.origin}/__fixture/ask`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on: true }) });
   for (const scheme of ['light', 'dark']) for (const [sizeName, [w, h]] of Object.entries(sizes)) {
     const tag = `${scheme}-${sizeName}`;

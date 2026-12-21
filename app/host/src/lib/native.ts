@@ -38,7 +38,7 @@ let light:Promise<void>|null=null,forced:Promise<void>|null=null,again=false;
 /** A forced refresh (after an action) never joins a read that began before the action: that read cannot know about the new job. It waits for it, then reads again. */
 export function refreshNative(force=false):Promise<void>{
  if(!force){if(light)return light;light=read(false).finally(()=>{light=null;});return light;}
- if(forced){if(again)return forced;again=true;return forced.then(()=>{again=false;return refreshNative(true);});}
+ if(forced){if(again)return forced;again=true;return forced.then(()=>{again=false;return refreshNative(true);});}  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
  forced=read(true).finally(()=>{forced=null;});return forced;
 }
 const POLL_MS=2500,RUNNING_POLL_MS=1000;

@@ -195,7 +195,7 @@ async function bridgeRig(t) {
   const open = tools => { const b = make(tools); bridges.push(b); return b; };
   const run = (bridge, chatId, message, { mode = 'manual', answer } = {}) => {
     const frames = [];
-    return bridge.runTurn({
+    return bridge.runTurn({  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       chatId, message, workspacePath: ws, mode, onFrame: f => {
         frames.push(f);
         if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});

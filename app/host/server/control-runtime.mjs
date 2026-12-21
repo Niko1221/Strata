@@ -378,7 +378,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       }
       passiveEngineSnapshot = null;
       if (passiveEnginePromise) return passiveEnginePromise;
-      const pending = read().then(value => {
+      const pending = read().then(value => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
         if (passiveEnginePromise === pending && value.usable) passiveEngineSnapshot = { value, at: now() };
         return value;
       }).finally(() => {

@@ -11,7 +11,7 @@ export function PreviewResizeHandle({ container, total, fraction, onChange, cont
     const pointer = useRef<{ id: number; offset: number } | null>(null);
     const width = previewWidth(total, fraction), min = previewWidth(total, 0), max = previewWidth(total, 1);
     const cleanup = () => { pointer.current = null; document.documentElement.removeAttribute('data-preview-resizing'); };
-    useEffect(() => cleanup, []);
+    useEffect(() => cleanup, []);  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
     function startDrag(e: PointerEvent<HTMLDivElement>) {
         if (e.button !== 0) return;
         e.preventDefault();

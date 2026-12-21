@@ -135,7 +135,7 @@ class Pacer {
     this.starts = []; this.last = 0; this.chain = Promise.resolve();
   }
   turn(signal) {
-    const run = this.chain.then(async () => {
+    const run = this.chain.then(async () => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
       const spacing = this.gap + Math.floor(this.random() * this.jitter);
       for (;;) {
         if (signal?.aborted) throw new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED');

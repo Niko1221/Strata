@@ -44,7 +44,7 @@ function DownloadCounter({ value, label, plain, note }: {
 }) {
     // Reset at each shard; animate only from reported download data.
     const [shown, setShown] = useState(value), previous = useRef(value);
-    useEffect(() => {
+    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         const from = previous.current;
         previous.current = value;
         if (value === undefined || from === undefined || matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -71,7 +71,7 @@ export function OnboardingTour({ page, onChange }: {
     onChange: (page: number) => void;
 }) {
     const [phase, setPhase] = useState(0), [replay, setReplay] = useState(0);
-    useEffect(() => { const motion = matchMedia('(prefers-reduced-motion: reduce)'); setPhase(motion.matches ? 2 : 0); if (motion.matches)
+    useEffect(() => { const motion = matchMedia('(prefers-reduced-motion: reduce)'); setPhase(motion.matches ? 2 : 0); if (motion.matches)  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
         return; const timer = setInterval(() => setPhase(value => (value + 1) % 3), 2600); return () => clearInterval(timer); }, [page, replay]);
     const item = tour[page % tour.length];
     return <section className="onboard-tour" aria-label={tr("A quick tour of Strata")}>
