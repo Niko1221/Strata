@@ -1350,6 +1350,8 @@ struct Options {
     /// past the resume point - the client's stripped answer.  The park is a 6-8 GB copy on the follow-up's critical
     /// path (4.7-5.0 s at 460K); the suffix is re-read only if that branch is ever revisited.  0 = park, as before.
     int64_t conversation_cache_rewind_keep = 0;
+    /// --serve: opt-in idle TTL in seconds for parked conversations (-1 = env/disabled, 0 = disabled overriding env).
+    int64_t conversation_cache_ttl_s = -1;
     /// --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
     /// container that cannot see its real limit (0 or unset = none; the flag wins over the variable)
     int64_t memory_limit_mib = -1;
@@ -1578,6 +1580,8 @@ void usage() {
                  "                       of its live tokens are past that point (the answer a client that strips reasoning\n"
                  "                       did not send back), skip parking it (default 0 = park; the suffix is re-read only\n"
                  "                       if that branch is revisited)\n"
+                 "  --conversation-cache-ttl-s N  --serve: expire idle non-pinned parked conversations after N seconds\n"
+                 "                       (also STRATA_CONVERSATION_CACHE_TTL_S; the flag wins; default 0 = disabled)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
@@ -4574,14 +4578,15 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
-                 a == "--conversation-cache-rewind-keep" ||
+                 a == "--conversation-cache-rewind-keep" || a == "--conversation-cache-ttl-s" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
             const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
                                    a == "--conversation-cache-park-gain" || a == "--conversation-cache-rewind-keep")
-                                      ? INT32_MAX : INT64_MAX / (1024 * 1024);
+                                      ? INT32_MAX
+                                      : (a == "--conversation-cache-ttl-s" ? 2592000LL : INT64_MAX / (1024 * 1024));
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
                 return 2;
@@ -4591,6 +4596,7 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
             else if (a == "--conversation-cache-rewind-keep") o.conversation_cache_rewind_keep = number;
+            else if (a == "--conversation-cache-ttl-s") o.conversation_cache_ttl_s = number;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--conversation-spill-mib") o.conversation_spill_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
@@ -17259,6 +17265,18 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
+        const int64_t conv_ttl_s = o.conversation_cache_ttl_s >= 0
+                                       ? o.conversation_cache_ttl_s
+                                       : strata::core::conversation_cache_ttl_env_s();
+        auto prune_idle_conversations = [&]() {
+            if (conv_ttl_s <= 0 || !conversations.enabled()) return;
+            size_t freed_b = 0;
+            const size_t expired = conversations.prune_expired(conv_ttl_s, &freed_b);
+            if (expired > 0) {
+                std::fprintf(stderr, "strata serve: conversation cache: expired %zu idle entries (freed %.1f MiB)\n",
+                             expired, (double) freed_b / (1024.0 * 1024.0));
+            }
+        };
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
@@ -17283,6 +17301,7 @@ int main(int argc, char** argv) {
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
+            prune_idle_conversations();
             {
                 std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
@@ -19331,12 +19350,23 @@ int main(int argc, char** argv) {
             st->cv.notify_one();
         }).detach();
         auto next_line = [&](std::string& out) -> bool {
-            std::unique_lock<std::mutex> lk(in_mu);
-            in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(in_mu);
+                    if (conv_ttl_s > 0) {
+                        in_cv.wait_for(lk, std::chrono::seconds(60), [&] { return !in_lines.empty() || in_eof; });
+                    } else {
+                        in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+                    }
+                    if (!in_lines.empty()) {
+                        out = std::move(in_lines.front());
+                        in_lines.pop_front();
+                        return true;
+                    }
+                    if (in_eof) return false;
+                }
+                prune_idle_conversations();
+            }
         };
         sp.should_stop = [&] { return stop_req.load(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -25555,6 +25585,7 @@ int main(int argc, char** argv) {
 #endif
                 resume = parked.tokens;
                 from_live = false;
+                conversations.touch_serial(parked.serial);
                 conversations.count_borrow();
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
