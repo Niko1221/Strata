@@ -444,6 +444,13 @@ struct Verify {
 // The mmproj encoder loads once when --mmproj is named, for the CLI image path and for serve's img= key alike.
 std::unique_ptr<strata::glimmer::GlimmerVision> g_vision;
 
+// The model expects its boundary tokens around a picture's rows; without them an OCR read fails even though the
+// projected rows are in place. Muse 1.5's ids; MUSE_IMAGE_START/END override.
+int image_boundary(const char* env, int dflt) {
+    const char* e = std::getenv(env);
+    return e && *e ? std::atoi(e) : dflt;
+}
+
 // A picture seen before is answered from its projected rows: the CPU encoder is the slowest thing in the path.
 std::unordered_map<uint64_t, strata::glimmer::VisionImageResult> g_vision_cache;
 uint64_t fnv_file(const std::string& path) {
@@ -537,10 +544,13 @@ int serve(const Model& m, const State& state0, int chunk) {
             oldest_swa = 0;
             s.pos = 0;
             if (g_dflash) g_dflash->span.end = 0;
+            const int32_t b0 = image_boundary("MUSE_IMAGE_START", 200080), b1 = image_boundary("MUSE_IMAGE_END", 200081);
+            forward_batch(m, s, &b0, 1, false);
             for (int off = 0; off < vis.n_tokens && s.pos < s.ctx; off += chunk) {
                 const int n = std::min(vis.n_tokens - off, std::min(chunk, s.ctx - (int) s.pos));
                 forward_batch(m, s, nullptr, n, false, vis.emb.data() + (size_t) off * vis.proj_dim);
             }
+            forward_batch(m, s, &b1, 1, false);
         }
         if ((int64_t) r.ids.size() + r.max_new > s.ctx) {
             std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", r.max_new,
@@ -981,10 +991,13 @@ int run(int argc, char** argv) {
             return 1;
         }
         const int width = (int) m.n_embd;
+        const int32_t b0 = image_boundary("MUSE_IMAGE_START", 200080), b1 = image_boundary("MUSE_IMAGE_END", 200081);
+        forward_batch(m, s, &b0, 1, false);
         for (int off = 0; off < res.n_tokens && s.pos < s.ctx; off += chunk) {
             const int n = std::min(res.n_tokens - off, std::min(chunk, s.ctx - (int) s.pos));
-            forward_batch(m, s, nullptr, n, off + n == res.n_tokens, res.emb.data() + (size_t) off * width);
+            forward_batch(m, s, nullptr, n, false, res.emb.data() + (size_t) off * width);
         }
+        forward_batch(m, s, &b1, 1, true);
         std::fprintf(stderr, "image tokens=%d grid=%dx%d\n", res.n_tokens, res.nx, res.ny);
     }
     {
