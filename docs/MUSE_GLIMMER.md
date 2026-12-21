@@ -222,3 +222,13 @@ candidate measured 164.02 / 154.83 / 150.02 / 142.91 / 130.81 / 111.85 prompt t/
 16k / 32k / 65k and 26.41 / 22.89 / 21.14 / 18.35 / 14.48 / 10.20 decode t/s, within 0.2% of the
 first pass. The 65k repeat processed its prompt in 585.9 s, compared with 2,187.4 s for the repeated
 baseline.
+
+## Speculative decoding and plain decode must share the projection kernels
+
+The verifier forwards its anchor and draft rows through the batched GEMM path, while plain decode used the
+one-row GEMV path. The two accumulate a projection differently in the last bits; across 52 layers that is
+enough to flip a greedy near-tie, so `--dflash` changed the token stream even when they agreed for the first
+few rows (a 2,050-token reproduction diverged at token 45). Plain decode now feeds its token through the same
+one-row `forward_batch`, so both paths decide every token identically: the reproduction matches, a 639-token
+tool prompt matches at draft lengths 2-7, and the natural prompt runs 53.5 s -> 30.1 s isolated at 64 tokens.
+The cost is none beyond the kernels decode already ran.
