@@ -50,6 +50,11 @@ public:
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
     /// Y = X . W^T with both in FP16 (bits).
+    /// Multi-stream bit-exact FP16 GEMM helper (R9700 EXACT=1 concurrent resident experts).
+    static void* make_f16_handle(void* stream);
+    static void destroy_f16_handle(void* h);
+    static void f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float* Y,
+                                int64_t T, int64_t N, int64_t K);
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
@@ -58,7 +63,22 @@ public:
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr);
+    bool bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,
+                   int64_t T, int64_t N1, int64_t N2, int64_t K);
+    bool native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,
+                          int64_t T, int64_t N1, int64_t N2, int64_t K);
+    bool native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, int t_g, const void* W_gate,
+                             int t_u, const void* W_up, const uint16_t* W_sg, float* Y,
+                             int64_t T, int64_t N_route, int64_t N_ff, int64_t N_sg_pad, int64_t K);
+    /// True when the R9700 BF16 weight cache (w16_ / wcat_) already holds `p1` (and optional `p2`, `p3`),
+    /// so `Gemm::native` / `native_bf16_cat2` will not fall back to reading FP16 `m.mixed_h`.
+        /// R9700 (gfx1201, STRATA_R9700_Q4=1 fast): BF16-output GEMM (FP32 accumulate -> BF16 Y) via hipBLASLt/hipBLASEx.
+    /// Halves output DRAM write + consumer read bandwidth for wide projections (attn_qkv 8192, attn_gate 4096).
+    bool bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K);
+    bool native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                         int64_t T, int64_t N, int64_t K);
+    bool w16_bf16_cached(const void* p1, const void* p2 = nullptr, const void* p3 = nullptr) const;
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
@@ -66,6 +86,10 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+    /// Blackwell MXFP8 BF16-weight GEMM consuming pre-quantized (X_fp8, X_sf) from a fused producer (returns false if unavailable).
+    /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
+    bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
+                             int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f);
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -80,6 +104,13 @@ public:
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
+    /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
+    void set_stream(void* stream, void* side_override = nullptr);
+#ifdef STRATA_RTX30_CUDA
+    /// Invalidate cached quantized activation buffer (e.g., Ampere sm_86 shared X_i8 / Q8_1 reuse).
+    /// Must be called at every hyper-connection step boundary so activations are never reused across HC steps.
+    void invalidate_x_cache();
+#endif  // STRATA_RTX30_CUDA
 
 private:
     void* handle_ = nullptr;
@@ -93,14 +124,17 @@ private:
     // the scratch the next native() dequantizes into (0: scratch_, 1: side_scratch_)
     uint16_t* side_scratch_ = nullptr;
     void* side_stream_ = nullptr;
+    void* side_stream_override_ = nullptr;
     void* side_ready_[2] = {};
     void* side_free_[2] = {};
     int side_cur_ = 0;
     // STRATA_PF_W16_CACHE_MIB=N (CUDA, opt-in): native() keeps the FP16 dequantization of up to N MiB of weights, so a
     // repeat product skips the dequant kernel; the FP16 values and the product are the uncached form's, bit for bit.
     // A weight is keyed by its device pointer and shape (the engine's dense weights never move).
-    struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; };
+    struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; bool is_bf16 = false; };
     std::vector<W16Entry> w16_;
+    struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
+    std::vector<WCatEntry> wcat_;
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight
@@ -115,6 +149,18 @@ private:
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+#ifdef STRATA_RTX30_CUDA
+    void* ampere_i8_state_ = nullptr; // CUDA 12.8+ sm_86 (STRATA_RTX30_Q4=1 fast): cuBLASLt INT8 / 16F dense prefill state
+    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
+    // Shared packed Q8_1 activation cache for dense_i8_tc_prefill_from_q8 (reused only within same HC step)
+    void* q81_buf_ = nullptr;
+    size_t q81_cap_ = 0;
+    const uint16_t* q81_x_ = nullptr;
+    int64_t q81_T_ = 0;
+    int64_t q81_K_ = 0;
+    uint64_t q81_epoch_ = 0;
+    void* q81_stream_ = nullptr;
+#endif  // STRATA_RTX30_CUDA
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once

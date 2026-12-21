@@ -108,6 +108,34 @@ test('progress follows changed results and recognizes reordered arguments and re
   assert.equal(step(34, { path: 'x', offset: 0 }, 'same'), 'repeated-work');
 });
 
+test('#9401: a status check repeated between distinct work is not a loop; a cycle with nothing new still is', () => {
+  const guard = new ProgressGuard();
+  let id = 0;
+  const step = (name, args, result) => {
+    id += 1;
+    guard.observe({ type: 'tool/call', data: { callId: id, name, arguments: args } });
+    guard.observe({ type: 'tool/result', data: { message: { toolCallId: id, content: [{ type: 'text', text: result }], isError: false } } });
+    return guard.observe({ type: 'step/end' });
+  };
+  // the Unity-MCP run of the report: the same refresh answer at steps far apart, with distinct reads and edits between them
+  for (let i = 0; i < 8; i++) {
+    assert.equal(step('refresh_unity', { compile: 'request', wait_for_ready: true }, '{"success":true,"message":"Refresh requested."}'), null, 'refresh ' + i);
+    assert.equal(step('read', { path: 'Assets/Script' + i + '.cs' }, 'class S' + i + ' {}'), null);
+  }
+  // A, B, A, B with no new result in between: stopped on the fourth repeat since the last new result
+  const loop = new ProgressGuard();
+  const cycle = (key) => {
+    id += 1;
+    loop.observe({ type: 'tool/call', data: { callId: id, name: 'read', arguments: { path: key } } });
+    loop.observe({ type: 'tool/result', data: { message: { toolCallId: id, content: [{ type: 'text', text: 'same ' + key }], isError: false } } });
+    return loop.observe({ type: 'step/end' });
+  };
+  const seen = [];
+  for (let i = 0; i < 12 && !seen.includes('repeated-work'); i++) seen.push(cycle(i % 2 ? 'b' : 'a'));
+  assert.equal(seen.at(-1), 'repeated-work');
+  assert.ok(seen.length <= 8, 'a two-call loop is still stopped quickly: ' + seen.length);
+});
+
 test('changing errors do not let a run retry indefinitely', () => {
   const guard = new ProgressGuard();
   for (let id = 1; id <= 12; id++) {

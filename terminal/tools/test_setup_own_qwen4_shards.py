@@ -58,8 +58,19 @@ class OwnFolderShardNames(unittest.TestCase):
                 self.assertEqual(setup.qwen4_gguf_fetch(a, "shard2", folder, True, "UD-IQ4_XS"), default)
                 default.unlink()
                 other.unlink()
-                with self.assertRaises(SystemExit):
-                    setup.qwen4_gguf_fetch(a, "shard2", folder, True, "UD-IQ4_XS")
+            # no table in the person's folder at all: since 12-15 (the coordinator) it is downloaded from its pinned public repo into Strata's family folder, never into theirs (it used to stop)
+            strata = folder / "strata-models"
+            a = ns(gguf_dir=str(folder), models_dir=str(strata))
+            got = []
+
+            def download(url, dst, base, **kw):
+                got.append(Path(dst))
+                Path(dst).write_bytes(BLOB)
+            with mock.patch.multiple(setup, download=download, **QUIET), mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size: (urls, (), None)):
+                path = setup.qwen4_gguf_fetch(a, "shard2", folder, True, "UD-IQ4_XS")
+            self.assertEqual(path, strata / qwen4_family.FAMILY / qwen4_family.GGUF_FILES["shard2"][0])
+            self.assertEqual(got, [path])
+            self.assertFalse(any(p.name.endswith("-00002-of-00002.gguf") for p in folder.iterdir()))
 
 
 if __name__ == "__main__":

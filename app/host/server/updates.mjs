@@ -67,7 +67,11 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   const installedEngine = engine.installed?.version ?? null;
   const offered = engine.offered?.version ?? null;
   const engineView = { installedVersion: installedEngine, latestVersion: offered ?? undefined, canInstall: engine.status === 'available' || engine.status === 'install' };
-  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
+  // The same Update engine action also updates every installed model engine. Control gives these versions as strings.
+  const shapes = Array.isArray(report.shape_engines) ? report.shape_engines.filter(row => row?.shape && row.installed) : [];
+  const offers = shapes.filter(row => row.status === 'available' && row.offered)
+    .map(row => `${row.title || row.shape} ${row.installed} → ${row.offered} (${mib(row.download_bytes)})`);
+  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: offers.length ? 'A newer engine is already on this computer. Update switches to it.' : 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
   else if (engine.status === 'available') Object.assign(engineView, { status: 'available', message: `A new engine is available (${mib(engine.download_bytes)}).` });
   else if (engine.status === 'install') Object.assign(engineView, { status: 'available', message: `This PC needs an engine to run models. Press Update engine to download it (${mib(engine.download_bytes)}).` });
   // A version that failed its test start here is held back by Control for a day (status failed-before). It is not 'up to date': the row says what happened and
@@ -77,6 +81,22 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else if (engine.status === 'wrong-make') Object.assign(engineView, { status: 'unavailable', message: engine.note ?? 'Nothing was changed: the update was for another make of graphics card.', details: (engine.reasons ?? []).join('\n') || undefined });
   else if (engine.status === 'not-in-feed') Object.assign(engineView, { status: 'current', message: 'No engine update is listed right now.' });
   else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: (engine.reasons ?? []).join('\n') || undefined });
+  // #10186: an installed engine whose files are not what the signed manifest says (a corrupt or partial download). Control's check names it and the same Update engine
+  // action is the repair: it downloads a clean copy, checks every hash and replaces the damaged one. Said in words, with the button the person already knows.
+  const damaged = (Array.isArray(engine.damaged) ? engine.damaged : []).filter(d => d && typeof d.version === 'string' && (engine.status === 'install' || d.version === offered || d.version === installedEngine));
+  if (damaged.length && ['install', 'available', 'failed-before', 'current'].includes(engine.status) && offered) {
+    const bad = damaged.find(d => d.version === offered) ?? damaged[0];
+    Object.assign(engineView, { status: 'available', canInstall: true, repair: true,
+      message: `The installed engine ${bad.version} is damaged (a file is missing or changed). Press Update engine to download a clean copy from Strata’s signed feed and replace it (${mib(engine.download_bytes || engine.offered?.size)}). Your models and settings are kept.`,
+      details: String(bad.problem ?? '') || undefined });
+  }
+  // Keep the generic refusal and skip intact: this shared action passes --force.
+  if (offers.length && engine.status !== 'skipped' && engine.status !== 'wrong-make') {
+    if (engineView.canInstall) offers.unshift(engineView.message);
+    Object.assign(engineView, { status: 'available', canInstall: true, message: offers.join(' · ') });
+  } else if (engine.status === 'not-used' && shapes.length && shapes.every(row => row.status === 'current')) {
+    Object.assign(engineView, { status: 'current', message: 'The engine is up to date.' });
+  }
   const control_ = report.control ?? {};
   const app = report.app ?? {};
   // The signed feed can publish a release for other platforms while keeping this app on its current version.

@@ -27,7 +27,21 @@
 
 ## 模型
 
-我们**首先推荐 ISTA-DASLab**，其次是 **Unsloth** 和其他提供方，前提是有内存放得下的兼容模型。
+<details>
+<summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
+
+| 版本包 | 大小 | 适合 |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | 完整质量（47 GiB 显存 + 内存） |
+| **Strata Compact** | 35.53 GiB | 较小配置（40 GiB 显存 + 内存） |
+
+可选扩展文件：**DMTP-5 草稿器**（1.00 GiB）和 **Vision 视觉模块**（1.62 GiB）。
+
+最低 8 GiB 显卡即可配合内存或 SSD 溢出启动，内存越多运行越快。
+
+[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [引擎指南](../NEMOCHONK.md)
+
+</details>
 
 <details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
@@ -76,6 +90,21 @@
 </details>
 
 <details>
+<summary><img src="../media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>Ling 3.2 Air</b></summary>
+
+| 版本包 | 大小 | 适合 |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB 及以上内存，或 128 GiB 统一内存 |
+
+可选扩展文件：**MTP 草稿器**（0.92 GiB）和 **Vision 视觉模块**（0.81 GiB）。
+
+同一个版本包可在所有支持的电脑上运行，按需将专家权重分配到显卡、内存或 SSD。
+
+[Hugging Face 上的 Ling-3.2-Air 版本包](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0。这些是目前文档中收录的该模型的版本。
@@ -115,7 +144,7 @@ SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 
 
 安装应用，选择模型，就可以开始聊天。每个系统只有一个安装程序。首次启动时，应用会下载适合你显卡的引擎。[安装程序帮助](../INSTALL.md#the-app)。
 
-<sub>文件: `Strata-0.2.29-windows-x64-setup.exe` · `Strata-0.2.29-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
+<sub>文件: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Strata 桌面应用，聊天和实时代码预览并排显示">
@@ -168,13 +197,14 @@ strata launch
 
 | 支持的硬件 | 指南 |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 系列** | [NVIDIA 安装](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900、RX 9060 / 9070、AI PRO R9700** | [AMD 安装](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · 实验性** | [RX 6000 安装](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel 安装](../INTEL_ARC.md) |
-| **Apple Silicon · M1 或更新** | [Mac 安装](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo 安装](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark 安装](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 系列** · Windows & Linux | [NVIDIA 安装](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal)、Tesla P40、Tesla V100** · Windows & Linux | [较早的 NVIDIA 显卡](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 与 AI PRO R9700 (RDNA 4)、RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD 安装](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 安装](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo 安装](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / B 系列** · Windows & Linux | [Intel 安装](../INTEL_ARC.md) |
+| **Apple Silicon · M1 或更新** · macOS | [Mac 安装](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark 安装](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
@@ -223,6 +253,7 @@ strata launch
 <a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
 <a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
 <a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
+<a href="https://github.com/dronemapper-io"><img src="https://images.weserv.nl/?url=github.com/dronemapper-io.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="dronemapper-io" title="dronemapper-io"></a>
 
 <a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
 <a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
@@ -238,6 +269,16 @@ strata launch
 <a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
 <a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
 <a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
+<a href="https://github.com/gladkos"><img src="https://images.weserv.nl/?url=github.com/gladkos.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="gladkos" title="gladkos"></a>
+<a href="https://github.com/rafaelcpalmeida"><img src="https://images.weserv.nl/?url=github.com/rafaelcpalmeida.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rafaelcpalmeida" title="rafaelcpalmeida"></a>
+<a href="https://github.com/sourcy"><img src="https://images.weserv.nl/?url=github.com/sourcy.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="sourcy" title="sourcy"></a>
+<a href="https://github.com/Airton2Junior"><img src="https://images.weserv.nl/?url=github.com/Airton2Junior.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Airton2Junior" title="Airton2Junior"></a>
+<a href="https://github.com/Pyros32"><img src="https://images.weserv.nl/?url=github.com/Pyros32.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Pyros32" title="Pyros32"></a>
+<a href="https://github.com/estokes"><img src="https://images.weserv.nl/?url=github.com/estokes.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="estokes" title="estokes"></a>
+<a href="https://github.com/dauphinas365"><img src="https://images.weserv.nl/?url=github.com/dauphinas365.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dauphinas365" title="dauphinas365"></a>
+<a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
+<a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
+<a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
 <!-- supporters:end -->
 
 所有支持者以及如何支持 Strata：[SUPPORTERS.md](../../SUPPORTERS.md)

@@ -346,5 +346,35 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertIn(f'"{el}"', js)
 
 
+class ExpertsInVramBar(unittest.TestCase):
+    """#10010: the web Monitor's "Experts in VRAM" bar filled by cache bytes / card memory (71%) while `strata monitor` and the row
+    text count experts (9,335 of 10,240 = 91%).  The bar is expert_slots / experts; the byte share only when the count is missing."""
+
+    def source(self):
+        import re
+        js = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        fn = re.search(r"^function expertsInVramPct\(eng, hw\) \{.*?^\}", js, re.S | re.M)
+        self.assertIsNotNone(fn)
+        self.assertIn('$("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;', js)
+        return fn.group(0)
+
+    def test_the_bar_counts_experts(self):
+        import shutil
+        import subprocess
+        fn = self.source()
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        cases = [({"expert_slots": 9335, "experts": 10240, "expert_cache_mib": 17336}, {"gpu_mem_total": 25753026560}, 91.2),
+                 ({"expert_cache_mib": 12288}, {"gpu_mem_total": 24 * 1024 ** 3}, 50.0),
+                 ({"expert_slots": 0, "experts": 0}, {}, 0.0),
+                 ({"expert_slots": 12000, "experts": 10240}, {}, 100.0)]
+        script = fn + "\nconst cases = " + json.dumps([[e, h] for e, h, _ in cases]) + ";\nconsole.log(JSON.stringify(cases.map(([e, h]) => expertsInVramPct(e, h))));"
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for got, (_, _, want) in zip(json.loads(out.stdout), cases):
+            self.assertAlmostEqual(got, want, places=1)
+
+
 if __name__ == "__main__":
     unittest.main()

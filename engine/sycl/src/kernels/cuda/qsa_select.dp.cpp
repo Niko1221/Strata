@@ -14,6 +14,7 @@
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 
 #include <cfloat>
 #include <cstdio>
@@ -2478,6 +2479,30 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     codes. Please replace the "get_error_string_dummy(...)" with a real
     error-handling function.
     */
+}
+
+void qsa_block_scores_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots, int qi, int n_qsa,
+                                     const int32_t* brow, int n_rows, const float* q_idx,
+                                     const int32_t* steps, int64_t max_blocks, const QsaShapes& s,
+                                     float* scores, void* stream) {
+    if (n_rows <= 0) return;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
+        std::fprintf(stderr, "qsa_block_scores_batch_indirect: unsupported geometry\n");
+        std::exit(1);
+    }
+    const unsigned blocks_x = (unsigned) ((max_blocks + SCORE_WARPS - 1) / SCORE_WARPS);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class qsa_block_scores_batch_ind_k>>(
+            sycl::nd_range<3>(sycl::range(1, (unsigned) n_rows, blocks_x * SCORE_WARPS * 32),
+                              sycl::range(1, 1, SCORE_WARPS * 32)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                const int64_t row = (int64_t) item_ct1.get_group(1);
+                const int slot = brow[row];
+                if (slot < 0 || slot >= n_slots) return;
+                const SyclQsaSlotDesc& d = qsa_slots[(size_t) slot * (size_t) n_qsa + (size_t) qi];
+                block_scores_kernel(d.idx_pooled, d.idx_dead, q_idx, steps, max_blocks, scores);
+            });
 }
 
 }  // namespace strata::kernels

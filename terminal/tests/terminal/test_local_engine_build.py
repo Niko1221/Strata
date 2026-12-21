@@ -119,6 +119,23 @@ class AddBuild(UpdaterCase):
         self.assertIn("LOCAL_ENGINE_BUILD", [i["code"] for i in report["issues"]])
         self.assertTrue(any(c.get("local_build") for c in report["components"]))
 
+    def test_a_metal_build_records_its_real_version_and_passes_a_version_gate(self):
+        # The Metal engine says "strata <engine version>-metal" when tools/packaging/mac/build_engine.sh built it (-DSTRATA_METAL_VERSION), and the
+        # CMake default "0.1.75.1-metal" otherwise.  The record takes the number, so a build from 0.1.81 sources passes a 0.1.81 gate (the Mac kquants'
+        # engine minimum is 0.1.81) and the default-built one does not.
+        self.install_current()
+        gate = "0.1.81"
+        for said, want, passes in (("0.1.81-metal", "0.1.81", True), ("0.1.75.1-metal", "0.1.75.1", False)):
+            with self.subTest(said=said):
+                folder = make_build(
+                    self.root / ("build-" + want), version=want, backend=self.family["backend"],
+                    archs=[a.removeprefix("sm_") for a in self.family["archs"] if not a.startswith("compute_")] or ["x"],
+                    script=f"#!/bin/sh\necho 'strata {said}'\n")
+                out = self.add(folder)
+                self.assertEqual(out["version"], want)
+                self.assertEqual(ec.read_manifest(self.components / "engine" / out["folder"]).version, want)
+                self.assertEqual(ec._version_key(out["version"]) >= ec._version_key(gate), passes)
+
 
 class BuildRecord(unittest.TestCase):
     def test_the_family_and_cards_from_build_json(self):

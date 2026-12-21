@@ -35,5 +35,10 @@ bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              float* out_qkv, float* out_z, float* out_a, float* out_b,
                              bool exact, cudaStream_t s);
 void dense_release();          // frees the per-stream workspaces (before the CUDA context goes away)
+// The grow-on-demand scratch of the tensor-core paths (dense_gemm / tc_split / tc8_split here, bw_dense_gemm_* in q4_prefill_bw.cu, the QSA envelopes in q4_qsa_bw.cu)
+// is freed and reallocated when a larger batch comes.  A captured CUDA graph keeps the old addresses, so every reallocation bumps this counter and the engine
+// re-captures its multi-row graphs (verify windows, batch steps, trees) when it moved (#8955).
+uint64_t scratch_epoch();
+void scratch_epoch_bump();
 
 }  // namespace strata::q4lite::gpu
