@@ -364,7 +364,7 @@ struct GlimmerEngine::Impl {
     NcImageCache image_cache;
     static int init_max_chunk() {
         const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
-        if (!e || !*e) return 1024;
+        if (!e || !*e) return 512;
         return std::max(256, std::min(8192, std::atoi(e)));
     }
     const int kMaxChunk = init_max_chunk();
@@ -812,7 +812,7 @@ struct GlimmerEngine::Impl {
             if (cublasLtCreate(&w.lt) != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cublasLtCreate failed");
             }
-            w.lt_ws = w.alloc<uint8_t>(32 * 1024 * 1024);
+            w.lt_ws = w.alloc<uint8_t>(8 * 1024 * 1024);
 
             w.d_pos     = w.alloc<int>(1);
 
@@ -842,13 +842,19 @@ struct GlimmerEngine::Impl {
             }
 
             const size_t q8_blocks = static_cast<size_t>(kMaxChunk) * ((static_cast<size_t>(max_k) + 31u) / 32u);
-            w.q8_1      = w.alloc<uint8_t>(q8_blocks * 36);
-            w.x_f16     = w.alloc<__half>(static_cast<size_t>(kMaxChunk) * max_k);
+            const size_t act_scratch = std::max({
+                q8_blocks * 36u,
+                static_cast<size_t>(kMaxChunk) * max_k * sizeof(__half),
+                static_cast<size_t>(kMaxChunk) * strata::nemochonk::nc_act_img_col_bytes(max_k)});
+            uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
+            w.q8_1       = shared_act;
+            w.x_f16      = reinterpret_cast<__half*>(shared_act);
+            w.nc_act_img = shared_act;
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
-            w.nc_act_img = w.alloc<uint8_t>(static_cast<size_t>(kMaxChunk) * strata::nemochonk::nc_act_img_col_bytes(max_k));
-            w.nc_deq_elems = static_cast<size_t>(I) * H;
-            w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
+            // Lazy-alloc nc_deq_scratch only if the BF16-TC dequant path executes.
+            w.nc_deq_elems = 0;
+            w.nc_deq_scratch = nullptr;
 
             // KV cache for layers owned by this device
             w.cache_k.resize(cfg.n_layers, nullptr);
@@ -1158,7 +1164,7 @@ struct GlimmerEngine::Impl {
                     }
                     strata::nemochonk::nc_dequant_to_fp8(nc_qt, static_cast<const uint8_t*>(mat.d_ptr), w_fp8,
                                                          static_cast<int64_t>(N) * K, w.stream);
-                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 32 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
+                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
                         return;
                     }
                 }
@@ -1580,7 +1586,17 @@ struct GlimmerEngine::Impl {
                 }
             }
 
-            kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
+            static const bool fuse_q8_epi =
+                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
+                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool can_fuse_wo = fuse_q8_epi && T <= 16 && ((q_dim & 31) == 0);
+            if (can_fuse_wo) {
+                kernels::k_attn_gate_quant_q8_1<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(
+                    w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * q_dim);
+                w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+            } else {
+                kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
+            }
             if (time_attn) {
                 cudaEventRecord(ev_op1.get(), w.stream);
                 cudaEventSynchronize(ev_op1.get());
@@ -1591,7 +1607,7 @@ struct GlimmerEngine::Impl {
             }
 
             prof_op_cat = 2;
-            project(w, lw.wo, w.attn_out, w.branch, T, false);
+            project(w, lw.wo, w.attn_out, w.branch, T, can_fuse_wo);
 
             kernels::launch_residual_rmsnorm(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
@@ -1600,9 +1616,20 @@ struct GlimmerEngine::Impl {
             prof_op_cat = 3;
             project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
             project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
-            kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, T * I);
+            static const bool fuse_q8_epi_ffn =
+                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
+                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool can_fuse_dn = fuse_q8_epi_ffn && T <= 16 && ((I & 31) == 0);
+            if (can_fuse_dn) {
+                const bool need_f32 = (lw.wffn_down.ggml_type == 0 || lw.wffn_down.ggml_type == 1 || lw.wffn_down.ggml_type == 30);
+                kernels::k_swiglu_quant_q8_1<<<(T * I + 255) / 256, 256, 0, w.stream>>>(
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, need_f32);
+                w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+            } else {
+                kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, T * I);
+            }
             prof_op_cat = 4;
-            project(w, lw.wffn_down, w.ffn_act, w.branch, T, false);
+            project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn);
             prof_op_cat = -1;
 
             const bool last = (l == cfg.n_layers - 1);

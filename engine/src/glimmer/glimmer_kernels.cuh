@@ -318,6 +318,65 @@ __global__ void __launch_bounds__(256) k_quantize_q8_1(
     }
 }
 
+// Fused attn_gate * silu(gate) + Q8_1 quantization (1 warp = 32 contiguous elements).
+__global__ void __launch_bounds__(256) k_attn_gate_quant_q8_1(
+    const float* __restrict__ attn_out, const float* __restrict__ gate,
+    Q81BlockRaw* __restrict__ y_q8, int n_total) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= n_total) return;
+    const float g = gate[i];
+    const float v = attn_out[i] * (1.0f / (1.0f + expf(-g)));
+    float amax = fabsf(v);
+    float sum = v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float qf = roundf(q81_div_full(v, d));
+        q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+    }
+    const int blk = i >> 5;
+    const int lane = i & 31;
+    y_q8[blk].qs[lane] = q;
+    if (lane == 0) {
+        y_q8[blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
+    }
+}
+
+// Fused SwiGLU + Q8_1 quantization (1 warp = 32 contiguous elements).
+__global__ void __launch_bounds__(256) k_swiglu_quant_q8_1(
+    float* __restrict__ gate_io, const float* __restrict__ up,
+    Q81BlockRaw* __restrict__ y_q8, int n_total, bool write_f32) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= n_total) return;
+    const float g = gate_io[i];
+    const float v = (g / (1.0f + expf(-g))) * up[i];
+    if (write_f32) gate_io[i] = v;
+    float amax = fabsf(v);
+    float sum = v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float qf = roundf(q81_div_full(v, d));
+        q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+    }
+    const int blk = i >> 5;
+    const int lane = i & 31;
+    y_q8[blk].qs[lane] = q;
+    if (lane == 0) {
+        y_q8[blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
+    }
+}
+
 static __device__ const float c_rope_inv_freq_500k[64] = {
     0x1.0000000000000p+0f, 0x1.a115820000000p-1f, 0x1.53c38a0000000p-1f, 0x1.14c7080000000p-1f,
     0x1.c2ef760000000p-2f, 0x1.6f56fa0000000p-2f, 0x1.2b3dc60000000p-2f, 0x1.e788c20000000p-3f,
