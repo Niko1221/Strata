@@ -2871,6 +2871,8 @@ static void test_kv_flash_fp32_prefill_parity() {
         }
     }
     std::printf("[PASS] test_kv_flash_fp32_prefill_parity\n");
+}
+
 static void test_dp4a_t16_parity(const cudaDeviceProp& prop) {
     if (prop.major < 6 || (prop.major == 6 && prop.minor < 1)) {
         std::printf("[SKIP] test_dp4a_t16_parity (requires sm_61+)\n");
