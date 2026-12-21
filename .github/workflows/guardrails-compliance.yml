@@ -22,6 +22,7 @@ name: Guardrails Compliance Check
 on:
   pull_request:
     branches: [main, develop]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
