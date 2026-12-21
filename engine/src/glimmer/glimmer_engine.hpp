@@ -61,7 +61,9 @@ public:
     const std::string& mmproj_path() const;
 
     // Prefill token IDs into the target KV cache starting at pos0 (no generation).
-    void prefill_tokens(const int32_t* token_ids, int T, int pos0);
+    // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.
+    void prefill_tokens(const int32_t* token_ids, int T, int pos0,
+                        const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
     // directly into the target KV cache starting at pos0.

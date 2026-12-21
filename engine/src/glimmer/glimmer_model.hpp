@@ -97,10 +97,14 @@ struct HostEmbedding {
     size_t row_bytes = 0;
 };
 
+struct CudaError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 inline void cuda_check(cudaError_t err, const char* what, int line) {
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + " (line " + std::to_string(line) + "): " +
-                                 cudaGetErrorString(err));
+        throw CudaError(std::string(what) + " (line " + std::to_string(line) + "): " +
+                        cudaGetErrorString(err));
     }
 }
 #define GLIMMER_CUDA_CHECK(expr) ::strata::glimmer::cuda_check((expr), #expr, __LINE__)

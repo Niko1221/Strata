@@ -427,6 +427,16 @@ struct GlimmerEngine::Impl {
     std::vector<int32_t> cached_prompt;
     bool kv_corrupted = false;
 
+    struct CacheInvalidateGuard {
+        Impl* impl = nullptr;
+        bool active = false;
+        explicit CacheInvalidateGuard(Impl* p) : impl(p), active(p != nullptr) {}
+        ~CacheInvalidateGuard() {
+            if (active && impl) impl->invalidate_cache();
+        }
+        void disarm() { active = false; }
+    };
+
     void invalidate_cache() {
         cached_prompt.clear();
         target_swa_oldest = 0;
@@ -1685,36 +1695,22 @@ struct GlimmerEngine::Impl {
         }
         const size_t bytes = new_cap * sizeof(int32_t);
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        int32_t* nr = nullptr;
-        int32_t* ni = nullptr;
-        int32_t* nc = nullptr;
-        auto cleanup_new = [&]() {
-            if (nr) cudaFree(nr);
-            if (ni) cudaFree(ni);
-            if (nc) cudaFree(nc);
-        };
-        cudaError_t e = cudaMalloc(&nr, bytes);
-        if (e != cudaSuccess) {
-            cleanup_new();
-            cuda_check(e, "cudaMalloc(d_pen_rows)", __LINE__);
-        }
-        e = cudaMalloc(&ni, bytes);
-        if (e != cudaSuccess) {
-            cleanup_new();
-            cuda_check(e, "cudaMalloc(d_pen_ids)", __LINE__);
-        }
-        e = cudaMalloc(&nc, bytes);
-        if (e != cudaSuccess) {
-            cleanup_new();
-            cuda_check(e, "cudaMalloc(d_pen_cnts)", __LINE__);
-        }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[td].stream));
+        struct CudaIntGuard {
+            int32_t* p = nullptr;
+            ~CudaIntGuard() { if (p) cudaFree(p); }
+            int32_t* release() { int32_t* out = p; p = nullptr; return out; }
+        };
+        CudaIntGuard nr, ni, nc;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&nr.p, bytes));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&ni.p, bytes));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&nc.p, bytes));
         if (d_pen_rows) cudaFree(d_pen_rows);
         if (d_pen_ids) cudaFree(d_pen_ids);
         if (d_pen_cnts) cudaFree(d_pen_cnts);
-        d_pen_rows = nr;
-        d_pen_ids = ni;
-        d_pen_cnts = nc;
+        d_pen_rows = nr.release();
+        d_pen_ids = ni.release();
+        d_pen_cnts = nc.release();
         pen_cap = new_cap;
     }
 
@@ -2098,7 +2094,6 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     if (impl_->kv_corrupted && pos0 > 0) {
         throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
     }
-    if (pos0 == 0) impl_->kv_corrupted = false;
     uint64_t hash = 0;
     const bool have_hash = nc_file_hash(image_path, hash);
     const int dim = impl_->vision->proj_dim();
@@ -2143,17 +2138,19 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     return true;
 }
 
-void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
+void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
+                                   const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
+    if (pos0 < 0) throw std::invalid_argument("prefill_tokens pos0 must be >= 0");
     if (impl_->kv_corrupted && pos0 > 0) {
         throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
     }
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens exceeds max_context");
     }
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
-        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2165,20 +2162,35 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
         if (impl_->model.df_cfg.enabled) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
         }
+        if (on_chunk) {
+            const int td = impl_->model.num_gpus - 1;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (impl_->model.df_cfg.enabled && impl_->model.draft_device != td) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+            }
+            if (!on_chunk(off + chunk, T)) {
+                return; // inv_guard invalidates cache and sets kv_corrupted = true
+            }
+        }
     }
+    if (pos0 == 0) impl_->kv_corrupted = false;
+    inv_guard.disarm();
 }
 
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (T <= 0 || !emb_f32) return;
+    if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
     if (impl_->kv_corrupted && pos0 > 0) {
         throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
     }
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings exceeds max_context");
     }
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
-        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2193,6 +2205,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
         }
     }
+    if (pos0 == 0) impl_->kv_corrupted = false;
+    inv_guard.disarm();
 }
 
 std::vector<int32_t> GlimmerEngine::generate(
@@ -2239,7 +2253,6 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
     if (cached == 0 && start_pos == 0) {
-        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2250,6 +2263,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.cached_tokens = cached;
     const double t_setup_done = now_sec();
     stats.setup_s = t_setup_done - t_start;
+
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (computing logits only on the last token).
     // Skip DFlash-2 tap capture/ingestion for chunks strictly outside a bounded drafter sliding window.
@@ -2295,13 +2310,13 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                impl_->invalidate_cache();
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
-                return {};
+                return {}; // inv_guard invalidates cache and sets kv_corrupted = true
             }
         }
     }
+    if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
 
     const bool pen_on = opts.penalties_active();
     std::vector<int32_t> pen_hist;
@@ -2367,6 +2382,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
+        inv_guard.disarm();
         return generated;
     }
 
@@ -2533,6 +2549,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
     }
+    inv_guard.disarm();
     return generated;
 }
 
