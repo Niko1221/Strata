@@ -1550,8 +1550,16 @@ struct GlimmerEngine::Impl {
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
                 if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    static const bool pf_kvq_q8tile =
+                        (std::getenv("GLIMMER_PF_KVQ_Q8TILE") == nullptr ||
+                         std::atoi(std::getenv("GLIMMER_PF_KVQ_Q8TILE")) != 0);
+                    if (pf_kvq_q8tile) {
+                        kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<false><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    } else {
+                        kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    }
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
