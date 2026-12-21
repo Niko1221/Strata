@@ -349,6 +349,68 @@ struct GpuVision {
         return gemm<T>(w, m.N, m.K, X, M, ldx, Y, err);
     }
 
+    struct ActLayout {
+        int hp, wp, n, gh, gw, nt, hc;
+        size_t nn, off;
+        size_t o_img, o_pt, o_hid, o_xn, o_q, o_k, o_v, o_ao, o_a, o_b, o_s, o_p, o_unf, o_mg, o_ai, o_yo, o_ob;
+    };
+
+    static ActLayout plan_act_layout(int h, int w, size_t E) {
+        ActLayout L{};
+        L.hp = h / 14;
+        L.wp = w / 14;
+        L.n = L.hp * L.wp;
+        L.gh = L.hp / 2;
+        L.gw = L.wp / 2;
+        L.nt = L.gh * L.gw;
+        const int D = 2048, FF = 6144;
+        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
+        L.nn = (size_t)L.n * (size_t)L.n;
+        const size_t nn = L.nn;
+        L.hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
+        while (16 % L.hc) --L.hc;
+        size_t off = 0;
+        auto take = [&](size_t b) {
+            size_t o = off;
+            off += (b + 255) / 256 * 256;
+            return o;
+        };
+        const size_t nd = (size_t)L.n * D * E, nf = (size_t)L.n * FF * E;
+        L.o_img = take((size_t)3 * h * w * 4);
+        L.o_pt = take((size_t)L.n * 588 * E);
+        L.o_hid = take(nd);
+        L.o_xn = take(nd);
+        L.o_q = take(nd);
+        L.o_k = take(nd);
+        L.o_v = take(nd);
+        L.o_ao = take(nd);
+        L.o_a = take(nf);
+        L.o_b = take(nf);
+        L.o_s = take(nn * (size_t)L.hc * 4);
+        L.o_p = take(nn * (size_t)L.hc * E);
+        L.o_unf = take((size_t)L.nt * 4 * D * E);
+        L.o_mg = take((size_t)L.nt * D * E);
+        L.o_ai = take((size_t)L.nt * 3072 * E);
+        L.o_yo = take((size_t)L.nt * 3072 * E);
+        L.o_ob = take((size_t)L.nt * 3072 * 2);
+        L.off = off;
+        return L;
+    }
+
+    size_t scratch_bytes_for(int h, int w) const {
+        if (h <= 0 || w <= 0 || h % 28 || w % 28) return 0;
+        return plan_act_layout(h, w, fp32 ? sizeof(float) : sizeof(bf16)).off;
+    }
+
+    void release_scratch() {
+        if (!act) return;
+        cudaSetDevice(dev);
+        if (st) cudaStreamSynchronize(st);
+        cudaFree(act);
+        act = nullptr;
+        act_bytes = 0;
+    }
+
     bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
         return fp32 ? encode_t<float>(chw, h, w, out, ms, err) : encode_t<bf16>(chw, h, w, out, ms, err);
     }
@@ -356,26 +418,11 @@ struct GpuVision {
     template <typename T>
     bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
         VCK(cudaSetDevice(dev));
-        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
-        const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
+        const ActLayout L = plan_act_layout(h, w, sizeof(T));
+        const int wp = L.wp, n = L.n, gw = L.gw, nt = L.nt, hc = L.hc;
+        const int D = 2048, FF = 6144;
         const float eps = 1e-5f;
-        const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
-        const size_t nn = (size_t)n * n;
-        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
-        while (16 % hc) --hc;
-        size_t off = 0;
-        auto take = [&](size_t b) {
-            size_t o = off;
-            off += (b + 255) / 256 * 256;
-            return o;
-        };
-        const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
-        const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
-                     o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
-                     o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
-                     o_ob = take((size_t)nt * 3072 * 2);
+        const size_t nn = L.nn, off = L.off;
         if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
@@ -384,12 +431,12 @@ struct GpuVision {
             act_bytes = off;
         }
         uint8_t* base = (uint8_t*)act;
-        float* d_img = (float*)(base + o_img);
-        T *pt = (T*)(base + o_pt), *hid = (T*)(base + o_hid), *xn = (T*)(base + o_xn), *q = (T*)(base + o_q), *k = (T*)(base + o_k),
-          *v = (T*)(base + o_v), *ao = (T*)(base + o_ao), *a = (T*)(base + o_a), *b = (T*)(base + o_b), *P = (T*)(base + o_p),
-          *unf = (T*)(base + o_unf), *mg = (T*)(base + o_mg), *ai = (T*)(base + o_ai), *yo = (T*)(base + o_yo);
-        float* S = (float*)(base + o_s);
-        bf16* ob = (bf16*)(base + o_ob);
+        float* d_img = (float*)(base + L.o_img);
+        T *pt = (T*)(base + L.o_pt), *hid = (T*)(base + L.o_hid), *xn = (T*)(base + L.o_xn), *q = (T*)(base + L.o_q), *k = (T*)(base + L.o_k),
+          *v = (T*)(base + L.o_v), *ao = (T*)(base + L.o_ao), *a = (T*)(base + L.o_a), *b = (T*)(base + L.o_b), *P = (T*)(base + L.o_p),
+          *unf = (T*)(base + L.o_unf), *mg = (T*)(base + L.o_mg), *ai = (T*)(base + L.o_ai), *yo = (T*)(base + L.o_yo);
+        float* S = (float*)(base + L.o_s);
+        bf16* ob = (bf16*)(base + L.o_ob);
 
         const double t0 = now_ms();
         VCK(cudaMemcpyAsync(d_img, chw, (size_t)3 * h * w * 4, cudaMemcpyHostToDevice, st));
@@ -523,6 +570,17 @@ size_t NcxVision::ram_bytes() const {
     return impl->gpu ? 0 : impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
+size_t NcxVision::scratch_bytes_for(int h, int w) const {
+    if (!impl || !impl->gpu || !impl->g) return 0;
+    return impl->g->scratch_bytes_for(h, w);
+}
+size_t NcxVision::scratch_bytes_held() const {
+    if (!impl || !impl->gpu || !impl->g) return 0;
+    return impl->g->act_bytes;
+}
+void NcxVision::release_scratch() {
+    if (impl && impl->gpu && impl->g) impl->g->release_scratch();
+}
 
 bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     if (mode == "cpu") {

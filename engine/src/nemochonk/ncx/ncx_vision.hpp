@@ -50,6 +50,9 @@ struct NcxVision {
     size_t vram_bytes() const;  // weights + scratch held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;
+    size_t scratch_bytes_for(int h, int w) const;  // GPU activation scratch needed for h x w (0 on CPU or invalid size)
+    size_t scratch_bytes_held() const;             // GPU activation scratch currently allocated
+    void release_scratch();                        // free GPU activation scratch while keeping weights resident
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
     double last_ms[4] = {0, 0, 0, 0};
 

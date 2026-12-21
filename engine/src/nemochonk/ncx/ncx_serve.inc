@@ -582,7 +582,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
                 std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !e.encode_image_elastic(*vis, chw.data(), ih, iw, emb, gh, gw, verr)) {
                     std::printf("ERR image_failed %s\n", verr.c_str());
                     bad = true;
                     break;
