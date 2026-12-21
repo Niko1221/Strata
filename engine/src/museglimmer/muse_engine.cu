@@ -575,7 +575,11 @@ int serve(const Model& m, const State& state0, int chunk) {
                     if (std::strcmp(finish, "stop") == 0) break;
                     continue;
                 }
-                forward(m, s, (int) id);
+                // The verifier forwards a block's rows through the batched kernels; the single-token
+                // forward uses different projection kernels, and a 52-layer model turns their last-bit
+                // differences into a different greedy token. Feed the plain token through the same
+                // one-row batch, so the speculative and plain paths make every decision alike.
+                forward_batch(m, s, &id, 1, true);
                 cached.push_back((int32_t) id);
             }
         }
