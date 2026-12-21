@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_engine.cu - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
 
 #include "glimmer_engine.hpp"
+#include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
@@ -487,6 +488,11 @@ struct GlimmerEngine::Impl {
                              std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
     const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
                                        std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
+    const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
+                                   std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
+    bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
+        return enable_sm61_dp4a && ((w.sm_major == 6 && w.sm_minor >= 1) || w.sm_major >= 7);
+    }
     const bool use_suffix = (std::getenv("GLIMMER_SUFFIX") != nullptr &&
                              std::atoi(std::getenv("GLIMMER_SUFFIX")) != 0);
     const bool use_ze_spec = []() {
@@ -1515,6 +1521,19 @@ struct GlimmerEngine::Impl {
             }
             if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type) &&
                 strata::kernels::dense_i8_tc_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
+        }
+
+        if (allow_sm61_dp4a(w) && mat.ggml_type == 12 && (K & 255) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u &&
+            T >= 2 && T <= 16) {
+            if (!w.q8_1_valid) {
+                quantize_q8_chunks(T);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (dp4a_sm61::launch_dp4a_t16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
         }

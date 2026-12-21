@@ -2866,6 +2866,35 @@ static void test_kv_flash_fp32_prefill_parity() {
         }
     }
     std::printf("[PASS] test_kv_flash_fp32_prefill_parity\n");
+static void test_dp4a_t16_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 6 || (prop.major == 6 && prop.minor < 1)) {
+        std::printf("[SKIP] test_dp4a_t16_parity (requires sm_61+)\n");
+        return;
+    }
+    constexpr int K = 512;
+    SplitMix64 rng(0x13572468ULL);
+    for (int N : {256, 1024}) {
+        const auto w_bytes = make_matrix_bytes(12, K, N, rng, 0.15f);
+        const auto w_ref = cpu_dequant_q4k_mat(w_bytes, N, K);
+        DeviceBuf<uint8_t> d_w(w_bytes.size());
+        d_w.upload(w_bytes);
+        for (int T : {2, 4, 8, 16}) {
+            std::vector<float> h_x(static_cast<size_t>(T) * K);
+            for (float& v : h_x) v = rng.uniform(-0.6f, 0.6f);
+            DeviceBuf<float> d_x(h_x.size()), d_y(static_cast<size_t>(T) * N);
+            DeviceBuf<uint8_t> d_q8(static_cast<size_t>(T) * (K / 32) * sizeof(kern::Q81BlockRaw));
+            d_x.upload(h_x);
+            d_y.poison_nan();
+            kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(
+                d_x.ptr, reinterpret_cast<kern::Q81BlockRaw*>(d_q8.ptr), T * K);
+            const bool ok = dp4a_sm61::launch_dp4a_t16_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nullptr);
+            CHECK_TRUE(ok, "launch_dp4a_t16_q4k returned false");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_matmul_parity(w_ref, h_x, d_y.download(), T, N, K, 0.35, 0.05,
+                                ("dp4a_t16 N=" + std::to_string(N) + " T=" + std::to_string(T)).c_str());
+        }
+    }
+    std::printf("[PASS] test_dp4a_t16_parity\n");
 }
 
 static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
@@ -4349,6 +4378,7 @@ int main() {
         test_will_consume_q8_1_and_epilogue_parity(tmp, prop);
         test_shift_kv_slot_isolation_with_graph(tmp);
         test_kv_flash_fp32_prefill_parity();
+        test_dp4a_t16_parity(prop);
         test_prefill_q8t_async_kernels_parity(prop);
         test_vision_multidim_bounds_check(tmp);
         test_round3_perf_kernels(prop);
