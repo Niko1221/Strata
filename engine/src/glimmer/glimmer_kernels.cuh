@@ -2660,7 +2660,8 @@ __device__ __forceinline__ void cp_async_cg_16b(void* smem_ptr, const void* gmem
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     const uint32_t src_bytes = pred ? 16u : 0u;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
 #else
     (void)smem_ptr; (void)gmem_ptr; (void)pred;
 #endif
@@ -2668,14 +2669,14 @@ __device__ __forceinline__ void cp_async_cg_16b(void* smem_ptr, const void* gmem
 
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 #endif
 }
 
