@@ -274,3 +274,23 @@ tokens with and without the image, so the rows reach the model rather than being
 What is not done: the image is ingested before the prompt text, not at an image marker inside the user
 message, so a quality read is not yet a gate; and `--image` refuses `--dflash` because the drafter's tap
 history is token-based. Serve plumbing (`image_url` parts) and the marker position are the next pieces.
+
+## Drafter fit at long context
+
+DFlash-2 runs on the CLI when the drafter fits; where it does not is recorded here with numbers.
+
+At 131,072 positions on the 16 GiB card the resident target, q8 KV and workspace leave ~0.2 GiB
+free. The official Q8 drafter is 2.9 GB and the Q4 drafter 1.56 GB, so neither fits; the loader now
+reports the free figure it saw. Tiering target FFN layers to make room costs more than DFlash returns:
+six layers tiered drops decode from 28.5 to 5.6 t/s, and the Q4 drafter still did not fit after that.
+
+A Q2_K/Q3_K drafter (1.01 GB, quantized from the official BF16 pack with llama-quantize) does fit at
+a 3k context. The engine loads it - Q2_K/Q3_K block readers verified bit-exact against
+`strata::quant::dequant_row` on 512-value rows, and quantized selector codebooks are dequantized to
+BF16 at load - but acceptance is 3/106 proposals and decode falls to 4.2 t/s against 28.9 plain at the
+same context. The proposal quality does not survive the quantization.
+
+The drafter work these measurements stand on is the community work merged in this branch: @cobra91's
+DFlash-2 engine and kernels (`engine/src/glimmer`, the reference this engine was checked against) and
+the selector lattice and verify structure carried there. The Q2/Q3 block formats follow the GGUF
+layouts the shared quant library reads.
