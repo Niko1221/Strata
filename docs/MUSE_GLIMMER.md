@@ -262,3 +262,15 @@ What the `strata-muse` path still needs, in order:
 The single-engine direction settles where this lands: `strata` with flags (`--prefill simt|tc`, KV split,
 `--mmproj`) over one dispatch, rather than two engine binaries. The vision code in the glimmer subtree is
 written against its own engine structs, so step 1 is the real work; steps 2-4 are plumbing either way.
+
+### Where the port stands
+
+`strata-muse` now takes `--mmproj PATH --image PATH`: the gatepack encoder from the glimmer subtree is
+compiled into the muse target (host only), the image rows enter the forward pass as a float residual
+matrix via `forward_batch`'s embedding input, and the token rows follow at the next positions. On the
+unfiltered pack this reports `image tokens=1024 grid=32x32`, and the same prompt generates different
+tokens with and without the image, so the rows reach the model rather than being dropped.
+
+What is not done: the image is ingested before the prompt text, not at an image marker inside the user
+message, so a quality read is not yet a gate; and `--image` refuses `--dflash` because the drafter's tap
+history is token-based. Serve plumbing (`image_url` parts) and the marker position are the next pieces.

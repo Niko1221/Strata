@@ -1115,6 +1115,11 @@ if(STRATA_BUILD_MUSE_GLIMMER)
   target_compile_options(strata-muse-ref PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   target_link_libraries(strata-muse-ref PRIVATE strata_artifact ${_muse_runtime})
   add_library(strata_museglimmer STATIC src/museglimmer/muse_engine.cu)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/glimmer_vision.cpp")
+    # The CPU/RAM mmproj encoder from the glimmer subtree also serves --image here; it is
+    # host-only and depends on nothing but stb and its own dequantizers.
+    target_sources(strata_museglimmer PRIVATE src/glimmer/glimmer_vision.cpp)
+  endif()
   target_include_directories(strata_museglimmer PUBLIC include)
   target_compile_options(strata_museglimmer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   target_link_libraries(strata_museglimmer PRIVATE strata_artifact ${_muse_runtime})

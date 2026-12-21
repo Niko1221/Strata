@@ -1903,7 +1903,8 @@ struct BTime {
 
 /// n tokens at positions s.pos .. s.pos+n-1 in one pass (the batched-prefill form of forward): every projection is
 /// a GEMM over the rows, attention one row at a time against the cache; the last row's logits in s.logits.
-[[maybe_unused]] void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true) {
+[[maybe_unused]] void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true,
+                                    const float* emb = nullptr) {
     if (n <= 0) return;
     if (n > s.batch) {
         std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
@@ -1930,7 +1931,8 @@ struct BTime {
     for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
     BTime bt;
     bt.mark(0);
-    for (int t = 0; t < n; ++t) embed(m, toks[t], s.xb + (size_t) t * N);
+    if (emb) CK(cudaMemcpyAsync(s.xb, emb, (size_t) n * N * sizeof(float), cudaMemcpyHostToDevice));
+    else for (int t = 0; t < n; ++t) embed(m, toks[t], s.xb + (size_t) t * N);
     k_rms<<<n, kThreads>>>(s.xb, nullptr, s.xb, N, m.eps);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "attn_norm.weight")), s.hb, N, m.eps);

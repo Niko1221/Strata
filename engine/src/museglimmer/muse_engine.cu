@@ -9,6 +9,7 @@
 
 #define STRATA_MUSE_DFLASH
 #include "muse_impl.cuh"
+#include "../glimmer/glimmer_vision.hpp"   // the CPU mmproj encoder, shared with the glimmer subtree
 
 #include <atomic>
 #include <filesystem>
@@ -611,7 +612,7 @@ int run(int argc, char** argv) {
     if (const char* e = std::getenv("MUSE_TIER_SLOTS")) tier_slots = std::atoi(e);
     std::string assistant;
     int draft_tokens = 4;
-    std::string model_path, tokens_s;
+    std::string model_path, tokens_s, mmproj_path, image_path;
     int n_gen = 64, ctx = 8192, chunk = 512, tier_hot = -1;
     bool serve_mode = false;
     int kv_mode = 1;   // 0 f32, 1 fp16, 2 q8
@@ -630,6 +631,8 @@ int run(int argc, char** argv) {
             return export_tokenizer(path, dir);
         }
         if (a == "--model" || a == "--native") model_path = next();
+        else if (a == "--mmproj") mmproj_path = next();
+        else if (a == "--image") image_path = next();
         else if (a == "--dflash") assistant = next();
         else if (a == "--draft-tokens") draft_tokens = std::atoi(next().c_str());
         else if (a == "--serve") serve_mode = true;
@@ -831,6 +834,38 @@ int run(int argc, char** argv) {
         }
     std::vector<float> lg((size_t) m.n_vocab);
     std::mt19937_64 rng(0);
+    if (!image_path.empty()) {
+        if (mmproj_path.empty()) {
+            std::fprintf(stderr, "strata-muse: --image needs --mmproj\n");
+            return 2;
+        }
+        if (!assistant.empty()) {
+            std::fprintf(stderr, "strata-muse: --image does not run with --dflash yet\n");
+            return 2;
+        }
+        strata::glimmer::GlimmerVision vision;
+        std::string verr;
+        if (!vision.load(mmproj_path, verr)) {
+            std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
+            return 1;
+        }
+        strata::glimmer::VisionImageResult res;
+        if (!vision.encode_image_file(image_path, res, verr)) {
+            std::fprintf(stderr, "strata-muse: --image: %s\n", verr.c_str());
+            return 1;
+        }
+        if (res.proj_dim != (int) m.n_embd) {
+            std::fprintf(stderr, "strata-muse: mmproj width %d does not match the model (%d)\n", res.proj_dim,
+                         (int) m.n_embd);
+            return 1;
+        }
+        const int width = (int) m.n_embd;
+        for (int off = 0; off < res.n_tokens && s.pos < s.ctx; off += chunk) {
+            const int n = std::min(res.n_tokens - off, std::min(chunk, s.ctx - (int) s.pos));
+            forward_batch(m, s, nullptr, n, off + n == res.n_tokens, res.emb.data() + (size_t) off * width);
+        }
+        std::fprintf(stderr, "image tokens=%d grid=%dx%d\n", res.n_tokens, res.nx, res.ny);
+    }
     {
         std::size_t i = 0;
         while (i < ids.size() && s.pos < s.ctx) {
