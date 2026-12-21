@@ -13,7 +13,7 @@ Muse-Glimmer-1.5-30B-Uncensored IQ4_XS, one RTX 4080 SUPER (16 GiB), Q8 KV.
 | 2 | serve (`feat/muse-glimmer-serve-pr`) | Muse chat channels, ATEM tool dialect parser, forced tool_choice, thinking switch, SSE, ten parser defects from the audit | merged in #10562 |
 | 3 | performance (`feat/muse-glimmer-q8-perf-pr`) | Q8 attention, activation reuse, fused projections, TC prefill wiring, split-KV decode, the two full benchmark matrices | merged in #10562 |
 | 4 | combined engine (`feat/muse-glimmer-combined`) | cobra91's engine subtree as the opt-in `strata-glimmer` target with two reviewed fixes | merged in #10562 |
-| 5 | single binary | `strata` dispatches `muse-glimmer` in-process; `strata-muse` is the same entry point standalone, `strata-muse-ref` the exactness checker | merged in #10562 |
+| 5 | single binary | `strata` dispatches `muse-glimmer` in-process and links the glimmer subtree behind `--glimmer` (default stays muse-glimmer); `strata-glimmer` is a thin main over the same library, `strata-muse` the standalone entry point, `strata-muse-ref` the exactness checker | in #10562 |
 
 The three original PRs (#10413 engine, #10414 serving, #10415 performance) are superseded and closed
 with a pointer to #10562.
@@ -35,9 +35,20 @@ Engine:
   1..15 or `auto` (sweeps 2..7 and keeps the best); Q2_K/Q3_K layers and codebooks are accepted and
   their block readers are bit-exact against the shared dequantizer.
 - KV snapshot/resume prototype with model fingerprint (MUSE_KV_SNAPSHOT/MUSE_KV_RESUME).
-- Vision input: the CPU/RAM mmproj encoder from the combined subtree compiles into the engine;
-  `--mmproj --image` on the CLI and `img=<path>` on the serve protocol feed projected image rows into
-  the batched forward. HTTP `image_url` parts are wired server-side to that protocol key.
+- Vision input: the mmproj encoder from the combined subtree compiles into the engine; `--mmproj
+  --image` on the CLI and `img=<path>` on the serve protocol feed projected image rows into the
+  batched forward, with the model's boundary tokens 200080 / 200081 around them (`MUSE_IMAGE_START` /
+  `MUSE_IMAGE_END` override). Without the pair an OCR prompt answers "I can't see images"; with it the
+  same prompts read the picture back (@dlaszlo, #10562). HTTP `image_url` parts are wired server-side
+  to that protocol key.
+- GPU projector: a CUDA build uploads the projector's attention/FFN matrices as BF16 and runs the
+  products on the card. cuBLAS and cuBLASLt returned `CUBLAS_STATUS_NOT_SUPPORTED` inside the serving
+  process while standalone probes passed, so the path is the encoder's own tiled BF16 GEMM in
+  `glimmer_vision.cpp`. Parity against the CPU reference is an open gate, not a result.
+- Single binary: `strata` links the glimmer subtree as `strata_glimmer` and dispatches it with
+  `--glimmer`; the muse-glimmer engine remains the default and `strata-glimmer` is a thin main over
+  the same objects. On the IQ2_XS pack `--glimmer` and the default dispatch produced the same eight
+  greedy tokens.
 
 Serve and tools:
 - Muse chat channels (` to=user` / ` to=assistant`, reasoning channel), ATEM tools incl. forced
@@ -80,12 +91,16 @@ Every merged piece keeps its commit message and this table names the author; rev
 
 ## Still open
 
-- HTTP vision end-to-end confirmation on :8090: server-side data-URL -> `img=` path is wired and the
-  engine caches projected rows per image hash; the cold CPU encode is the remaining latency.
+- HTTP vision end-to-end confirmation on :8090: server-side data-URL -> `img=` path is wired, the
+  boundary pair is fed on both engine paths, and projected rows are cached per image hash; the cold
+  encode is the remaining latency.
+- GPU projector parity against the CPU reference: the row comparison is not yet recorded; no speed
+  claim for the GPU path until it passes.
 - Image placement at an in-prompt image marker instead of the sequence head.
 - EXIF fast-orientation and CPU-reader ports from #10054/#9818.
-- Single-binary namespace pass for the glimmer subtree (the one-binary blocker in
-  `docs/SINGLE_ENGINE.md`).
+- Retire the second implementation: the glimmer subtree already links into `strata` behind `--glimmer`
+  and the muse-glimmer engine stays the default; the remaining work is porting its kernels and
+  dropping the duplicate once parity holds.
 - A strata-native weight requantizer (`docs/MUSE_GLIMMER.md`, GGUF section): Q4_0 encoder and GGUF
-  writer exist in-tree; a smaller target pack is what makes the CUDA vision encoder fit.
+  writer exist in-tree; a smaller target pack is what makes the GPU projector fit at 131k.
 - Fleet runner on ucs03 must fetch the current head before its gate verdicts count.

@@ -4,7 +4,9 @@
 Glimmer pack (`muse-glimmer`) in-process: one binary serves it through `strata serve`, the
 generation flags below, and `strata --families` lists `muse-glimmer`. `strata-muse` is the same
 entry point built standalone, and `strata-muse-ref` is the exactness checker; neither is a second
-engine. The commands below work with `strata` or `strata-muse`. The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
+engine. The same binary can also link the community glimmer subtree, reached with `--glimmer`
+(`-DSTRATA_BUILD_GLIMMER=ON`); the muse-glimmer engine stays the default (see Vision). The commands
+below work with `strata` or `strata-muse`. The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
 leaves barely a gibibyte for K / V. Two things buy that headroom back without changing a single
 number in the forward:
 
@@ -233,45 +235,64 @@ one-row `forward_batch`, so both paths decide every token identically: the repro
 tool prompt matches at draft lengths 2-7, and the natural prompt runs 53.5 s -> 30.1 s isolated at 64 tokens.
 The cost is none beyond the kernels decode already ran.
 
-## Vision: the next port
+## Vision
 
 The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
-Qwen3.8 vision setup. Two implementations of the encoder already exist in the reviewed community work,
-and the combined tree now carries one of them.
+Qwen3.8 vision setup. The encoder in the tree is the community implementation from @cobra91:
+`engine/src/glimmer/glimmer_vision.cpp` reads F32, BF16, Q8_0 and Q4_1 mmproj tensors, decodes the
+picture with stb, and produces `[n_tokens, proj_dim]` rows.
 
-What is in the combined tree: `engine/src/glimmer/glimmer_vision.cpp` is a self-contained CPU/RAM
-encoder (F32, BF16, Q8_0 and Q4_1 mmproj tensors, stb image decode, no GPU memory) from @cobra91. It
-produces `[n_tokens, proj_dim]` embeddings and feeds them through `ingest_embeddings`, which enters the
-forward pass with a given residual instead of a token id.
+`strata-muse` takes `--mmproj PATH --image PATH`; serve takes an `image_url` part, saves the picture,
+and sends `img=<path>` on its GEN line. One picture per request. The rows enter `forward_batch` as a
+float residual in place of token ids, so the projected tokens run the ordinary layer walk, taps
+included. On the unfiltered pack the CLI reports `image tokens=1024 grid=32x32`, and the same prompt
+generates different tokens with and without the image. Encoded rows are cached by image content hash,
+so a repeated picture does not pay the encode twice.
 
-What the `strata-muse` path has now:
+### Boundary tokens
 
-1. Embedding ingest in the muse forward: `forward_batch` takes float rows in place of token ids, so the
-   projected image tokens run the same layer walk, taps included.
-2. The encoder itself: `glimmer_vision.cpp` compiles into the muse target and stays on the host (no VRAM
-   for projector weights). Its output is cached by image content hash, so a repeated picture does not
-   pay the CPU encode twice.
-3. Serve plumbing: a request with an `image_url` part saves the picture and the server sends the engine
-   `img=<path>` on its GEN line; the engine projects it ahead of the prompt. One picture per request.
-4. Open: placement at an in-prompt image marker instead of the sequence head, multi-image requests, the
-   EXIF fast-orientation and CPU-reader ports from #10054/#9818, and the CUDA encoder (needs ~1.6 GiB
-   VRAM reserved, which at 131k means tiering target layers or a shorter-context profile).
+The model expects its boundary tokens around a picture's rows: 200080 before them and 200081 after
+(`MUSE_IMAGE_START` / `MUSE_IMAGE_END` override). Without the pair, an OCR prompt whose answer is in
+the picture reads "I can't see images" even though the projected rows are in place; with the pair the
+same prompts answer correctly (4217 and 8036 are read back). Both the CLI `--image` path and serve's
+`img=` path feed them. Reported by @dlaszlo on #10562.
 
-The single-engine direction settles where this lands: `strata` with flags (`--prefill simt|tc`, KV split,
-`--mmproj`) over one dispatch, rather than two engine binaries. The vision code in the glimmer subtree is
-written against its own engine structs, so step 1 is the real work; steps 2-4 are plumbing either way.
+### The projector on the card
+
+A CUDA build runs the projector's matrix products on the card. Each weight matrix uploads once as
+BF16, half its f32 footprint; activations convert per call and the bias is added after the product.
+Everything else in the encoder stays on the host.
+
+The first version handed the product to cuBLAS and cuBLASLt. Inside the serving process both returned
+`CUBLAS_STATUS_NOT_SUPPORTED`, while standalone probes of the same calls passed on the same box. The
+projector now uses its own tiled BF16 GEMM in `glimmer_vision.cpp`: 32x32 output tiles with the K
+slices staged in shared memory.
+
+Parity against the CPU reference is an open gate. Until the GPU rows are compared with the CPU
+reference and the difference recorded, this page makes no speed claim for the GPU projector. Capacity
+is the other constraint: the reference mmproj is 3.6 GiB and its attention/FFN matrices upload, while
+the IQ4_XS target at 131k leaves 0.2 GiB free (see above). Tiering target layers or a smaller target
+pack is what makes room for it; the smaller pack is the only one that keeps decode speed (see the
+GGUF section). The CPU path is unchanged and stays the reference.
 
 ### Where the port stands
 
-`strata-muse` now takes `--mmproj PATH --image PATH`: the gatepack encoder from the glimmer subtree is
-compiled into the muse target (host only), the image rows enter the forward pass as a float residual
-matrix via `forward_batch`'s embedding input, and the token rows follow at the next positions. On the
-unfiltered pack this reports `image tokens=1024 grid=32x32`, and the same prompt generates different
-tokens with and without the image, so the rows reach the model rather than being dropped.
+Working: `--mmproj --image` on the CLI, `image_url` to `img=` on serve, the boundary pair, projected
+rows in the forward, the content-hash cache, and the tiled GPU projector in CUDA builds.
 
-What is not done: the image is ingested before the prompt text, not at an image marker inside the user
-message, so a quality read is not yet a gate; and `--image` refuses `--dflash` because the drafter's tap
-history is token-based. Serve plumbing (`image_url` parts) and the marker position are the next pieces.
+Not done: the image is ingested at the head of the sequence, not at an in-prompt marker, so placement
+is not yet a quality gate; `--image` refuses `--dflash` because the drafter's tap history is
+token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from #10054/#9818;
+HTTP vision end-to-end confirmation on :8090.
+
+### One binary, two engines
+
+`strata` links the glimmer subtree as the static library `strata_glimmer`; `strata-glimmer` is a thin
+main over the same objects, and `strata --glimmer` dispatches to the subtree's CLI. The default stays
+the muse-glimmer engine, and no second copy of the implementation exists. Both engines in that binary
+carry the CUDA projector. On the IQ2_XS pack `strata --glimmer` and the default dispatch produced the
+same eight greedy tokens. Flags (`--prefill simt|tc`, KV split, `--mmproj`) still select paths inside
+the muse engine; retiring the duplicate waits on the remaining kernel ports.
 
 ## Drafter fit at long context
 
@@ -311,5 +332,5 @@ dequant-to-f32 + Q4_0 requantizer is the first step (add Q4_0 to the runtime's t
 Only the reference converter fork has Muse-aware K-quant encoding, and it is not part of the runtime.
 
 Why this matters on the reference card: the IQ4_XS target at 131k leaves 0.2 GiB free; a Q4_0 pack
-(~4.5 bpw) frees several GiB, which is the only lever that both fits a CUDA vision encoder and keeps
+(~4.5 bpw) frees several GiB, which is the only lever that both fits the GPU projector and keeps
 decode speed (tiering target layers costs 28.5 -> 5.6 t/s, measured).
