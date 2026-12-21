@@ -18,11 +18,21 @@ Run (token ids in, token ids out; the tokenizer is not part of this engine yet):
 
 `prompts.txt`: one prompt per line, `<name> <id> <id> ...`.
 
-Memory: the trunk (5 GiB) and as many routed experts as fit (hottest first by the pack's Section 2 prior) live in VRAM; the other experts sit in a pinned RAM
-tier (what fits in available RAM minus 8 GiB) and are copied to a scratch slot when routed to; whatever is left is read from the mapped pack.
-`--ctx` is the maximum context (KV cache is fp32, 20 KB per token), `--chunk` the prefill chunk (1024 to 2048; 4096 is a little faster).
+The engine holds the trunk and a cache of experts on the GPU.
+The remaining experts use pinned memory, pageable memory or the
+mapped pack. Single-row decode can run misses on the CPU.
+`--ctx` bounds the BF16 KV cache. `--chunk` sets the prompt chunk size.
 
-Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, vision, several slots, CPU compute of cache misses.
+To serve token IDs, use `strata-nemochonk --serve --model PACK`.
+A matching `--dmtp5 FILE` enables speculative decoding.
+
+## Expert staging
+
+On BMG with all experts resident or pinned, eligible E8P and S3K
+matrices in the fixed part of the GPU cache group four output channels
+together. Movable slots, the borrowed tail and host copies retain the
+native representation. A grouped copy can stage prompt misses while
+other experts run.
 
 ## Projection and prompt checks
 

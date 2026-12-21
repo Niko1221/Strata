@@ -554,14 +554,26 @@ inline uint32_t spread_nib(uint32_t nib) { return ((nib * 0x00204081u) & 0x01010
 
 template <int CODE>
 inline float fill_b_i8(const uint8_t* W, int N, int K, int n, int k0, const uint8_t* tab, uint32_t* w) {
-    if constexpr (CODE == C_E8P) {
-        const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + (k0 >> 8)) * 70;
-        const int t0 = k0 & 255;
-        const float eff = rd_half(bp) * div255(bp[2 + (t0 >> 6)]);
-        const uint8_t* pl = bp + 6 + (t0 >> 2);
+    if constexpr (CODE == C_E8P || CODE == C_E8P4) {
+        uint32_t pair[2];
+        float eff;
+        if constexpr (CODE == C_E8P4) {
+            const int g = ExpertRows4::group(n, K, k0 >> 8), l = (k0 >> 4) & 15;
+            const auto* pl = reinterpret_cast<const uint32_t*>(W) + ExpertRows4::word(g, l, n & 3);
+            pair[0] = pl[0];
+            pair[1] = pl[4];
+            eff = ExpertRows4::factor(W, C_E8P, g, l >> 2, n & 3);
+        } else {
+            const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + (k0 >> 8)) * 70;
+            const int t0 = k0 & 255;
+            eff = rd_half(bp) * div255(bp[2 + (t0 >> 6)]);
+            const auto* pl = reinterpret_cast<const uint16_t*>(bp + 6 + (t0 >> 2));
+            pair[0] = uint32_t(pl[0]) | (uint32_t(pl[1]) << 16);
+            pair[1] = uint32_t(pl[2]) | (uint32_t(pl[3]) << 16);
+        }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const uint32_t cw = *reinterpret_cast<const uint16_t*>(pl + 2 * b);
+            const uint32_t cw = (pair[b >> 1] >> (16 * (b & 1))) & 65535u;
             const uint64_t pos = *reinterpret_cast<const uint64_t*>(tab + (cw & 255u) * 8), neg = *reinterpret_cast<const uint64_t*>(tab + 2048 + (cw & 255u) * 8);
             const uint32_t sgn = cw >> 8;
             const uint32_t m0 = spread_nib(sgn & 15u) * 255u, m1 = spread_nib(sgn >> 4) * 255u;
@@ -569,16 +581,28 @@ inline float fill_b_i8(const uint8_t* W, int N, int K, int n, int k0, const uint
             w[2 * b + 1] = (static_cast<uint32_t>(pos >> 32) & ~m1) | (static_cast<uint32_t>(neg >> 32) & m1);
         }
         return eff;
-    } else if constexpr (CODE == C_S3K) {
-        const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + (k0 >> 8)) * 102;
-        const int t0 = k0 & 255;
-        const float eff = rd_half(bp) * div255(bp[2 + (t0 >> 6)]) * 0.5f;
-        const uint8_t* pl = bp + 6;
-        const uint16_t* lo = reinterpret_cast<const uint16_t*>(pl + (t0 >> 2));        // 8 bytes: 2 bits x 32 weights
-        const uint16_t* hi = reinterpret_cast<const uint16_t*>(pl + 64 + (t0 >> 3));   // 4 bytes: 1 bit x 32 weights
-        uint32_t L[4], H = static_cast<uint32_t>(hi[0]) | (static_cast<uint32_t>(hi[1]) << 16);
+    } else if constexpr (CODE == C_S3K || CODE == C_S3K4) {
+        uint32_t L[4], H;
+        float eff;
+        if constexpr (CODE == C_S3K4) {
+            const int g = ExpertRows4::group(n, K, k0 >> 8), l = (k0 >> 4) & 15;
+            const int idx = ExpertRows4::word(g, l, n & 3);
+            const auto* lo = reinterpret_cast<const uint32_t*>(W) + idx;
+            const auto* hi = reinterpret_cast<const uint16_t*>(W + ExpertRows4::lo_bytes) + idx;
+            L[0] = lo[0]; L[1] = lo[0] >> 16;
+            L[2] = lo[4]; L[3] = lo[4] >> 16;
+            H = uint32_t(hi[0]) | (uint32_t(hi[4]) << 16);
+            eff = ExpertRows4::factor(W, C_S3K, g, l >> 2, n & 3) * 0.5f;
+        } else {
+            const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + (k0 >> 8)) * 102;
+            const int t0 = k0 & 255;
+            eff = rd_half(bp) * div255(bp[2 + (t0 >> 6)]) * 0.5f;
+            const auto* lo = reinterpret_cast<const uint16_t*>(bp + 6 + (t0 >> 2));
+            const auto* hi = reinterpret_cast<const uint16_t*>(bp + 70 + (t0 >> 3));
+            H = uint32_t(hi[0]) | (uint32_t(hi[1]) << 16);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) L[i] = lo[i];
+            for (int i = 0; i < 4; ++i) L[i] = lo[i];
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {  // weights 4j .. 4j+3: low bits from byte j of the 8 low bytes, high bits from nibble j of H
             const uint32_t b = (L[j >> 1] >> (8 * (j & 1))) & 255u;
@@ -827,7 +851,7 @@ inline void gemm_grouped_i8_bucket(sycl::queue& q, const Tile* tiles, int ntiles
             const int tid = static_cast<int>(it.get_local_id(1));
             const Tile tl = tiles[it.get_group(0)];
             const uint32_t* tab32 = reinterpret_cast<const uint32_t*>(tab);
-            if (tl.code == C_E8P) {
+            if (tl.code == C_E8P || tl.code == C_E8P4) {
                 for (int i = tid; i < 4096 / 4; i += WG) stab[i] = tab32[i];
             } else if (tl.code == C_MXFP4) {
                 for (int i = tid; i < 512 / 4; i += WG) stab[1024 + i] = tab32[1024 + i];
@@ -843,7 +867,9 @@ inline void gemm_grouped_i8_bucket(sycl::queue& q, const Tile* tiles, int ntiles
             const uint8_t* ltab = reinterpret_cast<const uint8_t*>(stab.get_multi_ptr<sycl::access::decorated::no>().get());
             switch (tl.code) {
                 case C_E8P: xmx_tile_i8_2d_b<C_E8P, M_SG, MT>(it, sg, tl.W, N, K, n0, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, sb_base, sa_base, c32, sw_base, sx_base); break;
+                case C_E8P4: xmx_tile_i8_2d_b<C_E8P4, M_SG, MT>(it, sg, tl.W, N, K, n0, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, sb_base, sa_base, c32, sw_base, sx_base); break;
                 case C_S3K: xmx_tile_i8_2d_b<C_S3K, M_SG, MT>(it, sg, tl.W, N, K, n0, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, sb_base, sa_base, c32, sw_base, sx_base); break;
+                case C_S3K4: xmx_tile_i8_2d_b<C_S3K4, M_SG, MT>(it, sg, tl.W, N, K, n0, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, sb_base, sa_base, c32, sw_base, sx_base); break;
                 default: xmx_tile_i8_2d_b<C_MXFP4, M_SG, MT>(it, sg, tl.W, N, K, n0, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, sb_base, sa_base, c32, sw_base, sx_base); break;
             }
         });

@@ -594,7 +594,7 @@ void Engine::moe_layer(int lid, int Tn) {
                 for (int e : rd) {
                     const ExpertEntry* en = &ents[slot * 512 + e];
                     for (int c : {en->w1_code, en->w2_code})
-                        if (c != C_E8P && c != C_S3K && c != C_MXFP4) i8all = false;
+                        if (c != C_E8P && c != C_S3K && c != C_MXFP4 && c != C_E8P4 && c != C_S3K4) i8all = false;
                 }
         const int tile_rows = i8all ? 64 : (use_x ? 32 : 8);
         std::vector<Tile> t1, t2;
@@ -714,7 +714,34 @@ void Engine::moe_layer(int lid, int Tn) {
                 pf_bank_qc_ev[bank].wait();
                 qc.ext_oneapi_submit_barrier({pf_bank_q_ev[bank]});
             }
-            stage_slots(r_stage[r], 0, &ev_copy_round[r]);
+            const auto& transfers = r_stage[r];
+            const int first = transfers.front().first;
+            const size_t count = transfers.size();
+            bool packed = stage_host != nullptr && scratch[first] != nullptr;
+            for (size_t j = 0; packed && j < count; ++j) {
+                const auto* e = transfers[j].second;
+                const auto* from = exp_host[e - ents.data()];
+                if (!from) { packed = false; break; }
+                stage_host[first + j] = {from, scratch[transfers[j].first], e->body_bytes};
+            }
+            if (!packed) {
+                stage_slots(transfers, 0, &ev_copy_round[r]);
+            } else {
+                // One contiguous copy grid for the whole bank. Its prior
+                // transfer owns the descriptors and its prior compute
+                // owns the destinations until the barriers above complete.
+                StageCopy* list = stage_list + first;
+                qc.memcpy(list, stage_host + first, count * sizeof(StageCopy));
+                constexpr size_t lanes = 8192;
+                ev_copy_round[r] = qc.parallel_for(sycl::nd_range<1>(count * lanes, 128), [=](sycl::nd_item<1> it) {
+                    const size_t pos = it.get_global_id(0);
+                    const auto& desc = list[pos / lanes];
+                    const auto* src = reinterpret_cast<const sycl::uint4*>(desc.src);
+                    auto* dst = reinterpret_cast<sycl::uint4*>(desc.dst);
+                    for (size_t j = pos % lanes; j < desc.bytes / 16; j += lanes) dst[j] = src[j];
+                });
+                n_ram_hit += count;
+            }
             pf_bank_qc_ev[bank] = ev_copy_round[r];
         };
         // Enqueue GPU resident experts + shared expert FIRST so GPU is 100% busy before host staging runs!

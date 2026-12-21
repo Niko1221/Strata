@@ -224,6 +224,14 @@ public:
     sycl::event pf_ring_ev[kPfring];
     bool pf_ring_used[kPfring] = {};
     int pf_ring_idx = 0;
+    struct StageCopy {
+        const uint8_t* src;
+        uint8_t* dst;
+        size_t bytes;
+    };
+    bool pinned_grid = false;
+    StageCopy* stage_list = nullptr;
+    StageCopy* stage_host = nullptr;
     sycl::event pf_bank_q_ev[2];
     sycl::event pf_bank_qc_ev[2];
     bool pf_bank_used[2] = {};
@@ -320,6 +328,8 @@ public:
     int n_resident = 0;
 
     // Dynamic size-class LRU/freq VRAM cache + async promotion overlapped with lm_head
+    // Replacement scans only the suffix after these stable slots.
+    static size_t fixed_slots(size_t count) { return count * 3 / 4; }
     struct VramSlot {
         uint8_t* ptr = nullptr;
         int owner = -1;
