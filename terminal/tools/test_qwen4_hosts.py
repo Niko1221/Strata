@@ -479,7 +479,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(DS.probe_sites(self.S[:1], "auto"), [])                 # one host: nothing to choose
 
     def test_a_probe_times_the_pace_after_a_warm_up(self):
-        import time
+        import threading
+
+        # A virtual clock of the reading thread, advanced by the blocks: no real sleep, so a slow runner (a Mac runner measured 6 MB/s for the 10 ms sleeps) gives the same pace
+        vt = {}
+        clock = lambda: vt.get(threading.get_ident(), 0.0)      # noqa: E731
 
         class Slow:
             status = 206
@@ -497,11 +501,11 @@ class Rules(unittest.TestCase):
                 self.n += 1
                 if self.n > 40:
                     return b""
-                time.sleep(0.1 if self.n <= 8 else 0.01)                 # slow start: eight slow blocks (2 MiB), then 26 MB/s
+                vt[threading.get_ident()] = clock() + (0.1 if self.n <= 8 else 0.01)       # slow start: eight slow blocks (2 MiB), then 26 MB/s
                 return b"x" * (256 << 10)
 
-        warmed = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=2 << 20)
-        cold = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=0)
+        warmed = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=2 << 20, clock=clock)
+        cold = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=0, clock=clock)
         self.assertGreater(warmed, 20 * MB)                                # the slow start is not counted against the host ...
         self.assertLess(cold, 15 * MB)                                     # ... as it was when the first block was the only thing left out
 

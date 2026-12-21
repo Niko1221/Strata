@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace strata::spec {
 
@@ -1173,9 +1175,530 @@ struct SuffixDrafter::ShadowState {
     }
 };
 
+float sam_calibrate_first_prob(int match_len, uint32_t c_branch, uint32_t c_total,
+                               uint32_t hist_len, uint32_t last_pos, bool is_dominant) {
+    if (match_len < 2 || c_total == 0) return 0.0f;
+    float pi = 0.16f;
+    if (match_len == 2) pi = 0.16f;
+    else if (match_len == 3) pi = 0.24f;
+    else if (match_len == 4) pi = 0.44f;
+    else if (match_len == 5) pi = 0.68f;
+    else if (match_len == 6) pi = 0.82f;
+    else if (match_len == 7) pi = 0.90f;
+    else if (match_len == 8) pi = 0.95f;
+    else pi = std::min(0.985f, 0.95f + 0.008f * (float) (match_len - 8));
+
+    const float alpha0 = std::max(0.20f, 1.40f / (float) std::max(1, match_len - 1));
+    const float prior_share = is_dominant ? 0.65f : 0.15f;
+    const float q_dir = ((float) c_branch + alpha0 * prior_share) / ((float) c_total + alpha0);
+
+    float mult_boost = 1.0f;
+    if (c_branch >= 2 && c_branch == c_total) {
+        mult_boost = (match_len <= 4) ? 1.20f : 1.08f;
+    }
+
+    const uint32_t dist = (hist_len > last_pos + 1u) ? (hist_len - 1u - last_pos) : 0u;
+    const float rec_exp = std::exp(-(float) dist / 2048.0f);
+    const float w_rec = (match_len >= 8)
+        ? (0.96f + 0.05f * rec_exp)
+        : ((match_len >= 6) ? (0.86f + 0.18f * rec_exp) : (0.80f + 0.26f * rec_exp));
+
+    return std::clamp(pi * q_dir * mult_boost * w_rec, 0.04f, 0.988f);
+}
+
+float sam_calibrate_step_prob(int match_len, uint32_t c_step, uint32_t c_step_total) {
+    float base = 0.56f;
+    if (match_len <= 3) base = 0.56f;
+    else if (match_len == 4) base = 0.67f;
+    else if (match_len == 5) base = 0.77f;
+    else if (match_len == 6) base = 0.84f;
+    else if (match_len == 7) base = 0.89f;
+    else if (match_len <= 9) base = 0.935f;
+    else if (match_len <= 11) base = 0.95f;
+    else if (match_len <= 15) base = 0.97f;
+    else base = 0.984f;
+
+    if (c_step_total == 0 || c_step >= c_step_total) {
+        return base;
+    }
+    const float alpha = std::max(0.20f, 1.0f / (float) std::max(1, match_len - 2));
+    const float q = ((float) c_step + 0.5f * alpha) / ((float) c_step_total + alpha);
+    return std::clamp(base * q, 0.10f, 0.984f);
+}
+
+// Compact O(1)-amortized 128K Incremental Suffix Automaton (<= 270,336 states, ~14-20 MiB total).
+// Stores 1 outgoing edge inline per state (avoiding hash-table probes on ~85% of states) and spills
+// multi-branch states into a flat open-addressed hash table with per-state adjacency links.
+struct SuffixDrafter::SamEngine {
+    static constexpr uint32_t kNoPos = std::numeric_limits<uint32_t>::max();
+    static constexpr int kMaxOnlinePropHops = 64;
+    static constexpr int kMaxBranchScan = 64;
+
+    struct State {
+        int32_t  link       = -1;
+        int32_t  len        = 0;
+        int32_t  edge0_tok  = -1;
+        int32_t  edge0_next = -1;
+        int32_t  head_edge  = -1;
+        uint32_t last_end   = kNoPos;
+        uint32_t prev_end   = kNoPos;
+        uint32_t occ_count  = 0;
+    };  // 32 bytes
+
+    struct Edge {
+        int32_t state           = -1;
+        int32_t tok             = 0;
+        int32_t next            = -1;
+        int32_t next_from_state = -1;
+    };  // 16 bytes
+
+    std::vector<State> states_;
+    std::vector<Edge> edges_;
+    std::vector<uint32_t> used_slots_;
+    std::vector<int32_t> pos_to_state_;
+    std::vector<int32_t> cnt_;
+    std::vector<int32_t> order_;
+    std::vector<std::pair<int32_t, int32_t>> clone_tmp_;
+    size_t edge_mask_ = 0;
+    size_t edge_count_ = 0;
+    int32_t last_ = 0;
+    bool stats_dirty_ = false;
+
+    SamEngine() {
+        init_table(1u << 14);
+        reset();
+    }
+
+    static inline uint64_t edge_key(int32_t st, int32_t tok) {
+        return ((uint64_t) (uint32_t) st << 32) | (uint32_t) tok;
+    }
+
+    static inline void merge_pos(State& dst, uint32_t pos) {
+        if (pos == kNoPos) return;
+        if (dst.last_end == kNoPos) {
+            dst.last_end = pos;
+        } else if (pos > dst.last_end) {
+            dst.prev_end = dst.last_end;
+            dst.last_end = pos;
+        } else if (pos < dst.last_end && (dst.prev_end == kNoPos || pos > dst.prev_end)) {
+            dst.prev_end = pos;
+        }
+    }
+
+    void init_table(size_t cap) {
+        size_t c = 16;
+        while (c < cap) c <<= 1;
+        edges_.assign(c, Edge{});
+        edge_mask_ = c - 1;
+        edge_count_ = 0;
+        used_slots_.clear();
+    }
+
+    void reset() {
+        states_.clear();
+        states_.push_back(State{});
+        pos_to_state_.clear();
+        if (!edges_.empty()) {
+            if (used_slots_.size() <= edges_.size() / 4) {
+                for (uint32_t idx : used_slots_) edges_[idx] = Edge{};
+            } else {
+                std::fill(edges_.begin(), edges_.end(), Edge{});
+            }
+        }
+        used_slots_.clear();
+        edge_count_ = 0;
+        last_ = 0;
+        stats_dirty_ = false;
+    }
+
+    size_t memory_bytes() const {
+        return states_.capacity() * sizeof(State) +
+               edges_.capacity() * sizeof(Edge) +
+               pos_to_state_.capacity() * sizeof(int32_t);
+    }
+
+    void rehash(size_t new_cap) {
+        size_t c = 16;
+        while (c < new_cap) c <<= 1;
+        std::vector<Edge> ntab(c, Edge{});
+        const size_t nmask = c - 1;
+        used_slots_.clear();
+        for (State& s : states_) s.head_edge = -1;
+        for (const Edge& e : edges_) {
+            if (e.state < 0) continue;
+            size_t idx = (size_t) mix(edge_key(e.state, e.tok)) & nmask;
+            while (ntab[idx].state >= 0) idx = (idx + 1) & nmask;
+            ntab[idx].state = e.state;
+            ntab[idx].tok = e.tok;
+            ntab[idx].next = e.next;
+            ntab[idx].next_from_state = states_[(size_t) e.state].head_edge;
+            states_[(size_t) e.state].head_edge = (int32_t) idx;
+            used_slots_.push_back((uint32_t) idx);
+        }
+        edges_.swap(ntab);
+        edge_mask_ = nmask;
+    }
+
+    inline int32_t find_edge(int32_t st, int32_t tok) const {
+        const State& s = states_[(size_t) st];
+        if (s.edge0_next < 0) return -1;
+        if (s.edge0_tok == tok) return s.edge0_next;
+        if (s.head_edge < 0) return -1;
+        size_t idx = (size_t) mix(edge_key(st, tok)) & edge_mask_;
+        while (edges_[idx].state >= 0) {
+            if (edges_[idx].state == st && edges_[idx].tok == tok) return edges_[idx].next;
+            idx = (idx + 1) & edge_mask_;
+        }
+        return -1;
+    }
+
+    inline void set_edge(int32_t st, int32_t tok, int32_t target) {
+        State& s = states_[(size_t) st];
+        if (s.edge0_next < 0 || s.edge0_tok == tok) {
+            s.edge0_tok = tok;
+            s.edge0_next = target;
+            return;
+        }
+        if ((edge_count_ + 1) * 5 >= edges_.size() * 3) {
+            rehash(edges_.size() * 2);
+        }
+        size_t idx = (size_t) mix(edge_key(st, tok)) & edge_mask_;
+        while (edges_[idx].state >= 0) {
+            if (edges_[idx].state == st && edges_[idx].tok == tok) {
+                edges_[idx].next = target;
+                return;
+            }
+            idx = (idx + 1) & edge_mask_;
+        }
+        edges_[idx].state = st;
+        edges_[idx].tok = tok;
+        edges_[idx].next = target;
+        edges_[idx].next_from_state = states_[(size_t) st].head_edge;
+        states_[(size_t) st].head_edge = (int32_t) idx;
+        used_slots_.push_back((uint32_t) idx);
+        ++edge_count_;
+    }
+
+    void extend_one(int32_t tok, uint32_t pos, bool online_stats) {
+        const int32_t cur = (int32_t) states_.size();
+        State st;
+        st.len = states_[(size_t) last_].len + 1;
+        st.last_end = pos;
+        st.prev_end = kNoPos;
+        st.occ_count = 1;
+        states_.push_back(st);
+        pos_to_state_.push_back(cur);
+
+        int32_t v = last_;
+        while (v >= 0 && find_edge(v, tok) < 0) {
+            set_edge(v, tok, cur);
+            v = states_[(size_t) v].link;
+        }
+        if (v < 0) {
+            states_[(size_t) cur].link = 0;
+        } else {
+            const int32_t q = find_edge(v, tok);
+            if (states_[(size_t) v].len + 1 == states_[(size_t) q].len) {
+                states_[(size_t) cur].link = q;
+            } else {
+                const int32_t clone = (int32_t) states_.size();
+                State cst;
+                cst.len = states_[(size_t) v].len + 1;
+                cst.link = states_[(size_t) q].link;
+                if (online_stats) {
+                    cst.last_end = states_[(size_t) q].last_end;
+                    cst.prev_end = states_[(size_t) q].prev_end;
+                    cst.occ_count = states_[(size_t) q].occ_count;
+                }
+                states_.push_back(cst);
+                if (states_[(size_t) q].edge0_next >= 0) {
+                    states_[(size_t) clone].edge0_tok = states_[(size_t) q].edge0_tok;
+                    states_[(size_t) clone].edge0_next = states_[(size_t) q].edge0_next;
+                }
+                if (states_[(size_t) q].head_edge >= 0) {
+                    clone_tmp_.clear();
+                    for (int32_t e = states_[(size_t) q].head_edge; e >= 0; e = edges_[(size_t) e].next_from_state) {
+                        clone_tmp_.push_back({edges_[(size_t) e].tok, edges_[(size_t) e].next});
+                    }
+                    for (const auto& kv : clone_tmp_) {
+                        set_edge(clone, kv.first, kv.second);
+                    }
+                }
+                while (v >= 0 && find_edge(v, tok) == q) {
+                    set_edge(v, tok, clone);
+                    v = states_[(size_t) v].link;
+                }
+                states_[(size_t) q].link = clone;
+                states_[(size_t) cur].link = clone;
+            }
+        }
+        last_ = cur;
+        if (online_stats && !stats_dirty_) {
+            int hops = 0;
+            for (int32_t u = states_[(size_t) cur].link; u >= 0 && hops < kMaxOnlinePropHops; u = states_[(size_t) u].link, ++hops) {
+                states_[(size_t) u].occ_count += 1;
+                merge_pos(states_[(size_t) u], pos);
+            }
+        }
+    }
+
+    void append_batch(const int32_t* tokens, size_t n, size_t base_pos) {
+        if (n == 0 || base_pos >= SuffixDrafter::kSamMaxTokens) return;
+        const size_t take = std::min(n, SuffixDrafter::kSamMaxTokens - base_pos);
+        const size_t final_n = base_pos + take;
+        if (states_.capacity() < final_n * 2 + 16) {
+            states_.reserve(std::min<size_t>(SuffixDrafter::kSamMaxTokens * 2 + 16, final_n * 2 + 64));
+        }
+        if (pos_to_state_.capacity() < final_n) {
+            pos_to_state_.reserve(final_n);
+        }
+        const bool bulk = (take >= 64);
+        if (bulk) {
+            // Pre-size overflow edge hash table to avoid repeated rehashes during 128K prompt ingest.
+            size_t want_edges = 1u << 14;
+            while (want_edges < final_n * 2) want_edges <<= 1;
+            if (want_edges > (1u << 20)) want_edges = (1u << 20);
+            if (edges_.size() < want_edges) rehash(want_edges);
+            stats_dirty_ = true;
+            for (size_t i = 0; i < take; ++i) {
+                extend_one(tokens[i], (uint32_t) (base_pos + i), false);
+            }
+            finalize_stats();
+        } else {
+            for (size_t i = 0; i < take; ++i) {
+                extend_one(tokens[i], (uint32_t) (base_pos + i), true);
+            }
+        }
+    }
+
+    void finalize_stats() {
+        const size_t S = states_.size();
+        const size_t N = pos_to_state_.size();
+        if (S <= 1 || N == 0) {
+            stats_dirty_ = false;
+            return;
+        }
+        for (size_t i = 0; i < S; ++i) {
+            states_[i].occ_count = 0;
+            states_[i].last_end = kNoPos;
+            states_[i].prev_end = kNoPos;
+        }
+        for (size_t p = 0; p < N; ++p) {
+            State& st = states_[(size_t) pos_to_state_[p]];
+            st.occ_count += 1;
+            merge_pos(st, (uint32_t) p);
+        }
+        cnt_.assign(N + 1, 0);
+        for (const State& st : states_) ++cnt_[(size_t) st.len];
+        for (size_t i = 1; i <= N; ++i) cnt_[i] += cnt_[i - 1];
+        order_.resize(S);
+        for (int32_t i = (int32_t) S - 1; i >= 0; --i) {
+            order_[(size_t) (--cnt_[(size_t) states_[(size_t) i].len])] = i;
+        }
+        for (int32_t idx = (int32_t) S - 1; idx >= 1; --idx) {
+            const int32_t u = order_[(size_t) idx];
+            const State& su = states_[(size_t) u];
+            if (su.link >= 0 && su.occ_count > 0) {
+                State& sp = states_[(size_t) su.link];
+                sp.occ_count += su.occ_count;
+                if (su.last_end != kNoPos) merge_pos(sp, su.last_end);
+                if (su.prev_end != kNoPos) merge_pos(sp, su.prev_end);
+            }
+        }
+        stats_dirty_ = false;
+    }
+
+    // Sum outgoing transition counts of state `st` (O(1) fast path when state has only 1 outgoing edge).
+    uint32_t state_outgoing_total(int32_t st) const {
+        const State& s = states_[(size_t) st];
+        if (s.edge0_next < 0) return 0;
+        uint32_t tot = std::max<uint32_t>(1u, states_[(size_t) s.edge0_next].occ_count);
+        if (s.head_edge < 0) return tot;
+        int scanned = 1;
+        for (int32_t e = s.head_edge; e >= 0 && scanned < kMaxBranchScan; e = edges_[(size_t) e].next_from_state, ++scanned) {
+            tot += std::max<uint32_t>(1u, states_[(size_t) edges_[(size_t) e].next].occ_count);
+        }
+        return tot;
+    }
+
+    bool query(const std::vector<int32_t>& hist, const int32_t* extra, int n_extra,
+               int min_match, int max_k, SamProposal& out) {
+        out = {};
+        if (stats_dirty_) finalize_stats();
+        const size_t N = pos_to_state_.size();
+        if (N < (size_t) std::max(2, min_match) + 1 || max_k <= 0) return false;
+
+        int32_t v = 0;
+        int match_len = 0;
+        if (n_extra == 0 && N == hist.size()) {
+            // Exact O(1) root longest-suffix lookup: last_.link is provably the longest proper suffix
+            // of hist[0..N-1] that occurs at least once strictly before N-1!
+            v = states_[(size_t) last_].link;
+            match_len = (v > 0) ? states_[(size_t) v].len : 0;
+        } else {
+            v = last_;
+            int cur_len = states_[(size_t) last_].len;
+            auto step_tok = [&](int32_t tok) {
+                int32_t nx = find_edge(v, tok);
+                while (v >= 0 && nx < 0) {
+                    v = states_[(size_t) v].link;
+                    cur_len = (v >= 0) ? states_[(size_t) v].len : 0;
+                    nx = (v >= 0) ? find_edge(v, tok) : -1;
+                }
+                if (v < 0) {
+                    v = 0;
+                    cur_len = 0;
+                } else {
+                    v = nx;
+                    ++cur_len;
+                }
+            };
+            for (size_t i = N; i < hist.size(); ++i) step_tok(hist[i]);
+            for (int i = 0; i < n_extra; ++i) step_tok(extra[i]);
+            if (v > 0 && states_[(size_t) v].edge0_next < 0) {
+                v = states_[(size_t) v].link;
+                cur_len = (v > 0) ? states_[(size_t) v].len : 0;
+            }
+            match_len = cur_len;
+        }
+
+        if (v <= 0 || match_len < min_match) return false;
+
+        struct RawBr {
+            int32_t  tok = -1;
+            int32_t  target = -1;
+            uint32_t count = 0;
+            uint32_t eff_count = 0;  // recency-weighted Dirichlet count (4x <=4K, 2x <=16K, 1x >16K)
+            uint32_t last_end = 0;   // position of tok in hist (end of suffix+tok)
+            uint32_t src_pos = 0;    // emission start position in hist
+        };
+        RawBr top[SamProposal::kMaxBranches];
+        int n_top = 0;
+        uint32_t total_occ = 0;
+        uint32_t total_eff = 0;
+        uint32_t max_end_pos = 0;
+        const uint32_t cur_hist_len = (uint32_t) (hist.size() + (size_t) n_extra);
+
+        auto consider_edge = [&](int32_t tok, int32_t target) {
+            if (target <= 0) return;
+            const State& sw = states_[(size_t) target];
+            if (sw.last_end == kNoPos || sw.last_end >= N) return;
+            const uint32_t cnt = std::max<uint32_t>(1u, sw.occ_count);
+            total_occ += cnt;
+            const uint32_t end_before = (sw.last_end > 0) ? (sw.last_end - 1u) : 0u;
+            if (end_before > max_end_pos) max_end_pos = end_before;
+
+            // Recency-weighted Dirichlet count: weight <=4K by 4x, <=16K by 2x, >16K by 1x.
+            // For shorter L <= 6 code/prose matches, cap stale (>16K) single-branch weight at 3 so
+            // recent local <=4K continuations are never out-voted or diluted by stale 64K-128K repeats,
+            // while keeping full 128K global reach for L >= 7 exact spans!
+            const uint32_t dist = (cur_hist_len > sw.last_end) ? (cur_hist_len - sw.last_end) : 0u;
+            const uint32_t rw = (dist <= 4096u) ? 4u : ((dist <= 16384u) ? 2u : 1u);
+            const uint32_t base_cnt = (match_len <= 6 && dist > 16384u) ? std::min<uint32_t>(cnt, 3u) : cnt;
+            const uint32_t eff_cnt = base_cnt * rw;
+            total_eff += eff_cnt;
+
+            uint32_t emit_pos = sw.last_end;
+            if (emit_pos + 1u >= N && sw.prev_end != kNoPos && sw.prev_end + 1u < N) {
+                emit_pos = sw.prev_end;
+            }
+
+            RawBr cand{tok, target, cnt, eff_cnt, sw.last_end, emit_pos};
+            // Sort by (eff_count DESC, last_end DESC) so recent local & high-frequency continuations win top-3.
+            auto better = [](const RawBr& a, const RawBr& b) {
+                if (a.eff_count != b.eff_count) return a.eff_count > b.eff_count;
+                return a.last_end > b.last_end;
+            };
+            if (n_top < SamProposal::kMaxBranches) {
+                top[n_top++] = cand;
+                for (int i = n_top - 1; i > 0 && better(top[i], top[i - 1]); --i) {
+                    std::swap(top[i], top[i - 1]);
+                }
+            } else if (better(cand, top[SamProposal::kMaxBranches - 1])) {
+                top[SamProposal::kMaxBranches - 1] = cand;
+                for (int i = SamProposal::kMaxBranches - 1; i > 0 && better(top[i], top[i - 1]); --i) {
+                    std::swap(top[i], top[i - 1]);
+                }
+            }
+        };
+
+        const State& sv = states_[(size_t) v];
+        if (sv.edge0_next >= 0) consider_edge(sv.edge0_tok, sv.edge0_next);
+        int scanned = 1;
+        for (int32_t e = sv.head_edge; e >= 0 && scanned < kMaxBranchScan; e = edges_[(size_t) e].next_from_state, ++scanned) {
+            consider_edge(edges_[(size_t) e].tok, edges_[(size_t) e].next);
+        }
+        if (n_top == 0 || total_occ == 0) return false;
+
+        out.match_len = match_len;
+        out.occ_count = total_occ;
+        out.most_recent_end_pos = max_end_pos;
+        out.hist_len = cur_hist_len;
+        out.source = 1;
+        out.n_branches = n_top;
+
+        const int k_lim = std::min(max_k, SamBranch::kMaxCont);
+        for (int b = 0; b < n_top; ++b) {
+            SamBranch& dst = out.branches[b];
+            const RawBr& rb = top[b];
+            dst.next_tok = rb.tok;
+            dst.source_pos = rb.src_pos;
+            dst.count = rb.count;
+            dst.last_pos = (rb.last_end > 0) ? (rb.last_end - 1u) : 0u;
+
+            const uint32_t dir_b = (n_top == 1) ? rb.count : rb.eff_count;
+            const uint32_t dir_t = (n_top == 1) ? total_occ : std::max(rb.eff_count, total_eff);
+            const float p0 = sam_calibrate_first_prob(match_len, dir_b, dir_t,
+                                                      out.hist_len, dst.last_pos, b == 0);
+            int k = 0;
+            int32_t cur_s = rb.target;
+
+            for (; k < k_lim; ++k) {
+                int32_t tok = -1;
+                if (k == 0) {
+                    tok = rb.tok;
+                    dst.cont_toks[0] = tok;
+                    dst.step_prob[0] = p0;
+                    continue;
+                }
+                const size_t qpos = (size_t) rb.src_pos + (size_t) k;
+                if (qpos < N) {
+                    tok = hist[qpos];
+                } else {
+                    break;
+                }
+
+                uint32_t c_step = 1, c_tot = 1;
+                if (cur_s > 0) {
+                    const int32_t nx = find_edge(cur_s, tok);
+                    if (nx > 0) {
+                        const State& sc = states_[(size_t) cur_s];
+                        if (sc.head_edge < 0) {
+                            // Unique outgoing continuation in SAM -> deterministic 100% empirical branch ratio!
+                            c_step = std::max<uint32_t>(1u, states_[(size_t) nx].occ_count);
+                            c_tot = c_step;
+                        } else {
+                            c_step = std::max<uint32_t>(1u, states_[(size_t) nx].occ_count);
+                            c_tot = std::max(c_step, state_outgoing_total(cur_s));
+                        }
+                        cur_s = nx;
+                    } else {
+                        cur_s = 0;
+                    }
+                }
+                dst.cont_toks[k] = tok;
+                dst.step_prob[k] = sam_calibrate_step_prob(match_len, c_step, c_tot);
+            }
+            dst.cont_len = k;
+        }
+        return true;
+    }
+};
+
 namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
+int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -1192,17 +1715,71 @@ bool SuffixDrafter::v3_default() {
     return g_sfx_v3_default != 0;
 }
 
+void SuffixDrafter::set_sam_default(bool on) { g_sfx_sam_default = on ? 1 : 0; }
+
+bool SuffixDrafter::sam_default() {
+    if (const char* e = std::getenv("STRATA_R9700_Q4_SAM"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    return g_sfx_sam_default != 0;
+}
+
+void SuffixDrafter::set_sam_mode(bool on) {
+    if (sam_mode_ == on) return;
+    sam_mode_ = on;
+    if (sam_mode_) {
+        if (!sam_) sam_ = std::make_unique<SamEngine>();
+        sam_->reset();
+        if (!hist_.empty()) sam_->append_batch(hist_.data(), hist_.size(), 0);
+    } else {
+        if (table_.empty()) {
+            size_t cap = 1;
+            while (cap < capacity_tokens_ * 2) cap <<= 1;
+            table_.assign(cap, Slot{});
+            if (v2_) table6_.assign(cap, Slot{});
+            mask_ = cap - 1;
+            for (size_t end = 0; end < hist_.size(); ++end) {
+                if (end >= 2) {
+                    if (Slot* s = find_slot(table_, key3_at(end), true)) {
+                        for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+                        s->pos[0] = (uint32_t) end;
+                        if (s->n < ways_) ++s->n;
+                    }
+                }
+                if (v2_ && end >= 5) {
+                    if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+                        for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
+                        s6->pos[0] = (uint32_t) end;
+                        if (s6->n < WAYS) ++s6->n;
+                    }
+                }
+            }
+        }
+    }
+}
+
+size_t SuffixDrafter::sam_state_count() const {
+    return sam_ ? sam_->states_.size() : 0;
+}
+
+size_t SuffixDrafter::sam_memory_bytes() const {
+    return sam_ ? sam_->memory_bytes() : 0;
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     v2_ = v2_default();
     v3_ = v3_default();
     ways_ = v2_ ? WAYS : 4;
-    size_t cap = 1;
-    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
-    table_.assign(cap, Slot{});
-    if (v2_) table6_.assign(cap, Slot{});                 // the released index has no 6-gram table
-    mask_ = cap - 1;
-    hist_.reserve(capacity_tokens);
+    sam_mode_ = sam_default();
+    if (sam_mode_) {
+        sam_ = std::make_unique<SamEngine>();
+    } else {
+        size_t cap = 1;
+        while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
+        table_.assign(cap, Slot{});
+        if (v2_) table6_.assign(cap, Slot{});                 // the released index has no 6-gram table
+        mask_ = cap - 1;
+    }
+    hist_.reserve(std::min<size_t>(capacity_tokens, kSamMaxTokens + 4096));
 }
 
 void SuffixDrafter::configure_from_env() {
@@ -1252,8 +1829,9 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
-    std::fill(table6_.begin(), table6_.end(), Slot{});
+    if (!table_.empty()) std::fill(table_.begin(), table_.end(), Slot{});
+    if (!table6_.empty()) std::fill(table6_.begin(), table6_.end(), Slot{});
+    if (sam_) sam_->reset();
     last_match_ = 0;
     last_source_ = 0;
     last_hit_end_ = 0;
@@ -1292,6 +1870,14 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t k
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    if (n == 0 || tokens == nullptr) return;
+    if (sam_mode_) {
+        const size_t base = hist_.size();
+        hist_.insert(hist_.end(), tokens, tokens + n);
+        if (!sam_) sam_ = std::make_unique<SamEngine>();
+        sam_->append_batch(tokens, n, base);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
@@ -1620,12 +2206,218 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     return nl;
 }
 
+bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out) {
+    out = {};
+    last_match_ = 0;
+    last_source_ = 0;
+    if (max_k <= 0) return false;
+    const int k_cap = std::min(max_k, SamBranch::kMaxCont);
+
+    if (!sam_mode_ || !sam_) {
+        // Fallback when sam_mode_ is off: wrap legacy single-chain propose/propose_after into a 1-branch SamProposal.
+        int32_t tmp[SamBranch::kMaxCont];
+        const int k = (n_extra > 0 && extra != nullptr)
+            ? propose_after(extra, n_extra, k_cap, tmp)
+            : propose(k_cap, tmp);
+        if (k <= 0) return false;
+        out.match_len = last_match_;
+        out.occ_count = 1;
+        out.most_recent_end_pos = (uint32_t) last_hit_end_;
+        out.hist_len = (uint32_t) (hist_.size() + (size_t) std::max(0, n_extra));
+        out.source = last_source_;
+        out.n_branches = 1;
+        SamBranch& b0 = out.branches[0];
+        b0.next_tok = tmp[0];
+        b0.source_pos = (uint32_t) (last_hit_end_ + 1);
+        b0.count = 1;
+        b0.last_pos = (uint32_t) last_hit_end_;
+        b0.cont_len = k;
+        b0.cont_toks[0] = tmp[0];
+        b0.step_prob[0] = sam_calibrate_first_prob(out.match_len, 1, 1, out.hist_len, b0.last_pos, true);
+        for (int i = 1; i < k; ++i) {
+            b0.cont_toks[i] = tmp[i];
+            b0.step_prob[i] = sam_calibrate_step_prob(out.match_len, 1, 1);
+        }
+        return true;
+    }
+
+    // 1) Query O(1)-amortized 128K Incremental Suffix Automaton (zero history mutation!).
+    bool ok = sam_->query(hist_, extra, n_extra, min_match_, k_cap, out);
+    if (ok && cons_single_ > 0) {
+        // Honor optional consensus mode when configured via STRATA_SUFFIX_CONS.
+        if (out.n_branches == 1 && out.match_len < cons_single_) {
+            out = {};
+            ok = false;
+        } else if (out.n_branches >= 2) {
+            out = {};
+            ok = false;
+        }
+    }
+    if (ok) {
+        last_match_ = out.match_len;
+        last_source_ = 1;
+    }
+
+    // 2) Optional numeric progression drafter (only when digit0_ >= 0 and n_extra == 0).
+    if (digit0_ >= 0 && n_extra == 0) {
+        int32_t nb[16];
+        const int nn = numeric_progression_draft(hist_, digit0_, std::min(k_cap, 16), nb);
+        const int cur_k = ok ? out.branches[0].cont_len : 0;
+        if (nn > 0 && nn >= cur_k) {
+            out = {};
+            out.match_len = max_match_;
+            out.occ_count = 1;
+            out.most_recent_end_pos = hist_.empty() ? 0u : (uint32_t) (hist_.size() - 1);
+            out.hist_len = (uint32_t) hist_.size();
+            out.source = 2;
+            out.n_branches = 1;
+            SamBranch& b0 = out.branches[0];
+            b0.next_tok = nb[0];
+            b0.count = 1;
+            b0.cont_len = nn;
+            for (int i = 0; i < nn; ++i) {
+                b0.cont_toks[i] = nb[i];
+                b0.step_prob[i] = (i == 0) ? 0.90f : 0.92f;
+            }
+            last_match_ = max_match_;
+            last_source_ = 2;
+            return true;
+        }
+    }
+
+    // 3) Lazy JSON/diff ShadowSam fallback (when codec bound & raw match < 12).
+    const int cur_k = ok ? out.branches[0].cont_len : 0;
+    if ((!ok || cur_k < k_cap || out.match_len < 12) &&
+        shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
+        hist_.size() + (size_t) std::max(0, n_extra) > shadow_->prompt_len) {
+        const size_t n0 = hist_.size();
+        if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
+
+        if (!shadow_->prompt_tail_checked && shadow_->prompt_len > 0) {
+            shadow_->prompt_tail_checked = true;
+            const size_t pend = std::min(shadow_->prompt_len, hist_.size());
+            const size_t pstart = pend > 16 ? (pend - 16) : 0;
+            for (size_t i = pstart; i < pend; ++i) shadow_->scan_prompt_tail_token(hist_[i]);
+        }
+        if (shadow_->cue_scanned < shadow_->prompt_len) shadow_->cue_scanned = shadow_->prompt_len;
+        const size_t scan_lim = std::min(n0, hist_.size());
+        while (shadow_->cue_scanned < scan_lim) {
+            shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue);
+            ++shadow_->cue_scanned;
+        }
+        bool want_json = shadow_->json_cue.triggered;
+        bool want_diff = shadow_->diff_cue.triggered;
+        if (hist_.size() > n0 && (!want_json || !want_diff)) {
+            JsonCueState j_probe = shadow_->json_cue;
+            DiffCueState d_probe = shadow_->diff_cue;
+            for (size_t i = std::max(n0, shadow_->prompt_len); i < hist_.size(); ++i) {
+                shadow_->scan_token(hist_[i], j_probe, d_probe);
+                if (j_probe.triggered && d_probe.triggered) break;
+            }
+            want_json = j_probe.triggered;
+            want_diff = d_probe.triggered;
+        }
+        int best_src = 0;
+        ShadowSam::Match best_m{};
+        const ShadowSam* best_sam = nullptr;
+        auto consider = [&](const ShadowSam& sam, int src) {   // HEAD's chunked shadow index (reply + 32K chunks)
+            if (sam.empty()) return;
+            const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
+            if (m.len > best_m.len) { best_m = m; best_src = src; best_sam = &sam; }
+        };
+        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
+        if (want_json && !shadow_->json_silence.check_and_tick()) {
+            if (v3_) {
+                shadow_->ensure_reply_json_built(hist_);
+                consider(shadow_->reply_json_sam, 3);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->chunks[c].json_built) {
+                    if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
+                    shadow_->ensure_json_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].json_sam, 3);
+            }
+        }
+        if (want_diff && !shadow_->diff_silence.check_and_tick()) {
+            if (v3_) {
+                shadow_->ensure_reply_diff_built(hist_);
+                consider(shadow_->reply_diff_sam, 4);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->chunks[c].diff_built) {
+                    if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
+                    shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].diff_sam, 4);
+            }
+        }
+        if (best_sam != nullptr && (!ok || best_m.len > out.match_len)) {
+            const ShadowSam& sam = *best_sam;
+            int32_t sbuf_sh[SamBranch::kMaxCont];
+            const int sk = sam.emit(best_m.cont_pos, k_cap, sbuf_sh);
+            if (sk > 0) {
+                out = {};
+                out.match_len = best_m.len;
+                out.occ_count = 1;
+                out.hist_len = (uint32_t) hist_.size();
+                out.source = best_src;
+                out.n_branches = 1;
+                SamBranch& b0 = out.branches[0];
+                b0.next_tok = sbuf_sh[0];
+                b0.source_pos = (uint32_t) best_m.cont_pos;
+                b0.count = 1;
+                b0.cont_len = sk;
+                b0.cont_toks[0] = sbuf_sh[0];
+                b0.step_prob[0] = sam_calibrate_first_prob(best_m.len, 1, 1, out.hist_len, 0, true);
+                for (int i = 1; i < sk; ++i) {
+                    b0.cont_toks[i] = sbuf_sh[i];
+                    b0.step_prob[i] = sam_calibrate_step_prob(best_m.len, 1, 1);
+                }
+                last_match_ = best_m.len;
+                last_source_ = best_src;
+                ok = true;
+            }
+        }
+        if (n_extra > 0 && extra != nullptr) hist_.resize(n0);
+    }
+
+    return ok && out.n_branches > 0;
+}
+
+bool SuffixDrafter::propose_sam(int max_k, SamProposal& out) {
+    return propose_sam_impl(nullptr, 0, max_k, out);
+}
+
+bool SuffixDrafter::propose_after_sam(const int32_t* extra, int n_extra, int max_k, SamProposal& out) {
+    if (n_extra <= 0 || extra == nullptr) return propose_sam(max_k, out);
+    return propose_sam_impl(extra, n_extra, max_k, out);
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
+    if (sam_mode_) {
+        SamProposal prop;
+        if (!propose_sam(max_k, prop) || prop.n_branches <= 0) return 0;
+        const int k = std::min(max_k, prop.branches[0].cont_len);
+        for (int i = 0; i < k; ++i) out[i] = prop.branches[0].cont_toks[i];
+        return k;
+    }
     return propose_impl(hist_.size(), max_k, out, /*tick_silence=*/true);
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
                                  int* match_out, int* src_out) {
+    if (sam_mode_) {   // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1 on R9700); off: the code below, unchanged
+        if (match_out != nullptr) *match_out = last_match_;
+        if (src_out != nullptr) *src_out = last_source_;
+        if (n_extra <= 0) return propose(max_k, out);
+        SamProposal prop;
+        if (!propose_after_sam(extra, n_extra, max_k, prop) || prop.n_branches <= 0) return 0;
+        const int k = std::min(max_k, prop.branches[0].cont_len);
+        for (int i = 0; i < k; ++i) out[i] = prop.branches[0].cont_toks[i];
+        return k;
+    }
     const size_t n0 = hist_.size();
     const bool prev_has = has_cursor_, prev_conf = cursor_confirmed_;
     const size_t prev_end = last_hit_end_, prev_cur = last_hit_cur_;

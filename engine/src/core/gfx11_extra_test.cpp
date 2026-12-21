@@ -53,8 +53,15 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         CHECK(ex_lin.size() == 24);
         CHECK(ex_win.size() == 26);
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
+#else
+        CHECK(ex_lin.size() == 23);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+        CHECK(ex_win.size() == 25);
+        CHECK(!has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
+#endif
         CHECK(wm.size() == 12);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
@@ -77,6 +84,22 @@ int main() {
         CHECK(!has_kv(ex_lin, "STRATA_VERIFY_DEVICE_HITS", "1"));
         CHECK(gfx11_prefill_share_default(g, false));
     }
+
+    // 1b. The cost-aware MTP window (FX-AMD-PERF, #10214): the HIP Qwen4 (q4_lite) build on discrete RDNA3 only; a user's NAME=0 and the off switches win
+    for (const char* g : {"gfx1100", "gfx1101", "gfx1102", "gfx1100:sramecc-:xnack-"}) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+        CHECK(has_kv(gfx11_discrete_spec_env(g, false), "STRATA_SPEC_COST", "1"));
+#else
+        CHECK(gfx11_discrete_spec_env(g, false).empty());   // other builds keep their table
+#endif
+        CHECK(gfx11_discrete_spec_env(g, true).empty());    // STRATA_DEFAULTS=026
+    }
+    for (const char* other : {"gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "", "sm_120"})
+        CHECK(gfx11_discrete_spec_env(other, false).empty());
+    CHECK(gfx11_discrete_spec_env(nullptr, false).empty());
+    put_var("STRATA_GFX11_DEFAULTS", "0");
+    CHECK(gfx11_discrete_spec_env("gfx1100", false).empty());
+    unset_var("STRATA_GFX11_DEFAULTS");
 
     // Non-discrete-RDNA3 targets must get nothing
     for (const char* other : {"gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201", "gfx1030", "gfx906", "gfx11000", "", "sm_120"}) {

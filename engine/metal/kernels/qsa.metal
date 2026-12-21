@@ -145,6 +145,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     if (r == QSA_KEYS_ROW) {
         // the indexer keys, every window token in order (only threadgroup (32, 0) works)
         if (tg.y != 0) return;
+        if (qsa_rows && a.max_cells <= 1024u) return;   // sliding-ring MTP layer has no indexer
         for (int t = 0; t < int(a.n_tok); ++t) {
             uint cell = a.pos0 + uint(t);
             device float* tail_t = tail; device float* dead_t = dead; device float* pooled_t = pooled;
@@ -201,7 +202,8 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const float sf = float(sh);
         int q = 0;
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
-        const uint rowi = cell * QKV + uint(h);
+        const uint wcell = (qsa_rows && a.max_cells > 0u && a.max_cells <= 1024u) ? (cell % a.max_cells) : cell;
+        const uint rowi = wcell * QKV + uint(h);
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
     } else {

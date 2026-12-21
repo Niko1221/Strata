@@ -251,6 +251,14 @@ class World:
             as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
+            # The launch's Intel GGUF route (an Arc card, a UD GGUF set: `--backend sycl` in the setup arguments) is closed on a Windows host: runner.WINDOWS (os.name == "nt")
+            # and intel_app.route_here (sys.platform) both read the host. The Windows runner therefore gave a different launch entry for arc_a750 than the goldens, which Linux made
+            # and the Windows job must match byte for byte. The goldens are the non-Windows host's answer for every machine: runner.WINDOWS is pinned to that, and intel_app
+            # answers for the simulated machine's system, whatever host runs the world.
+            from strata_cli.launch import runner as launch_runner
+            from strata_control import intel_app
+            st.enter_context(mock.patch.object(launch_runner, "WINDOWS", False))
+            st.enter_context(mock.patch.object(intel_app, "sys", as_machine))
             yield self
         os.environ.clear()
         os.environ.update(saved_env)

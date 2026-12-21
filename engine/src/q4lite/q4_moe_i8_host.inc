@@ -42,9 +42,10 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
             const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
             if (max_tiles_d > 0) {
                 const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
-                auto kc = k_i8_dirx_c<C, DN, NS, TN / 16, 0>;
+                static const bool r9700_dx = r9700_pf_env_sub("STRATA_R9700_Q4_PF_DIRX", true);
+                auto kc = (r9700_dx && r9700_pf_on()) ? k_i8_dirx_r9700_c<C, DN, NS, TN / 16, 0> : k_i8_dirx_c<C, DN, NS, TN / 16, 0>;
                 if constexpr (C == 1 || C == 7) {
-                    if (lut_mode() != 0) kc = k_i8_dirx_c<C, DN, NS, TN / 16, 1>;
+                    if (lut_mode() != 0) kc = (r9700_dx && r9700_pf_on()) ? k_i8_dirx_r9700_c<C, DN, NS, TN / 16, 1> : k_i8_dirx_c<C, DN, NS, TN / 16, 1>;
                 }
                 kc<<<grid_d, 128, 0, a.s>>>(
                     a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
@@ -142,6 +143,8 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
 #if defined(STRATA_USE_HIP)
     static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
     if ((halo_ns == 1 || halo_ns == 2) && halo_q4_fast()) ns = halo_ns;
+    static const int r9700_ns = r9700_pf_env_sub_int("STRATA_R9700_Q4_PF_I8_NS", 2);
+    if ((r9700_ns == 1 || r9700_ns == 2) && r9700_pf_fast()) ns = r9700_ns;
     // STRATA_HALO_Q4 (fast form): hybrid bucketed MoE for sparse TN=16 batches (C64 decode & C32/C64 MTP windows):
     //   cnt in 1..7  -> k_halo_bucketed_moe_vdot4 (Wave32 v_dot4, 0 WMMA padding waste, 1 launch for all codes)
     //   cnt in 8..16 -> k_i8_dirx_halo(..., min_nt=8) (Wave32 INT8 WMMA on dense experts only)
@@ -163,6 +166,54 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
             } else {
                 if (ns >= 2) tc8_codes<false, 2, 16>(a, 8);
                 else tc8_codes<false, 1, 16>(a, 8);
+            }
+            return true;
+        }
+    }
+#endif
+#if defined(STRATA_USE_HIP)
+    static const bool r9700_f16_moe = r9700_pf_env_sub("STRATA_R9700_Q4_PF_F16_WMMA", true);
+    if (r9700_pf_fast() && r9700_f16_moe && w.use_code_lists && w.code_tile_e && w.code_ntiles && (w.tn == 128 || w.tn == 64 || w.tn == 32)) {
+        if (r9700_f16_prep(w, x, n_rows, K, s)) {
+            const int rows = dn ? D : 2 * I;
+            const int c_off = dn ? 9 : 0;
+            auto launch_c = [&](auto cc, auto dn_t, auto nq_t) {
+                constexpr int C = decltype(cc)::value;
+                constexpr bool DN_B = decltype(dn_t)::value;
+                constexpr int NQ_V = decltype(nq_t)::value;
+                constexpr int TN_V = 2 * NQ_V * 16;
+                if (!(mask & (1u << C))) return;
+                const int h_cnt = w.h_code_ntiles[c_off + C];
+                const int max_t = h_cnt >= 0 ? h_cnt : std::min(w.max_tiles, P / TN_V + w.n_exp + 1);
+                if (max_t <= 0) return;
+                const dim3 grid_f((rows + 127) / 128, max_t);
+                auto kf = k_f16_dirx_r9700_c<C, DN_B, NQ_V, 0>;
+                if constexpr (C == 1 || C == 7) {
+                    if (lut_mode() != 0) kf = k_f16_dirx_r9700_c<C, DN_B, NQ_V, 1>;
+                }
+                kf<<<grid_f, 256, 0, s>>>(
+                    sec4, desc, layer_base, slab_ptrs, w.perm,
+                    w.code_tile_e + c_off * w.code_stride, w.code_tile_j + c_off * w.code_stride, w.code_stride,
+                    w.exp_start, w.exp_cnt, w.code_ntiles + c_off, top_k, rows, K, I,
+                    reinterpret_cast<const _Float16*>(w.xh), out, e8p_dev());
+            };
+            auto launch_all = [&](auto dn_t, auto nq_t) {
+                launch_c(std::integral_constant<int, 1>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 3>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 4>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 5>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 6>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 7>(), dn_t, nq_t);
+                launch_c(std::integral_constant<int, 8>(), dn_t, nq_t);
+            };
+            if (dn) {
+                if (w.tn == 128) launch_all(std::true_type(), std::integral_constant<int, 4>());
+                else if (w.tn == 64) launch_all(std::true_type(), std::integral_constant<int, 2>());
+                else launch_all(std::true_type(), std::integral_constant<int, 1>());
+            } else {
+                if (w.tn == 128) launch_all(std::false_type(), std::integral_constant<int, 4>());
+                else if (w.tn == 64) launch_all(std::false_type(), std::integral_constant<int, 2>());
+                else launch_all(std::false_type(), std::integral_constant<int, 1>());
             }
             return true;
         }

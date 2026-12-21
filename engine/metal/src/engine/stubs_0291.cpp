@@ -13,7 +13,8 @@ namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels {
 bool qsa_prompt_attn_batch_gated(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
-                                 const float*, uint16_t*, int64_t, int64_t, void*) {
+                                 const float*, uint16_t*, int64_t, int64_t, void*, bool* out_bf16) {
+    if (out_bf16 != nullptr) *out_bf16 = false;
     return false;
 }
 }  // namespace strata::kernels

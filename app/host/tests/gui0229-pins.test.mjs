@@ -10,7 +10,7 @@ test('A14: a model whose settings an older Strata planned (settings_epoch.refres
   assert.match(types, /settings_epoch\?:\{stale:boolean;refresh:boolean;why:string\|null\}/);
   const decision = source('src/lib/load-decision.ts');          // W1-14: the page's load-or-prepare condition lives here, unchanged
   assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context,/);
-  assert.match(decision, /!!installed\?\.ready && !installed\.settings_epoch\?\.refresh && c\.context === installed\.context/);
+  assert.match(decision, /!!installed\?\.ready && !installed\.settings_epoch\?\.refresh && !movesToMain\(installed\) && c\.context === installed\.context/);
   assert.match(page, /installed\.settings_epoch\?\.refresh \? 'Prepare again & load' : 'Load model'/);
   const en = JSON.parse(source('src/locales/gtui-en.json'));
   assert.ok(Object.values(en).includes('Prepare again & load'));

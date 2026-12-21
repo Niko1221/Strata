@@ -27,6 +27,9 @@ shape_setup() {
        shape_cmake="-DSTRATA_GEOMETRY=$SHAPE" ;;
   esac
   shape_pkg="--shape $SHAPE"
+  # MIN_RUNTIME (release 0.2.32, one engine): the oldest Control that may install this shape package, written into its signed manifest and from there into the feed row.
+  # The cuda / aarch64 / sycl q4_lite packages of 0.1.81 hold no strata-q4-lite, so they say 0.1.81: a Control 0.1.80 keeps its 0.1.79 package until it has updated itself.
+  if [ -n "${MIN_RUNTIME:-}" ]; then shape_pkg="$shape_pkg --min-runtime $MIN_RUNTIME"; fi
 }
 
 shape_check() {

@@ -138,5 +138,18 @@
  "q479": "Há um arquivo mais recente (v3) deste modelo. O arquivo atual continua funcionando. A atualização baixa {0} e só o substitui quando o novo arquivo estiver completo e verificado.",
  "q480": "Mais tarde",
  "q481": "No seu PC, a v3 pode funcionar mais devagar.",
- "q482": "A atualização instala primeiro o motor Qwen4 mais recente e depois baixa o arquivo novo. Se o motor não puder ser instalado, nada mais muda."
+ "q482": "A atualização instala primeiro o motor Qwen4 mais recente e depois baixa o arquivo novo. Se o motor não puder ser instalado, nada mais muda.",
+ "q483": "Tabela de palavras",
+ "q484": "{0} · +{1} GB de download",
+ "q485": "{0} · +{1} GB de download · lida do disco aqui",
+ "q486": "Tabela de palavras padrão",
+ "q487": "Tabela de palavras de precisão total",
+ "q488": "Um pouco mais próxima do modelo original nas versões maiores (até alguns por cento no Q4_K_S), sem mudança na menor.",
+ "q489": "Neste PC ela é lida do disco: as respostas começam um pouco mais tarde.",
+ "nc01": "O quanto o NemoChonk-Nano-95B-A7B pensa quando um pedido não diz nada (o menu Raciocínio de uma conversa diz). Alto é o padrão do próprio modelo. Desativado omite o ajuste de raciocínio e responde logo; Baixo é rápido; Máx. é o mais minucioso e precisa de espaço para respostas longas.",
+ "nc02": "O DMTP5 é o rascunho do NemoChonk-Nano-95B-A7B: um arquivo de 1,00 GB (NemoChonk-Nano-95B-A7B-DMTP5.strata) que a instalação baixa junto do modelo e que o motor carrega ao iniciar. Auto e Ativado redigem com ele de antemão, Desativado nunca o carrega.",
+ "nc03": "Imagens: lidas no processador (precisa de ~1,6 GiB de RAM)",
+ "nc04": "Imagens: lidas na placa de vídeo (usa ~1,6 GiB de memória de vídeo)",
+ "nc05": "Ainda não disponível aqui",
+ "nc06": "O modelo recebe a memória da placa menos este número, para outros aplicativos. Vazio (o padrão) dá a ele a placa toda."
 }

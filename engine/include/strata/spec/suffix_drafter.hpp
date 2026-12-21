@@ -51,9 +51,41 @@ std::string shadow_json_escape(const std::string& raw);
 /// Returns true iff at least one valid run was stripped into `out`.
 bool shadow_strip_line_numbers(const std::string& raw, std::string& out);
 
+/// One distinct continuation branch following a matched suffix in the 128K Incremental Suffix Automaton.
+struct SamBranch {
+    static constexpr int kMaxCont = 28;
+    int32_t  next_tok   = -1;          ///< first continuation token
+    uint32_t source_pos = 0;           ///< index of next_tok in history (continuation starts here)
+    uint32_t count      = 0;           ///< occurrences of matched suffix followed by next_tok
+    uint32_t last_pos   = 0;           ///< most recent end position of the matched suffix for this branch
+    int32_t  cont_len   = 0;           ///< number of continuation tokens populated in cont_toks (<= kMaxCont)
+    int32_t  cont_toks[kMaxCont] = {}; ///< continuation tokens starting at source_pos
+    float    step_prob[kMaxCont] = {}; ///< Dirichlet-smoothed empirical SAM survival prob at each step k
+};
+
+/// Multi-branch result from a 128K Incremental Suffix Automaton query.
+struct SamProposal {
+    static constexpr int kMaxBranches = 3;
+    int32_t  match_len           = 0;  ///< exact longest suffix match length (0 = no match >= min_match)
+    uint32_t occ_count           = 0;  ///< total occurrences of matched suffix with a continuation
+    uint32_t most_recent_end_pos = 0;  ///< most recent end position of matched suffix in history
+    uint32_t hist_len            = 0;  ///< history length at query time (for recency computation)
+    int32_t  source              = 0;  ///< 0=none, 1=sam_raw, 2=numeric, 3=json_shadow, 4=diff_shadow
+    int32_t  n_branches          = 0;  ///< 0..3 distinct continuation branches, sorted best-first
+    SamBranch branches[kMaxBranches];
+};
+
+/// Dirichlet-smoothed empirical SAM first-token continuation probability.
+float sam_calibrate_first_prob(int match_len, uint32_t c_branch, uint32_t c_total,
+                               uint32_t hist_len, uint32_t last_pos, bool is_dominant);
+
+/// Dirichlet-smoothed empirical SAM per-step continuation survival probability at step k >= 1.
+float sam_calibrate_step_prob(int eff_match_len, uint32_t c_step, uint32_t c_step_total);
+
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
+    static constexpr size_t kSamMaxTokens = 135168;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -71,6 +103,14 @@ public:
     static bool v3_default();
     void set_v3(bool on) { v3_ = on; }
     bool v3_enabled() const { return v3_; }
+
+    /// Opt-in 128K O(1)-amortized Incremental Suffix Automaton mode (default false; enabled under STRATA_R9700_Q4=1 on R9700).
+    static void set_sam_default(bool on);
+    static bool sam_default();
+    void set_sam_mode(bool on);
+    bool sam_mode() const { return sam_mode_; }
+    size_t sam_state_count() const;
+    size_t sam_memory_bytes() const;
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -105,6 +145,14 @@ public:
     int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
                       int* match_out = nullptr, int* src_out = nullptr);
 
+    /// Multi-branch 128K Incremental SAM query at the end of history (falls back cleanly if sam_mode_ is off).
+    /// Returns true iff at least one branch matched (out.n_branches > 0).
+    bool propose_sam(int max_k, SamProposal& out);
+
+    /// Multi-branch 128K Incremental SAM query for history followed by `extra[0..n_extra-1]` in O(n_extra) time.
+    /// Does not mutate history or SAM state. Returns true iff at least one branch matched.
+    bool propose_after_sam(const int32_t* extra, int n_extra, int max_k, SamProposal& out);
+
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
     /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow
@@ -119,6 +167,7 @@ private:
         uint8_t n = 0;
     };
     struct ShadowState;
+    struct SamEngine;
 
     Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert);
     uint64_t key3_at(size_t end) const;
@@ -126,10 +175,13 @@ private:
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
     int propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence);
+    bool propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out);
 
     int min_match_, max_match_;
+    size_t capacity_tokens_ = 1u << 19;
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
     bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
+    bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
@@ -146,6 +198,7 @@ private:
     bool has_cursor_ = false;
     bool cursor_confirmed_ = false;
     std::unique_ptr<ShadowState> shadow_;
+    std::unique_ptr<SamEngine> sam_;
 };
 
 }  // namespace strata::spec

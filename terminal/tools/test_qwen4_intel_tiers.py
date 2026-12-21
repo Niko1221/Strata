@@ -1,7 +1,6 @@
-"""Intel Arc: the .strata tiers (Compact / Balanced / Ultra) are an OPTION only when the installed SYCL strata-q4-lite DECLARES the capability (engine-component.json "features" holds "strata_tiers": only the engine
-port that serves them will), the engine holds the strata-q4-lite program, and the PC runs Windows (this round).  Today's SYCL "strata-q4-lite" packages are the GGUF strata engine at the q4_lite shape (L32-SYCL: the
-Intel .strata port has no --serve yet): a version gate would offer tiers that engine cannot run.  UD-Q4_K_XL stays the recommendation and comes first; Drafting, Loop and Read pictures are off for the tiers there
-(STRATA_SYCL_READY: one table INT flips after the L32-SYCL gates); no slots and no RAM-reserve flag on Intel yet."""
+"""Intel Arc: the .strata tiers (Compact / Balanced / Ultra) are an OPTION and run on the main `strata` (ONE ENGINE, owner decision 2026-12-14, release 0.2.32): no SYCL strata-q4-lite is packaged any more, so the
+capability word `strata_tiers` of the retired port no longer decides the offer; the tiers are offered wherever the package holds `strata`.  UD-Q4_K_XL stays the recommendation and comes first.  The draft layer is on,
+Loop and Read pictures are off for the tiers there, as on the main route (STRATA_SYCL_READY / qwen4_family.MAIN_ROUTE_PICTURES); no slots and no RAM-reserve flag on Intel yet."""
 from __future__ import annotations
 
 import sys
@@ -17,7 +16,7 @@ from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
 UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
-ALL_GGUFS = tuple(F.GGUF_BUILDS)
+ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
@@ -39,7 +38,8 @@ def tearDownModule():
 
 
 def ggufs_for(version):
-    return ALL_GGUFS if version in ("0.1.76", "0.2.0", None) else UD
+    kq = F.KQ_BUILDS if version in ("0.2.0", None) else ()                     # the kquants (public): from engine 0.1.81, or no engine yet (the install brings it)
+    return ALL_GGUFS + kq if version in ("0.1.76", "0.2.0", None) else UD
 
 
 def engine(declares=True, holds_program=True, windows=True, version="0.1.75"):
@@ -57,28 +57,14 @@ class Offer(unittest.TestCase):
             return F.offered_builds(backend), F.default_build_for(backend)
 
     def test_the_flag_is_strata_tiers(self):
-        self.assertEqual(FLAG, "strata_tiers")
+        self.assertEqual(FLAG, "strata_tiers")                                  # (still read in an old manifest; no new package writes it)
 
-    def test_no_flag_means_no_tiers_whatever_the_version(self):
+    def test_the_tiers_are_offered_whatever_the_engine_declares_or_holds(self):
         for version in ("0.1.73", "0.1.74", "0.1.75", "0.1.75.1", "0.1.76", "0.2.0", None):
-            offered, default = self.offered(declares=False, version=version)
-            self.assertEqual(offered, ggufs_for(version), version)             # a version alone does not offer tiers the engine cannot run
-            self.assertEqual(default, "UD-Q4_K_XL", version)
-
-    def test_the_flag_without_the_program_or_off_supported_platform_offers_nothing_new(self):
-        self.assertEqual(self.offered(declares=True, holds_program=False)[0], UD)       # the engine must actually hold the serving program
-        for version in ("0.1.75", "0.2.0"):
-            offered, default = self.offered(declares=True, windows=False, version=version)
-            self.assertEqual(offered, ggufs_for(version), version)
-            self.assertEqual(default, "UD-Q4_K_XL", version)
-
-    def test_flag_program_and_supported_platform_offer_the_tiers_after_the_gguf_builds_and_ud_stays_the_default(self):
-        offered, default = self.offered(declares=True)
-        self.assertEqual(offered, UD + TIERS)                                  # UD first, the tiers as options
-        self.assertEqual(default, "UD-Q4_K_XL")                                # recommend, never force
-        offered76, default76 = self.offered(declares=True, version="0.1.76")
-        self.assertEqual(offered76, ALL_GGUFS + TIERS)
-        self.assertEqual(default76, "UD-Q4_K_XL")
+            for kw in ({"declares": False}, {"declares": True}, {"declares": False, "holds_program": False}, {"windows": False}):
+                offered, default = self.offered(version=version, **kw)
+                self.assertEqual(offered, ggufs_for(version) + TIERS, (version, kw))          # UD first, the tiers as options: they run on `strata`, which every package holds
+                self.assertEqual(default, "UD-Q4_K_XL", (version, kw))                          # recommend, never force
 
     def test_other_backends_keep_their_order_and_default(self):
         for backend in ("cuda", "hip"):
@@ -125,17 +111,22 @@ class Recommendation(unittest.TestCase):
 
 
 class Features(unittest.TestCase):
-    def test_a_tier_on_intel_has_drafting_loop_and_pictures(self):
-        for build in TIERS:
-            self.assertTrue(F.mtp_ready(build, "sycl"), build)
-            self.assertTrue(F.vision_ready(build, "sycl"), build)
-            self.assertTrue(F.loop_ready(build, "sycl"), build)
-        self.assertEqual(F.STRATA_SYCL_READY, {"mtp": True, "vision": True, "loop": True})
-
-    def test_the_table_is_the_switch_and_nothing_else_changes(self):
-        with mock.patch.dict(F.STRATA_SYCL_READY, {"mtp": False, "vision": False, "loop": False}):
+    def test_a_tier_on_intel_has_the_draft_layer_and_pictures_but_no_loop_on_the_main_route(self):
+        with mock.patch.object(F, "planned_features", lambda components=None, backend=None: {"strata_on_main", "strata_vision"}):          # the engine of this generation: the package holds the CPU reader
             for build in TIERS:
-                self.assertFalse(F.mtp_ready(build, "sycl") or F.vision_ready(build, "sycl") or F.loop_ready(build, "sycl"), build)
+                self.assertTrue(F.mtp_ready(build, "sycl"), build)
+                self.assertTrue(F.vision_ready(build, "sycl"), build)              # the CPU `strata-vision` of the package (capability word strata_vision)
+                self.assertFalse(F.loop_ready(build, "sycl"), build)               # the main route has no Loop row for sycl
+        for build in TIERS:                                                         # with no word (an older package, or none planned): pictures off
+            self.assertFalse(F.vision_ready(build, "sycl"), build)
+        self.assertEqual(F.STRATA_SYCL_READY, {"mtp": True, "vision": True, "loop": False})
+
+    def test_the_table_is_the_switch_for_a_saved_config_that_still_names_the_port_and_nothing_else_changes(self):
+        saved = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "sycl", "model_name": F.model_key("Compact"), "args": ["--model", "D:/m/Qwen4-35B-A3B-Compact.strata"]}
+        env = F.saved_route_env(saved)
+        with mock.patch.dict(F.STRATA_SYCL_READY, {"mtp": True, "vision": True, "loop": True}):
+            for build in TIERS:
+                self.assertTrue(F.mtp_ready(build, "sycl", env=env) and F.vision_ready(build, "sycl", env=env) and F.loop_ready(build, "sycl", env=env), build)
         for build in TIERS:                                                     # cuda / hip / metal untouched
             self.assertTrue(F.mtp_ready(build, "cuda"), build)
             self.assertTrue(F.loop_ready(build, "cuda"), build)
@@ -150,48 +141,9 @@ class Features(unittest.TestCase):
                 self.assertFalse(F.parallel_offered(build, "sycl"), build)
                 self.assertEqual(F.parallel_args(8, build, "sycl"), [])
                 self.assertEqual(F.ram_reserve_args(build, "sycl", 4096), [])
-                self.assertEqual(F.parallel_args(8, build, "cuda"), ["--parallel", "8"])          # the other backends are as before
-                self.assertEqual(F.ram_reserve_args(build, "cuda", 4096), ["--ram-reserve-mib", "4096"])
+                saved = {F.SAVED_Q4LITE_ENV: "1"}                                                  # AMD, a saved config still on the standalone host: as before
+                self.assertEqual(F.parallel_args(8, build, "hip", env=saved), ["--parallel", "8"])
+                self.assertEqual(F.ram_reserve_args(build, "hip", 4096, env=saved), ["--ram-reserve-mib", "4096"])
 
-    def test_the_start_of_an_intel_tier_withholds_every_flag_the_port_lacks(self):
-        """The Intel .strata port withholds --parallel / --kv / --ram-reserve-mib / --vram-reserve, while passing --mtp / --loop / --vision when STRATA_SYCL_READY enables them."""
-        from serve import qwen4_kind as K
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            loop, mtp, vis = (Path(d) / n for n in ("Loop.safetensors", "MTP.strata", "Vision.strata"))
-            for f in (loop, mtp, vis):
-                f.write_bytes(b"x")
-            base = F.engine_args("D:/m/Qwen4-35B-A3B-Compact.strata", ple="D:/m/ple.gguf", ctx=131072, device=0, kv="int8", backend="sycl")
-            self.assertNotIn("--kv", base)                                        # setup never writes --kv for a tier on sycl
-            self.assertIn("--kv", F.engine_args("D:/m/Qwen4-35B-A3B-Compact.strata", ple="D:/m/ple.gguf", ctx=131072, device=0, kv="int8", backend="cuda"))
-            with mock.patch.dict(F.STRATA_SYCL_READY, {"mtp": False, "vision": False, "loop": False}):
-                for loop_on in (False, True):
-                    for mode in ("auto", "off"):
-                        cfg = {"model_name": F.model_key("Compact"), "backend": "sycl",
-                               "args": [*base, "--parallel", "8", "--batch", "4", "--ram-reserve-mib", "4096", "--vram-reserve", "2048", "--kv", "q4_0", "--vision", str(vis)],
-                               F.MTP_MODE_KEY: mode, **({F.MTP_CONFIG_KEY: str(mtp)} if mode == "auto" else {}), **({F.LOOP_CONFIG_KEY: str(loop)} if loop_on else {})}
-                        out = K.strata_engine_args(cfg, announce=False)
-                        for flag in (*F.INTEL_TIER_WITHHELD_FLAGS, "--mtp", "--spec", "--vision", "--loop", "--loop-adapter", "--loop-file"):
-                            self.assertNotIn(flag, out, (loop_on, mode, flag))
-                        self.assertEqual(out, ["--model", "D:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "D:/m/ple.gguf", "--max-ctx", "131072", "--device", "0"])
-            cfg_mtp = {"model_name": F.model_key("Compact"), "backend": "sycl",
-                       "args": [*base, "--parallel", "8", "--ram-reserve-mib", "4096", "--vram-reserve", "2048", "--kv", "q4_0"],
-                       F.MTP_MODE_KEY: "auto", F.MTP_CONFIG_KEY: str(mtp)}
-            out_mtp = K.strata_engine_args(cfg_mtp, announce=False)
-            for flag in F.INTEL_TIER_WITHHELD_FLAGS:
-                self.assertNotIn(flag, out_mtp)
-            self.assertIn("--mtp", out_mtp)
-            cuda = {"model_name": F.model_key("Compact"), "backend": "cuda", "args": [*F.engine_args("D:/m/Qwen4-35B-A3B-Compact.strata", ple="D:/m/ple.gguf", ctx=131072, device=0, kv="int8", backend="cuda"), "--ram-reserve-mib", "4096"]}
-            a, b, c, e = engine()
-            with a, b, c, e:
-                self.assertIn("--kv", K.strata_engine_args(cuda, announce=False))        # NVIDIA is as before
-
-    def test_the_plain_note(self):
-        self.assertEqual(F.INTEL_TIER_NOTE, "Slower prompt reading on Intel for now.")
-        self.assertTrue(F.sycl_tier("Compact", "sycl"))
-        self.assertFalse(F.sycl_tier("UD-Q4_K_XL", "sycl"))
-        self.assertFalse(F.sycl_tier("Compact", "cuda"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_the_withheld_flags_of_an_intel_tier_are_still_named(self):
+        self.assertEqual(set(F.INTEL_TIER_WITHHELD_FLAGS), {"--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib"})

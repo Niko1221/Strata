@@ -5,7 +5,7 @@
       {"event": "progress", "step", "done", "total"} for the download, {"event": "line", "text"} for the rest, then one {"event": "result", "updated", "needed", "failed", "route_changed", "note"}
   strata models update qwen4-35b-a3b-compact          the model by name (its installed run config is found)
 
-The v2 file is a valid install: nothing runs this on its own, only the person's Update (the app) or this command.  A failed update is not an error here: the result says updated false and why, and the model keeps running as before.
+The v2 file is a valid install: nothing runs this on its own, only the person's Update (the app) or this command.  A failed update is not an error here: the result says updated false and why, and nothing was changed.
 """
 from __future__ import annotations
 
@@ -112,10 +112,10 @@ def run_update(cfg_path: Path, on_event=None, proc_holder: list | None = None) -
                 note = line.lstrip()[3:].strip()
         proc.wait()
     except OSError as e:
-        return {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False, "note": f"The update could not be started ({e.strerror or e}). The model keeps running as it is."}
+        return {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False, "note": f"The update could not be started ({e.strerror or e}). Nothing was changed."}
     if not result:
         result = {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False,
-                  "note": note or "The update did not finish. The model keeps running as it is."}
+                  "note": note or "The update did not finish. Nothing was changed."}
     return result
 
 
@@ -153,5 +153,5 @@ def run(a) -> int:
     res = run_update(cfg_path, on_event)
     emit({"ok": True, "event": "result", **{k: res.get(k) for k in ("updated", "needed", "failed", "rebuilt", "route_changed", "note", "engine_failed")}})
     if not machine:
-        print("Updated to the v3 file." if res.get("updated") else (res.get("note") or "The update did not finish: the model keeps running as before."))
+        print("Updated to the v3 file." if res.get("updated") else (res.get("note") or "The update did not finish: nothing was changed."))
     return 0

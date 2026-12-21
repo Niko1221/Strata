@@ -91,7 +91,11 @@ public:
     const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
+#ifdef STRATA_RTX30_CUDA
+    void clear_deferred();
+#else  // not STRATA_RTX30_CUDA: the base text
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
+#endif  // STRATA_RTX30_CUDA
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
     double ms_catchup = 0;
 
@@ -140,6 +144,27 @@ public:
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// Block-only 2nd-block chained draft at anchor position `s` using existing KV ring (0 KV mutation, 0 rollback).
+    bool draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// Overlap-bridged block-only draft: places `n_prefix` (1..5) known tail tokens of Block 1 into block slots 0..n_prefix-1
+    /// at RoPE `s_start..s_start+n_prefix-1` and MASK in remaining slots, outputting `8 - n_prefix` new drafts.
+    bool draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                             int32_t* drafts, float* probs, int& n_out, std::string& err);
+    /// R9700 Addition 1: 128K QSA-sparse drafter KV pool + Eagle-3 feature-conditioned adapter.
+    bool sparse_kv_enabled() const { return sparse_kv_on_; }
+    bool has_eagle_proj() const { return has_eagle_proj_; }
+    void reset_long_pool(int prompt_stride = 1);
+    bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
+    /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
+    bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
+                           int32_t* drafts, float* probs, int& n_out, std::string& err);
+    /// R9700 Phase-3 Breakthrough A: 2 x 8 = 16-row single-tile WMMA batched conditional 2-branch DFlash2.
+    /// Runs Branch 0 (pfx0[0..n_prefix-1], MASK..) and Branch 1 (pfx1[0..n_prefix-1], MASK..) in ONE M=16 WMMA pass
+    /// (reading 215 MiB weights + 55 MiB head ONCE), returning conditional TreePlan16 sub-trees for both branches.
+    bool draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
+                             strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
+                             bool refresh_sparse_kv = false, bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
@@ -170,6 +195,11 @@ public:
     bool tree_mode() const { return tree_mode_; }
     /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
     void last_tree(strata::spec::TreePlan& plan) const;
+    /// R9700 Phase-2: enable zero-retrain Bayes-optimal T<=16 Tree16 selection inside the draft graph.
+    void set_tree16_mode(bool on, bool tail_sink = true);
+    bool tree16_mode() const { return tree16_mode_; }
+    /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
+    void last_tree16(strata::spec::TreePlan16& plan) const;
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -222,7 +252,13 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
+#ifdef STRATA_RTX30_CUDA
+    float* dpend_ = nullptr;        ///< pinned host (or bounded-pool pageable fallback): deferred taps, row = position % kRing2048
+    size_t dpend_bytes_ = 0;
+    bool dpend_pinned_ = true;
+#else  // not STRATA_RTX30_CUDA: the base text
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
+#endif  // STRATA_RTX30_CUDA
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
@@ -275,9 +311,46 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_eagle_[5] = {};
+    cudaGraphExec_t exec_2br_[5] = {};
+    cudaGraphExec_t exec_2br_eagle_[5] = {};
+    float* fn_2br_ = nullptr;
+    double ms_eagle_gpu = 0.0;
+    double ms_2br_gpu = 0.0;
+    int eagle_rounds = 0;
+    int rounds_2br = 0;
+    bool record_block_2branch(cudaStream_t cs, int n_prefix, bool use_eagle, std::string& err, bool rope = true);
+    bool capture_2branch(int n_prefix, bool use_eagle, std::string& err);
+    // ---- R9700 Addition 1: 128K QSA-sparse KV pool & Eagle-3 feature conditioning
+    static constexpr int kPosMapCap = 135168;
+    bool sparse_kv_on_ = false;
+    bool has_eagle_proj_ = false;
+    int long_cap_ = 0;
+    int long_cursor_ = 0;
+    int long_stride_ = 1;
+    int local_keep_ = 1912;
+    int max_long_keys_ = 128;
+    uint16_t* kpool_[kMaxLayers] = {};
+    uint16_t* vpool_[kMaxLayers] = {};
+    uint16_t* ksparse_all_ = nullptr;
+    uint16_t* vsparse_all_ = nullptr;
+    int32_t* pos_to_slot_ = nullptr;
+    int32_t* d_sparse_slots_ = nullptr;
+    int32_t* d_nlong_ = nullptr;
+    int32_t* d_long_slots_tmp_ = nullptr;
+    const int32_t* qsa_sel_row_ = nullptr;
+    int qsa_sel_cap_ = 0;
+    // Eagle-3 Block-1 -> Block-2 saved hidden state + drafted K/V
+    float* fn_save_ = nullptr;
+    float* eagle_feat_ = nullptr;
+    float* kdraft_[kMaxLayers] = {};
+    float* vdraft_[kMaxLayers] = {};
+    bool record_block_eagle(cudaStream_t cs, int n_prefix, std::string& err, bool rope = true);
+    bool capture_eagle(int n_prefix, std::string& err);
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
+    bool tree16_mode_ = false;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

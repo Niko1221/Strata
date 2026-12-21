@@ -5,6 +5,9 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
@@ -124,7 +127,16 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+#ifdef STRATA_RTX30_CUDA
+        else if (main_vram_bytes > kAdaptFetchMaxVramBytes ||
+                 (!defaults026 && main_vram_bytes > kAdaptFetchLowVramBytes &&
+                  strata::core::rtx30_q4_request().mode == 2 &&
+                  strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_DEVHITS", true))) {
+            t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+        }
+#else  // not STRATA_RTX30_CUDA: the base text
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+#endif  // STRATA_RTX30_CUDA
     } else if (mj == 8 && mn == 9) {
         // RTX 40 / Ada Lovelace (compute capability 8.9: RTX 4090 / 4080 / 4070 / RTX 6000 Ada).
         // #6462 measured the sm_86 bit-exact set (+6%, KL 0.00000) and CPU share 32/6144 (-26% 3K follow-up TTFT) on RTX 4090.

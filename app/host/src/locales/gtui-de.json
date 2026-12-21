@@ -138,5 +138,18 @@
  "q479": "Für dieses Modell ist eine neuere Datei (v3) verfügbar. Ihre aktuelle Datei funktioniert weiter. Das Update lädt {0} herunter und ersetzt sie erst, wenn die neue Datei vollständig und geprüft ist.",
  "q480": "Später",
  "q481": "v3 läuft auf diesem PC möglicherweise langsamer.",
- "q482": "Das Update installiert zuerst die neuere Qwen4-Engine und lädt dann die neue Datei herunter. Lässt sich die Engine nicht installieren, bleibt alles andere unverändert."
+ "q482": "Das Update installiert zuerst die neuere Qwen4-Engine und lädt dann die neue Datei herunter. Lässt sich die Engine nicht installieren, bleibt alles andere unverändert.",
+ "q483": "Worttabelle",
+ "q484": "{0} · +{1} GB Download",
+ "q485": "{0} · +{1} GB Download · wird hier von der Festplatte gelesen",
+ "q486": "Standard-Worttabelle",
+ "q487": "Worttabelle in voller Genauigkeit",
+ "q488": "Bei den größeren Versionen etwas näher am Originalmodell (bis zu einige Prozent bei Q4_K_S), bei der kleinsten kein Unterschied.",
+ "q489": "Auf diesem PC wird sie von der Festplatte gelesen: Antworten beginnen etwas später.",
+ "nc01": "Wie gründlich NemoChonk-Nano-95B-A7B nachdenkt, wenn eine Anfrage nichts dazu sagt (das Denken-Menü eines Chats tut es). Hoch ist der eigene Standard des Modells. Aus lässt die Denk-Einstellung weg und antwortet sofort; Niedrig ist schnell; Max ist am gründlichsten und braucht Platz für lange Antworten.",
+ "nc02": "DMTP5 ist der Entwurfsmodus von NemoChonk-Nano-95B-A7B: eine 1,00-GB-Datei (NemoChonk-Nano-95B-A7B-DMTP5.strata), die die Einrichtung neben dem Modell herunterlädt und die die Engine beim Start lädt. Auto und Ein entwerfen damit, Aus lädt sie nie.",
+ "nc03": "Bilder: werden auf dem Prozessor gelesen (braucht ca. 1,6 GiB RAM)",
+ "nc04": "Bilder: werden auf der Grafikkarte gelesen (belegt ca. 1,6 GiB Videospeicher)",
+ "nc05": "Hier noch nicht verfügbar",
+ "nc06": "Das Modell bekommt den Speicher der Karte abzüglich dieser Zahl, für andere Apps. Leer (Standard) gibt ihm die ganze Karte."
 }

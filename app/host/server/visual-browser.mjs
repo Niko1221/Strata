@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
+import { externalEnvironment } from './external-env.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
 import {
   DESIGN_AUDIT_EXPRESSION,
@@ -428,6 +429,10 @@ export function createVisualBrowserManager({
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
       '--no-first-run',
       '--no-default-browser-check',
+      // macOS: the first navigation starts Chrome's network service, which asks the login Keychain for "Chrome Safe Storage" to encrypt cookies. On a Mac with no
+      // unlocked Keychain session (GitHub's runner) that wait never ends, and for a person it is a password prompt for a throw-away profile. The mock keychain
+      // ends both; other systems ignore the switch.
+      '--use-mock-keychain',
       '--disable-background-networking',
       '--disable-sync',
       '--disable-extensions',
@@ -438,10 +443,14 @@ export function createVisualBrowserManager({
       '--disable-gpu-sandbox',
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(found.path, args, { env: externalEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });   // #9349: the environment the AppImage was started from (its LD_LIBRARY_PATH breaks the system browser)
     sess.proc = proc;
     sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
-    proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
+    // (Chrome's own updater prints its verbose lines on the same stream; they say nothing about a stuck page and used to fill the whole 2000 characters)
+    proc.stderr.on('data', chunk => {
+      const lines = chunk.toString('utf8').split(/\r?\n/).filter(l => !/chrome\/updater\//.test(l));
+      sess.browserLog = (sess.browserLog + lines.join('\n') + '\n').slice(-2000);
+    });
 
     const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
       let stderr = '', settled = false;

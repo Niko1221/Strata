@@ -242,7 +242,9 @@ class TierUpdateOffer(unittest.TestCase):
         self.assertIsNone(F.tier_update_hint("Compact", "cuda", 15.9))                  # NVIDIA: the main route is there for it
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 48.0))                   # fits both
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 8.0))                    # fits neither
-        self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
+        self.assertIsNone(F.tier_update_hint("Compact", "hip", 15.9))                   # 0.2.34: an AMD tier's update goes to the main route, where v3 is not slower
+        with mock.patch.object(F, "uses_main_converter", return_value=False):          # a saved config still on strata-q4-lite (the q4-lite fit numbers)
+            self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
         self.assertIsNone(F.tier_update_hint("Ultra", "hip", 15.9))
 
 
@@ -350,7 +352,7 @@ class ApplyUpdate(unittest.TestCase):
                 raise failure
             res = self.run_update(fetch=fetch)
             self.assertEqual((res["updated"], res["failed"]), (False, True), res)
-            self.assertIn("keeps running", res["note"])
+            self.assertIn("nothing was changed", res["note"].lower())
             self.assert_v2_as_it_was()
             self.assertTrue((self.folder / U.STAGE_NAME / (COMPACT + ".part")).is_file(), "the partial download is kept to continue from")
 
@@ -394,7 +396,7 @@ class ApplyUpdate(unittest.TestCase):
             raise OSError("the converter stopped")
         res = self.run_update(rebuild=rebuild, rebuild_wanted=True)
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
         self.assert_v2_as_it_was()
         self.assertFalse((self.main / "half.bin").exists())
         self.assertEqual((self.folder / U.STAGE_NAME / COMPACT).read_bytes(), V3_BYTES, "the checked download is kept for the next try")
@@ -907,7 +909,7 @@ class CliAndCatalog(unittest.TestCase):
         with mock.patch.object(tier_update_cmd.subprocess, "Popen", return_value=Proc()):
             res = tier_update_cmd.run_update(Path("cfg.json"))
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
 
 
 if __name__ == "__main__":

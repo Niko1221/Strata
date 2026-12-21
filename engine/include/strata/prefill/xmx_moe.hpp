@@ -12,6 +12,8 @@ bool enabled();
 int mode();
 /// gate/up on XMX only while the group's mean rows per expert stay below this (STRATA_PF_XMX_GU_MAX, default 250)
 int gu_max_mean();
+/// The sub-group 16 (Xe2 / Battlemage) grouped kernels are in this binary.
+bool sg16_built();
 
 /// For each expert i < n: Y_i = X_i . W_i^T, X_i = cnt[i] FP16 rows of K, packed back to back from X (Y likewise,
 /// N floats per row); W_i row-major [N][K] FP16.  N a multiple of 128, K of 32.  Enqueued on `stream`, no sync.
