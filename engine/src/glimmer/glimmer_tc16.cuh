@@ -69,6 +69,10 @@ __device__ __forceinline__ void decode_k4_scale_min(const uint8_t* sc, int b, fl
     }
 }
 
+__device__ __forceinline__ uint8_t ksigns_iq2xs(uint32_t k) {
+    return static_cast<uint8_t>(k | ((static_cast<uint32_t>(__popc(k)) & 1u) << 7));
+}
+
 __device__ __forceinline__ uint32_t apply_sign_nib4(uint32_t g, uint32_t s4) {
     const uint32_t neg_mask =
         ((s4 & 1u) ? 0x000000FFu : 0u) |
@@ -105,11 +109,11 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_cpasync(
     __shared__ alignas(16) uint8_t sw[2][16][144];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[2][BN][256];
+            alignas(16) int8_t xq[2][BN][272];
             float dx[2][BN][8];
             float xs[2][BN][8];
         } act;
-        float red[8][BN][16];
+        float red[8][BN][17];
     } u;
 
     const int w_row = tid >> 4;  // 0..15
@@ -273,10 +277,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
     __shared__ alignas(16) uint32_t s_grid[GRID_U32];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[2][BN][256];
+            alignas(16) int8_t xq[2][BN][272];
             float dx[2][BN][8];
         } act;
-        float red[8][BN][16];
+        float red[8][BN][17];
     } u;
 
     if constexpr (GTYPE == 18) {
@@ -289,33 +293,23 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
     const int w_col = tid & 15;  // 0..15
     const bool w_ok = (m0 + w_row) < n_out;
     const uint8_t* const row_ptr = weights + static_cast<size_t>(w_ok ? (m0 + w_row) : 0) * rbytes;
-
-    auto ld_u32_safe = [](const uint8_t* p) -> uint32_t {
-        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-            return __ldg(reinterpret_cast<const uint32_t*>(p));
-        }
-        const auto* p16 = reinterpret_cast<const uint16_t*>(p);
-        return static_cast<uint32_t>(__ldg(p16)) | (static_cast<uint32_t>(__ldg(p16 + 1)) << 16);
-    };
+    constexpr int LOAD_U32 = FULL_U32 + 1; // 25 for 98B, 28 for 110B
 
     uint32_t pf_w0 = 0u, pf_w1 = 0u;
     auto prefetch_w = [&](int chunk) {
         if (w_ok) {
             const uint8_t* p = row_ptr + static_cast<size_t>(chunk) * CHUNK_BYTES;
-            pf_w0 = ld_u32_safe(p + w_col * 4);
-            if (w_col + 16 < FULL_U32) {
-                pf_w1 = ld_u32_safe(p + (w_col + 16) * 4);
-            } else if (w_col == 15) {
-                pf_w1 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + FULL_U32 * 4)));
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(3));
+            pf_w0 = __ldg(p32 + w_col);
+            if (w_col + 16 < LOAD_U32) {
+                pf_w1 = __ldg(p32 + w_col + 16);
             }
         }
     };
     auto commit_w = [&](int slot) {
         sw[slot][w_row][w_col] = pf_w0;
-        if (w_col + 16 < FULL_U32) {
+        if (w_col + 16 < LOAD_U32) {
             sw[slot][w_row][w_col + 16] = pf_w1;
-        } else if (w_col == 15) {
-            sw[slot][w_row][FULL_U32] = pf_w1;
         }
     };
     auto stage_act = [&](int chunk, int slot) {
@@ -352,6 +346,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
     const int b = warp;
     const int p_lo = tig >> 1;
     const int s_sh = 4 * (tig & 1);
+    const int row_par = g & chunks & 1;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk & 1;
@@ -361,8 +356,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
             stage_act(chunk + 1, next_slot);
         }
 
-        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[slot][g]);
-        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[slot][g + 8]);
+        const int mis = ((row_par ^ chunk) & 1) << 1;
+        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[slot][g]) + mis;
+        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[slot][g + 8]) + mis;
         float dw0 = 0.0f, dw1 = 0.0f;
         uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
 
@@ -374,13 +370,13 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
             dw0 = v0 ? (d0_all * static_cast<float>(2u * (aux0 >> 28) + 1u)) : 0.0f;
             dw1 = v1 ? (d1_all * static_cast<float>(2u * (aux1 >> 28) + 1u)) : 0.0f;
             a0 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + tig]],
-                                      strata::nemochonk::iq::c_ksigns_iq2xs[(aux0 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                      ksigns_iq2xs((aux0 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
             a2 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + 4 + tig]],
-                                      strata::nemochonk::iq::c_ksigns_iq2xs[(aux0 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                      ksigns_iq2xs((aux0 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
             a1 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + tig]],
-                                      strata::nemochonk::iq::c_ksigns_iq2xs[(aux1 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                      ksigns_iq2xs((aux1 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
             a3 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + 4 + tig]],
-                                      strata::nemochonk::iq::c_ksigns_iq2xs[(aux1 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                      ksigns_iq2xs((aux1 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
         } else {
             const float d0_all = v0 ? smem_f16_a2(blk0) : 0.0f;
             const float d1_all = v1 ? smem_f16_a2(blk1) : 0.0f;
@@ -465,7 +461,9 @@ inline bool launch_tc16_q4k(const void* weights, const void* x_q8_1, float* y,
 
 inline bool launch_tc16_iq3(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                             int K, int N, int T, cudaStream_t s) {
-    if ((K & 255) != 0 || (ggml_type != 18 && ggml_type != 21)) return false;
+    if ((K & 255) != 0 || (ggml_type != 18 && ggml_type != 21) ||
+        (reinterpret_cast<uintptr_t>(weights) & 3u) != 0 ||
+        ((static_cast<size_t>(N) * (K >> 8)) & 1u) != 0) return false;
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
     if (ggml_type == 18) {
         if (T <= 8) k_tc16_iq3_2stage<18, 1><<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, K, N, T);
@@ -505,11 +503,11 @@ __global__ void __launch_bounds__(256) k_tc16_q5k_cpasync(
     __shared__ alignas(16) uint8_t sw[2][16][176];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[2][BN][256];
+            alignas(16) int8_t xq[2][BN][272];
             float dx[2][BN][8];
             float xs[2][BN][8];
         } act;
-        float red[8][BN][16];
+        float red[8][BN][17];
     } u;
 
     const int w_row = tid >> 4;  // 0..15
@@ -676,10 +674,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
     __shared__ alignas(16) uint64_t s_grid[1024];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[2][BN][256];
+            alignas(16) int8_t xq[2][BN][272];
             float dx[2][BN][8];
         } act;
-        float red[8][BN][16];
+        float red[8][BN][17];
     } u;
 
     for (int i = tid; i < 1024; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2s_grid[i];
@@ -688,26 +686,20 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
     const int w_col = tid & 15;
     const bool w_ok = (m0 + w_row) < n_out;
     const uint8_t* const row_ptr = weights + static_cast<size_t>(w_ok ? (m0 + w_row) : 0) * rbytes;
-
-    auto ld_u32_safe = [](const uint8_t* p) -> uint32_t {
-        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) return __ldg(reinterpret_cast<const uint32_t*>(p));
-        const auto* p16 = reinterpret_cast<const uint16_t*>(p);
-        return static_cast<uint32_t>(__ldg(p16)) | (static_cast<uint32_t>(__ldg(p16 + 1)) << 16);
-    };
+    constexpr int LOAD_U32 = FULL_U32 + 1; // 21 u32 = 84B covers 82B at +0 or +2
 
     uint32_t pf_w0 = 0u, pf_w1 = 0u;
     auto prefetch_w = [&](int chunk) {
         if (w_ok) {
             const uint8_t* p = row_ptr + static_cast<size_t>(chunk) * CHUNK_BYTES;
-            pf_w0 = ld_u32_safe(p + w_col * 4);
-            if (w_col + 16 < FULL_U32) pf_w1 = ld_u32_safe(p + (w_col + 16) * 4);
-            else if (w_col == 15) pf_w1 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + FULL_U32 * 4)));
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(3));
+            pf_w0 = __ldg(p32 + w_col);
+            if (w_col + 16 < LOAD_U32) pf_w1 = __ldg(p32 + w_col + 16);
         }
     };
     auto commit_w = [&](int slot) {
         sw[slot][w_row][w_col] = pf_w0;
-        if (w_col + 16 < FULL_U32) sw[slot][w_row][w_col + 16] = pf_w1;
-        else if (w_col == 15) sw[slot][w_row][FULL_U32] = pf_w1;
+        if (w_col + 16 < LOAD_U32) sw[slot][w_row][w_col + 16] = pf_w1;
     };
     auto stage_act = [&](int chunk, int slot) {
         if (tid < BN * 8) {
@@ -743,6 +735,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
     const int b = warp;
     const int l_lo = tig >> 1; // 0..1 (half of the 16-elem sub-block)
     const int half_word = tig & 1; // 0=lo32, 1=hi32 of uint64_t grid
+    const int row_par = g & chunks & 1;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk & 1;
@@ -752,8 +745,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
             stage_act(chunk + 1, next_slot);
         }
 
-        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[slot][g]);
-        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[slot][g + 8]);
+        const int mis = ((row_par ^ chunk) & 1) << 1;
+        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[slot][g]) + mis;
+        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[slot][g + 8]) + mis;
         const float d0_all = v0 ? (smem_f16_a2(blk0) * 0.25f) : 0.0f;
         const float d1_all = v1 ? (smem_f16_a2(blk1) * 0.25f) : 0.0f;
         const uint8_t scb0 = v0 ? blk0[74 + b] : 0u;
@@ -832,7 +826,8 @@ inline bool launch_tc16_q5k(const void* weights, const void* x_q8_1, float* y,
 
 inline bool launch_tc16_iq2s(const void* weights, const void* x_q8_1, float* y,
                              int K, int N, int T, cudaStream_t s) {
-    if ((K & 255) != 0) return false;
+    if ((K & 255) != 0 || (reinterpret_cast<uintptr_t>(weights) & 3u) != 0 ||
+        ((static_cast<size_t>(N) * (K >> 8)) & 1u) != 0) return false;
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
     if (T <= 8) k_tc16_iq2s_2stage<1><<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, K, N, T);
     else if (T <= 16) k_tc16_iq2s_2stage<2><<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, K, N, T);
@@ -869,7 +864,7 @@ static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
     const size_t rbytes = static_cast<size_t>(chunks) * 144u;
 
     __shared__ alignas(16) uint8_t sw[2][BM][144];
-    __shared__ alignas(16) int8_t s_xq[BN * 256];
+    __shared__ alignas(16) int8_t s_xq[BN][272];
     __shared__ float s_dx[BN * 8];
     __shared__ float s_xs[BN * 8];
 
@@ -900,7 +895,6 @@ static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
     acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.0f;
 
     const int tok_base = wn * 16;
-    const int8_t* my_xq = s_xq + tok_base * 256;
     const float* my_dx = s_dx + tok_base * 8;
     const float* my_xs = s_xs + tok_base * 8;
 
@@ -925,13 +919,13 @@ static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
                 qsum = __dp4a(0x01010101, static_cast<int>(x6), qsum);
                 qsum = __dp4a(0x01010101, static_cast<int>(x7), qsum);
                 s_xs[idx] = dx * static_cast<float>(qsum);
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                uint4* dst4 = reinterpret_cast<uint4*>(&s_xq[tk][b * 32]);
                 dst4[0] = make_uint4(x0, x1, x2, x3);
                 dst4[1] = make_uint4(x4, x5, x6, x7);
             } else {
                 s_dx[idx] = 0.0f;
                 s_xs[idx] = 0.0f;
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                uint4* dst4 = reinterpret_cast<uint4*>(&s_xq[tk][b * 32]);
                 dst4[0] = make_uint4(0u, 0u, 0u, 0u);
                 dst4[1] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -968,9 +962,9 @@ static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
 
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const int tg = nt * 8 + g;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(my_xq + (tg * 8 + b) * 32 + tig * 4);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(my_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                const int tg = tok_base + nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_xq[tg][b * 32 + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_xq[tg][b * 32 + 16 + tig * 4]);
                 int32_t d[4] = {0, 0, 0, 0};
                 mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
                 const int t0 = nt * 8 + 2 * tig;
@@ -1032,7 +1026,7 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
 
     __shared__ alignas(16) uint32_t sw[BM][28];
     __shared__ alignas(16) uint32_t s_grid[GRID_U32];
-    __shared__ alignas(16) int8_t s_xq[BN * 256];
+    __shared__ alignas(16) int8_t s_xq[BN][272];
     __shared__ float s_dx[BN * 8];
 
     if constexpr (GTYPE == 18) {
@@ -1041,32 +1035,25 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
         for (int i = tid; i < 512; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq3s_grid[i];
     }
 
-    auto ld_u32_safe = [](const uint8_t* p) -> uint32_t {
-        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-            return __ldg(reinterpret_cast<const uint32_t*>(p));
-        }
-        const auto* p16 = reinterpret_cast<const uint16_t*>(p);
-        return static_cast<uint32_t>(__ldg(p16)) | (static_cast<uint32_t>(__ldg(p16 + 1)) << 16);
-    };
-
     float acc[2][4];
     acc[0][0] = acc[0][1] = acc[0][2] = acc[0][3] = 0.0f;
     acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.0f;
 
     const int tok_base = wn * 16;
-    const int8_t* my_xq = s_xq + tok_base * 256;
     const float* my_dx = s_dx + tok_base * 8;
     const int p_lo = tig >> 1;
     const int s_sh = 4 * (tig & 1);
+    constexpr int LOAD_U32 = FULL_U32 + 1;
+    const int row_par = g & chunks & 1;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        // 8 warps cooperatively load 32 rows (4 rows/warp, 100% coalesced within each row)
+        // 8 warps cooperatively load 32 rows (4 rows/warp, 100% coalesced aligned u32 loads)
         for (int rr = 0; rr < 4; ++rr) {
             const int lr = warp * 4 + rr;
             if (m0 + lr < N) {
                 const uint8_t* p = weights + static_cast<size_t>(m0 + lr) * rbytes + static_cast<size_t>(chunk) * CHUNK_BYTES;
-                if (lane < FULL_U32) sw[lr][lane] = ld_u32_safe(p + lane * 4);
-                if (lane == 0) sw[lr][FULL_U32] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + FULL_U32 * 4)));
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(3));
+                if (lane < LOAD_U32) sw[lr][lane] = __ldg(p32 + lane);
             }
         }
         for (int idx = tid; idx < BN * 8; idx += 256) {
@@ -1077,20 +1064,21 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
                 const Q81Block& blk = xq[static_cast<size_t>(tg) * nb32 + chunk * 8 + b];
                 s_dx[idx] = __low2float(blk.ds);
                 const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                uint4* dst4 = reinterpret_cast<uint4*>(&s_xq[tk][b * 32]);
                 dst4[0] = make_uint4(s32[0], s32[1], s32[2], s32[3]);
                 dst4[1] = make_uint4(s32[4], s32[5], s32[6], s32[7]);
             } else {
                 s_dx[idx] = 0.0f;
-                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                uint4* dst4 = reinterpret_cast<uint4*>(&s_xq[tk][b * 32]);
                 dst4[0] = make_uint4(0u, 0u, 0u, 0u);
                 dst4[1] = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         __syncthreads();
 
-        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[wm * 16 + g]);
-        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[wm * 16 + 8 + g]);
+        const int mis = ((row_par ^ chunk) & 1) << 1;
+        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[wm * 16 + g]) + mis;
+        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[wm * 16 + 8 + g]) + mis;
         const float d0_all = v0 ? (smem_f16_a2(blk0) * ((GTYPE == 18) ? 0.25f : 1.0f)) : 0.0f;
         const float d1_all = v1 ? (smem_f16_a2(blk1) * ((GTYPE == 18) ? 0.25f : 1.0f)) : 0.0f;
 
@@ -1104,13 +1092,13 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
                 dw0 = v0 ? (d0_all * static_cast<float>(2u * (aux0 >> 28) + 1u)) : 0.0f;
                 dw1 = v1 ? (d1_all * static_cast<float>(2u * (aux1 >> 28) + 1u)) : 0.0f;
                 a0 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + tig]],
-                                          strata::nemochonk::iq::c_ksigns_iq2xs[(aux0 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                          ksigns_iq2xs((aux0 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
                 a2 = v0 ? apply_sign_nib4(s_grid[blk0[2 + 8 * b + 4 + tig]],
-                                          strata::nemochonk::iq::c_ksigns_iq2xs[(aux0 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                          ksigns_iq2xs((aux0 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
                 a1 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + tig]],
-                                          strata::nemochonk::iq::c_ksigns_iq2xs[(aux1 >> (7 * p_lo)) & 127u] >> s_sh) : 0u;
+                                          ksigns_iq2xs((aux1 >> (7 * p_lo)) & 127u) >> s_sh) : 0u;
                 a3 = v1 ? apply_sign_nib4(s_grid[blk1[2 + 8 * b + 4 + tig]],
-                                          strata::nemochonk::iq::c_ksigns_iq2xs[(aux1 >> (7 * (2 + p_lo))) & 127u] >> s_sh) : 0u;
+                                          ksigns_iq2xs((aux1 >> (7 * (2 + p_lo))) & 127u) >> s_sh) : 0u;
             } else {
                 const uint32_t ls0 = v0 ? (1u + 2u * ((blk0[106 + (b >> 1)] >> (4 * (b & 1))) & 0x0Fu)) : 0u;
                 const uint32_t ls1 = v1 ? (1u + 2u * ((blk1[106 + (b >> 1)] >> (4 * (b & 1))) & 0x0Fu)) : 0u;
@@ -1129,9 +1117,9 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
             }
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const int tg = nt * 8 + g;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(my_xq + (tg * 8 + b) * 32 + tig * 4);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(my_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                const int tg = tok_base + nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_xq[tg][b * 32 + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_xq[tg][b * 32 + 16 + tig * 4]);
                 int32_t d[4] = {0, 0, 0, 0};
                 mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
                 const int t0 = nt * 8 + 2 * tig;
@@ -1166,12 +1154,14 @@ inline bool launch_tc_prefill_smem(int ggml_type, const void* weights, const voi
             static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, T, N, K);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ggml_type == 18) {
+    if (ggml_type == 18 && (reinterpret_cast<uintptr_t>(weights) & 3u) == 0 &&
+        ((static_cast<size_t>(N) * (K >> 8)) & 1u) == 0) {
         k_tc_prefill_iq3_smem<18><<<grid, 256, 0, s>>>(
             static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, T, N, K);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ggml_type == 21) {
+    if (ggml_type == 21 && (reinterpret_cast<uintptr_t>(weights) & 3u) == 0 &&
+        ((static_cast<size_t>(N) * (K >> 8)) & 1u) == 0) {
         k_tc_prefill_iq3_smem<21><<<grid, 256, 0, s>>>(
             static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, T, N, K);
         return cudaGetLastError() == cudaSuccess;
