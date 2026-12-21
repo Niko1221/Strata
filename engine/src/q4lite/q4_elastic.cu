@@ -1,6 +1,9 @@
 // src/q4lite/q4_elastic.cu - see q4_elastic.hpp.
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
+#ifndef STRATA_USE_HIP
+#include "q4_dma_swap.hpp"
+#endif
 #include "q4_halo.hpp"
 #include "q4_specmoeoff.hpp"
 
@@ -82,6 +85,10 @@ bool usage_save(const std::string& path, const std::vector<float>& lt, uint64_t 
 
 struct ElasticExperts::Impl {
     GpuModel* m = nullptr;
+#ifndef STRATA_USE_HIP
+    DmaSwap dma;
+#endif
+    bool dma_enabled = false;
     core::VmmRange range;
     uint8_t* arena = nullptr;                  // pinned copy of the pool bytes [arena_lo, arena_hi): behind the card prefix (and the bytes of experts that left the card)
     uint8_t* arena_dev = nullptr;              // STRATA_HALO_Q4: zero-copy coherent GTT device pointer for `arena` (nullptr -> use `arena`)
@@ -193,6 +200,9 @@ struct ElasticExperts::Impl {
             if (end[z] <= prefix) h_tab[z] = vbase + off[z];
             else if (!is_ssd.empty() && is_ssd[z]) h_tab[z] = slot_of[z] >= 0 ? ring + static_cast<size_t>(slot_of[z]) * stride : nullptr;
             else if (uint8_t* ep = evict_ptr_for(off[z], end[z])) h_tab[z] = ep;
+#ifndef STRATA_USE_HIP
+            else if (dma_enabled) h_tab[z] = dma.homes[dma.slot[z]].gpu;
+#endif
             else h_tab[z] = ap_dev(off[z]);
         }
         cudaError_t e = cudaMemcpy(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
@@ -246,6 +256,12 @@ void ElasticExperts::release() {
     p_->async_inited = p_->async_failed = false;
     p_->async_stage_stride = 0;
     cudaDeviceSynchronize();
+#ifndef STRATA_USE_HIP
+    const auto cleanup = p_->dma.release();
+    if (cleanup != cudaSuccess) std::fprintf(stderr, "DMA swap cleanup: %s\n", cudaGetErrorString(cleanup));
+#endif
+    p_->dma_enabled = false;
+    p_->track_on = false;
     p_->range.release();
     for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
     p_->evict_segs.clear();
@@ -552,12 +568,20 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (I.n_ssd) model.stager = this;
     if (!I.halo_uma && opt.swaps_per_round > 0 && I.arena) {   // the usage tracking: only where there is a RAM tier to swap with (the host copy exists; disabled on Strix Halo UMA where carve-out and GTT share LPDDR5X)
         I.swaps_per_round = opt.swaps_per_round;
+#ifndef STRATA_USE_HIP
+        const char* mode = std::getenv("STRATA_Q4_DMA_SWAP");
+        I.dma_enabled = mode && !std::strcmp(mode, "1");
+        if (I.dma_enabled) {
+            e = I.dma.init(I.arena, I.arena_lo, I.arena_hi, I.starts, I.off, I.end);
+            if (e != cudaSuccess) { err = cu_msg(e, "DMA swap init"); return false; }
+        }
+#endif
         I.usage_path = opt.usage_path;
         I.score.assign(n, 0.0f);
         if (I.longterm.size() != n) { I.longterm.assign(n, 0.0f); I.lt_tokens = 0.0f; }
         I.h_delta.assign(n, 0.0f);
         const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess && cudaMemset(model.d_usage, 0, n * sizeof(float)) == cudaSuccess &&
-                        cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess;
+                        (I.dma_enabled || cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess);
         if (ok) { I.track_on = true; model.tracker = this; }
         else { (void) cudaGetLastError(); std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n"); }
     }
@@ -646,7 +670,11 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     // a slab cut by the TOP of the card prefix is on the host already (its card part was never written): only whole slabs below it are copied
     const uint64_t hi_copy = hi >= I.total ? I.total : I.slab_floor(hi);
     if (hi_copy > lo) {
-        cudaError_t e = cudaMemcpy(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost);
+        cudaError_t e =
+#ifndef STRATA_USE_HIP
+            I.dma_enabled ? I.dma.transfer(I.range.base(), I.starts, lo, hi_copy, false) :
+#endif
+            cudaMemcpy(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return false;
     }
     lo = I.prefix_bytes(new_mapped, gran_);
@@ -690,7 +718,12 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
         }
         const uint64_t hi_c = std::min<uint64_t>(hi, I.arena_hi);   // the part beyond the RAM budget (the drive's experts) is not promoted
         if (lo < I.arena_lo || hi_c <= lo) { I.range.unmap(mapped_); break; }
-        if (cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice) != cudaSuccess) {
+        const auto copied =
+#ifndef STRATA_USE_HIP
+            I.dma_enabled ? I.dma.transfer(I.range.base(), I.starts, lo, hi_c, true) :
+#endif
+            cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice);
+        if (copied != cudaSuccess) {
             I.range.unmap(mapped_);
             break;
         }
@@ -727,7 +760,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
 
     // ---- SpecMoEOff++ (STRATA_Q4_ASYNC_ELASTIC=1): non-blocking 4-stage async promotion state machine on promo_stream ----
     // Zero cudaStreamSynchronize on compute stream `s`; 100% race-free two-step demote/promote!
-    if (specmoeoff::async_elastic_on() && !I.async_failed) {
+    if (!I.dma_enabled && specmoeoff::async_elastic_on() && !I.async_failed) {
         const size_t n = static_cast<size_t>(I.n_exp_total);
         if (!I.async_inited) {
             I.async_inited = true;
@@ -948,9 +981,22 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
             const uint32_t A = card[i], B = host[i];
             if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
-            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
-            e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
-            if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
+#ifndef STRATA_USE_HIP
+            if (I.dma_enabled) {
+                e = I.dma.enqueue(I.range.base() + I.off[A], A, B, sz);
+                if (e != cudaSuccess) {
+                    err = cu_msg(e, "expert DMA submission");
+                    const auto drain = I.dma.finish();
+                    if (drain != cudaSuccess) err += cu_msg(drain, "; drain");
+                    return false;
+                }
+            } else
+#endif
+            {
+                std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);
+                e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);
+                if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);
+            }
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
             std::swap(I.off[A], I.off[B]);
             std::swap(I.end[A], I.end[B]);
@@ -958,7 +1004,17 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
         }
     }
     if (done) {
+#ifndef STRATA_USE_HIP
+        if (I.dma_enabled) {
+            e = I.dma.finish();
+            if (e != cudaSuccess) { err = cu_msg(e, "expert DMA completion"); return false; }
+        }
+#endif
         if (!I.publish(prefix, err)) return false;
+        if (I.dma_enabled) {
+            e = cudaStreamSynchronize(nullptr);
+            if (e != cudaSuccess) { err = cu_msg(e, "expert table completion"); return false; }
+        }
         I.swaps += static_cast<uint64_t>(done);
     }
     return true;
@@ -968,7 +1024,11 @@ bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
 
 uint64_t ElasticExperts::pinned_bytes() const {
     if (!p_) return 0;
-    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+    uint64_t extra = 0;
+#ifndef STRATA_USE_HIP
+    extra = p_->dma.bytes;
+#endif
+    return extra + (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
 }
 
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {
