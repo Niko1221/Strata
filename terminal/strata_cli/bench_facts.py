@@ -225,7 +225,11 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
     return cards, (cards[0]["driver"] if cards else None), cuda
 
 
-def other_gpus() -> tuple[list[dict], str | None]:
+def _reports(card: dict, name: str) -> bool:
+    return name == card["name"] or name in card.get("aliases", ())
+
+
+def other_gpus(*, served_gpu: str | None = None) -> tuple[list[dict], str | None]:
     """AMD, Windows Intel Arc or Apple silicon: -> (cards, driver version)."""
     cards, driver = [], None
     rocm = run_cmd(["rocm-smi", "--showproductname"])
@@ -240,7 +244,14 @@ def other_gpus() -> tuple[list[dict], str | None]:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from serve.telemetry import windows_amd_cards, windows_intel_cards
-            found = windows_amd_cards() or windows_intel_cards()
+            found = windows_amd_cards()
+            if not found:
+                found = windows_intel_cards()
+            elif served_gpu and " + " not in served_gpu and served_gpu.lower().startswith(("intel", "arc ")):
+                # Both vendors can have device zero. Keep DXGI order so the index stays local to Intel.
+                intel = windows_intel_cards()
+                if sum(_reports(c, served_gpu) for c in intel) == 1:
+                    found = intel
             cards = [{"device_index": i, "name": c["name"], "memory_bytes": c.get("vram_bytes") or None,
                       "memory_kind": "shared" if c.get("unified") else "dedicated", "power_limit_w": None,
                       "aliases": c.get("aliases", ()), "driver": c.get("driver")} for i, c in enumerate(found)]
@@ -374,14 +385,15 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     """-> (the report's `hardware`, the driver and runtime facts the `software` block uses)."""
     cards, driver, cuda = nvidia_gpus()
     if not cards:
-        cards, driver = other_gpus()
-    def reports(card, name):
-        return name == card["name"] or name in card.get("aliases", ())
+        if os.name == "nt" and served_gpu and not selected:
+            cards, driver = other_gpus(served_gpu=served_gpu)
+        else:
+            cards, driver = other_gpus()
 
     if selected:
         cards = [c for c in cards if c["device_index"] in selected] or cards
     elif len(cards) > 1 and served_gpu:
-        named = [c for c in cards if reports(c, served_gpu)]
+        named = [c for c in cards if _reports(c, served_gpu)]
         cards = named[:1] or cards[:1]
     served = [n for n in (served_gpu or "").split(" + ") if n and n != "?"]
     # the amdgpu driver's product_name is empty on some cards (gfx1201 among them), so the server falls back to a bare
@@ -389,7 +401,7 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     stub = re.compile(r"(?i)^(amd radeon|advanced micro devices(,? inc\.?)?|nvidia( corporation)?|intel"
                       r"( corporation)?)( graphics)?$")
     if served and cards and not all(stub.match(n) for n in served) \
-            and not all(any(reports(c, n) for c in cards) for n in served):
+            and not all(any(_reports(c, n) for c in cards) for n in served):
         # the server reads cards the local tools do not list (another vendor's, or a different numbering)
         cards = [{"device_index": i, "name": n, "memory_bytes": None, "memory_kind": "dedicated", "power_limit_w": None}
                  for i, n in enumerate(served)]

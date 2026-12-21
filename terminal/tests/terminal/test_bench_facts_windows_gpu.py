@@ -32,7 +32,7 @@ def display_registry(rows):
 
 
 class WindowsBenchmarkGpu(TestCase):
-    def facts(self, dxgi_cards, registry, *, served_gpu=None):
+    def facts(self, dxgi_cards, registry, *, served_gpu=None, selected=()):
         win_os = SimpleNamespace(name="nt")
         win_sys = SimpleNamespace(platform="win32", path=bench_facts.sys.path)
         with (
@@ -48,7 +48,7 @@ class WindowsBenchmarkGpu(TestCase):
             mock.patch.object(telemetry._IntelWin, "_query_cards", return_value=dxgi_cards) as probe,
         ):
             why = bench_facts.Why()
-            hardware, machine = bench_facts.hardware(why, selected=[], served_gpu=served_gpu, model_dir=None,
+            hardware, machine = bench_facts.hardware(why, selected=list(selected), served_gpu=served_gpu, model_dir=None,
                                                      declared_background=[])
             software = bench_facts.software(why, machine, engine_version="0.1.81", build_options=None)
         return hardware, software, why, probe.call_count
@@ -92,3 +92,37 @@ class WindowsBenchmarkGpu(TestCase):
         self.assertEqual(hw["gpus"][0]["name"], "AMD Radeon RX 9070 XT")
         self.assertEqual(sw["drivers"], [{"name": "gpu-driver", "version": "amd-driver"}])
         self.assertEqual(calls, 0)
+
+    def test_served_arc_when_amd_is_also_present(self):
+        dxgi = [("Intel(R) Arc(TM) Pro B65 Graphics", 24 << 30, (100, 0), None, False),
+                ("Intel(R) Arc(TM) Pro B70 Graphics", 32 << 30, (101, 0), None, False)]
+        registry = [
+            {"DriverDesc": "AMD Radeon RX 7900 XTX", "ProviderName": "Advanced Micro Devices",
+             "HardwareInformation.qwMemorySize": 24 << 30, "DriverVersion": "amd-driver"},
+            {"DriverDesc": "Intel Arc Pro B70 Graphics", "ProviderName": "Intel Corporation",
+             "DriverVersion": "intel-driver"},
+        ]
+        for name in (dxgi[1][0], registry[1]["DriverDesc"]):
+            with self.subTest(name=name):
+                hw, sw, _, calls = self.facts(dxgi, registry, served_gpu=name)
+                self.assertEqual(hw["gpus"][0]["name"], dxgi[1][0])
+                self.assertEqual(hw["gpus"][0]["device_index"], 1)
+                self.assertEqual(hw["gpus"][0]["memory_bytes"], 32 << 30)
+                self.assertEqual(sw["drivers"], [{"name": "gpu-driver", "version": "intel-driver"}])
+                self.assertEqual(calls, 1)
+        # Keep the existing probe order for explicit indices, multiple cards, and unnamed runs.
+        for name, selected in ((dxgi[1][0], [0]), ("AMD Radeon RX 7900 XTX + Intel Arc Pro B70 Graphics", []),
+                               (None, []), ("AMD Radeon RX 7900 XTX", [])):
+            with self.subTest(name=name, selected=selected):
+                _, _, _, calls = self.facts(dxgi, registry, served_gpu=name, selected=selected)
+                self.assertEqual(calls, 0)
+
+    def test_mixed_cards_do_not_guess_between_identical_arcs(self):
+        name = "Intel Arc Pro B70"
+        dxgi = [(name, 32 << 30, (i, 0), None, False) for i in (100, 101)]
+        registry = [{"DriverDesc": "AMD Radeon RX 7900 XTX", "ProviderName": "Advanced Micro Devices",
+                     "HardwareInformation.qwMemorySize": 24 << 30, "DriverVersion": "amd-driver"}]
+        hw, sw, _, _ = self.facts(dxgi, registry, served_gpu=name)
+        self.assertEqual(hw["gpus"][0]["name"], name)
+        self.assertIsNone(hw["gpus"][0]["memory_bytes"])
+        self.assertIsNone(sw["drivers"])
