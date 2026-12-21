@@ -336,6 +336,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     } else if (e.mtp.loaded) {
         mtp_ok_use = false;
     }
+    if (mtp_ok_use && ck.hprev.size() != (size_t)H) mtp_ok_use = false;
     ncx_ckpt_restore(e, ck, mtp_ok_use);
     h2d_bytes += ck.blob.size() + (mtp_ok_use ? ck.hprev.size() * 2 : 0);
     h2d_out = h2d_bytes;
@@ -800,6 +801,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
                         ncx_imgs_match_live(c.imgs, live_imgs)) {
                         NcxCkpt copy = c;
+                        if (!mtp_restored || copy.hprev.size() != (size_t)H) copy.mtp_ok = false;
                         copy.used = ++clock;
                         cks.push_back(std::move(copy));
                     }
