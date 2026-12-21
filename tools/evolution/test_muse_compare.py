@@ -41,6 +41,22 @@ def test_short_or_changed_input(tmp_path):
     assert not target.exists()
 
 
+def test_current_moe_throughput_floors():
+    from muse_compare import meets_target
+
+    def check(pp, tg, dense_pp=170, dense_tg=26):
+        return meets_target({"dense": dict(prefill=dense_pp, decode=dense_tg),
+                             "candidate": dict(prefill=pp, decode=tg)})
+
+    assert check(2000, 150)
+    assert not check(1999.99, 151)
+    assert not check(2001, 149.99)
+    assert not check(2100, 151, dense_pp=2101)
+    assert not check(2000, 151, dense_tg=152)
+    assert not check(float("inf"), 151)
+    assert not check(2001, 151, dense_pp=float("nan"))
+
+
 def test_measurement_protocol():
     requests = [((1, 2), 2)] * 4
     trace = "READY 4096 stop\n" + "T 1\nT 2\nDONE 2 2 5 10 length\n" * 4

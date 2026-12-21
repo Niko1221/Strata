@@ -161,7 +161,9 @@ def assess(name, text):
         if name == "python":
             return python_checks(source)
         if name == "pelican":
-            if "<!" in source.upper():
+            # Comments are common in standalone SVG. Reject DTDs, entities
+            # and other declarations before parsing. XML syntax still applies.
+            if re.search(r"<!(?!--)", source):
                 raise ValueError("SVG declaration rejected")
             root = ElementTree.fromstring(source)
             tags = [el.tag.split("}")[-1] for el in root.iter()]

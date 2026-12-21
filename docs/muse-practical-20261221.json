@@ -1,0 +1,179 @@
+{
+  "build": "f3b0fb255",
+  "devices": [
+    "RTX 3080 / 04:00.0 / 19 layers",
+    "RTX 5060 Ti / 01:00.0 / 33 layers"
+  ],
+  "qsa": true,
+  "greedy": true,
+  "ctx": 12288,
+  "sha256": {
+    "engine": "bc0eef2b5423624c7a623e6209040c9afbe62851609a59ae37ca96449743ace4",
+    "dense": "24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7",
+    "moe": "1b0eab75402a573023e402fba294f933d89f4032950377987d74ab2260816dd2",
+    "qsa": "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba"
+  },
+  "date": "2026-12-21 JST",
+  "sample": "One process per model. Windows bugcheck 0x4E/2 interrupted MoE during Pagoda. Only the four last-prompt rows were saved. No full-generation KL or full-run claim.",
+  "scorer": "The original Dense scorer rejected SVG comments. Both saved SVGs were rescored with ordinary XML comments allowed and DTDs rejected.",
+  "last_prompt_logits": {
+    "rows": 4,
+    "vocab": 202048,
+    "exact_rows": 4,
+    "top1_equal": 4,
+    "max_abs": 0.0,
+    "mean_kl": 0.0,
+    "max_kl": 0.0,
+    "passed": true,
+    "kl_by_prompt": {
+      "arithmetic_ja": 0.0,
+      "python": 0.0,
+      "pelican": 0.0,
+      "pagoda": 0.0
+    }
+  },
+  "shared_f32_sha256": "7d78e49fe4444f2518ee05611a3ef09317068b572eef0133b0d72426cc97bb6b",
+  "cases": {
+    "arithmetic_ja": {
+      "input_count": 163,
+      "prompt_ids_sha256_le32": "81ad3fc9a06ec48bc0b720abedc9b9a42279bb0aa47310372948261a42a7f0e9",
+      "output_limit": 8,
+      "aligned_tokens": 2,
+      "aligned_equal": true,
+      "dense": {
+        "complete_frame": true,
+        "prompt_ms": 1356.5,
+        "decode_ms": 38.1,
+        "reason": "stop",
+        "tokens": 2,
+        "ids_sha256_le32": "30a9df6da0e425e311c2d54d338e978ba48d4f9bf6d7d3ba5cf0742d846eedc9",
+        "prefill_tps": 120.162,
+        "decode_tps": 26.247,
+        "utf8_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+        "checks": {
+          "correct": true
+        }
+      },
+      "moe": {
+        "complete_frame": true,
+        "prompt_ms": 1256.9,
+        "decode_ms": 37.3,
+        "reason": "stop",
+        "tokens": 2,
+        "ids_sha256_le32": "30a9df6da0e425e311c2d54d338e978ba48d4f9bf6d7d3ba5cf0742d846eedc9",
+        "prefill_tps": 129.684,
+        "decode_tps": 26.81,
+        "utf8_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+        "checks": {
+          "correct": true
+        }
+      }
+    },
+    "python": {
+      "input_count": 235,
+      "prompt_ids_sha256_le32": "2f23e7a7a48b051d8520386c50a355c12ab07dddc60892e3fd6c8026b34ae4f7",
+      "output_limit": 512,
+      "aligned_tokens": 106,
+      "aligned_equal": true,
+      "dense": {
+        "complete_frame": true,
+        "prompt_ms": 1385.5,
+        "decode_ms": 4047.2,
+        "reason": "stop",
+        "tokens": 106,
+        "ids_sha256_le32": "a9db50742242359c7fdb6069e57a1f72a6ed9ec1ecde837bc05e8719d09dfce9",
+        "prefill_tps": 169.614,
+        "decode_tps": 25.944,
+        "utf8_sha256": "1e8369c0e736caa9db369030d5666ee56aa3da505e4a2eae30b0eebcb617266d",
+        "checks": {
+          "tests_passed": 22,
+          "tests": 22
+        }
+      },
+      "moe": {
+        "complete_frame": true,
+        "prompt_ms": 1561.3,
+        "decode_ms": 4052.9,
+        "reason": "stop",
+        "tokens": 106,
+        "ids_sha256_le32": "a9db50742242359c7fdb6069e57a1f72a6ed9ec1ecde837bc05e8719d09dfce9",
+        "prefill_tps": 150.516,
+        "decode_tps": 25.907,
+        "utf8_sha256": "1e8369c0e736caa9db369030d5666ee56aa3da505e4a2eae30b0eebcb617266d",
+        "checks": {
+          "tests_passed": 22,
+          "tests": 22
+        }
+      }
+    },
+    "pelican": {
+      "input_count": 162,
+      "prompt_ids_sha256_le32": "6f39171ee5da14aada7da8700d40456df29b3c3394f226b993f56ca7af69ac37",
+      "output_limit": 3072,
+      "aligned_tokens": 2293,
+      "aligned_equal": true,
+      "dense": {
+        "complete_frame": true,
+        "prompt_ms": 943.5,
+        "decode_ms": 107116.5,
+        "reason": "stop",
+        "tokens": 2293,
+        "ids_sha256_le32": "f8f73d3c4af6b1b5b1714cee70e381fefeed9231e9eddcee1cc1c0370cc8c125",
+        "prefill_tps": 171.701,
+        "decode_tps": 21.397,
+        "utf8_sha256": "99c78e29a8888473efc2c9181df07eca4db18dde84c3c57ea0214db10feac2b0",
+        "checks": {
+          "svg_root": true,
+          "elements": 76,
+          "visual_review": "pending"
+        }
+      },
+      "moe": {
+        "complete_frame": true,
+        "prompt_ms": 943.2,
+        "decode_ms": 107674.7,
+        "reason": "stop",
+        "tokens": 2293,
+        "ids_sha256_le32": "f8f73d3c4af6b1b5b1714cee70e381fefeed9231e9eddcee1cc1c0370cc8c125",
+        "prefill_tps": 171.756,
+        "decode_tps": 21.286,
+        "utf8_sha256": "99c78e29a8888473efc2c9181df07eca4db18dde84c3c57ea0214db10feac2b0",
+        "checks": {
+          "svg_root": true,
+          "elements": 76,
+          "visual_review": "pending"
+        }
+      }
+    },
+    "pagoda": {
+      "input_count": 1691,
+      "prompt_ids_sha256_le32": "f0c222eb410dbaca94f5f61ee678eaef510ab4250372a14a73c817cd4213d80c",
+      "output_limit": 8192,
+      "aligned_tokens": 3969,
+      "aligned_equal": true,
+      "dense": {
+        "complete_frame": true,
+        "prompt_ms": 11709.8,
+        "decode_ms": 432155.5,
+        "reason": "length",
+        "tokens": 8192,
+        "ids_sha256_le32": "eaffc57343ee4bb998bd6d8d6e1bb9faa8984154ed8da8663800a794d2ec01b6",
+        "prefill_tps": 144.409,
+        "decode_tps": 18.954,
+        "utf8_sha256": "ed6b23cdcba86fabc4c4daddf18631f97883c09542b0e20f2506e98bce8773fa",
+        "checks": {
+          "closed_html": false,
+          "script": true,
+          "visual_review": "pending"
+        }
+      },
+      "moe": {
+        "complete_frame": false,
+        "reason": "system_crash",
+        "tokens": 3969,
+        "ids_sha256_le32": "637c99ab96926c8279f9ff95485283a2398f673a18b91f76349a1b66dbad49a4"
+      }
+    }
+  },
+  "passed": false
+}

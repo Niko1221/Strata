@@ -23,6 +23,12 @@ def test_tariff():
 def test_artifacts():
     assert assess("pelican", "<svg><circle/></svg>")["svg_root"]
     assert "check_error" in assess("pelican", "<svg>")
+    comment = '<svg xmlns="http://www.w3.org/2000/svg"><!-- Background --><rect/></svg>'
+    assert assess("pelican", comment)["elements"] == 2
+    for invalid in ("<!DOCTYPE svg><svg/>", '<!ENTITY x "text"><svg/>',
+                    "<svg><![CDATA[hello]]></svg>", "<svg><!-- unclosed</svg>",
+                    '<!-- comment --><!DOCTYPE svg [<!ENTITY x "text">]><svg>&x;</svg>'):
+        assert "check_error" in assess("pelican", invalid)
     assert not assess("pagoda", "<html>")["closed_html"]
     assert assess("pagoda", "<html><script></script></html>")["visual_review"] == "pending"
 

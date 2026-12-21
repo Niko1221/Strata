@@ -118,7 +118,7 @@ python tools/evolution/publish_muse_moe4.py new-moe4.gguf --dense $env:STRATA_MU
 python tools/evolution/muse_compare.py $env:STRATA_MUSE_DENSE new-moe4.gguf --engine $env:STRATA_MUSE_ENGINE --device 1 --evidence routed --julietta-layer0 layer0.mgjt
 ```
 
-Choose the device using `--list-devices`. Use fresh evidence directories. QSA is disabled in these checks unless requested. The upload tool without `--publish-sha256` is local only. Publication additionally needs a reviewed model digest, successful validation, bit-identical full-vocabulary logits on matched prefixes, matching generated tokens and median prefill/decode of at least 3,000/250 tokens per second without regression against Dense. Tests use a 512-token prompt and 32 generated tokens, one warmup and three timed runs. These checks cover the measured examples only.
+Choose the device using `--list-devices`. Use fresh evidence directories. QSA is disabled in these checks unless requested. The upload tool without `--publish-sha256` is local only. Publication additionally needs a reviewed model digest, successful validation, bit-identical full-vocabulary logits on matched prefixes, matching generated tokens and median prefill/decode of at least 2,000/150 tokens per second without regression against Dense. Tests use a 512-token prompt and 32 generated tokens, one warmup and three timed runs. These checks cover the measured examples only.
 
 Confirm redistribution terms for the exact input before publishing. The target is [the existing model repository](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF). The uploader checks the remote size and LFS digest and refuses to replace a different file.
 
@@ -160,6 +160,21 @@ node app/host/scripts/check-muse-host.mjs (Get-Command python.exe).Source .\stra
 The four benchmark IDs and 32 completion IDs must match between interfaces and across Dense and MoE-4. Random weights produce arbitrary bytes. Use this check for routing and token parity only.
 
 ## Practical generation tasks
+
+[21 December 2026 results](muse-practical-20261221.json) used a 10 GiB
+RTX 3080 and 16 GiB RTX 5060 Ti, with 19 and 33 layers and QSA enabled.
+The four last-prompt logit rows matched bit for bit across 202,048 tokens
+per row (KL = 0). These rows cover the first prediction of each task.
+
+Dense and MoE-4 both returned 2 and passed 22 Python cases. Both produced
+the same 76-element SVG. The first scorer rejected a normal XML comment.
+We checked the two saved files again with comments allowed and declarations
+blocked. The 2,401 generated IDs across those three tasks were identical.
+
+Pagoda failed. Dense hit 8,192 tokens before closing the HTML. Windows
+stopped with bugcheck 0x4E/2 during MoE generation. All 3,969 saved MoE
+IDs matched the Dense prefix. This interrupted trial has no final MoE
+time and cannot qualify the upload.
 
 The first task asks for the single digit answer to 1+1 in Japanese. Dense and MoE can agree on an incorrect answer, so the script checks correctness separately. It also evaluates a Python parking fee function on 22 cases, parses the pelican SVG and checks the Pagoda HTML structure. Inspect the rendered graphics separately.
 

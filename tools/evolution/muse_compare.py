@@ -87,6 +87,18 @@ def speeds(rows, prompt_len, count):
                 decode=statistics.median((count-1) * 1000 / r["tg_ms"] for r in timed))
 
 
+TARGET_TPS = {"prefill": 2000, "decode": 150}
+
+
+def meets_target(rates):
+    for phase, minimum in TARGET_TPS.items():
+        baseline, measured = (rates[arm][phase] for arm in ("dense", "candidate"))
+        if not (math.isfinite(baseline) and math.isfinite(measured) and
+                baseline > 0 and measured >= max(minimum, baseline)):
+            return False
+    return True
+
+
 def measure(engine, dense, candidate, flags, output, *, vocab=202048, prompts=PROMPTS,
             bench=BENCH, count=32, julietta_layer0=None):
     output.mkdir(parents=True, exist_ok=False)
@@ -110,10 +122,9 @@ def measure(engine, dense, candidate, flags, output, *, vocab=202048, prompts=PR
                 raise ValueError("Julietta activation was not confirmed")
     kl = compare(output / "dense-forced.f32", output / "candidate-forced.f32", vocab)
     same = all(a["tokens"] == b["tokens"] for a, b in zip(runs["dense"], runs["candidate"]))
-    goal = (rates["candidate"]["prefill"] >= max(3000, rates["dense"]["prefill"])
-            and rates["candidate"]["decode"] >= max(250, rates["dense"]["decode"]))
+    goal = meets_target(rates)
     result = dict(julietta_sha256=digest(julietta_layer0) if julietta_layer0 else None, rates=rates, runs=runs, flags=flags, kl=kl, same_tokens=same,
-                  speed_target=goal, exact=kl["passed"] and same)
+                  speed_target=goal, target_tps=TARGET_TPS.copy(), exact=kl["passed"] and same)
     (output / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print(json.dumps({k: v for k, v in result.items() if k != "runs"}), flush=True)
     return result

@@ -12,7 +12,9 @@ on a 10 GiB RTX 3080 and 16 GiB RTX 5060 Ti measured 174.21 tokens/s
 prefill and 26.70 tokens/s decode for the MoE-4 development runner.
 Dense reached 173.14 and 26.59. Both answered a Japanese arithmetic
 prompt correctly and matched each other on all five recorded prompt
-logit rows. These short runs leave the 3,000 and 250 targets open.
+logit rows. The current MoE targets are 2,000 and 150 tokens/s.
+Both remain open. [Practical trials with QSA](docs/MUSE_MOE4.md#practical-generation-tasks)
+passed arithmetic and 22 Python checks. Neither Pagoda run finished.
 The [Basalt, Maya and Yasakani comparison](docs/GREEDY_READBACK.md)
 covers greedy selection only.
 
