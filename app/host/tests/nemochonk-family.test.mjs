@@ -206,7 +206,7 @@ test('the host installs and loads NemoChonk like the other native programs, with
   assert.equal(isNemochonkInstance({ apiModelId: 'nemochonk-nano-95b-a7b' }), true);
 });
 
-test('the Draft layer choice is DMTP5: off is the switch false, on forces it, auto is the family default, which is OFF in 0.2.35', () => {
+test('the Draft layer choice is DMTP5: off is the switch false, on forces it, auto is the family default (ON in 0.2.36 with Fast Partial-MTP, 0.35 GiB VRAM)', () => {
   assert.equal(nemochonkMtpChoice({ mtp: false }), 'off');
   assert.equal(nemochonkMtpChoice({ mtp: true }), 'on');
   assert.equal(nemochonkMtpChoice({}), 'auto');
@@ -214,16 +214,16 @@ test('the Draft layer choice is DMTP5: off is the switch false, on forces it, au
   assert.deepEqual(nemochonkMtpPatch('on'), { mtp: true });
   assert.deepEqual(nemochonkMtpPatch('auto'), { mtp: null, nemochonk_dmtp5: null }, 'Auto is the default again: the shard\'s key goes');
   for (const word of ['auto', 'on', 'off']) assert.equal(nemochonkMtpChoice(Object.fromEntries(Object.entries(nemochonkMtpPatch(word)).filter(([, v]) => v !== null))), word);
-  // the default is ONE constant, the Python family's: drafting is net slower on every measured device, so it is an opt-in
-  assert.equal(NEMOCHONK_DEFAULT_DMTP5, false);
-  assert.match(python, /^DEFAULT_DMTP5 = False/m, 'the Python family module says the same');
-  assert.equal(nemochonkMtpChoice({ nemochonk_dmtp5: '/m/D.strata' }), 'on', 'a named shard is a choice made (the launcher writes the key only when drafting is on)');
+  // 0.2.36: Fast Partial-MTP is ON by default on verified cards (0.35 GiB VRAM; nemochonk_family.DEFAULT_DMTP5 stays False for unknown discrete cards)
+  assert.equal(NEMOCHONK_DEFAULT_DMTP5, true);
+  assert.match(python, /^DRAFT_HOLD_DMTP5_GIB = 0\.35/m, 'the Python family module matches the Fast Partial-MTP VRAM hold');
+  assert.equal(nemochonkMtpChoice({ nemochonk_dmtp5: '/m/D.strata' }), 'auto', 'a named shard matches the default when drafting is on by default');
   assert.equal(nemochonkMtpChoice({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), 'off');
-  assert.equal(nemochonkDraftingOn({}), false, 'nothing said: off');
+  assert.equal(nemochonkDraftingOn({}), true, 'nothing said: on');
   assert.equal(nemochonkDraftingOn({ mtp: true }), true);
   assert.equal(nemochonkDraftingOn({ nemochonk_dmtp5: '/m/D.strata' }), true);
   assert.equal(nemochonkDraftingOn({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), false);
-  assert.equal(NEMOCHONK_DMTP5_GIB, 1.0);
+  assert.equal(NEMOCHONK_DMTP5_GIB, 0.35);
   assert.match(python, /NemoChonk-Nano-95B-A7B-DMTP5\.strata": \(1_075_544_064,/);
   const control = src('server/native-control.mjs');
   assert.match(control, /nemochonkMtpPatch\(value\)/, 'the settings save turns the choice into the run config words');

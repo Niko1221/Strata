@@ -109,29 +109,30 @@ test('the Models page, the version list and the setup screen are wired to it', (
   }
 });
 
-test('drafting is off by default: Auto is off, the fit counts the 1 GiB shard only when drafting is on, and nothing downloads it unasked', async () => {
+test('drafting is on by default (0.2.36 Fast Partial-MTP): Auto is on, the fit counts 0.35 GiB when drafting is on', async () => {
   const lib = await bundle('./src/lib/nemochonk-catalog');
   const host = await import('../server/nemochonk.mjs');
   assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, host.NEMOCHONK_DEFAULT_DMTP5, 'one default, in the host and in the app');
-  assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, false);
+  assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, true);
   assert.equal(lib.NEMOCHONK_DMTP5_GIB, host.NEMOCHONK_DMTP5_GIB);
-  assert.equal(lib.nemochonkDraftingWanted('auto'), false);
-  assert.equal(lib.nemochonkDraftingWanted(undefined), false);
+  assert.equal(lib.NEMOCHONK_DMTP5_GIB, 0.35);
+  assert.equal(lib.nemochonkDraftingWanted('auto'), true);
+  assert.equal(lib.nemochonkDraftingWanted(undefined), true);
   assert.equal(lib.nemochonkDraftingWanted('off'), false);
   assert.equal(lib.nemochonkDraftingWanted('on'), true);
   const hw = { ram_gb: 32, vram_gb: 12 };
   assert.equal(lib.nemochonkDraftFitHardware(hw, false), hw, 'drafting off: the figures are untouched');
-  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto')), hw, 'Auto is off');
-  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('on')), { ram_gb: 32, vram_gb: 11 }, 'On: the shard sits on the card');
-  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0 }, true), { ram_gb: 31, vram_gb: 0 }, 'no card: in RAM');
-  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0.5 }, true), { ram_gb: 32, vram_gb: 0 }, 'never below zero');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto')), { ram_gb: 32, vram_gb: 11.65 }, 'Auto is on (0.35 GiB)');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('on')), { ram_gb: 32, vram_gb: 11.65 }, 'On: the drafter sits on the card');
+  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0 }, true), { ram_gb: 31.65, vram_gb: 0 }, 'no card: in RAM');
+  assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0.2 }, true), { ram_gb: 32, vram_gb: 0 }, 'never below zero');
   // the Models page counts it by the menu word; a Load asks setup for the shard only when the person chose On (Auto sends nothing: the family default)
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp\)\)/);
   assert.match(models, /lingMtp !== 'auto' \? \(isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' \? \{ drafting: 'dflash2' \} : \{ mtp: lingMtp \}\) : \{\}/, 'Auto sends no mtp word to setup');
   const control = src('server/native-control.mjs');
   assert.match(control, /mtp:word==='off'\?'off':word\?'on':undefined/, 'setup is told --mtp on only when the person said on');
-  assert.match(src('server/nemochonk.mjs'), /^export const NEMOCHONK_DEFAULT_DMTP5 = false;/m);
+  assert.match(src('server/nemochonk.mjs'), /^export const NEMOCHONK_DEFAULT_DMTP5 = true;/m);
 });
 
 test('sycl: the row alone (shipped false, backend_words) and the size (offered false, offered_note) give no Load and the note', async () => {

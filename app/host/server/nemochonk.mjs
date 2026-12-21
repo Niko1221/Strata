@@ -4,7 +4,7 @@
  * here are the Python side's (terminal/strata_control/nemochonk_family.py); what is different from the other families:
  *  - the engine places the experts itself (everything on the card, the hot ones on the card and the rest in RAM, or part read from the SSD, as the launcher plans it:
  *    terminal/strata_control/nemochonk_fit.py, and the run config's engine flags are the launcher's, the app assumes none), so it starts on an 8 GB card too; there are no Flash-Next memory options and no K/V choice the menus offer;
- *  - the draft layer is the DMTP5 shard `NemoChonk-Nano-95B-A7B-DMTP5.strata` (1.00 GiB), named by the run config's `nemochonk_dmtp5` (serve turns it into the engine's flags); OFF by default in 0.2.35 (DMTP5 is net slower on every measured device): an opt-in, the shard is not downloaded and the fit does not count it unless drafting is on;
+ *  - the draft layer is the DMTP5 shard `NemoChonk-Nano-95B-A7B-DMTP5.strata` (1.00 GiB on disk; 0.35 GiB VRAM with Fast Partial-MTP), named by the run config's `nemochonk_dmtp5` (serve turns it into the engine's flags); ON by default in 0.2.36 on verified Fast Partial-MTP cards (mirrors `nemochonk_family.DRAFT_DEFAULT_ARCHES` / `nemochonk_fit.DMTP5_VRAM_GIB`);
  *  - pictures come from the Vision shard `NemoChonk-Nano-95B-A7B-Vision.strata` (1.62 GiB), named by the run config's `nemochonk_vision` (or a `--vision FILE` in its args);
  *  - reasoning has three levels, low / high (the model's default) / max; Off leaves the model-settings block out of the prompt (family.reasoning_level). The sampling contract of the
  *    model card (temperature 1.0, top_p 1.0, min_p 0.005, never a repetition penalty) is the server's default for this family, not the app's;
@@ -21,13 +21,13 @@ export const NEMOCHONK_DMTP5_KEY = 'nemochonk_dmtp5';
 export const NEMOCHONK_VISION_KEY = 'nemochonk_vision';
 export const NEMOCHONK_DMTP5_FILE = 'NemoChonk-Nano-95B-A7B-DMTP5.strata';
 export const NEMOCHONK_VISION_FILE = 'NemoChonk-Nano-95B-A7B-Vision.strata';
-/** THE drafting default of the family (mirrors terminal/strata_control/nemochonk_family.py DEFAULT_DMTP5; tests/nemochonk-family.test.mjs compares the two): false in 0.2.35. Auto means this word. */
-export const NEMOCHONK_DEFAULT_DMTP5 = false;
-/** The DMTP5 shard in GiB (1,075,544,064 bytes, nemochonk_family.FILES): what the fit counts, and only when drafting is on. */
-export const NEMOCHONK_DMTP5_GIB = 1.0;
+/** THE drafting default of the family (0.2.36: Fast Partial-MTP is ON by default on verified cards; mirrors nemochonk_family.DEFAULT_DMTP5_METAL and DRAFT_DEFAULT_ARCHES; nemochonk_family.DEFAULT_DMTP5 stays False for unknown discrete cards). Auto means this word. */
+export const NEMOCHONK_DEFAULT_DMTP5 = true;
+/** Fast Partial-MTP VRAM footprint in GiB (mirrors nemochonk_fit.DMTP5_VRAM_GIB / nemochonk_family.DRAFT_HOLD_DMTP5_GIB; the shard file on disk is 1.00 GiB, 1,075,544,064 bytes). */
+export const NEMOCHONK_DMTP5_GIB = 0.35;
 /** Is drafting on in a saved run config: the app's switch (mtp true) or the shard named in its key (the launcher writes the key only when drafting is on); mtp false is off; nothing is the family default. */
 export const nemochonkDraftingOn = config => config?.mtp === false ? false : (config?.mtp === true || !!config?.[NEMOCHONK_DMTP5_KEY]) ? true : NEMOCHONK_DEFAULT_DMTP5;
-/** The Draft layer choice of a saved run config as the menu says it: off (the app's own switch, mtp false), on (forced, or the shard is named) or auto (the family default, today Off). */
+/** The Draft layer choice of a saved run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto (the family default, today On for verified cards). */
 export const nemochonkMtpChoice = config => config?.mtp === false ? 'off' : (config?.mtp === true || (!!config?.[NEMOCHONK_DMTP5_KEY] && !NEMOCHONK_DEFAULT_DMTP5)) ? 'on' : 'auto';
 /** What to write into a run config for a choice: off = the app's switch false, on = switch true, auto = neither (the family default), and the shard's key goes so that Auto is the default again. */
 export const nemochonkMtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true } : { mtp: null, [NEMOCHONK_DMTP5_KEY]: null };
