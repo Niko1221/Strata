@@ -101,7 +101,14 @@
     - `STRATA_MUSE_TOP_K=2` + `STRATA_MUSE_PIPELINE_MIN=3`: Pagoda Prefill **`1,356.03 tok/s`** / Decode **`197.54 tok/s`**、Pi **`876.16 / 155.18 tok/s`**、Pelican **`855.92 / 141.32 tok/s`**（※未再学習の機械4分割モデルでの Top-2 剪定は出力反復により n-gram 受容が膨張するため、品質維持下での実運用には学習済みスパースルーターが必要）。
     - `STRATA_MUSE_TOP_K=1` + `STRATA_MUSE_PIPELINE_MIN=3`: Pagoda Prefill **`1,847.37 tok/s`**（ベースライン比 **6.89×**）、Pi **`1,211.66 tok/s`**、Pelican **`1,193.63 tok/s`**、Decode `30.23–40.67 tok/s`。
   - `proposal.mgd` (Julietta 0.2.0 CUDA 学習済み) を `C:\Strata\models\muse-recovery-20261221\proposal.mgd` へ永続配置。
-  - `main` へクリーンコミット＆SSHプッシュ完了（初回 `39d376d06` + `STRATA_MUSE_TOP_K` 追補コミット）。
+  - **Julietta 0.2.0 CUDA 全 52 層スパースルーター (`tools/evolution/muse_julietta_sparse_router_52.py` → `MGSR0001`) を学習・エンジン結線・QSA 併用実測完了**:
+    - 学習成果物: `C:\Strata\models\muse-recovery-20261221\Julietta-SparseRouter-52L.mgsr`（5,537,812 bytes, sha256 `7853d6311f7588b3`, RTX 3080 で 301.9s, 52層検証平均 **Top-1 91.06%・Top-2 recall 93.62%**）。
+    - エンジン結線: `muse_fused_ops.cuh` (`k_jt_route_52` 4ワープ動的 Top-K GPU ルーター) + `muse_glimmer_gpu.cu` (`STRATA_MUSE_ROUTER_FILE`, QSA 併用対応) を統合 `strata.exe`（418,752,512 bytes）へ組み込み上書きインストール済み。
+    - QSA + 学習済み 52L ルーター実測:
+      - `Top-3`: `pi` (`27.02 tok/s`)・`pelican` (`26.57 tok/s`) ともにダウン射影未再学習のまま破綻せず正常な英語推論出力を維持（`pagoda` `111.85 tok/s`）。
+      - `Top-2`: `68.01–82.65 tok/s` 到達するも、全52層のダウン射影 KL 蒸留なしでの 50% 剪定は出力崩壊が発生することを確認（`Top-2` 実運用には全層ダウン射影 KL 蒸留が必須）。
+  - デスクトップショートカット `C:\Users\downl\OneDrive\Desktop\Strata.lnk` を作成済み。
+  - `main` へクリーンコミット＆SSHプッシュ完了（`39d376d06` + `d55395f49` + 本 52L ルーター追補コミット）。
 - **残留リスク・次の推奨アクション**:
   - `v0.13.2` の GitHub Release 公開は、`docs/data/release.json` の unsigned-manual 契約（`hakua-tag.yml`）に従い、GitHub Actions（`backends.yml` → `hakua-windows.yml` → `hakua-bundle.yml` → `hakua-tag.yml` `prepare_draft` → タグプッシュ）の順で署名なし配布物と `docs/data/hakua-v0.13.2.SHA256SUMS` を固定してから公開する（未検証タグの先行プッシュは禁止のためローカルでは候補ゲート検証まで完了）。
   - `STRATA_MUSE_TOP_K=1|2` を品質劣化なしで実用化するため、学習済みスパースルーター（または Julietta Top-2 ルーター）の学習・結合が次の推奨アクション。

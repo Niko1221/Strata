@@ -170,6 +170,62 @@ __global__ void k_moe_scale_acc(float* __restrict__ dst, const float* __restrict
     else dst[i] *= scale;
 }
 
+// 4-warp (128-thread) dynamic Top-K router kernel for Julietta 52-layer MGSR0001 sidecars.
+// Computes 4 expert logits against h (or batch-mean h when rows > 1), applies the Julietta
+// (255/256)*I + (1/1024)*1 mix, selects top_k experts descending, and writes normalized
+// softmax weights (sum == 1.0) into mapped device/host pointers out_idx[4] and out_w[4].
+__global__ void __launch_bounds__(128) k_jt_route_52(const float* __restrict__ h,
+                                                     const float* __restrict__ router,
+                                                     int rows, int n, int top_k,
+                                                     int* __restrict__ out_idx,
+                                                     float* __restrict__ out_w) {
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;  // 0..3 -> expert index
+    const int lane = tid & 31;
+    const float* rw = router + size_t(warp) * size_t(n);
+    float acc = 0.0f;
+    if (rows == 1) {
+        for (int i = lane; i < n; i += 32) acc = fmaf(h[i], rw[i], acc);
+    } else {
+        const float inv_r = 1.0f / float(rows);
+        for (int i = lane; i < n; i += 32) {
+            float hm = 0.0f;
+            for (int r = 0; r < rows; ++r) hm += h[size_t(r) * size_t(n) + i];
+            acc = fmaf(hm * inv_r, rw[i], acc);
+        }
+    }
+    const float score = muse_warp_sum(acc);
+    __shared__ float sm_s[4];
+    if (lane == 0) sm_s[warp] = score;
+    __syncthreads();
+    if (tid == 0) {
+        const float mean4 = 0.25f * (sm_s[0] + sm_s[1] + sm_s[2] + sm_s[3]);
+        float s[4];
+        int idx[4] = {0, 1, 2, 3};
+        for (int e = 0; e < 4; ++e) s[e] = (255.0f / 256.0f) * sm_s[e] + (1.0f / 256.0f) * mean4;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i + 1; j < 4; ++j) {
+                if (s[j] > s[i]) {
+                    float ts = s[i]; s[i] = s[j]; s[j] = ts;
+                    int ti = idx[i]; idx[i] = idx[j]; idx[j] = ti;
+                }
+            }
+        }
+        const int k = (top_k >= 1 && top_k <= 4) ? top_k : 2;
+        float mx = s[0], sum_e = 0.0f;
+        float w[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int i = 0; i < k; ++i) {
+            w[i] = expf(s[i] - mx);
+            sum_e += w[i];
+        }
+        const float inv_sum = 1.0f / sum_e;
+        for (int i = 0; i < 4; ++i) {
+            out_idx[i] = idx[i];
+            out_w[i] = (i < k) ? (w[i] * inv_sum) : 0.0f;
+        }
+    }
+}
+
 }  // namespace
 }  // namespace strata::muse_glimmer
 

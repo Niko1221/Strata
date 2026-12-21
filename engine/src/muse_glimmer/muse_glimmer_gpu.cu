@@ -487,6 +487,30 @@ public:
         if (top_k_ > 0)
             std::fprintf(stderr, "CUDA %d Muse opt-in sparse MoE Top-%d/%lld active\n",
                          dev_, top_k_, (long long) g.n_expert);
+        const char* router_file = (top_k_ > 0) ? std::getenv("STRATA_MUSE_ROUTER_FILE") : nullptr;
+        std::vector<float> jt_router_all;
+        if (router_file && *router_file) {
+            std::ifstream rf(router_file, std::ios::binary);
+            if (!rf) throw std::runtime_error(std::string("Cannot open STRATA_MUSE_ROUTER_FILE: ") + router_file);
+            char magic[8]{};
+            uint32_t hdr[3]{};
+            rf.read(magic, 8);
+            rf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+            if (!rf || std::memcmp(magic, "MGSR0001", 8) != 0 ||
+                int64_t(hdr[0]) != g.n_layers || int64_t(hdr[1]) != g.n_expert || int64_t(hdr[2]) != N)
+                throw std::runtime_error("Invalid MGSR0001 header in STRATA_MUSE_ROUTER_FILE");
+            const size_t elems = size_t(g.n_layers) * size_t(g.n_expert) * size_t(N);
+            jt_router_all.resize(elems);
+            rf.read(reinterpret_cast<char*>(jt_router_all.data()), std::streamsize(elems * sizeof(float)));
+            if (!rf) throw std::runtime_error("Truncated MGSR0001 weights in STRATA_MUSE_ROUTER_FILE");
+            jt_router_loaded_ = true;
+            cuda_check(cudaHostAlloc(&jt_route_idx_, 4 * sizeof(int), cudaHostAllocMapped), "jt_route_idx");
+            cuda_check(cudaHostAlloc(&jt_route_w_, 4 * sizeof(float), cudaHostAllocMapped), "jt_route_w");
+            cuda_check(cudaHostGetDevicePointer(&jt_route_idx_dev_, jt_route_idx_, 0), "jt_route_idx_dev");
+            cuda_check(cudaHostGetDevicePointer(&jt_route_w_dev_, jt_route_w_, 0), "jt_route_w_dev");
+            std::fprintf(stderr, "CUDA %d Muse Julietta 52L sparse router loaded: %s (Top-%d)\n",
+                         dev_, router_file, top_k_);
+        }
         if (routed && (N != 6656 || (FF != 5120 && FF != 4992) || g.n_layers != 52 ||
                        g.n_expert != 4 || g.n_expert_used != 4))
             throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K or Q8_0 MoE-4 layout");
@@ -548,6 +572,13 @@ public:
                     continue;
                 }
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
+                if (jt_router_loaded_) {
+                    const size_t per_layer = size_t(g.n_expert) * size_t(N);
+                    L.jt_router_52 = alloc(per_layer);
+                    cuda_check(cudaMemcpy(L.jt_router_52, jt_router_all.data() + size_t(l) * per_layer,
+                                          per_layer * sizeof(float), cudaMemcpyHostToDevice),
+                               "upload Julietta 52L sparse router");
+                }
                 const bool q8_route = l == 0 && routed && FF == 4992;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
                 if (!L.fixed_route.experts.empty() && !L.compact &&
@@ -809,8 +840,8 @@ public:
         }
         if (B > 1) {
             const auto* graph = std::getenv("STRATA_MUSE_GRAPH");
-            // A replay cannot own the two rotating RAM staging buffers.
-            if (!q8_prompt_ && (!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
+            // A replay cannot own the two rotating RAM staging buffers or dynamic host-indexed routing.
+            if (!q8_prompt_ && !jt_router_loaded_ && (!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
                 cursor_ = static_cast<int*>(alloc_bytes(sizeof(int)));
 #ifdef STRATA_MUSE_WIN_RELAY
             const char* pipeline = std::getenv("STRATA_MUSE_VERIFY_PIPELINE");
@@ -911,6 +942,8 @@ public:
         for (TieredMat* m : stream_order_)
             if (m->ready != nullptr) cudaEventDestroy(m->ready);
         if (copy_stream_ != nullptr) cudaStreamDestroy(copy_stream_);
+        if (jt_route_idx_ != nullptr) cudaFreeHost(jt_route_idx_);
+        if (jt_route_w_ != nullptr) cudaFreeHost(jt_route_w_);
         for (cudaEvent_t& e : slot_done_)
             if (e != nullptr) cudaEventDestroy(e);
         for (cudaEvent_t& e : dma_done_)
@@ -1521,17 +1554,36 @@ private:
                 prefetch_next();
 #endif
             } else if (L.moe && top_k_ > 0 && !L.fixed_route.experts.empty()) {
-                // Opt-in Top-K sparse MoE execution (STRATA_MUSE_TOP_K=1|2|3): reads only top_k_/4
-                // of FFN expert weights for both prefill (q4_tc32) and decode (iq_mmvq), 100% CUDA-graph safe.
+                // Opt-in Top-K sparse MoE execution (STRATA_MUSE_TOP_K=1|2|3):
+                // Uses trained Julietta 52L MGSR0001 router (STRATA_MUSE_ROUTER_FILE) when loaded,
+                // otherwise falls back to static fixed_route[0..top_k_-1].
                 const GpuMat& G = use(L.gate_exps);
                 const GpuMat& U = use(L.up_exps);
                 const GpuMat& Dn = use(L.down_exps);
-                const float w_scale = 1.0f / float(top_k_);
+                int sel_idx[4] = {0, 1, 2, 3};
+                float sel_w[4] = {1.0f / float(top_k_), 1.0f / float(top_k_),
+                                  1.0f / float(top_k_), 1.0f / float(top_k_)};
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                if (L.jt_router_52 && jt_route_idx_dev_ && jt_route_w_dev_) {
+                    k_jt_route_52<<<1, 128, 0, stream>>>(
+                        h_, L.jt_router_52, rows, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_);
+                    cuda_check(cudaStreamSynchronize(stream), "Julietta 52L sparse router sync");
+                    for (int i = 0; i < top_k_; ++i) {
+                        sel_idx[i] = jt_route_idx_[i];
+                        sel_w[i] = jt_route_w_[i];
+                    }
+                } else
+#endif
+                {
+                    for (int i = 0; i < top_k_; ++i)
+                        sel_idx[i] = int(L.fixed_route.experts[size_t(i)]);
+                }
                 const long long total_ff = (long long) rows * FF;
                 const long long total_n = (long long) rows * N;
                 for (int i = 0; i < top_k_; ++i) {
                     int64_t shared_h = 0;
-                    const int64_t e = L.fixed_route.experts[size_t(i)];
+                    const int64_t e = sel_idx[i];
+                    const float w_scale = sel_w[i];
                     gemv_rows(G, h_, fg_, e * FF, FF, &shared_h, rows, stream);
                     gemv_rows(U, h_, fu_, e * FF, FF, &shared_h, rows, stream);
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -1549,7 +1601,7 @@ private:
                     }
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
                     if (i == 0) {
-                        if (top_k_ > 1)
+                        if (w_scale != 1.0f)
                             k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
                                 fd_, nullptr, w_scale, total_n);
                     } else {
@@ -1883,6 +1935,7 @@ private:
         TieredMat fg, fu, fd;            // the dense FFN
         TieredMat router, gate_exps, up_exps, down_exps;   // the expertified FFN
         const float* router_bias = nullptr;                // exp_probs_b.bias, when the file has one
+        float* jt_router_52 = nullptr;                     // optional 4xN trained Julietta sparse router
         float* pf = nullptr;
     };
 
@@ -2519,6 +2572,11 @@ private:
     bool audit_q4_ = false;
     bool fused_ops_ = false, gqa_attn_ = false;
     int top_k_ = 0;
+    bool jt_router_loaded_ = false;
+    int* jt_route_idx_ = nullptr;
+    int* jt_route_idx_dev_ = nullptr;
+    float* jt_route_w_ = nullptr;
+    float* jt_route_w_dev_ = nullptr;
     bool q4_tc32_ = false, logged_tc32_ = false, pdl_ = false;
     MusePdlContext pdl_ctx_;
     bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;
