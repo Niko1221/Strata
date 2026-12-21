@@ -1819,6 +1819,43 @@ class UnfinishedToolCall(unittest.TestCase):
         msg = openai_collect([chunk({"content": "hi"}), chunk({}, "stop")])["choices"][0]["message"]
         self.assertEqual(msg["content"], "hi")
 
+    def test_collect_handles_empty_usage_only_and_out_of_order_streams(self):
+        from serve.server import anthropic_collect, openai_collect
+
+        # Heartbeat-only / empty OpenAI stream returns a valid empty completion instead of TypeError.
+        empty_oai = openai_collect([None])
+        self.assertEqual(empty_oai["choices"][0]["message"]["content"], "")
+        self.assertIsNone(empty_oai["choices"][0]["finish_reason"])
+
+        # Trailing usage-only chunk (choices=[]) preserves prior finish_reason and attaches usage.
+        oai_usage = openai_collect([
+            {"id": "c1", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]},
+            {"id": "c1", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"id": "c1", "created": 1, "model": "m", "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 1}},
+        ])
+        self.assertEqual(oai_usage["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(oai_usage["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(oai_usage["usage"], {"prompt_tokens": 5, "completion_tokens": 1})
+
+        # Heartbeat-only / missing message_start Anthropic stream does not crash.
+        empty_ant = anthropic_collect([None, ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "x"}})])
+        self.assertEqual(empty_ant["content"], [])
+        self.assertIsNone(empty_ant["stop_reason"])
+
+        # Dropping a truncated tool block at index 0 tombstones it so index 1 still resolves cleanly.
+        ant_tomb = anthropic_collect([
+            ("message_start", {"message": {"id": "m1", "type": "message", "role": "assistant", "content": [], "usage": {}}}),
+            ("content_block_start", {"index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bad", "input": {}}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"cut":'}}),
+            ("content_block_stop", {"index": 0}),
+            ("content_block_start", {"index": 1, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "kept"}}),
+            ("content_block_stop", {"index": 1}),
+            ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        ])
+        self.assertEqual(ant_tomb["content"], [{"type": "text", "text": "kept"}])
+        self.assertEqual(ant_tomb["stop_reason"], "end_turn")
+
     def test_a_whole_call(self):
         whole = {"path": "notes.txt", "content": "all of it"}
         a = self.answers(self.WHOLE)

@@ -163,17 +163,36 @@ def _is_json(text: str) -> bool:
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
+    finish_reason, usage, timings = None, None, None
+    rejected, unread = None, None
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
+        if not isinstance(c, dict):
+            continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
-        choice0 = c["choices"][0]
+        if c.get("usage") is not None:
+            usage = c["usage"]
+        if c.get("timings"):
+            timings = c["timings"]
+        if c.get("strata_rejected_tool_calls"):
+            rejected = c["strata_rejected_tool_calls"]
+        if c.get("strata_unread_tool_markup"):
+            unread = c["strata_unread_tool_markup"]
+        choices = c.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            if last is None:
+                last = c
+            continue
+        choice0 = choices[0]
+        if choice0.get("finish_reason") is not None:
+            finish_reason = choice0["finish_reason"]
         choice_lp = choice0.get("logprobs")
         if choice_lp:
             for k, v in choice_lp.items():
                 lps.setdefault(k, []).extend(v)
-        d = choice0["delta"]
+        d = choice0.get("delta") or {}
         piece = d.get("content")
         if piece:
             content.append(piece)
@@ -200,10 +219,17 @@ def openai_collect(chunks) -> dict:
                     if fn_args:
                         cur[2].append(fn_args)
         last = c
+    if last is None:
+        msg = {"role": "assistant", "content": ""}
+        if mcp:
+            msg["strata_mcp"] = mcp
+        return {"id": "", "object": "chat.completion", "created": 0, "model": "",
+                "choices": [{"index": 0, "message": msg, "finish_reason": None}],
+                "usage": None}
     calls = [{"id": by_index[i][0], "type": "function",
               "function": {"name": "".join(by_index[i][1]), "arguments": "".join(by_index[i][2])}}
              for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
+    if finish_reason != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
@@ -218,18 +244,18 @@ def openai_collect(chunks) -> dict:
         msg["tool_calls"] = calls
     if mcp:
         msg["strata_mcp"] = mcp
-    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
+    out = {"id": last.get("id", ""), "object": "chat.completion", "created": last.get("created", 0), "model": last.get("model", ""),
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+           "usage": usage if usage is not None else last.get("usage")}
     if lps:
         out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
-    if last.get("timings"):
-        out["timings"] = last["timings"]
-    if last.get("strata_rejected_tool_calls"):
-        out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
-    if last.get("strata_unread_tool_markup"):
-        out["strata_unread_tool_markup"] = last["strata_unread_tool_markup"]
+    if timings:
+        out["timings"] = timings
+    if rejected:
+        out["strata_rejected_tool_calls"] = rejected
+    if unread:
+        out["strata_unread_tool_markup"] = unread
     return out
 
 
