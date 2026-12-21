@@ -711,7 +711,7 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         return true;
 #else
-        return arch.sm >= 80;
+        return arch.sm >= 70;
 #endif
     }
 
