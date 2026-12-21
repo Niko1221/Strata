@@ -775,13 +775,17 @@ struct Engine {
     int stage_lb = 0, stage_le = -1;  // this engine's blocks [stage_lb, stage_end()); -1 = to the last block
     Engine* nxt = nullptr;            // front only; lives until the process ends, like the front engine
     std::unique_ptr<SplitWorker> nxt_w;
-    float* h_hand = nullptr;          // pinned: the wide streams of one chunk on their way between the stages
+    float* h_hand[2] = {};            // pinned: the wide streams of one chunk on their way between the stages, used in turn
+    int hand_b = 0;
+    bool pipe_next = false;           // prefill: more of the prompt follows, so go on with it while the next stage reads this chunk
+    std::future<void> nxt_job;        // the last job given to the next stage without waiting for it
+    void split_drain() { if (nxt_job.valid()) nxt_job.get(); }
     size_t used_base = 0;             // device memory in use before this stage loaded: --vram-gib / --split-vram-gib cap a stage's own share
     bool split_on() const { return stage_lb > 0 || stage_le >= 0; }
     bool owns(int i) const { return i >= stage_lb && (stage_le < 0 || i < stage_le); }
     int stage_end() const { return stage_le < 0 ? (int)L.size() : stage_le; }
-    void split_handoff(int T);
-    void split_run_stage(int T, float* h);
+    bool split_handoff(int T);
+    void split_run_stage(int T, float* h, bool back);
     bool peer_staged = false, peer_pool = false;
     std::vector<uint8_t> peer_own1;
     int peer_expert_count = 0;
@@ -5078,7 +5082,7 @@ void Engine::forward(const int* ids, int T) {
     if (split_on()) {
         if (use_wstep) flush_wstep(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);  // the streams must be complete before they leave this GPU
         if (!nxt) { pos += T; return; }
-        split_handoff(T);
+        if (split_handoff(T)) return;
         nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
     } else if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -5116,21 +5120,29 @@ void Engine::forward(const int* ids, int T) {
     }
 }
 
-// Layer split, front stage, after its blocks: the streams go to the next stage through pinned host memory and come back for the final norm.
-void Engine::split_handoff(int T) {
+// Layer split, front stage, after its blocks: the streams go to the next stage through pinned host memory and come back for the final norm. In a pipelined
+// prefill (pipe_next) nothing comes back: the next stage reads this chunk while this stage reads the following one. Returns true in that case.
+bool Engine::split_handoff(int T) {
     const size_t nb = (size_t)T * R * H * 4;
-    CK(cudaMemcpyAsync(h_hand, d_streams, nb, cudaMemcpyDeviceToHost, st));
+    const bool back = !pipe_next;
+    float* h = h_hand[hand_b];
+    hand_b ^= 1;
+    CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    nxt_w->run([this, T] { nxt->split_run_stage(T, h_hand); });
-    CK(cudaMemcpyAsync(d_streams, h_hand, nb, cudaMemcpyHostToDevice, st));
+    split_drain();  // at most one chunk is under way: the next stage has finished the previous one, so the other buffer is free again
+    nxt_job = nxt_w->submit([this, T, h, back] { nxt->split_run_stage(T, h, back); });
+    if (!back) { pos += T; return true; }
+    split_drain();
+    CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
+    return false;
 }
 
 // Layer split, next stage, on its thread: the streams in, this stage's blocks, the streams out.
-void Engine::split_run_stage(int T, float* h) {
+void Engine::split_run_stage(int T, float* h, bool back) {
     const size_t nb = (size_t)T * R * H * 4;
     CK(cudaMemcpyAsync(d_streams, h, nb, cudaMemcpyHostToDevice, st));
     forward(nullptr, T);
-    CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
+    if (back) CK(cudaMemcpyAsync(h, d_streams, nb, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
 }
 
@@ -5558,7 +5570,7 @@ int main(int argc, char** argv) {
         e.nxt_w->run([&] { ok = n->load(model, ctx, tmax); });
         if (!ok) return 1;
         if (n->arch.cls != e.arch.cls) { std::fprintf(stderr, "--layer-split needs two GPUs of the same architecture (the kernel choice is per process)\n"); return 2; }
-        CK(cudaHostAlloc((void**)&e.h_hand, (size_t)tmax * R * H * 4, cudaHostAllocPortable));
+        for (float*& h : e.h_hand) CK(cudaHostAlloc((void**)&h, (size_t)tmax * R * H * 4, cudaHostAllocPortable));
         e.nxt = n;
     }
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
