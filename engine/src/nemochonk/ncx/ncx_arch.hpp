@@ -271,6 +271,7 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
             k.pp_dp4a = true;
+            k.pp_x16 = 0;  // X8 trunk: +5.9% prefill on TITAN Xp, same Golden-268 top-1 and KLD.
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
