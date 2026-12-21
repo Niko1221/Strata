@@ -126,9 +126,15 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = __uint_as_float((uint32_t) ld16(r + 2 * l) << 16);
     } else if constexpr (T == T_Q4_0) {
-        const uint8_t* b = row + 18 * c;   // d + 32 nibbles
+        // 18-byte block: fp16 d then 16 bytes of nibbles.  ggml packs values 0..15 into the LOW nibbles of qs[0..15]
+        // and values 16..31 into the HIGH nibbles (dequantize_row_q4_0: y[j] = (qs[j]&0xF)-8, y[j+16] = (qs[j]>>4)-8),
+        // not an even/odd interleave (that is the kv4 cell packing).  (q-8)*d as one multiply: bit-exact with the host.
+        const uint8_t* b = row + 18 * c;
         const float d = h2f(ld16(b));
-        for (int l = 0; l < 32; ++l) out[l] = d * (float) ((b[2 + l / 2] >> (4 * (l & 1))) & 0xF) - 8.0f * d;
+        for (int l = 0; l < 16; ++l) {
+            out[l] = (float) ((b[2 + l] & 0x0F) - 8) * d;
+            out[l + 16] = (float) ((b[2 + l] >> 4) - 8) * d;
+        }
     } else if constexpr (T == T_Q8_0) {
         const uint8_t* b = row + 34 * c;
         const float d = h2f(ld16(b));
@@ -1983,6 +1989,7 @@ void embed(const Model& m, int tok, float* dst) {
     const int N = (int) m.n_embd;
     switch (e.type) {
     case T_Q8_0: k_row<T_Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q4_0: k_row<T_Q4_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q4_K: k_row<T_Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q2_K: k_row<T_Q2_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q3_K: k_row<T_Q3_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;

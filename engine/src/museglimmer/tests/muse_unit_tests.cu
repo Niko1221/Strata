@@ -8,7 +8,8 @@
 //
 // Covered here:
 //   * deq32<T> block readers for Q2_K, Q3_K and IQ2_XS against strata::quant::dequant_row (ggml's arithmetic), two
-//     256-value superblocks per type so every sub-block index of a row is touched;
+//     256-value superblocks per type so every sub-block index of a row is touched;  plus Q4_0 (18-byte blocks)
+//     bitwise against the same reference with edge nibbles and a denormal scale;
 //   * the q8/q4 KV cell layout: kv8_stride/kv4_stride, K/V separation, the fp16 scales at the documented offset,
 //     the q4 nibble packing, and ring wraparound through k_append8_b/k_append4_b and the kv8_ld/kv4_ld accessors;
 //   * the split-KV stage-2 online-softmax merge (k_gqa_attention_q8_split_s2): the exp(m - max)/l_s merge, the
@@ -559,6 +560,63 @@ bool ut_split_stage2() {
     return g_failures == before;
 }
 
+// ---- deq32 Q4_0 (18-byte blocks) --------------------------------------------------------------------------------
+
+/// deq32<T_Q4_0> against strata::quant::dequant_row (ggml's dequantize_row_q4_0), bitwise: four blocks with edge
+/// nibbles (0 and 15), scales 1.0 / -1.0 and a denormal fp16 scale.  ggml packs values 0..15 in the LOW nibbles of
+/// qs[0..15] and 16..31 in the HIGH nibbles - not an even/odd interleave - so a wrong mapping permutes whole halves
+/// of every block and fails the bit comparison at value 0.
+bool ut_deq32_q4_0() {
+    const int before = g_failures;
+    constexpr int kBlocks = 4, kValues = 32 * kBlocks;
+    const strata::quant::TypeInfo* info = strata::quant::type_info(strata::quant::Type::Q4_0);
+    UT_CHECK(info != nullptr && info->blck == 32 && info->bytes == 18);
+    UT_CHECK(row_bytes_of(T_Q4_0, 64) == 36);   // (n / 32) * 18 row bookkeeping
+
+    std::vector<uint8_t> row(kBlocks * 18);
+    const uint16_t one = 0x3c00, minus_one = 0xbc00, denorm = 0x0001;
+    // block 0: d = 1.0, qs[j] alternating 0x0F / 0xF0: every value is an edge (nibble 0 or 15)
+    std::memcpy(row.data() + 0 * 18, &one, 2);
+    for (int j = 0; j < 16; ++j) row[0 * 18 + 2 + j] = (uint8_t) ((j & 1) ? 0xF0 : 0x0F);
+    // block 1: d = 1.0, qs[j] = j | (15 - j) << 4: all 16 low nibbles 0..15, all 16 high nibbles 15..0
+    std::memcpy(row.data() + 1 * 18, &one, 2);
+    for (int j = 0; j < 16; ++j) row[1 * 18 + 2 + j] = (uint8_t) (j | ((15 - j) << 4));
+    // block 2: d = -1.0, qs[j] = 0x00, 0x11, ... 0xFF (both nibbles sweep 0..15 together)
+    std::memcpy(row.data() + 2 * 18, &minus_one, 2);
+    for (int j = 0; j < 16; ++j) row[2 * 18 + 2 + j] = (uint8_t) (j * 0x11);
+    // block 3: denormal scale (fp16 m=1, e=0 = 2^-24; a normal f32), edge nibbles again
+    std::memcpy(row.data() + 3 * 18, &denorm, 2);
+    for (int j = 0; j < 16; ++j) row[3 * 18 + 2 + j] = (uint8_t) ((j & 1) ? 0xF0 : 0x0F);
+
+    std::vector<float> want(kValues);
+    if (!strata::quant::dequant_row(strata::quant::Type::Q4_0, row.data(), want.data(), kValues)) {
+        std::printf("FAIL %s: dequant_row does not handle Q4_0\n", __FILE__);
+        ++g_failures;
+        return false;
+    }
+
+    UtBuf<uint8_t> d_row;
+    UtBuf<float> d_out;
+    if (!d_row.alloc(row.size()) || !d_row.upload(row) || !d_out.alloc(kValues)) return ut_alloc_failed("deq32 Q4_0");
+    k_ut_deq32<T_Q4_0><<<1, 128>>>(d_row.p, kValues / 32, d_out.p);   // 4 chunks: every 18-byte block of the row
+    std::vector<float> got;
+    if (!UT_CUDA("deq32 Q4_0") || !d_out.download(got)) return false;
+
+    for (int i = 0; i < kValues; ++i) {   // bitwise: includes the sign of zero
+        uint32_t ga = 0, wb = 0;
+        std::memcpy(&ga, &got[i], 4);
+        std::memcpy(&wb, &want[i], 4);
+        if (ga != wb) {
+            std::printf("FAIL %s:%d: deq32 Q4_0: value %d differs bit-wise: got %.9g (0x%08x) want %.9g (0x%08x)\n",
+                        __FILE__, __LINE__, i, (double) got[i], ga, (double) want[i], wb);
+            ++g_failures;
+            break;
+        }
+    }
+    if (g_failures == before) std::printf("[ OK ] deq32 Q4_0 vs dequant_row (bit-exact, edge nibbles, denormal scale)\n");
+    return g_failures == before;
+}
+
 }  // namespace
 
 int main() {
@@ -568,6 +626,7 @@ int main() {
         return 77;
     }
     ut_deq32_parity();
+    ut_deq32_q4_0();
     ut_kv8_cells();
     ut_kv4_cells();
     ut_split_stage2();
