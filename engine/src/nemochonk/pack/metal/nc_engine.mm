@@ -28,6 +28,7 @@
 #include <mach-o/dyld.h>
 #include <map>
 #include <sstream>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -365,6 +366,16 @@ struct Engine {
         if (!f) { fprintf(stderr, "missing kernel %s\n", name); exit(2); }
         NSError* ne = nil;
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&ne];
+        // These kernels are dispatched with 1024 threads per threadgroup, but on M1 (Apple7) they compile to a lower limit (512 to 896),
+        // and dispatching above it gives undefined results. Ask the compiler for a 1024-thread build when the default one is smaller.
+        static const std::set<std::string> tg1024 = {"nc_gdp_step", "nc_expert_s1", "nc_gemv_act_rot_1", "nc_gemv_act_rot_2",
+                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8"};
+        if (p && [p maxTotalThreadsPerThreadgroup] < 1024 && tg1024.count(name)) {
+            MTLComputePipelineDescriptor* pd = [[MTLComputePipelineDescriptor alloc] init];
+            pd.computeFunction = f;
+            pd.maxTotalThreadsPerThreadgroup = 1024;
+            p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&ne];
+        }
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
         pso_ptr.emplace(name, p);
