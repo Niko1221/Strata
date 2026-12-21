@@ -1040,8 +1040,8 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
     out[x_off + 1] = f2bf_u(g1 * inv_rms * w1);
 }
 
-static __nv_bfloat16* g_gdp_halo[16] = {};
-static size_t g_gdp_halo_cap[16] = {};
+static thread_local __nv_bfloat16* g_gdp_halo[16] = {};
+static thread_local size_t g_gdp_halo_cap[16] = {};
 
 static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                                           const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,

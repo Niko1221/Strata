@@ -430,7 +430,7 @@ void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
-static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
+static thread_local int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
