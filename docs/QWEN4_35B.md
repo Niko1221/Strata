@@ -379,6 +379,20 @@ beside it - there is no repository pin to compare a locally made pack with), and
 for it.  The pinned Flash-Next flow is byte-identical when none of the keys is present.  `"tap": "block-input"`
 adds the engine's `--draft-tap block-input`.
 
+To try a compatible Qwen4 draft checkpoint alongside the installed one, keep the original pack and write a separate
+file. For example, from `terminal/` with the checkpoint's matching config and weights:
+
+```sh
+python tools/dflash2_pack.py model.safetensors config.json agent.pack --q4_0 --q4_0-selector
+```
+
+In the Qwen4 run config, set `"drafting": "dflash2"` and
+`"dflash2": {"pack": "/absolute/path/to/agent.pack", "family": "qwen4", "tap": "block-input"}`.
+Use this tap only for checkpoints trained on block inputs. Keep the checkpoint revision and checksum alongside
+the pack. The packer infers its source label from geometry, so that label alone cannot identify a fine-tune.
+Remove any explicit `--draft-model` override from `user_args` before switching via the config. Restart the model
+and check that the engine log shows the new path exactly once in the launch command.
+
 **The tap in the engine.**  A pinned Flash-Next pack reads each target layer's completed
 output, averaged over the hyper-connection streams (`df2_tap_gr`).  The Qwen4/RadixArk checkpoint (and SGLang's
 DFLASH taps) was trained on the *next* layer's input instead: after the hyper-connection mix and per-stream
