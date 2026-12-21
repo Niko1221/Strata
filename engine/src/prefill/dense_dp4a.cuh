@@ -42,6 +42,17 @@ __global__ void __launch_bounds__(256) quantize_f16_to_q8_dense_kernel(
     }
 }
 
+__device__ __forceinline__ int32_t dp4a_s8(int32_t a, int32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    const int8_t* pa = reinterpret_cast<const int8_t*>(&a);
+    const int8_t* pb = reinterpret_cast<const int8_t*>(&b);
+    return c + int32_t(pa[0]) * int32_t(pb[0]) + int32_t(pa[1]) * int32_t(pb[1])
+             + int32_t(pa[2]) * int32_t(pb[2]) + int32_t(pa[3]) * int32_t(pb[3]);
+#endif
+}
+
 __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q, int& d, int& m) {
     if (j < 4) {
         d = q[j] & 63;
@@ -192,19 +203,19 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
             for (int k4 = 0; k4 < 4; ++k4) {
                 int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
                 int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
-                iacc0[0][0] = __dp4a(a0, b0, iacc0[0][0]); iacc0[0][1] = __dp4a(a0, b1, iacc0[0][1]); iacc0[0][2] = __dp4a(a0, b2, iacc0[0][2]); iacc0[0][3] = __dp4a(a0, b3, iacc0[0][3]);
-                iacc0[1][0] = __dp4a(a1, b0, iacc0[1][0]); iacc0[1][1] = __dp4a(a1, b1, iacc0[1][1]); iacc0[1][2] = __dp4a(a1, b2, iacc0[1][2]); iacc0[1][3] = __dp4a(a1, b3, iacc0[1][3]);
-                iacc0[2][0] = __dp4a(a2, b0, iacc0[2][0]); iacc0[2][1] = __dp4a(a2, b1, iacc0[2][1]); iacc0[2][2] = __dp4a(a2, b2, iacc0[2][2]); iacc0[2][3] = __dp4a(a2, b3, iacc0[2][3]);
-                iacc0[3][0] = __dp4a(a3, b0, iacc0[3][0]); iacc0[3][1] = __dp4a(a3, b1, iacc0[3][1]); iacc0[3][2] = __dp4a(a3, b2, iacc0[3][2]); iacc0[3][3] = __dp4a(a3, b3, iacc0[3][3]);
+                iacc0[0][0] = dp4a_s8(a0, b0, iacc0[0][0]); iacc0[0][1] = dp4a_s8(a0, b1, iacc0[0][1]); iacc0[0][2] = dp4a_s8(a0, b2, iacc0[0][2]); iacc0[0][3] = dp4a_s8(a0, b3, iacc0[0][3]);
+                iacc0[1][0] = dp4a_s8(a1, b0, iacc0[1][0]); iacc0[1][1] = dp4a_s8(a1, b1, iacc0[1][1]); iacc0[1][2] = dp4a_s8(a1, b2, iacc0[1][2]); iacc0[1][3] = dp4a_s8(a1, b3, iacc0[1][3]);
+                iacc0[2][0] = dp4a_s8(a2, b0, iacc0[2][0]); iacc0[2][1] = dp4a_s8(a2, b1, iacc0[2][1]); iacc0[2][2] = dp4a_s8(a2, b2, iacc0[2][2]); iacc0[2][3] = dp4a_s8(a2, b3, iacc0[2][3]);
+                iacc0[3][0] = dp4a_s8(a3, b0, iacc0[3][0]); iacc0[3][1] = dp4a_s8(a3, b1, iacc0[3][1]); iacc0[3][2] = dp4a_s8(a3, b2, iacc0[3][2]); iacc0[3][3] = dp4a_s8(a3, b3, iacc0[3][3]);
             }
             #pragma unroll
             for (int k4 = 4; k4 < 8; ++k4) {
                 int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
                 int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
-                iacc1[0][0] = __dp4a(a0, b0, iacc1[0][0]); iacc1[0][1] = __dp4a(a0, b1, iacc1[0][1]); iacc1[0][2] = __dp4a(a0, b2, iacc1[0][2]); iacc1[0][3] = __dp4a(a0, b3, iacc1[0][3]);
-                iacc1[1][0] = __dp4a(a1, b0, iacc1[1][0]); iacc1[1][1] = __dp4a(a1, b1, iacc1[1][1]); iacc1[1][2] = __dp4a(a1, b2, iacc1[1][2]); iacc1[1][3] = __dp4a(a1, b3, iacc1[1][3]);
-                iacc1[2][0] = __dp4a(a2, b0, iacc1[2][0]); iacc1[2][1] = __dp4a(a2, b1, iacc1[2][1]); iacc1[2][2] = __dp4a(a2, b2, iacc1[2][2]); iacc1[2][3] = __dp4a(a2, b3, iacc1[2][3]);
-                iacc1[3][0] = __dp4a(a3, b0, iacc1[3][0]); iacc1[3][1] = __dp4a(a3, b1, iacc1[3][1]); iacc1[3][2] = __dp4a(a3, b2, iacc1[3][2]); iacc1[3][3] = __dp4a(a3, b3, iacc1[3][3]);
+                iacc1[0][0] = dp4a_s8(a0, b0, iacc1[0][0]); iacc1[0][1] = dp4a_s8(a0, b1, iacc1[0][1]); iacc1[0][2] = dp4a_s8(a0, b2, iacc1[0][2]); iacc1[0][3] = dp4a_s8(a0, b3, iacc1[0][3]);
+                iacc1[1][0] = dp4a_s8(a1, b0, iacc1[1][0]); iacc1[1][1] = dp4a_s8(a1, b1, iacc1[1][1]); iacc1[1][2] = dp4a_s8(a1, b2, iacc1[1][2]); iacc1[1][3] = dp4a_s8(a1, b3, iacc1[1][3]);
+                iacc1[2][0] = dp4a_s8(a2, b0, iacc1[2][0]); iacc1[2][1] = dp4a_s8(a2, b1, iacc1[2][1]); iacc1[2][2] = dp4a_s8(a2, b2, iacc1[2][2]); iacc1[2][3] = dp4a_s8(a2, b3, iacc1[2][3]);
+                iacc1[3][0] = dp4a_s8(a3, b0, iacc1[3][0]); iacc1[3][1] = dp4a_s8(a3, b1, iacc1[3][1]); iacc1[3][2] = dp4a_s8(a3, b2, iacc1[3][2]); iacc1[3][3] = dp4a_s8(a3, b3, iacc1[3][3]);
             }
             const float xs0 = sXs[ty * 4 + 0], xs1 = sXs[ty * 4 + 1], xs2 = sXs[ty * 4 + 2], xs3 = sXs[ty * 4 + 3];
             #pragma unroll
@@ -222,10 +233,10 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
             for (int k4 = 0; k4 < 8; ++k4) {
                 int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
                 int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
-                iacc[0][0] = __dp4a(a0, b0, iacc[0][0]); iacc[0][1] = __dp4a(a0, b1, iacc[0][1]); iacc[0][2] = __dp4a(a0, b2, iacc[0][2]); iacc[0][3] = __dp4a(a0, b3, iacc[0][3]);
-                iacc[1][0] = __dp4a(a1, b0, iacc[1][0]); iacc[1][1] = __dp4a(a1, b1, iacc[1][1]); iacc[1][2] = __dp4a(a1, b2, iacc[1][2]); iacc[1][3] = __dp4a(a1, b3, iacc[1][3]);
-                iacc[2][0] = __dp4a(a2, b0, iacc[2][0]); iacc[2][1] = __dp4a(a2, b1, iacc[2][1]); iacc[2][2] = __dp4a(a2, b2, iacc[2][2]); iacc[2][3] = __dp4a(a2, b3, iacc[2][3]);
-                iacc[3][0] = __dp4a(a3, b0, iacc[3][0]); iacc[3][1] = __dp4a(a3, b1, iacc[3][1]); iacc[3][2] = __dp4a(a3, b2, iacc[3][2]); iacc[3][3] = __dp4a(a3, b3, iacc[3][3]);
+                iacc[0][0] = dp4a_s8(a0, b0, iacc[0][0]); iacc[0][1] = dp4a_s8(a0, b1, iacc[0][1]); iacc[0][2] = dp4a_s8(a0, b2, iacc[0][2]); iacc[0][3] = dp4a_s8(a0, b3, iacc[0][3]);
+                iacc[1][0] = dp4a_s8(a1, b0, iacc[1][0]); iacc[1][1] = dp4a_s8(a1, b1, iacc[1][1]); iacc[1][2] = dp4a_s8(a1, b2, iacc[1][2]); iacc[1][3] = dp4a_s8(a1, b3, iacc[1][3]);
+                iacc[2][0] = dp4a_s8(a2, b0, iacc[2][0]); iacc[2][1] = dp4a_s8(a2, b1, iacc[2][1]); iacc[2][2] = dp4a_s8(a2, b2, iacc[2][2]); iacc[2][3] = dp4a_s8(a2, b3, iacc[2][3]);
+                iacc[3][0] = dp4a_s8(a3, b0, iacc[3][0]); iacc[3][1] = dp4a_s8(a3, b1, iacc[3][1]); iacc[3][2] = dp4a_s8(a3, b2, iacc[3][2]); iacc[3][3] = dp4a_s8(a3, b3, iacc[3][3]);
             }
             const float xs0 = sXs[ty * 4 + 0], xs1 = sXs[ty * 4 + 1], xs2 = sXs[ty * 4 + 2], xs3 = sXs[ty * 4 + 3];
             const float xm0 = (GTYPE == 12 || GTYPE == 13) ? sXsum[ty * 4 + 0] : 0.0f;
