@@ -26,6 +26,17 @@ static int grouped_device() {
     }
     return dev;
 }
+static int grouped_device_sm(int dev) {
+    static int sm[16] = {};
+    if (!sm[dev]) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            sm[dev] = maj * 10 + min;
+        }
+    }
+    return sm[dev];
+}
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
@@ -259,7 +270,9 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
 #if !defined(STRATA_USE_HIP)
-    const bool bw_path = !dp4a && g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    const int dev_sm = grouped_device_sm(grouped_device());
+    if (!dp4a && dev_sm < 80) return false;  // TF32 / INT8 mma.sync kernels compile to empty bodies below sm_80
+    const bool bw_path = !dp4a && g_bw_on && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
     const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
 #else
