@@ -28,7 +28,7 @@ git -C .devgate checkout <the pin named in .github/workflows/drift-scan.yml>
 bash scripts/run-openspec-gates.sh .
 ```
 
-The runner keeps going after a failure so one red gate never hides the rest; its exit status is non-zero when any gate fails. Each gate prints a uniform `gate-report: <name> <verdict> — <N> checked (subject …, standard …)` line; a verdict of NOT_RUN (exit 3) is an explicit, recorded state, never a green.
+The runner keeps going after a failure so one red gate never hides the rest; its exit status is non-zero when any gate fails. Each gate prints a uniform `gate-report: <name> <verdict> -- <N> checked (subject ..., standard ...)` line; a verdict of NOT_RUN (exit 3) is an explicit, recorded state, never a green.
 
 The reusable workflows under `.github/workflows/` (drift-scan, text-integrity, guardrails-compliance) are the DevGate templates with the pin filled in. The fleet runs them through the `devgate` self-hosted label; a repo-scoped runner `ucs03-strata` (label `devgate-strata`) was added on the primary CI host for this repository. A direct runner-host job (`~/devgate-gates/strata/run-strata-gates.sh` on ucs03) runs the same suite for branches that cannot dispatch Actions.
 
