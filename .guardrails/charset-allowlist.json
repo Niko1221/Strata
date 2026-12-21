@@ -17,5 +17,59 @@
    ],
    "reason": "bidi controls - invisible"
   }
+ ],
+ "ignore": [
+  {
+   "path": "docs/bench-results",
+   "reason": "captured benchmark run output/data, verbatim evidence; progress dots and glyphs are the recorded bytes"
+  },
+  {
+   "path": "docs/history",
+   "reason": "archived evidence transcripts, verbatim captured output"
+  },
+  {
+   "path": "docs/terminal-previews",
+   "reason": "captured terminal preview screenshots-as-text, verbatim"
+  },
+  {
+   "path": "terminal/data/quant_quality",
+   "reason": "captured quant-quality sample data, verbatim model output"
+  },
+  {
+   "path": "app/host/tests/agent-turn-guard.test.mjs",
+   "reason": "test fixture strings: expected '......... [100%]' progress output, not a substituted ellipsis"
+  },
+  {
+   "path": "app/host/tests/chat-uploads.test.mjs",
+   "reason": "test fixture: 'GIF89a....' file-signature bytes, not a substituted ellipsis"
+  },
+  {
+   "path": "terminal/serve/test_parser_compaction.py",
+   "reason": "test fixture: expected progress-dot output, not a substituted ellipsis"
+  },
+  {
+   "path": "terminal/tools/test_setup_sidecar_refresh.py",
+   "reason": "test fixture: expected progress-dot output, not a substituted ellipsis"
+  },
+  {
+   "path": "terminal/tools/test_setup_stale_stamp.py",
+   "reason": "test fixture: expected progress-dot output, not a substituted ellipsis"
+  },
+  {
+   "path": "tools/packaging/ling32/verify_pkg.py",
+   "reason": "package-verifier self-test fixture: expected progress-dot output"
+  },
+  {
+   "path": "tools/packaging/nemochonk/verify_pkg.py",
+   "reason": "package-verifier self-test fixture: expected progress-dot output"
+  },
+  {
+   "path": "tools/release_grid/usage/usage_suite.py",
+   "reason": "usage-suite fixture: expected progress-dot output"
+  },
+  {
+   "path": "tools/test_check_no_mmq.py",
+   "reason": "test fixture: expected progress-dot output"
+  }
  ]
 }

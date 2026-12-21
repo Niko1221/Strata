@@ -1,4 +1,32 @@
 {
  "api_version": "devgate.manifest-joins/v1",
- "joins": []
+ "joins": [
+  {
+   "id": "model-family-arch",
+   "reason": "Every canonical GGUF architecture model_family_arch() emits for a family must be accepted by model_family_from_arch() (the reader guard). Aliases that map onto the same family are declared allow_undeclared.",
+   "declared": {
+    "paths": [
+     "engine/include/strata/artifact/model_family.hpp"
+    ],
+    "pattern": "arch == \"([^\"]+)\""
+   },
+   "wired": {
+    "paths": [
+     "engine/src/program/generate.cpp"
+    ],
+    "pattern": "(?:(?<=families = \")|(?<=families \\+= \" ))([^\"]+)"
+   },
+   "bidirectional": false,
+   "allow_undeclared": [
+    "inkling2",
+    "inkling2_loop",
+    "inkling2_loop_text",
+    "bailing_moe_v3",
+    "bailing_moe_v3_vl",
+    "bailing_moe_v3_vision",
+    "ling_3_2_air",
+    "muse_glimmer"
+   ]
+  }
+ ]
 }

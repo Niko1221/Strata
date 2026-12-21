@@ -1,0 +1,2079 @@
+{
+ "api_version": "devgate.exec-bits-allowlist/v1",
+ "note": "The pinned checker (.devgate/scripts/check_exec_bits.py, fw-ci-04) has NO allowlist, baseline, scope or skip input: it reads every tracked shebang line from the git index and requires mode 100755, so these reviewed paths cannot be exempted by this file. Recorded so the debt and its reasons are reviewable; exec-bits stays FAIL until the index modes are fixed or the checker grows an exemption input.",
+ "enforced_by_checker": false,
+ "entries": [
+  {
+   "path": ".github/ci/inkling/b70_gate.sh",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkling/c32_chat.py",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkling/chat_check.py",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkling/longctx_chat.py",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkling/serve_chat.py",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkspeed/b70_mixsplit.sh",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/inkspeed/b70_speed.sh",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/intel0178/probe.sh",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": ".github/ci/intel0178/probe2.sh",
+   "reason": "CI helper sourced/run through an interpreter in the workflow"
+  },
+  {
+   "path": "app/desktop/scripts/app-close-matrix.py",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/appimage_elf.py",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/cards-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/first-run-ui.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/installed-flow.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/installer-mockups.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/local-gguf-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/make-icons.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/make-installer-images.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/make-tester-readme.sh",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/pics-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/stage-control.py",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/stage-harness.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/ui-flows.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/desktop/scripts/vision-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/agent-lost-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/audit-ui.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/context-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/contrast.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/dev.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/files-shots.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/flows.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/language-shots.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/load-pictures-e2e.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/luminance.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/measure.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/motion.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/motionbudget.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/prepare-brand-assets.py",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/preview-ui.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/test.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/scripts/ui-do-drive.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/agent/admin-tool-mcp.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/agent/custom-tools-mcp.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/agent/strata-memory-mcp.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/agent/visual-browser-mcp.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/index.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "app/host/server/timeskip-revise.mjs",
+   "reason": "app helper invoked through a package script or interpreter, not via the shebang"
+  },
+  {
+   "path": "docs/bench-results/2026-09-29-rtx3090-epyc-milan/data/strata-bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-09-30-community-rtx-5090/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-community-2x-rtx-pro-4500/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-community-2x-rtx-pro-4500/spec-sweep/sweep.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-community-2x-titan-rtx/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-community-rtx-5090-5950x/run_bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-ctx-ladder/aggregate.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-01-ctx-ladder/run.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36/kaltstart/kalt.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx2080ti-11gb/bench_server.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx2080ti-11gb/image_check.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx2080ti-11gb/monitor.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx2080ti-11gb/run_needles.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx2080ti-11gb/summarize.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rtx5090-1m-agent/bench_agent_workload.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-02-community-rx9070xt-windows/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-ashley-2080ti/IQ3_XXS-1x2080Ti/data/strata-bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-community-2x-mi50/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-community-r9700-windows/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/repeat-request.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/start-candidate-8082.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-community-z840-rtx3090ti/strata-numa-ab.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-dev-5090/IQ3_S-1x5090/data/strata-bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-dev-5090/strata-bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-rx6900xt-coder/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-rx6900xt-coder/check_followup.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-03-windows-groups/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-2x-rtx3060/bench-0.1.39.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-2x-rtx3060/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-2x-rtx3060/retry-512k.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/check.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-mi50/benchmark_mi50.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rtx-5090-9700x/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rtx-5090-9700x/long/bench_long.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rx-7900-gre/scripts/run-one-quant.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rx-7900-gre/scripts/sample_mem.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rx-7900-gre/scripts/summarize.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/ab-driver.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-v100-16gb-ram/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-community-v100-rtx4070-split/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-04-windows-mapped-release/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-2x-p40/scripts/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-2x-p40/scripts/summarize.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-2x-rtx-4060ti/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-2x-rx-6900xt/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-arc-b65/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-arc-b65/prepare-mtp.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-arc-b65/summarize.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-rtx-5090-9700x-iq3s/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-rx-6700-xt/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-rx-6700-xt/run_all.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-05-community-rx-6700-xt/run_speed.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-p100/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-p100/run-iq3_s.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rtx-pro-4500-engine-0.1.40.1/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rtx-pro-4500-engine-0.1.40.1/parlast.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rtx-pro-4500-engine-0.1.40.1/run-control-0.1.39.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rtx-pro-4500-engine-0.1.40.1/run-series.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/build_cfg.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/finalize.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/make_engine_log.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/pcie-topology.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/run-arm.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/run-batch-concurrent.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/scripts/sanitize.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-4x-tesla-p100/strata_bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx-5060ti/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx-5090-laptop/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx-5090-laptop/coding_check.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx4090-opt-ins/conc_bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx4090-toolcall-hotfix/probe_parser_corpus.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx4090-toolcall-hotfix/probe_restart_waiters.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rtx4090-toolcall-hotfix/probe_toolcall.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rx-6800m/strata-bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-community-rx-6800m/strata-recall.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-06-llamacpp-0.6.0/driver.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-arc-b65-v01402/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-arc-b65-v01402/frozen-community.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-arc-b65-v01402/prepare-mtp.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-arc-b65-v01402/public-fixtures.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-rtx-5080-docker-wsl2/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-rtx-5080-docker-wsl2/image-check.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-rtx-5080-docker-wsl2/monitor.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-rtx-5080-docker-wsl2/probe-request.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-rtx-5080-docker-wsl2/summarize-telemetry.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-v100-p100-helper/bench_report.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-xtx-6800xt-1m-helper/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-xtx-6800xt-1m-helper/build-recipes/baseline-hip.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-xtx-6800xt-1m-helper/build-recipes/tuned-hip.sh",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-xtx-6800xt-1m-helper/prepare_sources.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-07-community-xtx-6800xt-1m-helper/quality.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-2x-titan-rtx-0.1.40.3/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/configure.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/harness/bench_engine.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/harness/bench_incremental.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/harness/run_pairs.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/harness/single_gpu.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-r9700-linux/verify_report.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3/coding_check.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-rtx4070-iq2-xs/make_local_prompt.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-08-community-rtx4070-iq2-xs/reproduce.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/scripts/aggregate.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/scripts/measure.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/scripts/needle.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/scripts/parallel.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/scripts/quality.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-radeon-pro-vii-16gb/benchmark_rpv.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-rtx-5060-ti-e5-2680-v4/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/replay.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-10-community-rx-9070/benchmark.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-10-12-p40-sm61-kernels/bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-11-22-community-rx-9070-xt/tasks/bench_models.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-12-05-community-3x-rtx-2080-ti-layer-split/data/ab_bench.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-12-05-community-3x-rtx-2080-ti-layer-split/data/tune_split.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-12-06-community-rx9070xt-gyro-s/bench_context_sweep.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/bench_context_sweep.py",
+   "reason": "captured benchmark harness/runner script shipped verbatim as evidence data"
+  },
+  {
+   "path": "docs/history/packaging/acceptance_matrix.py",
+   "reason": "documentation evidence script shipped verbatim from a run record"
+  },
+  {
+   "path": "engine/bench/test_gfx906_qsa_query_swizzle_guard.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/metal/tests/gyro_parity.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/metal/tests/serve_probe.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/metal/tests/test_prompt_workspace.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/metal/tools/chat_tokens.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/gen_grids.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/gen_hy4_iq2xxs_tables.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/gen_stubs.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/gen_tq_lut.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/gen_tqp_ref.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/geo_pins.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/metal_repack.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/msl_text_check.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/metal/tools/stream_experts.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/build_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/build_vis.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/check_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/embed_metal.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/sync_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/metal/sync_vis.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/hy4flash/sycl/build_hy4_sycl.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/inkling2/cuda/build_cuda.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/inkling2/metal/build_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/inkling2/metal/embed_shaders.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/inkling2/sycl/build_inkling_sycl.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/ab_env.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/ab_flags.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/ab_gen.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/ab_prefill.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/bg_run.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/bg_run2.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/bg_run3.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/build_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/cmp_dump.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/cmp_layers.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/cmp_mtp.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/comb_probe.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/cyc.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/dec_table.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/decode_budget.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/embed_metal.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/exitcodes.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/gold.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/gold_bitcmp.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/gold_one.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/gold_series.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/gold_series2.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/goldcmp.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/golden_ids.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/goldrun.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/item_bigtile.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/item_chunk8192.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/item_exp.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/job_ids.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/ksweep.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/l32run.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/l32wd.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/lowmem_test.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/make_ids.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/mem_chunks.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/mtpcheck.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/pos_err.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/pos_first.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prefill_ab.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prefill_sidecar.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prof_agg.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prof_decode.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prof_decode_full.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prof_layer.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/prof_prefill.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/route_probe.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/serve_decode.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/serve_multi.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/serve_prefill.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/serve_test.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/serve_test2.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/sha.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/show_mtp.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/skip_probe.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/slice_ids.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/sync_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/metal/trace_route.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/devlink.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/devlink2.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/divtest.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/fwd_exp_a750.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/jm_probe.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/kda_a750.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_build.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_dio.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_spec_legs.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_tierbox.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_tiersuite.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/ling32/sycl/tools/l32sy_vis.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/src/nemochonk/pack/metal/build_mac.sh",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/sycl/tools/fixups.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/sycl/tools/gpustat.py",
+   "reason": "engine build/test helper invoked through an interpreter or build system, not via the shebang"
+  },
+  {
+   "path": "engine/sycl/tools/test_prompt_deadlock.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/clean_p2/hip_rdna1_isa.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/clean_p2/run_dot_bench.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/hy4flash_gguf/indexer_select_ties.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/dist_compare.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/golden_compare.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_kv_grow_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_mtp_auto_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_mtp_tier_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_pyref.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_regrow_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_serve_pic_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_serve_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/ling32/ling32_spec_span_test.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/nemochonk/nemochonk_pyref.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_attn_ref.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_batch_client.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_par_kl.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_serve_client.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_vision_client.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_vision_gate.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4_vision_speed.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4k_build.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4k_push.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/q4lite/q4k_variants.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/quant/check_no_ggml.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/quant/make_golden.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/quant/run_oracle.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_bench.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_build.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_build2.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_chain.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_chain2.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_ident.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_mkids.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_mklong.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_pair.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_report.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_run.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_sassdiff.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_sassdiff2.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kv_show.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kvq4_all.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kvq4_report.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/kv/kvq4_run.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/q4_drift.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/q4_exact.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/tests/qwen4/q4_prompts.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/converter/conversion/base.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/converter/convert_hf_to_gguf.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_convert_endian.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_dump.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_editor_gui.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_hash.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_new_metadata.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "engine/third_party/strata-gguf-py/gguf/scripts/gguf_set_metadata.py",
+   "reason": "vendored third-party source; its index mode is upstream, not this project's"
+  },
+  {
+   "path": "terminal/integrations/harness/_bridge.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/integrations/harness/bridge_e2e.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/integrations/harness/bridge_tests.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/integrations/harness/revise_once.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/integrations/harness/tool_flow_e2e.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/setup.py",
+   "reason": "shebang present for tooling but the file is invoked through an interpreter"
+  },
+  {
+   "path": "terminal/tests/split/convert_check.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/split/tile_check.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/cutserver.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/engine_flow.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/prompt_check.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/pty_drive.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/ssh_disconnect.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/terminal/update_model_flow.sh",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tests/tuning/stub_engine.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tools/batch_interleave_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/batch_slot_park_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/batch_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/build_standard_corpus.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/chat.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/check_lookup_window_serve.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/dflash2_pack.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/dgx_bench.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/early_close_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/extract_qwen4_strp.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/feed_model_install_gate.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/force_check.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/hf_pin_fetch.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/hip/bench_prefill.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/hip/package_windows.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/image/gate/noise/run_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/logits_dump.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/minimal_cli_smoke.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/minimal_server_smoke.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/monitor_soak.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/both.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/cmp_texts.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/co_bt.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/e00.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/host_seq.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/kl_logits.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/my_load.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/overhead.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/recon.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/recon3.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par/sweep.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par_analyze.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par_load.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/par_run.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/park_skip_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/parking_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/portable_monitor_pty_smoke.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/portable_monitor_smoke.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/q4geo_synth.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/quant_formats.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/quant_quality.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/quantscope.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/qwen4_intake.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/qwen4_tok_intake.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/serve_load.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/split_serve_check.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/strata_bench.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/strata_mcp.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/test_dflash2_pack.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "terminal/tools/trellis/build.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/answers_gate.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/answers_q36.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/bench_enc.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/check_floor_isa.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/compare_towers.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/gate_gpu.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/make_sve.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/make_test_images.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "terminal/tools/vision/own/speed_pairs.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/bench_vs_llama.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/c1json/c1json_run.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/c1json/dump_sim.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/c1json/mk_prompts.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/c1json/summarize.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/spec_edit_eval/build_corpus.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench/spec_edit_eval/run_tier_a.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/bench_results_index.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/capability_table.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_cuda_spills.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_isa_guard.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_links.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_no_ggml.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_no_mmq.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/check_vendored.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/docker/fetch-engines.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/ggml_similarity.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/hy4/build_hy4_hip_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/hy4_flash/check_mtp.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/hy4_flash/clean_gate.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/hy4_flash/quantize_mtp.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/hy4_flash/test_clean_gate.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  },
+  {
+   "path": "tools/nemochonk_pack_audit.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/nemochonk_serve_fixes_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/add_notices.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/appimage/drive_builder.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/appimage/ldwrap-main.sh.tmpl",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/appimage/ldwrap-plugin.sh.tmpl",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/binary_deps.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_cuda_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_cuda_linux_aarch64.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_cuda_windows.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_hip_gfx1103.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_hip_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_split_cuda.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_split_hip.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_sycl_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/build_sycl_windows.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/check_harness_bundle.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/collect_libs.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/elf_check.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/feed_tool.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/install.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/keep_symbols.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/lib_notices.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/ling32/build_linux.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/ling32/build_mac.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/ling32/build_windows.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/ling32/engine_version.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/ling32/verify_pkg.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/lock_wheels.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/mac/build_engine.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/make_local_feed.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/make_model_release.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/monitor_bundle.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/nemochonk/build.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/nemochonk/engine_version.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/nemochonk/verify_pkg.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/package_engine.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/package_terminal.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/assemble_release.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/check_harness.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/check_release.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/fill_body.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/finalize_assets.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/gate_src.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/mac/mac_dmgcheck.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/mac/mac_term_build.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/mac_check.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/mac_intake.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/mac_verify_only.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/publish_github.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/release_plan.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/scan_tar_abi.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/stage_src.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/verify_control_keys.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/verify_embedded_keys.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/release/verify_pkg_manifest.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/smoke_terminal.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/stage_tuning.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/packaging/vision_cpu.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release/app_mode_install_gate.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/build/build_metal_feed.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/build/metal_inner.sh",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/cell_runner.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/fetch_models.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/grid.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_grid/usage/usage_suite.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/release_manifest.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/ab-harnesses-2026-10/arc/ab.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/ab-harnesses-2026-10/arc/b.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/ab-harnesses-2026-10/arc/kl.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/ab-harnesses-2026-10/quant_bound.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_128k.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_compare.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_concurrent.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_gate_ref.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_kvresident.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_kvresident2.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_longctx.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_needle.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_quality.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_quality24.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_smoke.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_turns.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/dgx-spark-2026-10/dgx_warm.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/live-probes-2026-10/batch_groups_cache_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/live-probes-2026-10/cancel_park_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/live-probes-2026-10/session_pressure_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/live-probes-2026-10/stop_resend_test.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/research/tools/live-probes-2026-10/stream_ownership_probe.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/settings_register.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/datasets.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/dfly2.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/make_fixture.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/pack_engram_vision.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/pilot_parity.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/pipeline.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/scale_qat_eval.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/scale_qat_train.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/squant/sq64_deep_polish.py",
+   "reason": "developer tool run through an interpreter (python3/bash <path>), not via the shebang"
+  },
+  {
+   "path": "tools/test_prefetch_gate.py",
+   "reason": "test module with a shebang run through the test runner, not executed directly"
+  }
+ ]
+}

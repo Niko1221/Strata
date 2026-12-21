@@ -23,5 +23,9 @@
   "CMakeFiles",
   "worktrees"
  ],
- "extra_source_dirs": []
+ "extra_source_dirs": [
+  "terminal",
+  "engine",
+  "docs"
+ ]
 }

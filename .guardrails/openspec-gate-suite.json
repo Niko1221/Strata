@@ -1,0 +1,264 @@
+{
+  "schema": "aiggp-gate-suite/v1",
+  "purpose": "Every repo in the fleet runs the same openspec gate suite in its own CI runner. A repo that cannot run a gate reports it NOT_RUN with a named reason \u2014 it never drops the gate silently.",
+  "fleet": [
+    "AIGGP-Agentic-Framework",
+    "R.A.D.1.C.A.1",
+    "missioncontrol",
+    "openagentplatform",
+    "rad-gateway",
+    "radicalopenmcpplatform",
+    "agent-guardrails-template"
+  ],
+  "uniform_contract": "Every gate terminates with a `gate-report: <name> <result> \u2014 <N> checked; <surfaces> (subject sha256:\u2026, standard sha256:\u2026)` line and binds the digests (gate-report-01..03).",
+  "gates": [
+    {
+      "id": "pattern-scan",
+      "script": "guardrails-scan.mjs",
+      "runner": "node",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "semantic-scan",
+      "script": "semantic-scan.mjs",
+      "runner": "node",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "secret-scan",
+      "script": "secret-scan.sh",
+      "runner": "bash",
+      "args": [
+        "--repo",
+        ".",
+        "--tree"
+      ],
+      "openspec": false
+    },
+    {
+      "id": "silent-success",
+      "script": "silent-success-scan.sh",
+      "runner": "bash",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "regression",
+      "script": "regression_check.py",
+      "runner": "python3",
+      "args": [
+        "--all"
+      ],
+      "openspec": false
+    },
+    {
+      "id": "artifact-hygiene",
+      "script": "artifact_hygiene.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        ".",
+        "--audit"
+      ],
+      "openspec": false
+    },
+    {
+      "id": "baseline-ownership",
+      "script": "baseline_ownership_check.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "boundary",
+      "script": "check_boundary.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "charset",
+      "script": "check_charset.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "corruption",
+      "script": "check_corruption.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "encoding",
+      "script": "check_encoding.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "exec-bits",
+      "script": "check_exec_bits.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "manifest-join",
+      "script": "check_manifest_join.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "version-truth",
+      "script": "check_version_truth.py",
+      "runner": "python3",
+      "args": [
+        "--repo",
+        "."
+      ],
+      "openspec": false
+    },
+    {
+      "id": "failure-registry",
+      "script": "failure_registry_check.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "not-run-monitor",
+      "script": "not_run_monitor.py",
+      "runner": "python3",
+      "args": [
+        "--report",
+        "gate-fleet.tsv"
+      ],
+      "openspec": false
+    },
+    {
+      "id": "negative-controls",
+      "script": "negative_controls.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "rules-check",
+      "script": "rules_check.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "allowlist-health",
+      "script": "allowlist_health.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": false
+    },
+    {
+      "id": "evidence-claim",
+      "script": "evidence_claim_check.py",
+      "runner": "python3",
+      "args": [
+        "--root",
+        ".",
+        "--allow",
+        "docs/evidence-claim-allowlist.txt"
+      ],
+      "openspec": true
+    },
+    {
+      "id": "id-inventory",
+      "script": "spec_id_inventory.py",
+      "runner": "python3",
+      "args": [],
+      "openspec": true
+    },
+    {
+      "id": "checksums",
+      "script": "gen-checksums.py",
+      "runner": "python3",
+      "args": [
+        "verify"
+      ],
+      "openspec": true
+    }
+  ],
+  "skip": [
+    {
+      "id": "proof-gate",
+      "script": "openspec_proof_gate.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "proof-negative-control",
+      "script": "openspec-proof-negative-control.sh",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "traceability",
+      "script": "spec_traceability.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "spec-state",
+      "script": "spec_state_gate.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "spec-index",
+      "script": "spec_index.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "gap-scan",
+      "script": "spec_gap_scan.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "completion-audit",
+      "script": "implementation_audit.py",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    },
+    {
+      "id": "openspec-validate",
+      "script": "openspec-validate.sh",
+      "reason": "this project has no openspec tree; the owner records OpenSpec gates as out of scope"
+    }
+  ],
+  "not_run": [
+    {
+      "id": "secret-scan",
+      "reason": "gitleaks is not on PATH, so the pinned scanner evaluated nothing; the gate exits 2 and the matrix records NOT_RUN. Owner: CI environment."
+    },
+    {
+      "id": "version-truth",
+      "reason": "no root VERSION/CHANGELOG.md release contract; version identity is engine/CMakeLists.txt (project VERSION) and the v0.2.x tags, recorded in .guardrails/version-truth.json. The pinned doc-version-01 checker cannot express this layout, so it reports NOT_RUN rather than a fabricated VERSION/CHANGELOG."
+    },
+    {
+      "id": "failure-registry",
+      "reason": "the project overlay .guardrails/failure-registry.jsonl is empty, so the gate evaluated zero project-owned entries (its own NOT_RUN verdict)."
+    }
+  ]
+}

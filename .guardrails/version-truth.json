@@ -1,0 +1,10 @@
+{
+ "api_version": "devgate.version-truth/v1",
+ "verdict": "NOT_RUN",
+ "reason": "this project has no root VERSION/CHANGELOG.md release contract; the pinned gate (doc-version-01) requires both plus a v<semver> git tag set, so it cannot describe this repo. The repo declares versions in engine/CMakeLists.txt (project VERSION) and terminal/setup.py (MIN_ENGINE), and release identity is the v0.2.x git tag line. Creating a root VERSION/CHANGELOG to satisfy the gate would fabricate release history.",
+ "declared_versions": [
+  {"where": "engine/CMakeLists.txt", "key": "project(... VERSION 0.1.85 ...)"},
+  {"where": "terminal/setup.py", "key": "MIN_ENGINE = (0, 1, 46)"},
+  {"where": "git tags", "key": "v0.2.x (newest three-part tag v0.2.35)"}
+ ]
+}
