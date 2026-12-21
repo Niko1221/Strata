@@ -67,7 +67,7 @@ Operations:
 | PR | from | how it is in the branch | credit |
 |---|---|---|---|
 | #10460 | @cobra91 | engine subtree merged as opt-in `strata-glimmer`; Split-KV GQA-16 and the CPU vision encoder compiled into `strata-muse`; selector/DFlash-2 reference for our drafter | commit and PR body |
-| #10497 | @javanoo6 | reviewed, not merged (third engine, packed INT4 only) | PR body |
+| #10497 | @javanoo6 | packed-INT4 weights ported as GGUF type Q4_M (id 44) with bit-exact reader + tests; the third engine itself stays out (single product) | commit `fc6dd829c` |
 | #55 | @aiordanescu | HIP work reviewed; our engine keeps its CUDA/HIP entry point | PR body |
 | #57, #58 | @aiordanescu | reader-fallback and tool-image findings feeding the vision/error paths | port planned with the image marker |
 | #59 | @aiordanescu | planted-word SWA idea adapted as an absolute oracle in tests | PR body |
