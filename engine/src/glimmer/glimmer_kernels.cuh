@@ -2369,6 +2369,36 @@ __global__ void k_swiglu(const float* __restrict__ gate, const float* __restrict
     }
 }
 
+__global__ void k_swiglu_inplace(float* __restrict__ gate_io, const float* __restrict__ up, int total) {
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = total >> 2;
+    if (idx4 < n4) {
+        float4 g = reinterpret_cast<const float4*>(gate_io)[idx4];
+        const float4 u = reinterpret_cast<const float4*>(up)[idx4];
+        g.x = (g.x / (1.0f + expf(-g.x))) * u.x;
+        g.y = (g.y / (1.0f + expf(-g.y))) * u.y;
+        g.z = (g.z / (1.0f + expf(-g.z))) * u.z;
+        g.w = (g.w / (1.0f + expf(-g.w))) * u.w;
+        reinterpret_cast<float4*>(gate_io)[idx4] = g;
+    } else if (idx4 == n4) {
+        for (int i = n4 << 2; i < total; ++i) {
+            const float g = gate_io[i];
+            gate_io[i] = (g / (1.0f + expf(-g))) * up[i];
+        }
+    }
+}
+
+__global__ void k_fill_mask_rows(float* __restrict__ df_x, const float* __restrict__ mask_emb, int M, int H) {
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int h4 = H >> 2;
+    if (idx4 < h4) {
+        const float4 mv = __ldg(reinterpret_cast<const float4*>(mask_emb) + idx4);
+        for (int r = 1; r < M; ++r) {
+            reinterpret_cast<float4*>(df_x + static_cast<size_t>(r) * H)[idx4] = mv;
+        }
+    }
+}
+
 __global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) dst[i] = __float2half_rn(src[i]);
@@ -2870,6 +2900,111 @@ __device__ __forceinline__ float u01_from_u32(uint32_t x) {
     return static_cast<float>(x >> 8) * (1.0f / 16777216.0f); // [0, 1)
 }
 
+// Parallel 32-lane insertion into a warp-owned sorted descending Top-K array (K <= 64).
+__device__ __forceinline__ void warp_insert_top64(
+    DraftCand* arr, int K, float cv, int cid, float& thresh, int& last_id) {
+    const int lane = threadIdx.x & 31;
+    if (cv < thresh || (cv == thresh && cid >= last_id)) return;
+
+    const DraftCand a0 = arr[lane];
+    const DraftCand a1 = arr[lane + 32];
+    const bool bef0 = (lane < K) && (a0.score > cv || (a0.score == cv && a0.id < cid));
+    const bool bef1 = (lane + 32 < K) && (a1.score > cv || (a1.score == cv && a1.id < cid));
+    const int pos = __popc(__ballot_sync(0xffffffffu, bef0)) +
+                    __popc(__ballot_sync(0xffffffffu, bef1));
+    if (pos >= K) return;
+
+    const float prev0_s  = __shfl_up_sync(0xffffffffu, a0.score, 1);
+    const int   prev0_i  = __shfl_up_sync(0xffffffffu, a0.id, 1);
+    const float prev1_s  = __shfl_up_sync(0xffffffffu, a1.score, 1);
+    const int   prev1_i  = __shfl_up_sync(0xffffffffu, a1.id, 1);
+    const float bridge_s = __shfl_sync(0xffffffffu, a0.score, 31);
+    const int   bridge_i = __shfl_sync(0xffffffffu, a0.id, 31);
+
+    __syncwarp();
+    if (lane == pos) {
+        arr[lane] = DraftCand{cv, cid};
+    } else if (lane > pos && lane < K) {
+        arr[lane] = DraftCand{prev0_s, prev0_i};
+    }
+    const int idx1 = lane + 32;
+    if (idx1 == pos) {
+        arr[idx1] = DraftCand{cv, cid};
+    } else if (idx1 > pos && idx1 < K) {
+        arr[idx1] = (lane == 0) ? DraftCand{bridge_s, bridge_i} : DraftCand{prev1_s, prev1_i};
+    }
+    __syncwarp();
+
+    const DraftCand tail = arr[K - 1];
+    thresh = tail.score;
+    last_id = tail.id;
+}
+
+// Single-pass vectorized Top-K extraction (1 <= K <= 64) into s_wtop[0][0..K-1].
+// Replaces ~50 full-vocab binary-search HBM scans with 1 coalesced LDG.128 scan.
+__device__ __forceinline__ void block_extract_top64(
+    const float* __restrict__ lr, int vocab, int K, DraftCand s_wtop[8][64]) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    s_wtop[warp][lane] = DraftCand{-INFINITY, 0x7fffffff};
+    s_wtop[warp][lane + 32] = DraftCand{-INFINITY, 0x7fffffff};
+    __syncwarp();
+
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+
+    auto feed_val = [&](float v, int idx) {
+        const bool hit = (idx < vocab) && ((v > thresh) || (v == thresh && idx < last_id));
+        uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            const float cv = __shfl_sync(0xffffffffu, v, src);
+            const int cid = __shfl_sync(0xffffffffu, idx, src);
+            warp_insert_top64(s_wtop[warp], K, cv, cid, thresh, last_id);
+        }
+    };
+
+    const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
+    if (aligned4) {
+        const int n4 = vocab >> 2;
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int base = 0; base < n4; base += 256) {
+            const int i4 = base + tid;
+            const float4 v4 = (i4 < n4)
+                ? __ldg(lr4 + i4)
+                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            const int id0 = i4 << 2;
+            feed_val(v4.x, id0);
+            feed_val(v4.y, id0 + 1);
+            feed_val(v4.z, id0 + 2);
+            feed_val(v4.w, id0 + 3);
+        }
+    } else {
+        for (int base = 0; base < vocab; base += 256) {
+            const int i = base + tid;
+            const float v = (i < vocab) ? __ldg(lr + i) : -INFINITY;
+            feed_val(v, i);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll 1
+        for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < K; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], K, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Exact GPU top_k/top_p/min_p + Leviathan speculative verify kernel (eliminates 12.9 MB D2H copy).
 // Grid: (count), Block: 256, Dynamic SMEM: 0.
 __global__ void k_verify_leviathan(
@@ -2888,12 +3023,102 @@ __global__ void k_verify_leviathan(
     __shared__ float s_q_val[16];
     __shared__ int s_done;
     __shared__ float s_acc;
+    __shared__ DraftCand s_wtop[8][64];
+    __shared__ float s_prob[64];
 
     const bool has_draft = (draft_ids != nullptr && cand_ids != nullptr &&
                             cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
     if (tid < 16) {
         s_q_id[tid]  = has_draft ? cand_ids[row * 16 + tid].id : -1;
         s_q_val[tid] = has_draft ? cand_q[row * 16 + tid]      : 0.0f;
+    }
+
+    auto lookup_q = [&](int32_t tok) {
+        if (!has_draft) return 0.0f;
+        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
+        return 0.0f;
+    };
+
+    if (top_k > 0 && top_k <= 64 && top_k < vocab) {
+        block_extract_top64(lr, vocab, top_k, s_wtop);
+        if (tid == 0) {
+            const float row_max = s_wtop[0][0].score;
+            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
+            int n_keep = 0;
+            float z = 0.0f;
+#pragma unroll 1
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[0][j];
+                if (c.id == 0x7fffffff) break;
+                if (j > 0 && c.score < min_cut) break;
+                const float pw = expf((c.score - row_max) * inv_temp);
+                s_prob[j] = pw;
+                z += pw;
+                ++n_keep;
+            }
+            if (top_p < 1.0f && z > 0.0f && n_keep > 1) {
+                const float target_p = fmaxf(1e-6f, top_p) * z;
+                float cum = 0.0f;
+                int keep_p = 0;
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    cum += s_prob[j];
+                    keep_p = j + 1;
+                    if (cum >= target_p) break;
+                }
+                const float cut_s = s_wtop[0][keep_p - 1].score;
+                while (keep_p < n_keep && s_wtop[0][keep_p].score == cut_s) ++keep_p;
+                n_keep = keep_p;
+                z = 0.0f;
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) z += s_prob[j];
+            }
+            const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+
+            const uint4 r4 = philox4x32_10(
+                make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
+                make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)));
+            const float u_acc = u01_from_u32(r4.x);
+            const float u_res = u01_from_u32(r4.y);
+
+            const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+            const float q_x = has_draft ? lookup_q(x) : 0.0f;
+            float p_x = 0.0f;
+            if (has_draft && x >= 0) {
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    if (s_wtop[0][j].id == x) { p_x = s_prob[j] * inv_z; break; }
+                }
+            }
+            const bool accepted = (has_draft && q_x > 0.0f && u_acc * q_x <= p_x);
+            if (out_accept) out_accept[row] = accepted ? 1 : 0;
+            if (accepted) {
+                out_ids[row] = x;
+            } else {
+                float z_res = 0.0f;
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    const float pv = s_prob[j] * inv_z;
+                    const float rw = has_draft ? fmaxf(0.0f, pv - lookup_q(s_wtop[0][j].id)) : pv;
+                    z_res += rw;
+                }
+                const bool use_res = (has_draft && z_res > 1e-12f);
+                const float target = u_res * (use_res ? z_res : 1.0f);
+                float acc = 0.0f;
+                int32_t chosen = (n_keep > 0) ? s_wtop[0][0].id : (has_draft ? s_q_id[0] : 0);
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    const float pv = s_prob[j] * inv_z;
+                    const float w = use_res ? fmaxf(0.0f, pv - lookup_q(s_wtop[0][j].id)) : pv;
+                    if (w > 0.0f) {
+                        acc += w;
+                        if (acc >= target) { chosen = s_wtop[0][j].id; break; }
+                    }
+                }
+                out_ids[row] = chosen;
+            }
+        }
+        return;
     }
 
     float mx = -1e30f;
@@ -2984,11 +3209,6 @@ __global__ void k_verify_leviathan(
     const float u_acc = u01_from_u32(r4.x);
     const float u_res = u01_from_u32(r4.y);
 
-    auto lookup_q = [&](int32_t tok) {
-        if (!has_draft) return 0.0f;
-        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
-        return 0.0f;
-    };
     const int32_t x = has_draft ? draft_ids[row + 1] : -1;
     const float q_x = has_draft ? lookup_q(x) : 0.0f;
     const float p_x = (has_draft && x >= 0 && lr[x] >= cutoff)
@@ -3082,6 +3302,90 @@ __global__ void k_verify_exp_race(
     __shared__ float s_buf[8];
     __shared__ double s_best_sc[8];
     __shared__ int32_t s_best_id[8];
+    __shared__ DraftCand s_wtop[8][64];
+    __shared__ float s_prob[64];
+    __shared__ int s_nkeep;
+
+    if (top_k > 0 && top_k <= 64 && top_k < vocab) {
+        block_extract_top64(lr, vocab, top_k, s_wtop);
+        if (tid == 0) {
+            const float row_max = s_wtop[0][0].score;
+            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
+            int n_keep = 0;
+            float z = 0.0f;
+#pragma unroll 1
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[0][j];
+                if (c.id == 0x7fffffff) break;
+                if (j > 0 && c.score < min_cut) break;
+                const float pw = expf((c.score - row_max) * inv_temp);
+                s_prob[j] = pw;
+                z += pw;
+                ++n_keep;
+            }
+            if (top_p < 1.0f && z > 0.0f && n_keep > 1) {
+                const float target_p = fmaxf(1e-6f, top_p) * z;
+                float cum = 0.0f;
+                int keep_p = 0;
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    cum += s_prob[j];
+                    keep_p = j + 1;
+                    if (cum >= target_p) break;
+                }
+                const float cut_s = s_wtop[0][keep_p - 1].score;
+                while (keep_p < n_keep && s_wtop[0][keep_p].score == cut_s) ++keep_p;
+                n_keep = keep_p;
+            }
+            s_nkeep = n_keep;
+            s_buf[0] = row_max;
+        }
+        __syncthreads();
+
+        const int n_keep = s_nkeep;
+        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+        const double inv_td = static_cast<double>(inv_temp);
+        const double rm_d = static_cast<double>(s_buf[0]);
+        double best_sc = -1e300;
+        int32_t best_id = (n_keep > 0) ? s_wtop[0][0].id : 0;
+        if (tid < n_keep) {
+            const DraftCand c = s_wtop[0][tid];
+            const double p_unnorm = exp((static_cast<double>(c.score) - rm_d) * inv_td);
+            if (p_unnorm > 0.0) {
+                const double u = ze_exp_race_u(seed, abs_pos, static_cast<uint32_t>(c.id));
+                best_sc = log(u) / p_unnorm;
+                best_id = c.id;
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const double o_sc = __shfl_xor_sync(0xffffffffu, best_sc, d);
+            const int32_t o_id = __shfl_xor_sync(0xffffffffu, best_id, d);
+            if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
+                best_sc = o_sc;
+                best_id = o_id;
+            }
+        }
+        if (lane == 0 && warp < 2) {
+            s_best_sc[warp] = best_sc;
+            s_best_id[warp] = best_id;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double g_sc = s_best_sc[0];
+            int32_t g_id = s_best_id[0];
+            if (n_keep > 32 &&
+                (s_best_sc[1] > g_sc || (s_best_sc[1] == g_sc && s_best_id[1] < g_id))) {
+                g_sc = s_best_sc[1];
+                g_id = s_best_id[1];
+            }
+            out_ids[row] = g_id;
+            if (out_accept) {
+                out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
+            }
+        }
+        return;
+    }
 
     float mx = -1e30f;
     for (int i = tid; i < vocab; i += blockDim.x) mx = fmaxf(mx, lr[i]);
