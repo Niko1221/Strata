@@ -1705,7 +1705,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 
     // ---------------- scratch ----------------
 #if !defined(STRATA_USE_HIP)
-    f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+    f16tc = Tmax > 8 && arch.sm == 70 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
 #endif
     {
         // Single aliased row-scratch allocation: eliminates ~50 separate cudaMalloc allocations + aliases GDP/DSA & shared/dense buffers.
@@ -1820,7 +1820,9 @@ void Engine::alloc_row_scratch(size_t T) {
 #else
     const bool skip_xs_ha = false;
 #endif
-    const bool aq_two_plane = (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
+    const bool aq_two_plane = pp_aliasing
+        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active)
+        : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
@@ -2254,11 +2256,9 @@ void Engine::setup_experts() {
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
-#if defined(STRATA_USE_HIP)
-            // pageable cudaMemcpyAsync is synchronous on HIP: the host would drain the stream at every CPU-expert copy. Pin the vectors (they are never resized).
+            // Pin h_lat and h_ycpu on BOTH CUDA and HIP so phase-1 D2H does not serialize mixer/shared_expert enqueue
             (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
             (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
-#endif
             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
             d_cpidx = dalloc<int>(cpu_t * TOPK);
             if (cpu_mapped) {
@@ -2712,8 +2712,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
-    const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
+    const bool stage_env_set = std::getenv("NCX_PP_STAGE") != nullptr;
+    int stage_n = stage_env_set ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+    size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(std::max(pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
@@ -2732,6 +2733,19 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+    // Grow dynamic staging slots up to 256 using spare borrowed pool headroom (cuts pf_pipe staging groups in half)
+    if (!stage_env_set && !small_vram && tier.slot_bytes > 0) {
+        const size_t budget_b = (size_t)(frac * (double)hot_span);
+        const size_t headroom = (size_t)64 << 20;
+        if (budget_b > row_need + headroom) {
+            const int max_s = (int)((budget_b - row_need - headroom) / tier.slot_bytes);
+            const int target_s = std::min(256, std::max(stage_n, max_s & ~15));
+            if (target_s > stage_n) {
+                stage_n = target_s;
+                extra = (size_t)stage_n * tier.slot_bytes;
+            }
+        }
+    }
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
