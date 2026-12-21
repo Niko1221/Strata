@@ -55,6 +55,27 @@ class KindTest(unittest.TestCase):
         with mock.patch.object(K, "_card_gib", return_value=None), mock.patch.object(K, "_lead_card", return_value=None):      # (the card cannot be read: no --vram-gib, the key is taken as it is)
             self._keys_case()
 
+    def test_an_amd_card_with_a_generic_name_drafts_from_the_detected_arch(self):
+        from unittest import mock
+        from strata_control import nemochonk_family as F
+        generic = {"vendor": "amd", "index": 0, "name": "AMD GPU 0", "vram_total_mib": 24560, "vram_used_mib": 0, "driver": None}
+        with mock.patch("strata_control.tune_machine.gpus", return_value=[generic]), \
+                mock.patch("strata_control.qwen4_family._hip_archs_detected", return_value=["gfx1100", "gfx1036"]):
+            card = K._lead_card({"gpu": 0, "backend": "hip"}, amd=True) or {}
+            self.assertEqual(card.get("name"), "AMD GPU 0")
+            self.assertEqual(F.draft_arch(card, "hip"), "rdna3")
+            cfg = {"args": ["--model", "M.strata", "--ctx", "32768"], "nemochonk_dmtp5": "D.strata", "backend": "hip", "gpu": 0}
+            with mock.patch.object(K, "_card_gib", return_value=23.6), mock.patch("builtins.print") as said:
+                got = K.engine_args(cfg)
+            self.assertIn("--dmtp5", got)                                              # generic name: the detected gfx1100 keeps the drafter
+            said.assert_not_called()
+        with mock.patch("strata_control.tune_machine.gpus", return_value=[generic]), \
+                mock.patch("strata_control.qwen4_family._hip_archs_detected", return_value=["gfx1030", "gfx1036"]), \
+                mock.patch.object(K, "_card_gib", return_value=23.6), mock.patch("builtins.print") as said:
+            got = K.engine_args(cfg)
+            self.assertNotIn("--dmtp5", got)                                           # RDNA2: the detected arch does not make it draft
+            said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+
     def _keys_case(self):
         pack = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
         base = ["--model", pack, "--ctx", "32768"]
