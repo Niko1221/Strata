@@ -449,7 +449,29 @@ struct DFlash {
         span.end = pos0 + (int) ids.size();
     }
 
-    std::vector<int> propose(int anchor, int pos, int requested) {
+    // The verifier samples every target row after the sampling penalties (verify_prefix -> sample ->
+    // strata::qwen35::apply_penalties in muse_engine.cu), so both chain walks below must rank the same
+    // penalized logits: a pure-greedy chain loses at the first row whose natural argmax is a recent
+    // reply token, and the whole block rejects there.  penalty_window rebuilds exactly the hist
+    // verify_prefix builds (muse_engine.cu:317-335): the last smp.last_n reply tokens, INCLUDING the
+    // anchor and every draft already taken in this chain.  The serve loop already ends `history` with
+    // the anchor it just emitted; the guard keeps it from being counted twice.
+    // (needs strata/qwen35/sampling.hpp at global scope before muse_impl.cuh — muse_engine.cu has it)
+    static bool penalties_on(const strata::qwen35::Sampling& smp) {
+        return smp.last_n != 0 && (smp.repeat != 1.f || smp.freq != 0.f || smp.present != 0.f);
+    }
+    static void penalty_window(std::vector<int32_t>& hist, const strata::qwen35::Sampling& smp,
+                               const std::vector<int32_t>& history, int anchor) {
+        hist.clear();
+        const size_t n = smp.last_n < 0 ? history.size() :
+                         std::min(history.size(), (size_t) smp.last_n);
+        hist.assign(history.end() - n, history.end());
+        if (hist.empty() || hist.back() != anchor) hist.push_back(anchor);
+    }
+
+    std::vector<int> propose(int anchor, int pos, int requested,
+                             const strata::qwen35::Sampling& smp = {},
+                             const std::vector<int32_t>& history = {}) {
         using namespace df;
         if (anchor < 0 || anchor >= Vocab || pos < 0 || pos != span.end)
             fail("invalid anchor or rewind");
@@ -463,6 +485,13 @@ struct DFlash {
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
         layers(pos, Block);
         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
+        const bool pen = penalties_on(smp);
+        std::vector<int32_t> hist;
+        std::vector<float> penrow;
+        if (pen) {
+            penalty_window(hist, smp, history, anchor);
+            penrow.resize((size_t) Vocab);
+        }
         if (!selector) {
             // DFlash1: the draft proposes through the target's lm head, one greedy chain over the block rows.
             gemm_rows(target.W("output.weight"), h, logits, Block);
@@ -481,10 +510,16 @@ struct DFlash {
             }
             for (int t = 1; t <= count; ++t) {
                 const float* row = rows.data() + (size_t) t * Vocab;
+                if (pen) {
+                    penrow.assign(row, row + Vocab);
+                    strata::qwen35::apply_penalties(penrow, smp, hist);   // the verifier's exact transform
+                    row = penrow.data();
+                }
                 int best = 0;
                 for (int id = 1; id < Vocab; ++id)
                     if (row[id] > row[best]) best = id;
                 ids.push_back(best);
+                if (pen) hist.push_back(best);   // the verifier's window grows with each accepted draft
             }
             return ids;
         }
@@ -504,12 +539,25 @@ struct DFlash {
         std::vector<int> ids;
         for (int t = 0; t < count; ++t) {
             const uint16_t* prev = predecessor + anchor * Rank;
+            if (pen) {
+                // Only the Top ids are read back, so filling just those slots of the scratch row and
+                // letting apply_penalties walk the window is the verifier's transform, exactly.
+                for (int i = 0; i < Top; ++i) {
+                    const Candidate c = candidates[t * Top + i];
+                    if (c.id < 0 || c.id >= Vocab) fail("invalid draft logit");
+                    penrow[(size_t) c.id] = c.score;
+                }
+                strata::qwen35::apply_penalties(penrow, smp, hist);
+            }
             float best = -INFINITY;
             int token = -1;
             for (int i = 0; i < Top; ++i) {
                 const Candidate c = candidates[t * Top + i];
                 if (c.id < 0 || c.id >= Vocab) fail("invalid draft logit");
-                float score = c.score;
+                // The penalty is the verifier's transform of the LOGIT (sample -> apply_penalties);
+                // the lattice term is the selector's ranking bonus added on top, so a neutral lattice
+                // ranks exactly like the penalized argmax verify_prefix checks against.
+                float score = pen ? penrow[(size_t) c.id] : c.score;
                 for (int r = 0; r < Rank; ++r)
                     score += cond[t * Rank + r] * bf16(prev[r]) * bf16(successor[c.id * Rank + r]);
                 if (!std::isfinite(score)) fail("nonfinite selector score");
@@ -519,6 +567,7 @@ struct DFlash {
                 }
             }
             ids.push_back(token);
+            if (pen) hist.push_back(token);
             anchor = token;
         }
         return ids;

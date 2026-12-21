@@ -414,7 +414,7 @@ struct Verify {
                           std::mt19937_64& rng, const Sampling& sampling = {},
                           const std::vector<int32_t>& history = {}, int eos = -1) {
         const int pos = s.pos;
-        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
+        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1), sampling, history);
         if (std::getenv("MUSE_DFLASH_TRACE")) {
             std::fprintf(stderr, "draft anchor=%d pos=%d ids:", anchor, pos);
             for (int v : ids) std::fprintf(stderr, " %d", v);
