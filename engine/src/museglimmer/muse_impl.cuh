@@ -15,10 +15,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
+
+namespace {
+// A fatal error may be raised while the stdin reader thread holds a stdio lock, so exit() (which flushes and
+// waits on those locks) can hang.  Report, flush our own message, and leave without running static destructors.
+[[noreturn]] inline void muse_exit(int code) { std::fflush(stderr); _exit(code); }
+[[noreturn]] inline void muse_abort(const char* file, int line, const char* what) {
+    std::fprintf(stderr, "strata-muse: %s:%d: %s\n", file, line, what);
+    std::fflush(stderr);
+    _exit(1);
+}
+} // namespace
 
 #define CK(x)                                                                  \
     do {                                                                       \
@@ -26,9 +39,39 @@
         if (e_ != cudaSuccess) {                                               \
             std::fprintf(stderr, "strata-muse: %s:%d: %s\n", __FILE__, __LINE__,  \
                          cudaGetErrorString(e_));                              \
-            std::exit(1);                                                      \
+            muse_exit(1);                                                      \
         }                                                                      \
     } while (0)
+
+namespace strata::museglimmer {
+// A speculative write can evict old rows even when none of the proposals
+// survive. Track the physical high water separately from the logical end.
+struct DraftSpan {
+    int end = 0;
+    int written = 0;
+
+    void record(int exclusive_end) { written = std::max(written, exclusive_end); }
+
+    int required_oldest(int target_oldest, int first_query, int window, int ring) const {
+        const int oldest = std::max(0, written - ring);
+        return std::max(0, first_query + 1 - window) < oldest
+            ? std::max(target_oldest, oldest) : target_oldest;
+    }
+
+    // Prefill only projects target features into the draft ring. The first
+    // draft attention query comes after the entire new prompt, so the
+    // prompt suffix may refill rows that were lost to mask writes.
+    int rewind(int prefix, int first_query, int window, int ring) {
+        const int oldest = std::max(0, written - ring);
+        if (prefix <= 0 || prefix > end || prefix > first_query ||
+            std::max(0, first_query + 1 - window) < oldest) {
+            written = 0;
+            prefix = 0;
+        }
+        return end = prefix;
+    }
+};
+} // namespace strata::museglimmer
 
 namespace {
 
@@ -899,7 +942,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     if (w.type == T_IQ4_XS && g_iq4rp) {
         // the generic kernels read the standard 136-byte block layout: a repacked tensor would decode as garbage
         std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a scratch\n");
-        std::exit(1);
+        muse_exit(1);
     }
     switch (w.type) {
     case T_F32: gemv_t<T_F32>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -912,7 +955,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     default:
         std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        muse_exit(1);
     }
     CK(cudaGetLastError());
 }
@@ -1076,7 +1119,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     const dim3 grid((nt + kGemvT - 1) / kGemvT, (int) ((w.shape[1] + kGemvR - 1) / kGemvR));
     if (w.type == T_IQ4_XS && g_iq4rp) {
         std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a batched scratch\n");
-        std::exit(1);
+        muse_exit(1);
     }
     auto go = [&](auto tag) {
         constexpr int T = decltype(tag)::value;
@@ -1093,7 +1136,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_IQ4_XS: go(std::integral_constant<int, T_IQ4_XS>{}); break;
     default:
         std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        muse_exit(1);
     }
     CK(cudaGetLastError());
 }
@@ -1132,7 +1175,7 @@ struct Model {
         auto it = t.find(n);
         if (it == t.end()) {
             std::fprintf(stderr, "muse-ref: missing tensor %s\n", n.c_str());
-            std::exit(1);
+            muse_exit(1);
         }
         return it->second;
     }
@@ -1140,7 +1183,7 @@ struct Model {
         auto it = f32.find(n);
         if (it == f32.end()) {
             std::fprintf(stderr, "muse-ref: missing vector %s\n", n.c_str());
-            std::exit(1);
+            muse_exit(1);
         }
         return it->second;
     }
@@ -1532,7 +1575,7 @@ void embed(const Model& m, int tok, float* dst) {
     case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     default:
         std::fprintf(stderr, "muse-ref: token_embd type %d has no row reader\n", e.type);
-        std::exit(1);
+        muse_exit(1);
     }
     CK(cudaGetLastError());
 }
@@ -1560,6 +1603,9 @@ __global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, flo
 }
 
 int g_btime = -1;   // MUSE_BTIME=1: the engine reports its sections
+#if defined(STRATA_MUSE_DFLASH)
+#include "muse_dflash.cuh"
+#endif
 static inline bool btime_on() {
     if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
     return g_btime > 0;
@@ -1684,6 +1730,9 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("l_out", (int) l, s.x);
+#if defined(STRATA_MUSE_DFLASH)
+        if (g_dflash) g_dflash->tap((int) l, s.x, s.pos, 1);
+#endif
         if (btl) cudaEventRecord(ev[4]);
         CK(cudaGetLastError());
     }
@@ -1731,7 +1780,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
     if (n <= 0) return;
     if (n > s.batch) {
         std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
-        std::exit(1);
+        muse_exit(1);
     }
     const int N = (int) m.n_embd, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim,
               FF = (int) m.n_ff;
@@ -1827,6 +1876,9 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
         k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
+#if defined(STRATA_MUSE_DFLASH)
+        if (g_dflash) g_dflash->tap((int) l, s.xb, pos0, n);
+#endif
         if (l + 1 == m.n_layers) bt.mark(2);
         CK(cudaGetLastError());
     }
@@ -1853,17 +1905,17 @@ std::vector<int> parse_ids(const std::string& s) {
         const long val = std::strtol(s.c_str() + i, &end, 10);
         if (end == s.c_str() + i) {
             std::fprintf(stderr, "strata-muse: --tokens: no digits at offset %zu\n", i);
-            std::exit(2);
+            muse_exit(2);
         }
         if (errno == ERANGE || val < INT_MIN || val > INT_MAX) {
             std::fprintf(stderr, "strata-muse: --tokens: the id at offset %zu does not fit an int\n", i);
-            std::exit(2);
+            muse_exit(2);
         }
         v.push_back((int) val);
         i = (size_t) (end - s.c_str());
         if (i < s.size() && !std::isspace((unsigned char) s[i]) && s[i] != ',') {
             std::fprintf(stderr, "strata-muse: --tokens: unexpected '%c' at offset %zu\n", s[i], i);
-            std::exit(2);
+            muse_exit(2);
         }
     }
     return v;

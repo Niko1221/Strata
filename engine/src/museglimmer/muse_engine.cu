@@ -7,6 +7,7 @@
 
 #include "strata/qwen35/sampling.hpp"
 
+#define STRATA_MUSE_DFLASH
 #include "muse_impl.cuh"
 
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -297,6 +299,43 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     return idx[keep - 1];
 }
 
+// ids[0] is an already emitted anchor and is included in history.
+// scores[j] predicts ids[j+1]. Each visited row samples from the target,
+// regardless of the draft distribution. A miss is the next anchor, not a
+// reason to sample that row again. Never consume RNG past a miss or EOS.
+struct VerifiedPrefix {
+    int keep = 1;
+    int pending = -1;
+};
+
+inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* scores, int vocab,
+                                    const Sampling& sampling, const std::vector<int32_t>& history,
+                                    std::mt19937_64& rng, int eos) {
+    VerifiedPrefix result;
+    std::vector<int32_t> hist;
+    if (sampling.last_n != 0) {
+        const size_t n = sampling.last_n < 0 ? history.size() :
+                         std::min(history.size(), (size_t) sampling.last_n);
+        hist.assign(history.end() - n, history.end());
+    }
+    std::vector<float> row;
+    for (size_t i = 1; i < ids.size(); ++i) {
+        const float* begin = scores + (i - 1) * vocab;
+        // Leave a bad row for the ordinary nonfinite check in the serve loop.
+        if (!std::all_of(begin, begin + vocab, [](float x) { return std::isfinite(x); })) break;
+        row.assign(begin, begin + vocab);
+        const int id = sample(row, sampling, hist, rng);
+        if (id != ids[i]) {
+            result.pending = id;
+            break;
+        }
+        ++result.keep;
+        if (id == eos) break;
+        if (sampling.last_n != 0) hist.push_back(id);
+    }
+    return result;
+}
+
 struct Request {
     int max_new = 1;
     Sampling smp;
@@ -353,7 +392,56 @@ bool parse_gen(const std::string& line, Request& r, std::string& err) {
     return true;
 }
 
+// Commit the anchor and only the longest draft prefix matching the target.
+// forward_batch leaves the residuals for all rows in xb. Rejecting a suffix
+// rewinds both rings logically. Their extra rows protect the accepted window.
+struct Verify {
+    int limit, proposed = 0, accepted = 0, written = 0, pending = -1;
+    float* rows = nullptr;
+    std::vector<float> scores;
+
+    void init(const Model& m, int n) {
+        limit = n;
+        scores.resize((size_t) (limit + 1) * m.n_vocab);
+        rows = dalloc(scores.size());
+    }
+
+    std::vector<int> step(const Model& m, State& s, int anchor, int remaining,
+                          std::mt19937_64& rng, const Sampling& sampling = {},
+                          const std::vector<int32_t>& history = {}, int eos = -1) {
+        const int pos = s.pos;
+        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
+        if (std::getenv("MUSE_DFLASH_TRACE")) {
+            std::fprintf(stderr, "draft anchor=%d pos=%d ids:", anchor, pos);
+            for (int v : ids) std::fprintf(stderr, " %d", v);
+            std::fprintf(stderr, "\n");
+        }
+        proposed += (int) ids.size();
+        ids.insert(ids.begin(), anchor);
+        const int n = (int) ids.size(), vocab = (int) m.n_vocab, width = (int) m.n_embd;
+        forward_batch(m, s, ids.data(), n, false);
+        k_rms<<<n, kThreads>>>(s.xb, m.F("output_norm.weight"), s.hb, width, m.eps);
+        gemm_rows(m.W("output.weight"), s.hb, rows, n);
+        k_scale<<<(n * vocab + 255) / 256, 256>>>(rows, n * vocab, m.logit_scale);
+        if (m.softcap > 0.f) k_softcap<<<(n * vocab + 255) / 256, 256>>>(rows, n * vocab, m.softcap);
+        CK(cudaMemcpy(scores.data(), rows, (size_t) n * vocab * sizeof(float), cudaMemcpyDeviceToHost));
+        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos);
+        const int keep = result.keep;
+        pending = result.pending;
+        written = pos + n;
+        g_dflash->span.end = pos + keep;
+        CK(cudaMemcpy(s.logits, rows + (size_t) (keep - 1) * vocab, vocab * sizeof(float), cudaMemcpyDeviceToDevice));
+        s.pos = pos + keep;
+        accepted += keep - 1;
+        ids.resize(keep);
+        return ids;
+    }
+} verify;
+
 int serve(const Model& m, const State& state0, int chunk) {
+    bool sampled_dflash = false;
+    if (const char* flag = std::getenv("MUSE_DFLASH_SAMPLE"))
+        sampled_dflash = g_dflash && std::strcmp(flag, "1") == 0;
     State s = state0;
     std::printf("READY %d stop\n", s.ctx);
     std::fflush(stdout);
@@ -404,9 +492,17 @@ int serve(const Model& m, const State& state0, int chunk) {
         // new query needs [reuse + 1 - swa, reuse). Rebuild if any of that
         // window has been evicted. A shorter turn cannot undo an eviction.
         if (oldest_swa > 0 && (int64_t) reuse + 1 - m.swa < oldest_swa) reuse = 0;
+        if (g_dflash) {
+            // Greedy drafts always rewind for the span they wrote; sampled drafts
+            // can only trust a matching physical history when reuse survives.
+            reuse = g_dflash->span.rewind(sampled_dflash ? (int) reuse : 0, (int) r.ids.size(),
+                                          df::Window, df::Ring);
+            verify.accepted = verify.proposed = 0;
+        }
         if (reuse == 0) oldest_swa = 0;
         s.pos = (int) reuse;
         cached.resize(reuse);
+        if (g_dflash && reuse == 0) g_dflash->ingest(r.ids, 0);   // DFlash1's own attention history
 
         const auto t_prompt = std::chrono::steady_clock::now();
         double prompt_ms = 0.0;
@@ -443,26 +539,56 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::fflush(stdout);
         }
         if (std::strcmp(finish, "cancel") != 0 && !quit) {
+            int pending_id = -1;
             while (produced < r.max_new) {
                 if (control()) { finish = "cancel"; break; }
-                CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
-                for (float v : lg)
-                    if (!std::isfinite(v)) { finish = "nonfinite"; break; }
-                if (std::strcmp(finish, "nonfinite") == 0) break;
-                const int64_t id = sample(lg, r.smp, hist, rng);
+                int id = pending_id;
+                pending_id = -1;
+                if (id < 0) {
+                    CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
+                    for (float v : lg)
+                        if (!std::isfinite(v)) { finish = "nonfinite"; break; }
+                    if (std::strcmp(finish, "nonfinite") == 0) break;
+                    id = sample(lg, r.smp, hist, rng);
+                }
                 if (produced == 0) prompt_ms = ms_since(t_prompt);
                 std::printf("T %d\n", (int) id);
                 std::fflush(stdout);
                 ++produced;
                 hist.push_back((int32_t) id);
                 if (id == m.eos && !r.ignore_eos) { finish = "stop"; break; }
+                if (g_dflash && (r.smp.temperature <= 0.f || sampled_dflash)) {
+                    const auto block = verify.step(m, s, id, (int) (r.max_new - produced + 1), rng, r.smp, hist,
+                                                   r.ignore_eos ? -1 : (int) m.eos);
+                    pending_id = verify.pending;
+                    if (ring) oldest_swa = std::max(oldest_swa, verify.written - ring);
+                    cached.push_back((int32_t) id);
+                    for (size_t j = 1; j < block.size(); ++j) {
+                        const int t = block[j];
+                        std::printf("T %d\n", t);
+                        ++produced;
+                        hist.push_back(t);
+                        cached.push_back(t);
+                        if (t == m.eos && !r.ignore_eos) { finish = "stop"; break; }
+                    }
+                    std::fflush(stdout);
+                    if (std::strcmp(finish, "stop") == 0) break;
+                    continue;
+                }
                 forward(m, s, (int) id);
                 cached.push_back((int32_t) id);
             }
         }
         const double total_ms = ms_since(t_prompt);
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n", produced, (int) r.ids.size(), prompt_ms,
-                    total_ms - prompt_ms, finish);
+        int accepted = 0, proposed = 0;
+        if (g_dflash) {
+            accepted = verify.accepted;
+            proposed = verify.proposed;
+            std::fprintf(stderr, "strata-muse: dflash proposed=%d accepted=%d reuse=%zu\n",
+                         proposed, accepted, reuse);
+        }
+        std::printf("DONE %lld %d %.1f %.1f %s %d %d %zu\n", produced, (int) r.ids.size(), prompt_ms,
+                    total_ms - prompt_ms, finish, accepted, proposed, g_dflash ? reuse : size_t{0});
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);
@@ -479,6 +605,8 @@ int run(int argc, char** argv) {
     if (const char* e = std::getenv("MUSE_IQ4_SPLIT")) g_iq4rp = *e && *e != '0';
     int tier_slots = 2;
     if (const char* e = std::getenv("MUSE_TIER_SLOTS")) tier_slots = std::atoi(e);
+    std::string assistant;
+    int draft_tokens = 4;
     std::string model_path, tokens_s;
     int n_gen = 64, ctx = 8192, chunk = 512, tier_hot = -1;
     bool serve_mode = false;
@@ -498,6 +626,8 @@ int run(int argc, char** argv) {
             return export_tokenizer(path, dir);
         }
         if (a == "--model" || a == "--native") model_path = next();
+        else if (a == "--dflash") assistant = next();
+        else if (a == "--draft-tokens") draft_tokens = std::atoi(next().c_str());
         else if (a == "--serve") serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--max-new") n_gen = std::atoi(next().c_str());
@@ -614,6 +744,23 @@ int run(int argc, char** argv) {
     s.kv8 = kv_mode == 2;
     s.kv4 = kv_mode == 3;
     init_state(m, s, chunk);
+    std::unique_ptr<DFlash> draft;
+    if (!assistant.empty()) {
+        CK(cudaMemGetInfo(&free_b, &total_b));
+        if (chunk < 16 || chunk > 65535 || draft_tokens < 1 || draft_tokens > 15 ||
+            m.n_ff != df::F || free_b < (size_t(2100) << 20) + size_t(chunk) * 2 * df::N * sizeof(float)) {
+            std::fprintf(stderr, "DFlash requires --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and 2.1 GiB free\n");
+            return 2;
+        }
+        try {
+            draft.reset(new DFlash(m, assistant));
+            g_dflash = draft.get();
+            verify.init(m, draft_tokens);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "DFlash: %s\n", e.what());
+            return 1;
+        }
+    }
     CK(cudaMemGetInfo(&free_b, &total_b));
     std::fprintf(stderr, "strata-muse: ready: %s K / V at %d positions, %.2f GiB free of %.2f GiB\n",
                  kv_mode < 3 ? (kv_mode == 0 ? "fp32" : kv_mode == 1 ? "fp16" : "q8") : "q4", ctx, (double) free_b / (1 << 30),
@@ -689,14 +836,22 @@ int run(int argc, char** argv) {
         }
     }
     std::vector<int> gen;
+    std::mt19937_64 greedy_rng;
     const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
         CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+        if (g_dflash) {
+            const auto block = verify.step(m, s, best, n_gen - g, greedy_rng);
+            gen.insert(gen.end(), block.begin(), block.end());
+            g += (int) block.size() - 1;
+            continue;
+        }
         gen.push_back(best);
         forward(m, s, best);
     }
     const double dec_ms = ms_since(t_dec);
+    if (g_dflash) std::printf("dflash proposed=%d accepted=%d\n", verify.proposed, verify.accepted);
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\ndecoded %zu tokens, %.2f t/s\n", gen.size(), 1000.0 * (double) gen.size() / std::max(1.0, dec_ms));
