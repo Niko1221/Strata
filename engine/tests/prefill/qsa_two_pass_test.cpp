@@ -427,16 +427,54 @@ void test_rule() {
     }
 }
 
+// ---- 4. batch_eligible gate & scratch-size bounds (used by Prefill::lm_run)
+void test_batch_eligible() {
+    constexpr int64_t kZV = 4096;
+    constexpr int64_t kSelBatch = 256;
+    constexpr int64_t kMaxBlocks = 131072;   // 524,288 cells at R = 4
+    const uint64_t attn_2048 = (uint64_t) 2048 * kZV * sizeof(float);
+    const uint64_t attn_4096 = (uint64_t) 4096 * kZV * sizeof(float);
+    const tp::Layout lay = tp::layout(kSelBatch, kMaxBlocks);
+    CHECK(lay.total > 0 && lay.total <= attn_2048 && lay.total <= attn_4096,
+          "two-pass scratch fits inside m.attn for T=2048 and T=4096 at 524K context");
+
+    CHECK(tp::batch_eligible(true, false, tp::kMinBlocksDefault, tp::kMinBlocksDefault, kSelBatch, kMaxBlocks, attn_2048),
+          "eligible at active == kMinBlocksDefault");
+    CHECK(tp::batch_eligible(true, false, tp::kMinBlocksDefault, tp::kMinBlocksDefault, kSelBatch, kMaxBlocks, lay.total),
+          "eligible at exact layout().total scratch boundary");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, tp::kMinBlocksDefault - 1, kSelBatch, kMaxBlocks, attn_2048),
+          "rejected below tp_min");
+    CHECK(tp::batch_eligible(true, false, 0, 1, kSelBatch, kMaxBlocks, attn_2048),
+          "eligible when STRATA_SELECT_TWO_PASS_MIN=0 and active==1");
+    CHECK(!tp::batch_eligible(true, false, 0, 0, kSelBatch, kMaxBlocks, attn_2048),
+          "rejected when active==0");
+    CHECK(!tp::batch_eligible(false, false, tp::kMinBlocksDefault, 8192, kSelBatch, kMaxBlocks, attn_2048),
+          "rejected when STRATA_SELECT_TWO_PASS is off");
+    CHECK(!tp::batch_eligible(true, true, tp::kMinBlocksDefault, 8192, kSelBatch, kMaxBlocks, attn_2048),
+          "rejected when STRATA_SELECT_OLD is set");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, 8192, kSelBatch, kMaxBlocks, lay.total - 1),
+          "rejected when scratch is one byte short of layout().total");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, 8192, 0, kMaxBlocks, attn_2048),
+          "rejected when sel_batch <= 0");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, 8192, 4097, kMaxBlocks, attn_4096),
+          "rejected when sel_batch > 4096");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, 8192, kSelBatch, 0, attn_2048),
+          "rejected when max_blocks <= 0");
+    CHECK(!tp::batch_eligible(true, false, tp::kMinBlocksDefault, 8192, kSelBatch, (int64_t(1) << 30) + 1, attn_4096),
+          "rejected when max_blocks exceeds overflow guard");
+}
+
 }  // namespace
 
 int main() {
     test_tf32();
     test_bound();
     test_rule();
+    test_batch_eligible();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
         return 1;
     }
-    std::puts("PASS: qsa_two_pass_test (TF32 split, the bound under two MMA models, the cut-off rule)");
+    std::puts("PASS: qsa_two_pass_test (TF32 split, the bound under two MMA models, the cut-off rule, batch_eligible)");
     return 0;
 }

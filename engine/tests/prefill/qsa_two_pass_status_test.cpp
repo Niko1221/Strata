@@ -53,8 +53,7 @@ int main(int argc, char** argv) {
     check(output(log).empty(), "supported: no line");
 
     // each unsupported path the engine names: off, one line, never repeated
-    const char* where[] = {"HIP", "Metal", "SYCL", "this CUDA card or with STRATA_QSA_WARP",
-                           "the layer-major prompt path"};
+    const char* where[] = {"HIP", "Metal", "SYCL", "this CUDA card or with STRATA_QSA_WARP"};
     std::string expected;
     for (const char* w : where) {
         tp::RequestStatus status("1");

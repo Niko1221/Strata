@@ -114,6 +114,16 @@ inline Layout layout(int64_t nq_cap, int64_t max_blocks) {
     return l;
 }
 
+/// Pure eligibility gate for launching the two-pass QSA block scorer on a query batch.
+inline bool batch_eligible(bool tp_on, bool old_sel, int64_t tp_min, int64_t active_blocks,
+                           int64_t sel_batch, int64_t max_blocks, uint64_t scratch_bytes) noexcept {
+    if (!tp_on || old_sel || active_blocks <= 0 || active_blocks < tp_min ||
+        sel_batch <= 0 || sel_batch > 4096 || max_blocks <= 0 || max_blocks > (int64_t(1) << 30)) {
+        return false;
+    }
+    return layout(sel_batch, max_blocks).total <= scratch_bytes;
+}
+
 /// The engine's counters (qsa_two_pass_stats): what the scorer did, and with STRATA_SELECT_TWO_PASS_CHECK=1 what
 /// the comparison against today's scorer found.
 enum Stat : int {

@@ -11595,19 +11595,84 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
+                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#if !defined(STRATA_GPU_METAL)
+                        // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): same two-pass scorer as run_impl, using m.attn
+                        // as scratch (attention below writes m.attn and nothing reads it before).
+                        static const bool tp_on = strata::kernels::qsa_two_pass_on();
+                        static const bool tp_check = tp_on && strata::kernels::qsa_two_pass_check_on();
+                        static const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
+                        const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
+                        const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                                                        strata::kernels::kStepNBid)] : 0;
+                        const bool tp_ok = T > 0 &&
+                                           strata::kernels::two_pass::batch_eligible(
+                                               tp_on, old_sel, tp_min, tp_nbid + 1, m.sel_batch, m.max_blocks, tp_bytes) &&
+                                           strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
+                                                                              m.attn, tp_bytes, cs);
+#endif
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
-                            static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                            bool tp_call = false;
+#if !defined(STRATA_GPU_METAL)
+                            tp_call = tp_ok &&
+                                      strata::kernels::two_pass::batch_eligible(
+                                          tp_on, old_sel, tp_min, active, m.sel_batch, m.max_blocks, tp_bytes) &&
+                                      strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                                                                                 steps0, nb, m.sel_batch, m.max_blocks, s,
+                                                                                 m.sel_scores, m.attn, tp_bytes, cs, active);
+#endif
+                            if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                 cs, active))
+                                                                                 cs, active)))
                                 strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, cs, active);
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
+#if !defined(STRATA_GPU_METAL)
+                            if (tp_call && tp_check) {
+                                const size_t want_sc = (size_t) m.sel_batch * (size_t) m.max_blocks,
+                                             want_ids = (size_t) m.sel_batch * (size_t) m.cap;
+                                const uint64_t at = (strata::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, m.max_blocks) + 255u) & ~uint64_t(255u);
+                                const uint64_t at_ids = at + (((uint64_t) want_sc * 4u + 255u) & ~uint64_t(255u));
+                                float* ref_sc = nullptr;
+                                int32_t* ref_ids = nullptr;
+                                if (at_ids + (uint64_t) want_ids * 4u <= tp_bytes) {
+                                    ref_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.attn) + at);
+                                    ref_ids = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.attn) + at_ids);
+                                } else {
+                                    if (want_sc > m.tp_ref_sc_n || want_ids > m.tp_ref_ids_n) {
+                                        float* own_sc = nullptr;
+                                        int32_t* own_ids = nullptr;
+                                        const bool ok = cudaMalloc((void**) &own_sc, want_sc * 4) == cudaSuccess &&
+                                                        cudaMalloc((void**) &own_ids, want_ids * 4) == cudaSuccess;
+                                        if (own_sc) m.owned.push_back(own_sc);
+                                        if (own_ids) m.owned.push_back(own_ids);
+                                        if (!ok) {
+                                            err = "STRATA_SELECT_TWO_PASS_CHECK: no room for its buffers";
+                                            return false;
+                                        }
+                                        m.tp_ref_sc = own_sc;
+                                        m.tp_ref_ids = own_ids;
+                                        m.tp_ref_sc_n = want_sc;
+                                        m.tp_ref_ids_n = want_ids;
+                                    }
+                                    ref_sc = m.tp_ref_sc;
+                                    ref_ids = m.tp_ref_ids;
+                                }
+                                if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                          m.max_blocks, s, ref_sc, cs, active)) {
+                                    err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
+                                    return false;
+                                }
+                                strata::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, cs, active);
+                                strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + q0 * m.cap, ref_sc, ref_ids, steps0, nb,
+                                                                    m.sel_batch, m.max_blocks, m.cap, m.attn, cs);
+                            }
+#endif
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
@@ -11719,6 +11784,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
     stats_.ms_total += ms_since(t_start);
+#if !defined(STRATA_GPU_METAL)
+    if (strata::kernels::qsa_two_pass_on()) {   // STRATA_SELECT_TWO_PASS: what the two-pass scorer did in this walk
+        namespace tp = strata::kernels::two_pass;
+        unsigned long long c[tp::kStatCount] = {};
+        if (strata::kernels::qsa_two_pass_stats(c, true, cs) && c[tp::kStCalls] > 0) {
+            const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
+            std::fprintf(stderr, "strata prefill: two-pass QSA select (layer-major): %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
+                                 "%llu blocks again in 3xTF32 (%.1f per query, max %llu), %llu queries flagged (%llu "
+                                 "16-query tiles in full), %llu selecting every cell; candidates %.0f per query (max %llu)\n",
+                         c[tp::kStCalls], sparse, c[tp::kStBlocks], c[tp::kStBand], kept ? (double) c[tp::kStBand] / kept : 0.0,
+                         c[tp::kStBandMax], c[tp::kStFull], c[tp::kStFullTiles], c[tp::kStIdentity],
+                         kept ? (double) c[tp::kStCand] / kept : 0.0, c[tp::kStCandMax]);
+            if (c[tp::kChkQueries] > 0) {
+                const uint32_t rb = (uint32_t) c[tp::kChkRatioMax];
+                float ratio = 0.0f;
+                std::memcpy(&ratio, &rb, 4);
+                std::fprintf(stderr, "strata prefill: two-pass check (layer-major): %llu queries, %llu with ids not the 3xTF32 scorer's (%llu ids); "
+                                     "scored again: %llu of %llu blocks not the 3xTF32 score bit for bit; kept: %llu of %llu "
+                                     "single-pass scores outside the bound, the largest |S1 - S3| / bound %.4g\n",
+                             c[tp::kChkQueries], c[tp::kChkIdQueries], c[tp::kChkIdEntries], c[tp::kChkRescoredDiff],
+                             c[tp::kChkRescored], c[tp::kChkKeptOut], c[tp::kChkKept], (double) ratio);
+            }
+        }
+    }
+#endif
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "
@@ -12014,11 +12104,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         static int64_t off_in_row = 0;
         if (lm_prepare_chain(n, why) > 0) {
             off_in_row = 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-            // STRATA_SELECT_TWO_PASS is in run_impl's selection only, not in this walk: say so once
-            static strata::kernels::two_pass::RequestStatus tp_status(std::getenv("STRATA_SELECT_TWO_PASS"));
-            (void) tp_status.on("the layer-major prompt path");
-#endif
             bool ok = run_layer_major(tokens, n, pos0, err);
             std::string drain_err;   // a layer split: the later stages' last super-chunk
             if (!drain_pipeline(drain_err) && ok) {
