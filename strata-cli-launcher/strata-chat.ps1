@@ -15,6 +15,8 @@ $lastAnswer = ""
 $sessionName = "Strata session"
 $totalTokens = 0
 
+$script:toolsOff = $false
+$script:toolToggles = @{ get_time=$true; list_files=$true; read_file=$true; web_search=$true; web_fetch=$true; vision=$true; voice=$true }
 $slashCommands = @(
     @{ Name = "/add-dir";    Desc = "Add a directory to the workspace" },
     @{ Name = "/agents";     Desc = "List model presets (agents)" },
@@ -55,6 +57,14 @@ $slashCommands = @(
     @{ Name = "/hangup";     Desc = "End voice session" },
     @{ Name = "/voice-on";   Desc = "Turn voice on" },
     @{ Name = "/voice-off";  Desc = "Turn voice off" }
+    @{ Name = "/toggle"; Desc = "Tools/skills ON OFF menu" }
+    @{ Name = "/all-off"; Desc = "ALL off, max tok/s" }
+    @{ Name = "/all-on"; Desc = "ALL on" }
+    @{ Name = "/tools-off"; Desc = "Tools off" }
+    @{ Name = "/tools-on"; Desc = "Tools on" }
+    @{ Name = "/image"; Desc = "Vision: /image path question" }
+    @{ Name = "/tools";      Desc = "MCP tools + skills list" }
+    @{ Name = "/skills";     Desc = "Skills list" }
 )
 
 function Get-ModelInfo {
@@ -100,6 +110,7 @@ function Show-Header {
     $filled = [int](20 * $used / [math]::Max($contextLength, 1))
     $bar = ("#" * $filled) + ("-" * (20 - $filled))
     Write-Host "  context [$bar] $used / $contextLength tokens ($pct%)   temp $temperature   $sessionName" -ForegroundColor DarkGray
+    $gpuLine = (nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>$null | Out-String).Trim(); $os2=Get-CimInstance Win32_OperatingSystem; Write-Host "  $gpuLine | RAM $([math]::Round(($os2.TotalVisibleMemorySize-$os2.FreePhysicalMemory)/1MB,1)) GB used" -ForegroundColor Cyan
     Write-Host "  Type / for commands, F2 voice on/off, ? shortcuts, exit to quit" -ForegroundColor DarkGray
     Write-Host "  --------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host ""
@@ -118,7 +129,7 @@ function Show-SlashMenu($prefix) {
 }
 
 function Send-Chat($text, $addToHistory) {
-    $msgs = @()
+    $msgs = @(@{ role="system"; content="MCPs (7): Serena, ComfyUI, REA, Git, Context7, Filesystem, Sequential Thinking. Skills: 18 total (14 Superpowers + built-ins). Built-in tools: get_time, list_files, read_file, web_search, web_fetch. Always call get_time for time, never invent." })
     if (${script:mode} -eq "planning") {
         $msgs += @{ role = "system"; content = "Plan first: outline steps before acting, then answer." }
     } elseif (${script:mode} -eq "fast") {
@@ -135,10 +146,40 @@ function Send-Chat($text, $addToHistory) {
         messages = $msgs
         max_tokens = 1024
         temperature = $temperature
-    } | ConvertTo-Json -Depth 6
+        tools = if ($script:toolsOff) { @() } else { @(
+            @{ type="function"; function=@{ name="get_time"; description="Current date and time"; parameters=@{ type="object"; properties=@{} } } },
+            @{ type="function"; function=@{ name="list_files"; description="List files in a folder"; parameters=@{ type="object"; properties=@{ path=@{type="string"} }; required=@("path") } } },
+            @{ type="function"; function=@{ name="read_file, web_search, web_fetch"; description="Read a text file"; parameters=@{ type="object"; properties=@{ path=@{type="string"} }; required=@("path") } } }
+        ) }
+    } | ConvertTo-Json -Depth 8
         try {
         $reply = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18500/v1/chat/completions -ContentType "application/json" -Body $body
         $answer = $reply.choices[0].message.content
+        if ($reply.choices[0].message.tool_calls) {
+            foreach ($tc in $reply.choices[0].message.tool_calls) {
+                $a = $tc.function.arguments | ConvertFrom-Json
+                $result = switch ($tc.function.name) {
+                    "get_time" { Get-Date | Out-String }
+                    "list_files" { Get-ChildItem $a.path -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Out-String }
+                    "read_file, web_search, web_fetch" { Get-Content $a.path -Raw -ErrorAction SilentlyContinue | Select-Object -First 1 }
+                    default { "unknown tool" }
+                }
+                $msgs += @{ role="assistant"; content=""; tool_calls=$reply.choices[0].message.tool_calls }
+                $msgs += @{ role="tool"; tool_call_id=$tc.id; content="$result" }
+            }
+            $body2 = @{ model=$modelId; messages=$msgs; max_tokens=1024; temperature=$temperature } | ConvertTo-Json -Depth 8
+            $reply = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18500/v1/chat/completions -ContentType "application/json" -Body $body2
+            $answer = $reply.choices[0].message.content
+        }
+        if ($answer -match "<tool_call>") {
+            $fn2 = [regex]::Match($answer,"function=(\w+)").Groups[1].Value
+            $path2 = [regex]::Match($answer,"parameter=path>\s*([^<]+)").Groups[1].Value.Trim()
+            $result = switch ($fn2) { "get_time" { Get-Date | Out-String } "list_files" { Get-ChildItem $path2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Out-String } "read_file, web_search, web_fetch" { Get-Content $path2 -Raw -ErrorAction SilentlyContinue } default { "unknown" } }
+            $msgs += @{ role="user"; content="Tool result: $result" }
+            $body2 = @{ model=$modelId; messages=$msgs; max_tokens=1024; temperature=$temperature } | ConvertTo-Json -Depth 8
+            $reply = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18500/v1/chat/completions -ContentType "application/json" -Body $body2
+            $answer = $reply.choices[0].message.content
+        }
         $script:lastAnswer = $answer
         $script:totalTokens += $reply.usage.total_tokens
         if ($addToHistory) {
@@ -281,6 +322,7 @@ function Read-ChatInput {
                 $limit = if ($buffer -eq "?") { 5 } else { $menuMatches.Count - 1 }
                 if ($selected -lt $limit) { $selected++ }
             }
+            "Escape" { $buffer = ""; $selected = 0; Clear-Host; Show-Header; [Console]::Write("> You ") }
             "LeftArrow" {}
             "RightArrow" {}
             default {
@@ -467,6 +509,14 @@ while ($true) {
     $handled = $false
     switch -Regex ($inputText) {
         "^/status$" { Show-Status; $handled = $true }
+        "^/toggle$" { $names=@("Serena","ComfyUI","REA","Git","Context7","Filesystem","SequentialThinking","brainstorming","dispatching-parallel-agents","executing-plans","finishing-a-development-branch","receiving-code-review","requesting-code-review","subagent-driven-development","systematic-debugging","test-driven-development","using-git-worktrees","using-superpowers","verification-before-completion","writing-plans","writing-skills","list_files","read_file","web_search","web_fetch","vision","voice"); foreach($n in $names){ if(-not $script:toolToggles.ContainsKey($n)){$script:toolToggles[$n]=$true} }; $sel=0; while($true){ Clear-Host; Write-Host "  Tools / Skills - Up/Down, Space toggle, Esc done" -ForegroundColor Cyan; for($i=0;$i -lt $names.Count;$i++){ $mark=if($i -eq $sel){">"}else{" "}; $state=if($script:toolToggles[$names[$i]]){"[ON] "}else{"[OFF]"}; Write-Host "  $mark $state $($names[$i])" }; $k=[Console]::ReadKey($true); if($k.Key -eq "Escape"){break}; if($k.Key -eq "UpArrow" -and $sel -gt 0){$sel--}; if($k.Key -eq "DownArrow" -and $sel -lt $names.Count-1){$sel++}; if($k.Key -eq "Spacebar" -or $k.Key -eq "Enter"){$script:toolToggles[$names[$sel]]=-not $script:toolToggles[$names[$sel]]} }; Show-Header; $handled=$true }
+        "^/all-off$" { $script:toolsOff=$true; foreach($k in @($script:toolToggles.Keys)){$script:toolToggles[$k]=$false}; Write-Host "   ALL OFF - max tok/s" -ForegroundColor Cyan; $handled=$true }
+        "^/all-on$" { $script:toolsOff=$false; foreach($k in @($script:toolToggles.Keys)){$script:toolToggles[$k]=$true}; Write-Host "   ALL ON" -ForegroundColor Cyan; $handled=$true }
+        "^/tools-off$" { $script:toolsOff = $true; Write-Host "   Tools OFF - max tok/s" -ForegroundColor Cyan; $handled = $true }
+        "^/tools-on$" { $script:toolsOff = $false
+$script:toolToggles = @{ get_time=$true; list_files=$true; read_file=$true; web_search=$true; web_fetch=$true; vision=$true; voice=$true }; Write-Host "   Tools ON" -ForegroundColor Cyan; $handled = $true }
+        "^/tools$|^/skills$" { Write-Host "   MCPs:" -ForegroundColor Cyan; @("Serena","ComfyUI","REA","Git","Context7","Filesystem","SequentialThinking") | ForEach-Object { Write-Host "   - $_" }; Write-Host "   Skills (14):" -ForegroundColor Cyan; @("brainstorming","dispatching-parallel-agents","executing-plans","finishing-a-development-branch","receiving-code-review","requesting-code-review","subagent-driven-development","systematic-debugging","test-driven-development","using-git-worktrees","using-superpowers","verification-before-completion","writing-plans","writing-skills") | ForEach-Object { Write-Host "   - $_" }; Write-Host "   Tools:" -ForegroundColor Cyan; @("list_files","read_file","web_search","web_fetch","vision","voice") | ForEach-Object { Write-Host "   - $_" }; $handled = $true }
+        "^/image\s+(\S+)\s*(.*)$" { $b64=[Convert]::ToBase64String([IO.File]::ReadAllBytes($Matches[1])); $q=if($Matches[2]){$Matches[2]}else{"Describe this image"}; $body=@{model=$modelId;messages=@(@{role="user";content=@(@{type="text";text=$q},@{type="image_url";image_url=@{url="data:image/jpeg;base64,$b64"}})});max_tokens=1024}|ConvertTo-Json -Depth 8; $r=Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18500/v1/chat/completions -ContentType "application/json" -Body $body; Write-Host $r.choices[0].message.content; $handled=$true }
         "^/keybindings$" { $a = Show-HelpOverlay; $handled = $true }
         "^/clear$|^/new$" { $messages = @(); Show-Header; $handled = $true }
         "^/context$" {
