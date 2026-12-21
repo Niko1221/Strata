@@ -42,3 +42,36 @@ endif()
 set_target_properties(strata-glimmer PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
+
+if(STRATA_BUILD_TESTS)
+  add_executable(glimmer_unit_tests
+    tests/glimmer_unit_tests.cu
+    glimmer_vision.cpp
+    nc_kquant_kernels.cu
+  )
+  strata_utf8_manifest(glimmer_unit_tests)
+  target_include_directories(glimmer_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+  )
+  target_compile_options(glimmer_unit_tests PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+  )
+  target_link_libraries(glimmer_unit_tests PRIVATE
+    strata_kernels
+    strata_quant
+    strata_artifact
+    CUDA::cudart
+    CUDA::cuda_driver
+    CUDA::cublas
+    CUDA::cublasLt
+    Threads::Threads
+  )
+  if(MSVC)
+    target_link_options(glimmer_unit_tests PRIVATE /STACK:33554432)
+  endif()
+  set_target_properties(glimmer_unit_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
+endif()
