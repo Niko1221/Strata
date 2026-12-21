@@ -182,20 +182,24 @@ struct DFlash {
                                row_bytes_of(type, shape[0])};
         return d;
     }
+    // f32 -> bf16, round-to-nearest-even, with a NaN guard (a signaling NaN must not round to inf).
+    // Every codebook dtype funnels through this so one value means the same bits whatever the pack holds.
+    static uint16_t to_bf16(float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        if ((bits & 0x7fffffffu) > 0x7f800000u) bits = (bits & 0x80000000u) | 0x7fc00000u;
+        bits += 0x7fffu + ((bits >> 16) & 1u);
+        return (uint16_t) (bits >> 16);
+    }
+
     // Q8_0 codebook blocks: fp16 scale then 32 int8 values; the selector multiplies in bf16
     static void dequant_q8_0(const uint8_t* src, uint16_t* dst, size_t count) {
         for (size_t b = 0; b < count / 32; ++b) {
             __half h;
             std::memcpy(&h, src + b * 34, 2);
             const float scale = __half2float(h);
-            for (int i = 0; i < 32; ++i) {
-                const float v = scale * (float) (int8_t) src[b * 34 + 2 + i];
-                uint32_t bits;
-                std::memcpy(&bits, &v, 4);
-                if ((bits & 0x7fffffffu) > 0x7f800000u) bits = (bits & 0x80000000u) | 0x7fc00000u;
-                bits += 0x7fffu + ((bits >> 16) & 1u);
-                dst[b * 32 + i] = (uint16_t) (bits >> 16);
-            }
+            for (int i = 0; i < 32; ++i)
+                dst[b * 32 + i] = to_bf16(scale * (float) (int8_t) src[b * 34 + 2 + i]);
         }
     }
 
@@ -308,8 +312,11 @@ struct DFlash {
                 if (ti->type == T_BF16) {
                     std::memcpy(dst.data(), src, dst.size() * 2);
                 } else if (ti->type == T_F32) {
-                    const float* f = (const float*) src;
-                    for (size_t i = 0; i < dst.size(); ++i) { uint32_t b; std::memcpy(&b, &f[i], 4); dst[i] = (uint16_t) (b >> 16); }
+                    for (size_t i = 0; i < dst.size(); ++i) {
+                        float v;
+                        std::memcpy(&v, src + 4 * i, 4);
+                        dst[i] = to_bf16(v);
+                    }
                 } else if (ti->type == T_Q8_0) {
                     dequant_q8_0(src, dst.data(), dst.size());   // one Q8_0 block per 32 values
                 } else {
@@ -318,11 +325,7 @@ struct DFlash {
                     auto qt = static_cast<strata::quant::Type>(ti->type);
                     if (!strata::quant::dequant_row(qt, src, f.data(), (int64_t) dst.size()))
                         fail(std::string(name) + ": unsupported selector codebook type " + ti->type_name());
-                    for (size_t i = 0; i < dst.size(); ++i) {
-                        uint32_t b;
-                        std::memcpy(&b, &f[i], 4);
-                        dst[i] = (uint16_t) ((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
-                    }
+                    for (size_t i = 0; i < dst.size(); ++i) dst[i] = to_bf16(f[i]);
                 }
             };
             codebook("selector_predecessor.weight", predecessor_host);
