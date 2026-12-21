@@ -663,7 +663,38 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool stopped = false;
         double last_pp = t0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
+        // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
+        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof;
+        const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
+        const int super_cap = std::max(e.pp_T, e.pp_super_T);
+        bool used_super = false;
         while (o < n) {
+            if (use_super && (n - o) > mtp_tail && (n - o) > e.pp_T) {
+                int step = std::min(super_cap, (n - o) - mtp_tail);
+                const int rem = (o + step) % 4096;
+                if (rem != 0 && (o + step) < n && step > e.pp_T + rem) step -= rem;
+                if (step > e.pp_T) {
+                    const bool is_last = (o + step == n);
+                    e.prefill_super(ids.data() + o, step, /*want_last_logits=*/is_last);
+                    used_super = true;
+                    o += step;
+                    if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+                    const double nw = now_s();
+                    if (nw - last_pp > 0.25 || o == n) {
+                        std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+                        std::fflush(stdout);
+                        last_pp = nw;
+                    }
+                    if (stop_req()) { stopped = true; break; }
+                    continue;
+                }
+            }
+            if (used_super) {
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaStreamSynchronize(e.stc));
+                used_super = false;
+            }
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
@@ -681,6 +712,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
