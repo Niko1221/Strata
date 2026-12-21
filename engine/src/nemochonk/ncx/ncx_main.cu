@@ -1925,7 +1925,6 @@ void Engine::alloc_row_scratch(size_t T) {
 #else
     const bool skip_xs_ha = false;
 #endif
-    const bool grouped_takes_pp = !no_grp_env && !f16tc && (acfg.grouped_dp4a || (acfg.grouped_prefill && (i8_active || bw_active)));
     const bool aq_two_plane = pp_aliasing
         ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active || acfg.expert_i8 >= 2)
         : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
