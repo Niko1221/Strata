@@ -6514,6 +6514,8 @@ class Service:
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
+        if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
+            return self.template.render(messages, tools=tools, **kwargs)
         if getattr(self, "family", None) == "qwen4":
             rendered = self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
             if getattr(self, "effort_end", False) and not (messages and messages[-1].get("role") == "assistant"):
