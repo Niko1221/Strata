@@ -39,6 +39,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | Radeon 860M / 840M (Ryzen AI 300, Krackan Point) | gfx1152 | Setup builds the engine for it; the matrix-core kernels are the gfx1151 ones (checked on a Radeon 840M, [report](#community-and-older-card-notes)). No model run reported yet |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+| Instinct MI210 / MI250 / MI250X | gfx90a | Source build through the gfx906 path, community-tested on the MI210 ([gfx90a](#gfx90a-instinct-mi210--mi250-the-same-wave64-build)) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are the integrated Radeons of the Ryzen AI 300
 line; setup compiles the engine for both (`STRATA_EXPERIMENTAL_GFX1150=0` / `STRATA_EXPERIMENTAL_GFX1152=0` turn one
@@ -792,6 +793,29 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 
 Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
 a single-card run. Other measurements are under [History](#history--older-measurements).
+
+### gfx90a (Instinct MI210 / MI250): the same wave64 build
+
+The MI200 series is wave64 too. The gfx906 build runs on it with the architecture named instead (`strata-inkling` has no
+wave64 backend, so it is left out):
+
+```sh
+cmake -S engine -B build-90a -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx90a \
+  -DSTRATA_BUILD_INKLING2=OFF -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+ninja -C build-90a strata strata-device
+```
+
+This builds the default geometry (Qwen3.8-Flash-Next). For Qwen4-35B-A3B add `-DSTRATA_GEOMETRY=q4_lite` in a second build
+folder; its native pack needs `--spec 2` or higher.
+
+AMD's ROCm ships gfx90a libraries, so no community image is needed. Community-tested on one MI210 (64 GB), ROCm 10.2.0,
+engine 0.1.89, served with `terminal/serve/server.py`, 131,072 context, `--kv int8`, one slot:
+
+| Model | Load | Decode (400 tokens) | Prefill 32K / 125K tokens |
+|---|---|---|---|
+| Qwen3.8-Flash-Next GSQ-RCO-IQ3_S, MTP | 75 s, all experts in VRAM | 91-94 tok/s | 1,553 / 1,442 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | 40 s, all experts in VRAM | 98-99 tok/s | 2,598 / 2,258 tok/s |
 
 ## Tuning table
 

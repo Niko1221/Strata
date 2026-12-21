@@ -2450,6 +2450,18 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* s
     check("gdn_deferred_flush");
 }
 #endif  // !__HIPCC__
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+// gfx906 compiles the CUDA path as HIP, but the deferred GDN kernels above are CUDA-only (32-lane shuffles,
+// a PTX pragma). init_gdn_deferred refuses on this backend, so these are never reached; they exist so the
+// engine links, and stop loudly if a caller ever gets here.
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups&, const float*, int, const float*, const float*, const float*,
+        const float*, float, float*, int, int, void*) {
+    std::fprintf(stderr, "gdn_step_norm_groups_deferred: deferred GDN is CUDA-only\n"); std::abort();
+}
+void gdn_deferred_flush(float*, GdnDeferredHead*, int, void*) {
+    std::fprintf(stderr, "gdn_deferred_flush: deferred GDN is CUDA-only\n"); std::abort();
+}
+#endif  // __HIPCC__ && STRATA_HIP_GFX906
 
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

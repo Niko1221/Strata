@@ -20,6 +20,10 @@ macro(strata_hip_gfx906_toolchain)
   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
+  # Some .cu sources use CUDA names (cudaStream_t, __forceinline__, ...) in headers they include before
+  # cuda_runtime.h, which NVCC predefines and clang's HIP mode does not.  Every HIP source sees the compat
+  # header first, as NVCC would see the CUDA runtime.
+  add_compile_options("$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat/strata_hip.h>")
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)
