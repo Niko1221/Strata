@@ -217,7 +217,11 @@ int main(int argc, char** argv) {
     auto load = [&](const std::vector<size_t>& ids, std::vector<uint8_t*>& ptrs, uint64_t& total) {
         total = 0;
         for (size_t id : ids) total += (pk.experts[id].bytes + 63) & ~63ull;
+#if defined(_WIN32)
+        uint8_t* buf = (uint8_t*)_aligned_malloc((size_t)total, 64);
+#else
         uint8_t* buf = (uint8_t*)std::aligned_alloc(64, (size_t)total);
+#endif
         uint64_t o = 0;
         ptrs.clear();
         for (size_t id : ids) {
@@ -274,7 +278,7 @@ int main(int argc, char** argv) {
 
     // ---- accuracy per ISA ----
     int fails = 0;
-    const char* isas[] = {"scalar", "avx2", "avx512", "avx2q", "avx512q"};
+    const char* isas[] = {"scalar", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
     std::vector<float> ycpu((size_t)NA * L);
     std::vector<float> ybest;
     std::string best_isa;
@@ -432,7 +436,7 @@ int main(int argc, char** argv) {
         for (auto& t : th) t.join();
         std::printf("\n== multi-token grouping: %d experts x %d tokens (jobs token-major) ==\n", NE, MT);
         ncx::NcxCpuExpertPool pool(8, pk.e8p);
-        for (const char* isa : {"avx512", "avx2", "scalar"}) {
+        for (const char* isa : {"avx512", "avx2", "avx1", "scalar"}) {
             for (int grp = 1; grp >= 0; --grp) {
                 if (!select_isa(pool, isa)) continue;
                 pool.set_grouping(grp != 0);
@@ -463,7 +467,7 @@ int main(int argc, char** argv) {
     std::printf("%-7s %3s %-10s %5s %10s %10s %10s\n", "isa", "thr", "mode", "n", "ms/run", "experts/s", "GiB/s");
     for (int T : thr) {
         ncx::NcxCpuExpertPool pool(T, pk.e8p);
-        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2"}) {
+        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2", "avx1"}) {
             if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
@@ -553,8 +557,13 @@ int main(int argc, char** argv) {
             }
         }
     }
+#if defined(_WIN32)
+    _aligned_free(acc_buf);
+    _aligned_free(bench_buf);
+#else
     std::free(acc_buf);
     std::free(bench_buf);
+#endif
     std::printf("\nRESULT: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

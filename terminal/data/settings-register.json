@@ -93412,7 +93412,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "bf16",
-   "note": "the attention memory format the engine's --kv takes; bf16 (its own default, nothing written) is exact, q8_0 and q4_0 halve and quarter the cache (the 8 sparse-attention layers keep 1152 / 672 / 416 bytes a token and layer)",
+   "note": "the attention memory format for the legacy PR #10138 engine's --kv; ncx (.strata packs) plans BF16 KV itself (1280 bytes a token and layer across the 8 sparse-attention layers) and does not take --kv",
    "where": {
     "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
     "terminal/strata_control/nemochonk_family.py": "KV_FORMATS"
@@ -93424,7 +93424,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "on",
-   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set); off leaves the shard out and takes --mmproj away",
+   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 40 GB discrete, gpu on 40 GB+ and unified memory, or --vision gpu|cpu / --vision-mode gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
    "where": {
     "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
     "terminal/setup.py": "nemochonk_fetch_optional"
@@ -93435,8 +93435,8 @@
    "kind": "launcher-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "on",
-   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): on by default except on a card under 12 GB (it takes room the experts need); off writes --mtp 0",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB VRAM) and Apple Silicon Mac; off elsewhere",
+   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): Fast Partial-MTP (0.35 GiB) is on by default on bw_big, bw_small (16 GB+), ada (24 GB+), ampere (24 GB+), volta (16 GB+), rdna4, rdna3 (20 GB+), rdna35 Strix Halo, sycl Arc Pro B70, gb10 DGX Spark, and Apple Silicon Mac (--spec-pack); refused on unsupported cards; explicit --mtp on|off or --drafting mtp|off always wins",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "dmtp5_wanted",
     "terminal/strata_cli/launch/runner.py": "NemoChonk-Nano-95B-A7B"
@@ -93448,7 +93448,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "",
-   "note": "PR #10138 engine (community GGUF / safetensors): the file that supplies the MTP head: our DMTP5 shard (a GGUF: --mtp-gguf); written with --mtp 1 --mtp-depth 2 only when the shard is on the disk",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): the file that supplies the MTP head; not emitted for ncx .strata packs (which use --dmtp5)",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"mtp_file\": \"--mtp-dir\""
    }
@@ -93459,7 +93459,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "",
-   "note": "PR #10138 engine (community GGUF / safetensors): the picture reader: our Vision shard (a community GGUF: its mmproj-*.gguf beside it); written only when the file is there",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): the picture reader; not emitted for ncx .strata packs (which use --vision / --vision-mode)",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"mmproj\": \"--mmproj\""
    }
@@ -93469,8 +93469,8 @@
    "kind": "engine-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "1 when part of the experts is not on the card",
-   "note": "PR #10138 engine (community GGUF / safetensors): the CUDA VMM lets the KV cache and the expert cache borrow video memory from each other: written when the placement is not all in video memory, and for a context of 256K or more",
+   "default": "auto in CUDA ncx (<=24.5 GiB or ctx > 128K)",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): CUDA VMM elastic KV/expert borrowing; CUDA ncx auto-enables elastic KV + VMM shrinkable PoolArena on <=24.5 GiB cards or ctx > 128K without needing this CLI flag",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"elastic\": \"--elastic\""
    }
@@ -93490,9 +93490,9 @@
    "name": "--dmtp5 FILE",
    "kind": "engine-flag",
    "family": "nemochonk",
-   "status": "opt-in",
-   "default": "",
-   "note": "ncx (the runtime of our .strata packs): the DMTP5 drafter shard; written only on `--mtp on` and only when the shard is on the disk (drafting is off by default: net slower on every measured device)",
+   "status": "default",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB); off elsewhere",
+   "note": "ncx/ncsy (the runtime of our .strata packs): the DMTP5 drafter shard (0.35 GiB Fast Partial-MTP); written by default on verified winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+, volta 16 GB+, rdna4, rdna3 20 GB+, rdna35, sycl B70, gb10) when the shard is on disk",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"dmtp5\": \"--dmtp5\""
    }
@@ -93502,8 +93502,8 @@
    "kind": "engine-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "cpu under 24 GB, gpu from 24 GB",
-   "note": "ncx: the Vision shard and where its encoder runs (the owner rule; `--vision gpu|cpu` of the launcher or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
+   "default": "cpu under 40 GB discrete, gpu on 40 GB+ and unified memory",
+   "note": "ncx/ncsy: the Vision shard and where its encoder runs (discrete cards <40 GB default to cpu to save ~2 GiB VRAM for hot experts; `--vision gpu|cpu`, `--vision-mode gpu|cpu`, config `nemochonk_vision_device`/`vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"vision_mode\": \"--vision-mode\""
    }
@@ -93514,7 +93514,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "",
-   "note": "ncx: the second card of a two-card start holds the expert tier; the stronger card of an asymmetric pair leads",
+   "note": "ncx (CUDA only): emitted only when two discrete CUDA cards hold 100 % of the routed experts in VRAM (tier A; peer EP-2 has no pool); otherwise runs single-GPU pool+RAM on the lead card",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"peer_device\": \"--peer-device\""
    }
