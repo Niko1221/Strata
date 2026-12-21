@@ -752,10 +752,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
         // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
-        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof;
+        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof && (!e.peer || serve_super_ok);
         const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
         const int super_cap = std::max(e.pp_T, e.pp_super_T);
         bool used_super = false;
