@@ -1,0 +1,27 @@
+{
+ "api_version": "devgate.scope/v1",
+ "note": [
+  "Strata engine repo: third-party, build output and generated trees are not first-party gate scope."
+ ],
+ "skip_dirs": [
+  ".git",
+  ".devgate",
+  ".guardrails",
+  "build",
+  "build-*",
+  "out",
+  "dist",
+  "node_modules",
+  "venv",
+  ".venv",
+  "__pycache__",
+  ".pytest_cache",
+  "third_party",
+  "vendor",
+  "ggml",
+  "Testing",
+  "CMakeFiles",
+  "worktrees"
+ ],
+ "extra_source_dirs": []
+}

@@ -1,0 +1,21 @@
+{
+ "api_version": "devgate.charset/v1",
+ "allow": [],
+ "deny": [
+  {
+   "codepoint": "0x200B",
+   "reason": "ZERO WIDTH SPACE - invisible"
+  },
+  {
+   "codepoint": "0xFEFF",
+   "reason": "BOM - encoding artifact"
+  },
+  {
+   "range": [
+    "0x202A",
+    "0x202E"
+   ],
+   "reason": "bidi controls - invisible"
+  }
+ ]
+}
