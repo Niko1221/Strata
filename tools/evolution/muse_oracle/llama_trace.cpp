@@ -1,4 +1,7 @@
+#define NOMINMAX
 #include <windows.h>
+#include <algorithm>
+#include <cmath>
 #include "llama.h"
 #include <cstdio>
 #include <cstring>
@@ -26,6 +29,19 @@ static bool cb(ggml_tensor *t, bool ask, void *) {
   }
 int main(int argc, char **argv) {
   if (argc < 4)
+    return 1;
+  // --continue N feeds back N greedy predictions. The first N top tokens
+  // form the target continuation. The final row predicts one extra token.
+  int first = 3, extra = 0;
+  if (!strcmp(argv[3], "--continue")) {
+    if (argc < 6)
+      return 1;
+    first = 5;
+    extra = atoi(argv[4]);
+    if (extra < 1 || extra > 255)
+      return 1;
+  }
+  if (argc - first + extra > 256)
     return 1;
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   auto dll = LoadLibraryA("llama.dll");
@@ -65,8 +81,11 @@ int main(int argc, char **argv) {
   out = fopen(argv[2], "wbx");
   if (!out)
     return 6;
-  for (step = 0; step < argc - 3; step++) {
-    llama_token tok = atoi(argv[step + 3]);
+  llama_token greedy = 0;
+  for (step = 0; step < argc - first + extra; step++) {
+    llama_token tok = step < argc - first ? atoi(argv[step + first]) : greedy;
+    if (tok < 0 || tok >= llama_vocab_n_tokens(llama_model_get_vocab(m)))
+      return 1;
     auto batch = llama_batch_get_one(&tok, 1);
     if (llama_decode(ctx, batch))
       return 7;
@@ -74,6 +93,9 @@ int main(int argc, char **argv) {
     if (!logits)
       return 8;
     const size_t n = llama_vocab_n_tokens(llama_model_get_vocab(m));
+    if (!n || !std::all_of(logits, logits + n, [](float x) { return std::isfinite(x); }))
+      return 10;
+    greedy = (llama_token)(std::max_element(logits, logits + n) - logits);
     if (fwrite(logits, sizeof(float), n, out) != n)
       return 9;
   }

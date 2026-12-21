@@ -244,16 +244,143 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
+#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the rule below (default_dmtp5: the drafting cards, draft_arch) turns it on where it helps.
 DEFAULT_DMTP5 = False
 #: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
 #: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
 DEFAULT_DMTP5_METAL = True
+#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish; rule narrowed by the coordinator 15:3x from live-qa-lin's runs on the live engines): drafting is ON by default only on the cards whose engine
+#: arch table drafts with the DMTP-5 chain (ncx_arch.hpp `spec_mtp = true`): BW_BIG (sm_120 with 160 SMs or more: RTX 5090, RTX PRO 6000 Blackwell) and RDNA4 (gfx1200 / gfx1201: R9700, RX 9070 /
+#: 9060), discrete, and only when the plan keeps DRAFT_MIN_RESIDENT (40 %) of the experts in video memory (ncx serve turns speculative decoding off below that, ncx_main.cu g_serve_spec).  Measured
+#: there on the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %.  Everywhere else a loaded DMTP-5 never drafts
+#: (Ampere / Ada / BW_SMALL / GB10 / RDNA3 / RDNA3.5 / RDNA2: spec_mtp false; the 3090 OOMed with it) - so OFF, and an explicit `--mtp on` there is said plainly and the shard is not loaded
+#: (DRAFT_NOT_ON_THIS_CARD_WORDS): no download, no video memory, no crash.  Strix Halo (RDNA3.5, measured +4 %) and DGX Spark (GB10) are off; Intel Arc (sycl, no drafter) is off and never
+#: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
+#: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
+DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
+DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
+#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
+DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
+DRAFT_DEFAULT_MIN_VRAM_GIB = {
+    "bw_big": 15.0,
+    "bw_small": 15.0,   # 16 GB+ Blackwell (RTX 5080 / 5070 Ti / 5060 Ti 16G)
+    "ada": 23.0,        # 24 GB+ Ada (RTX 4090 / RTX 6000 Ada)
+    "ampere": 23.0,     # 24 GB+ Ampere (RTX 3090 / A6000)
+    "volta": 15.0,      # 16 GB+ Volta (V100 / Quadro GV100)
+    "gb10": 0.0,        # DGX Spark unified pool
+    "rdna4": 15.0,      # R9700 / RX 9070 XT 16 GB+
+    "rdna3": 19.0,      # RX 7900 XT 20 GB / 7900 XTX 24 GB
+    "rdna35": 0.0,      # Strix Halo unified pool
+    "sycl": 15.0,       # Intel Arc Pro B70 (ncsy Fast Partial-MTP)
+}
+DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
+DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
+DRAFT_MIN_RESIDENT = 0.40                        # legacy plain-start speculative vision hold threshold
+#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB, and when pictures are read on the card, 1.9 GiB.
+DRAFT_HOLD_DMTP5_GIB = 0.35
+DRAFT_HOLD_VISION_GIB = 1.9
+#: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
+DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
+                              "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
+#: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
+DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (supported on NVIDIA Volta / Ampere / Ada / Blackwell / DGX Spark, "
+                                "AMD RDNA 3 / RDNA 4 / Strix Halo, Intel Arc B70 and Apple Silicon), so the 1 GiB drafter file is not loaded.")
 
 
-def default_dmtp5(backend: str | None = None) -> bool:
-    """The drafting default of a start on `backend`: ON for the Mac (metal), DEFAULT_DMTP5 (off) everywhere else."""
-    return DEFAULT_DMTP5_METAL if str(backend or "").lower() == "metal" else DEFAULT_DMTP5
+def _arch_number(card: dict) -> int:
+    raw = str(card.get("arch") or card.get("compute_cap") or card.get("cc") or "").strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    try:
+        return int(round(float(raw) * 10)) if "." in raw else int(raw)
+    except ValueError:
+        return 0
+
+
+def _card_vram(card: dict | None) -> float | None:
+    if not isinstance(card, dict):
+        return None
+    for k in ("vram_gb", "vram_gib", "memory_gb", "gb"):
+        v = card.get(k)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
+    """The engine's drafting class of one card ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl"), or None for a card whose engine does not draft with DMTP-5."""
+    if not isinstance(card, dict):
+        return None
+    b = str(backend or "").strip().lower()
+    vendor = str(card.get("vendor") or "").lower()
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    if b == "sycl" or vendor == "intel" or "intel" in name or "arc " in name or "bmg" in text:
+        if vendor in ("nvidia", "amd") or "nvidia" in name or "geforce" in name or "radeon" in name or "gfx" in text:
+            return None
+        return "sycl"
+    if b in ("hip", "rocm") or vendor == "amd" or "gfx" in text or "radeon" in name:
+        if "gfx1200" in text or "gfx1201" in text or any(n in name for n in ("rx 9070", "rx 9060", "r9700", "ai pro r9700")):
+            return "rdna4"
+        if "gfx1151" in text or any(n in name for n in ("strix halo", "8060s", "8050s")):
+            return "rdna35"
+        if any(g in text for g in ("gfx1100", "gfx1101", "gfx1102")) or any(n in name for n in ("rx 7900", "rx 7800", "rx 7700", "rx 7600", "w7900", "w7800")):
+            return "rdna3"
+        return None
+    if b not in ("", "cuda") or vendor not in ("", "nvidia"):
+        return None
+    cc = _arch_number(card)
+    if cc == 121 or "gb10" in name or "dgx spark" in name:
+        return "gb10"
+    if card.get("uma") or card.get("unified_gb") or card.get("integrated"):
+        return None
+    if cc == 120 or (cc == 0 and any(n in name for n in ("rtx 50", "rtx pro 6000", "rtx pro 5000", "rtx pro 4500", "rtx pro 4000"))):
+        sms = card.get("sm_count") or card.get("multiprocessors") or card.get("sms")
+        try:
+            if sms:
+                return "bw_big" if int(sms) >= DRAFT_BW_BIG_MIN_SMS else "bw_small"
+        except (TypeError, ValueError):
+            pass
+        if "laptop" in name or "mobile" in name or ("max-q" in name and "pro 6000" not in name):
+            return "bw_small"
+        return "bw_big" if any(n in name for n in DRAFT_BW_BIG_NAMES) else "bw_small"
+    if cc == 89 or (cc == 0 and any(n in name for n in ("rtx 40", "6000 ada", "5000 ada", "4500 ada", "4000 ada", "l40", "l4 "))):
+        return "ada"
+    if cc in (80, 86) or (cc == 0 and any(n in name for n in ("rtx 30", "a6000", "a5000", "a4500", "a4000", "a100", "a40", "a10"))):
+        return "ampere"
+    if cc == 70 or (cc == 0 and any(n in name for n in ("v100", "gv100", "titan v"))):
+        return "volta"
+    return None
+
+
+def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None, vram_gib: float | None = None) -> bool:
+    """The drafting default of a start (nothing said, or `auto`): ON for Metal Mac and all verified Fast Partial-MTP winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
+    gb10 DGX Spark, rdna4 16 GB+, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70); OFF for smaller/untested cards or unknown discrete cards."""
+    b = str(backend or "").strip().lower()
+    if b == "metal":
+        return DEFAULT_DMTP5_METAL
+    if b == "rocm":
+        b = "hip"
+    if b not in DRAFT_DEFAULT_BACKENDS:
+        return DEFAULT_DMTP5
+    if unified and card is None:
+        return b in ("cuda", "hip")
+    arch = draft_arch(card, b)
+    if arch not in DRAFT_DEFAULT_ARCHES:
+        return DEFAULT_DMTP5
+    min_vram = DRAFT_DEFAULT_MIN_VRAM_GIB.get(arch, 0.0)
+    card_vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    if not unified and min_vram > 0.0 and card_vram is not None and card_vram < min_vram:
+        return DEFAULT_DMTP5
+    return True
+
+
+def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
+    """The video memory a drafting start keeps free beside the engine's plan (DRAFT_HOLD_*): DMTP-5's, and the picture reader's when pictures are read on the card."""
+    return DRAFT_HOLD_DMTP5_GIB + (DRAFT_HOLD_VISION_GIB if vision_on_gpu else 0.0)
 
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
@@ -323,22 +450,24 @@ def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, 
     return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
 
 
-def vram_cap_gib(card_gib, reserve_mib=None):
-    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB): the card less that number.  None (pass no flag: ALL the card) for no number,
-    0, or a number that would leave less than VRAM_CAP_MIN_GIB."""
+def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
+    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB) or a drafting start keeps room (`hold_gib`, drafting_hold_gib): the card
+    less both.  None (pass no flag: ALL the card) for neither, or a number that would leave less than VRAM_CAP_MIN_GIB."""
     try:
         card = float(card_gib or 0.0)
         mib = float(reserve_mib) if reserve_mib not in (None, "") else 0.0
+        hold = float(hold_gib or 0.0)
     except (TypeError, ValueError):
         return None
-    if card <= 0 or mib <= 0:
+    if card <= 0 or (mib <= 0 and hold <= 0):
         return None
-    cap = card - mib / 1024.0
+    cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
-#: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (0.2.36 policy): discrete cards under VISION_GPU_MIN_GIB (40 GB) read pictures on the processor
+#: (saving ~1.6-2.0 GiB VRAM = +700-900 hot experts on 20/24/32 GB cards and eliminating GPU-vision OOMs), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and 40-96 GB workstation cards
+#: default to GPU.  A person's own choice (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, config key `nemochonk_vision_device` / `vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE) always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 24.0
+VISION_GPU_MIN_GIB = 40.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start
@@ -371,7 +500,7 @@ def build_file(build: str = DEFAULT_BUILD) -> str:
 
 
 def files_of(build: str | None = None, vision: bool = True, dmtp5: bool = DEFAULT_DMTP5) -> list[str]:
-    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted."""
+    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted (`dmtp5`: the start's drafting, default_dmtp5(backend, card) when nothing is said)."""
     b = build or DEFAULT_BUILD
     return [build_file(b)] + ([VISION_FILE] if vision else []) + ([DMTP5_FILE] if dmtp5 else [])
 
@@ -538,8 +667,38 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 SERVE_TOKENIZER_DIR = "tokenizer-serve"
 
 
-def serve_tokenizer_dir(model_path) -> Path:
-    return Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+def _dir_writable(path: Path) -> bool:
+    """True when `path` (or its nearest existing parent) can be created and written to (False on read-only Docker :ro mounts, #10337)."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    if not cur.is_dir():
+        return False
+    probe = cur / f".strata-tok-probe-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def serve_tokenizer_dir(model_path, data_dir=None) -> Path:
+    """Where serve reads/writes the converted tokenizer (`tokenizer-serve`).
+    Uses `<model_path parent>/tokenizer-serve` when it already holds `vocab.json` or its parent is writable; falls back to a writable `--data-dir` (or STRATA_DATA_DIR / temp dir) when the model volume is read-only (:ro in Docker, #10337)."""
+    beside = Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+    if (beside / "vocab.json").is_file() or _dir_writable(beside):
+        return beside
+    import tempfile
+    base = data_dir or os.environ.get("STRATA_DATA_DIR") or os.environ.get("STRATA_HOME")
+    if base:
+        cand = Path(str(base)) / "models" / FAMILY / SERVE_TOKENIZER_DIR
+        if _dir_writable(cand):
+            return cand
+    return Path(tempfile.gettempdir()) / "strata" / FAMILY / SERVE_TOKENIZER_DIR
 
 
 def tokenizer_dir_of(model_path) -> Path | None:
@@ -559,14 +718,23 @@ def companion_of(model_path, name: str) -> Path | None:
 
 # ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
 
+GGUF_UNSUPPORTED_WORDS = (
+    "NemoChonk GGUF files are not supported by the shipped NemoChonk engine (strata-nemochonk reads Strata's .strata packs only). "
+    "Use Strata's NemoChonk-Nano-95B-A7B Compact (35.5 GiB) or Ultra (47.2 GiB) .strata pack instead "
+    "(install from the Models tab, or `strata launch --family nemochonk --model Compact` / `Ultra`)."
+)
 SAFETENSORS_SIZE = "BF16-MXFP4"
 #: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
-COMMUNITY_SIZES = (SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0", "GGUF")
+COMMUNITY_SIZES = (
+    SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0",
+    "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_XS", "IQ4_XS", "IQ4_NL",
+    "GGUF",
+)
 _QUANT_WORD = None
 
 
 def community_size(path) -> str | None:
-    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL ...), else GGUF; None for anything else."""
+    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL, IQ2_XXS, UD-IQ2_XXS ...), else GGUF; None for anything else."""
     import re
     p = Path(str(path))
     name = p.name
@@ -578,18 +746,25 @@ def community_size(path) -> str | None:
     if not name.lower().endswith(".gguf"):
         return None
     up = name.upper()
-    m = re.search(r"(UD-Q\d_K_[A-Z]+|MXFP4_MOE|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
-    word = m.group(1) if m else None
-    return word if word in COMMUNITY_SIZES else "GGUF"
+    m = re.search(r"(UD-(?:IQ\d|Q\d_K)_[A-Z]+|MXFP4_MOE|IQ\d_[A-Z]+|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
+    return m.group(1) if m else "GGUF"
 
 
-def local_model_in(folder) -> Path | None:
-    """The one model a folder of the person's own holds: one of our packs, else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+def local_model_in(folder, build: str | None = None) -> Path | None:
+    """The one model a folder of the person's own holds: an explicit model file (even when Ultra and Compact live together), one of our packs (disambiguated by `build` when both live in one folder), else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
     d = Path(str(folder))
     try:
+        if d.is_file():
+            if (is_nemochonk_model_path(d) or is_nemochonk_path(d)) and not is_companion_path(d):
+                return d
+            return None
         packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
         if len(packs) == 1:
             return packs[0]
+        if len(packs) > 1 and build:
+            matched = [q for q in packs if build_of_file(q) == build]
+            if len(matched) == 1:
+                return matched[0]
         ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
         if ggufs:
             firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]

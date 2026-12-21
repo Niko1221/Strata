@@ -1,5 +1,6 @@
 """Matched Muse generation tasks. No model-generated HTML or JS is executed."""
 import argparse
+import os
 import ast
 import hashlib
 import json
@@ -9,7 +10,7 @@ import re
 import sys
 from xml.etree import ElementTree
 
-from muse_compare import DENSE_SHA, digest, execute
+from muse_compare import DENSE_SHA, digest, draft_counts, execute
 from muse_kl import compare
 from muse_weight_io import model_io
 
@@ -199,6 +200,8 @@ def identities(args):
     hashes["engine"] = digest(args.engine)
     if args.julietta:
         hashes["julietta"] = digest(args.julietta)
+    if getattr(args, "draft", None):
+        hashes["draft"] = digest(args.draft)
     return hashes
 
 
@@ -211,19 +214,45 @@ def prompt_parity(output, arm, cases, vocab):
     return compare(dense, other, vocab, row_names=cases)
 
 
+def practical_complete(result):
+    """Machine checks only. Visual fidelity requires review of both outputs."""
+    items = [result[name] for name in LIMITS]
+    if not all(r["stopped"] and r["same_as_dense"] and r["output_count"] > 1 for r in items):
+        return False
+    arithmetic, code, svg, html = [r["checks"] for r in items]
+    parity = result["prompt_logits"]
+    return (parity["passed"] and parity["rows"] == parity["exact_rows"] == 4
+            and parity["max_kl"] == 0 and arithmetic.get("correct") is True
+            and code.get("tests_passed") == code.get("tests") == 22
+            and svg.get("svg_root") is True and html.get("closed_html") is True
+            and html.get("script") is True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("engine", "dense", "moe", "pagoda", "output"):
         ap.add_argument(name, type=Path)
-    ap.add_argument("--julietta", type=Path)
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--julietta", type=Path, help="experimental top-3 layer-zero router")
+    group.add_argument("--draft", "--julietta-draft", type=Path, help="target-verified GPU proposals")
+    ap.add_argument("--pagoda-tokens", type=int, default=LIMITS["pagoda"],
+                    help="raise the output cap to finish a long response, never lower the reference limit")
     ap.add_argument("--gpus", default="0,1")
     ap.add_argument("--qsa-index", help="shared packed index or off, default adjacent muse.qsa")
     ap.add_argument("--prepare", action="store_true")
     args = ap.parse_args()
+    if not LIMITS["pagoda"] <= args.pagoda_tokens <= 32768:
+        ap.error("--pagoda-tokens must be in [8192, 32768]")
     cases = tasks(args.pagoda)
     if not args.prepare:
         hashes = identities(args)
     tk, requests = prompts(args.dense, cases)
+    def set_limit(rows):
+        rows["pagoda"] = (rows["pagoda"][0], args.pagoda_tokens)
+        return rows
+
+    set_limit(requests)
+    ctx = max(12288, max(len(ids)+limit for ids, limit in requests.values()))
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output/"requests.json").write_text(json.dumps(requests))
     print({k: len(v[0]) for k, v in requests.items()}, flush=True)
@@ -232,11 +261,13 @@ def main():
     index = shared_index(args.dense, args.moe, args.qsa_index)
     hashes["qsa"] = QSA_SHA if index != "off" else None
     (args.output/"sha256.json").write_text(json.dumps(hashes, indent=2))
-    if prompts(args.moe, cases)[1] != requests:
+    if set_limit(prompts(args.moe, cases)[1]) != requests:
         raise ValueError("model prompt mismatch")
     arms = {"dense": args.dense, "moe": args.moe}
     if args.julietta:
         arms["julietta"] = args.moe
+    if args.draft:
+        arms["draft"] = args.moe
     scores = {}
     baseline = {}
     for arm, model in arms.items():
@@ -244,14 +275,20 @@ def main():
         flags.extend(["--qsa-index", index])
         if arm == "julietta":
             flags.extend(["--julietta-layer0", str(args.julietta)])
+        if arm == "draft":
+            flags.extend(["--julietta-draft", str(args.draft)])
         rows = execute(args.engine, model, flags, list(requests.values()), args.output/arm,
-                       len(tk.tokens), dump=True, ctx=12288)
+                       len(tk.tokens), dump=True, ctx=ctx)
         log = (args.output/f"{arm}.log").read_text(encoding="utf-8", errors="replace")
         if arm == "julietta" and "Julietta top-3 active on layer 0" not in log:
             raise ValueError("Julietta dispatch was not confirmed")
         if index != "off" and sum(map(int, re.findall(r"Muse QSA loaded (\d+) layers", log))) != 13:
             raise ValueError("QSA activation was not confirmed for 13 layers")
         scores[arm] = {"prompt_logits": prompt_parity(args.output, arm, requests, len(tk.tokens))}
+        scores[arm]["draft_mode"] = "lookup" if os.environ.get("STRATA_MUSE_LOOKUP") == "1" else "off"
+        if arm == "draft":
+            scores[arm]["draft"] = draft_counts(log)
+            scores[arm]["draft_mode"] = "julietta:" + hashes["draft"]
         for (name, (ids, limit)), row in zip(requests.items(), rows):
             tokens = row["tokens"]
             stop = tokens[-1] in (tk.special_ids["tokenizer.ggml.eos_token_id"],
@@ -265,7 +302,8 @@ def main():
                 checks=assess(name, text))
         (args.output/f"{arm}.json").write_text(json.dumps(scores[arm], indent=2))
         print(arm, scores[arm], flush=True)
+    return 0 if all(map(practical_complete, scores.values())) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

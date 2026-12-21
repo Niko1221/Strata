@@ -156,6 +156,14 @@ class RidgeResidualMLP(nn.Module):
         return base + self.res_scale * self.fc2(h)
 
 
+def _dequant_and_proj(idx: torch.Tensor, vram_cache: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    raw = vram_cache[idx]  # (B, 24, 272)
+    blocks = raw.view(idx.shape[0], 24, 8, 34)
+    scales = blocks[..., :2].contiguous().view(torch.float16).to(torch.bfloat16)
+    quants = blocks[..., 2:].view(torch.int8).to(torch.bfloat16)
+    emb = (quants * scales).reshape(idx.shape[0], 6144)
+    return emb @ proj
+
 def bench_vram_q8_cache_5060ti(device: torch.device, budget_mib: int = 512, n_tokens: int = 2048) -> dict[str, float]:
     """Benchmark 512 MiB Q8_0 resident VRAM cache + on-GPU dequant on RTX 5060 Ti (sm_120)."""
     meta = DS4_ENGRAM_LAYOUT[14]
@@ -186,30 +194,22 @@ def bench_vram_q8_cache_5060ti(device: torch.device, budget_mib: int = 512, n_to
     idx_b1 = torch.randint(0, len(hot_rows), (1, 24), device=device)
     proj = torch.randn(6144, 2048, device=device, dtype=torch.bfloat16)
 
-    def dequant_and_proj(idx: torch.Tensor) -> torch.Tensor:
-        raw = vram_cache[idx]  # (B, 24, 272)
-        blocks = raw.view(idx.shape[0], 24, 8, 34)
-        scales = blocks[..., :2].contiguous().view(torch.float16).to(torch.bfloat16)
-        quants = blocks[..., 2:].view(torch.int8).to(torch.bfloat16)
-        emb = (quants * scales).reshape(idx.shape[0], 6144)
-        return emb @ proj
-
     # Warmup
     for _ in range(10):
-        _ = dequant_and_proj(idx_b64)
-        _ = dequant_and_proj(idx_b1)
+        _ = _dequant_and_proj(idx_b64, vram_cache, proj)
+        _ = _dequant_and_proj(idx_b1, vram_cache, proj)
     torch.cuda.synchronize(device)
 
     t1 = time.perf_counter()
     iters_64 = max(1, n_tokens // 64)
     for _ in range(iters_64):
-        _ = dequant_and_proj(idx_b64)
+        _ = _dequant_and_proj(idx_b64, vram_cache, proj)
     torch.cuda.synchronize(device)
     b64_ms_per_tok = ((time.perf_counter() - t1) * 1000.0) / (iters_64 * 64)
 
     t2 = time.perf_counter()
     for _ in range(256):
-        _ = dequant_and_proj(idx_b1)
+        _ = _dequant_and_proj(idx_b1, vram_cache, proj)
     torch.cuda.synchronize(device)
     b1_ms_per_tok = ((time.perf_counter() - t2) * 1000.0) / 256.0
 

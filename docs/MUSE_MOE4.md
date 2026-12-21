@@ -30,6 +30,77 @@ Use `/status` to see the process and cards, `/new` to clear the history and `/qu
 
 The compact GGUF splits each FFN into groups of 20, 20, 19 and 19 Q4_K blocks. The final two groups have zero padding. The F16 variant uses four groups of 4,992 channels and requantizes them to Q8_0 on CUDA. The mechanical router weights are 0.25. The compact CUDA path folds these weights into the down projection on the GPU.
 
+## Q8_0 on four experts
+
+The local conversion reads the [pinned isichan-ai Q8_0 file](https://huggingface.co/isichan-ai/Muse-Glimmer-1.5-30B-Uncensored-GGUF/blob/fe4f449dd3bbea04b5823d2e17442c7d35a8abff/Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf).
+Each of 52 layers splits 19,968 FFN channels into four equal sets of
+4,992. Each set has 156 blocks of 32 values. There is no padding. The
+four down projections carry a factor of four to cancel their uniform
+one-quarter coefficients. The converter checks the original SHA-256
+and reconstructs that byte stream from the new GGUF before committing
+the output. Keep the small header and receipt with the model.
+
+Use a new, uncompressed output directory on Windows. Budget 29,618,511,808
+bytes for the GGUF plus the sidecars and free working space. Leave
+room for the OS. A name ending in `.pending` marks an incomplete file.
+Run these commands in order from the source tree. The Xet command needs
+`hf-xet==1.8.2`. The number is the requested transfer concurrency.
+The router trainer needs the CUDA build of Julietta 0.2.0.
+
+```powershell
+$env:STRATA_MUSE_MOE4_Q8_0 = 'D:\Models\Muse-Q8-MoE4.gguf'
+$env:STRATA_MUSE_JULIETTA_Q8_LAYER0 = 'D:\Models\Muse-Q8.mgjq'
+python tools/evolution/muse_q8_experts.py $env:STRATA_MUSE_MOE4_Q8_0 --xet 512
+python tools/evolution/muse_julietta_q8_router.py $env:STRATA_MUSE_MOE4_Q8_0 $env:STRATA_MUSE_JULIETTA_Q8_LAYER0 --samples 512 --steps 96
+```
+
+The Q8 trainer learns a ranking on single tokens at position zero.
+Its target is the centered log norm of each expert's contribution.
+The `MGJQ8001` coefficients assign four GPU warps to experts in layer
+zero. All four warps can execute concurrently. The final sum still
+follows expert ID order. Q4_K uses a separate `MGJT0001` projection.
+Never interchange the two files.
+
+On SM86 and SM120 the grouped down projection packs four inputs once,
+uses signed DP4A and reduces four expert results within a single CUDA
+block. The reference run uses `STRATA_MUSE_SEPARATE_DOWN=1` without a
+router. Compare identical input IDs and full logits on each card.
+The two cards together have 26 GiB of VRAM. Allow host memory for
+this Q8 model. Strict VRAM-only mode is unsuitable on this pair.
+
+### Token proposals
+
+If Julietta declines a greedy proposal, a per-request n-gram index
+looks up a matching suffix of 3 to 32 committed tokens in the last
+8,192 positions. Every hash hit is checked against the token IDs.
+The index has bounded memory, accepts overlapping repetitions and
+is discarded at the next request. Set `STRATA_MUSE_LOOKUP=0` to turn
+off this fallback. Without a neural draft, `STRATA_MUSE_LOOKUP=1`
+enables history lookup on supported resident runners. Both sources
+pass through the same target verification step. The n-gram index
+does not replace any of the four FFN contributions.
+
+
+Before sharing a draft trained on a different GGUF, run the vocabulary
+check below. It compares the original tokenizer metadata, including the
+ordered token and merge tables. Set the draft path only after a match.
+
+```powershell
+python tools/evolution/muse_julietta_vocab.py $env:STRATA_MUSE_DENSE $env:STRATA_MUSE_MOE4_Q8_0
+if ($LASTEXITCODE -ne 0) { throw 'Tokenizer mismatch' }
+$env:STRATA_MUSE_JULIETTA_Q8_DRAFT = 'D:\Models\proposal.mgd'
+python terminal/strata.py muse chat --engine $env:STRATA_MUSE_ENGINE --preset moe4-q8_0-julietta-draft --gpus 0,1 --ram-budget-mib 24576
+```
+
+In the GUI choose Q8_0 and the Julietta 4/4 option, then enable token
+proposals under advanced settings. The CLI also accepts
+`moe4-q8_0`, `moe4-q8_0-julietta` and `moe4-q8_0-draft`.
+QSA starts off for Q8. Use greedy sampling without penalties. With one
+target row the GPU proposes up to seven IDs, the target checks one at
+a time and discards the suffix on a mismatch. This mode measures
+agreement and still runs the target for every emitted ID. Eight-row
+resident verification remains available for eligible Q4_K targets.
+
 ## Julietta top-3
 
 Julietta 0.2.0 trained a sparse router and the output projection for layer zero. The CUDA runner reads only the selected three experts during that layer's forward pass. The other 51 layers keep all four experts. This experiment requires a separate full-model evaluation. It is excluded from the baseline upload.

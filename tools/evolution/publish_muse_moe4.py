@@ -122,6 +122,44 @@ def practical_evidence(folder, receipt):
     return scores
 
 
+def peer_evidence(manifest, folder, practical, receipt, result):
+    """Recompute the gate from measurements tied to the current invocation."""
+    from muse_peer_bench import PEERS, RATIO, read_json, score
+    if manifest is None:
+        raise ValueError("supply --peer-manifest with complete matched engine runs")
+    data = read_json(manifest)
+    root, arm = manifest.parent, data["candidate"]
+    comparison = (root / arm["comparison"]).resolve(strict=True)
+    tasks = (root / arm["practical"]).resolve(strict=True)
+    if (comparison != (folder / "result.json").resolve(strict=True)
+            or tasks != (practical / "moe.json").resolve(strict=True)
+            or digest(comparison) != receipt["result"] or read_json(comparison) != result):
+        raise ValueError("peer evidence does not cover this run")
+    if (arm["dense_sha256"] != receipt["dense"] or arm["moe_sha256"] != receipt["candidate"]
+            or arm["engine_sha256"] != receipt["engine"]
+            or arm["qsa"] != (receipt["qsa_sha256"] or "off")):
+        raise ValueError("peer evidence does not match this build, weights or QSA")
+    report = score(data, root)
+    if not report["passed"] or report["minimum_ratio"] != RATIO:
+        raise ValueError(f"whole-engine comparison did not meet {RATIO}x for every peer and phase")
+    return dict(minimum_ratio=RATIO, manifest_sha256=digest(manifest),
+                ratios={name: report["peers"][name]["ratios"] for name in PEERS})
+
+
+def check_peers(receipt):
+    import math
+    from muse_peer_bench import PEERS, RATIO
+    match = receipt.get("comparison") or {}
+    ratios = match.get("ratios") or {}
+    if (match.get("minimum_ratio") != RATIO
+            or not re.fullmatch(r"[0-9a-f]{64}", match.get("manifest_sha256", ""))
+            or set(ratios) != set(PEERS)
+            or not all(type(v) in (int, float) and math.isfinite(v) and v >= RATIO
+                       for name in PEERS for phase in ("prefill", "decode")
+                       for v in [ratios[name].get(phase)])):
+        raise ValueError("unqualified whole-engine speed comparison")
+
+
 def release_files(receipt, result, license_bytes):
     if hashlib.sha256(license_bytes).hexdigest() != LICENSE_SHA:
         raise ValueError("source license mismatch")
@@ -130,6 +168,7 @@ def release_files(receipt, result, license_bytes):
             or kl["exact_rows"] != kl["rows"] or kl["max_kl"] != 0
             or result["julietta_sha256"] is not None):
         raise ValueError("unqualified compact model")
+    check_peers(receipt)
     summary = dict(receipt, source=SOURCE, revision=REVISION, rates=result["rates"],
                    checked_rows=kl["rows"], max_kl=kl["max_kl"])
     card = f"""---
@@ -209,8 +248,8 @@ def qualify(path, args):
     if flags is None:
         return
     engine_sha = digest(args.engine)
-    publishing_compact = args.publish_sha256 and dtype == "Q4_K"
-    index = Path(args.qsa_index) if publishing_compact and args.qsa_index != "off" else None
+    publishing = bool(args.publish_sha256)
+    index = Path(args.qsa_index) if publishing and args.qsa_index != "off" else None
     if index and digest(index) != QSA_SHA:
         raise ValueError("unexpected QSA index")
     result = measure(args.engine, args.dense, path, flags, args.evidence)
@@ -220,12 +259,14 @@ def qualify(path, args):
         raise ValueError("model or engine changed during measurement")
     receipt = dict(engine=engine_sha, dense=DENSE_SHA, candidate=sha, filename=filename,
                    result=digest(args.evidence / "result.json"))
-    if publishing_compact:
+    if publishing:
         receipt["placement"] = placement_evidence(args.evidence, index is not None)
         if index and digest(index) != QSA_SHA:
             raise ValueError("QSA index changed during benchmark")
         receipt["qsa_sha256"] = QSA_SHA if index else None
         receipt["practical"] = practical_evidence(args.practical_evidence, receipt)
+        receipt["comparison"] = peer_evidence(args.peer_manifest, args.evidence,
+                                              args.practical_evidence, receipt, result)
     (args.evidence / "verified.json").write_text(json.dumps(receipt, indent=2))
     if args.publish_sha256:
         from huggingface_hub import HfApi
@@ -242,6 +283,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--dense", type=Path, help="pinned Dense GGUF for verification")
     parser.add_argument("--publish-sha256", help="upload only the reviewed digest to " + REPO)
+    parser.add_argument("--peer-manifest", type=Path, help="matched comparison manifest for this exact run")
     parser.add_argument("--practical-evidence", type=Path, help="Dense/MoE results from muse_practical.py")
     add_runner(parser)
     args = parser.parse_args()

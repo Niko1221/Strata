@@ -29,8 +29,12 @@
 #include <cuda_fp16.h>
 
 #include "placement.hpp"
+#ifdef STRATA_MUSE_WIN_RELAY
+#include "muse_host_embedding.cuh"
+#endif
 #include "muse_split.hpp"
 #include "muse_history.hpp"
+#include "muse_draft.cuh"
 #include "muse_qk.cuh"
 #include "muse_attention.cuh"
 #include "muse_index.hpp"
@@ -71,6 +75,25 @@ std::string pci_address(int device) {
 }
 constexpr int kWarp = 32;
 constexpr int64_t kInitialContext = 16;
+static_assert(Runner::kMaxVerifyRows == draft::rows);
+
+// Leave the legacy single-digit switch and eight-row default unchanged.
+// The new switch controls prompt processing only, including the FP32 relay.
+int requested_prefill_rows() {
+    const char* width = std::getenv("STRATA_MUSE_PREFILL_ROWS");
+    if (width && *width) {
+        if (*width >= '1' && *width <= '8' && !width[1]) return *width - '0';
+        if (!std::strcmp(width, "16")) return 16;
+        if (!std::strcmp(width, "32")) return 32;
+        if (!std::strcmp(width, "64")) return 64;
+        if (!std::strcmp(width, "128")) return 128;
+        throw std::runtime_error("STRATA_MUSE_PREFILL_ROWS expects 1-8, 16, 32, 64 or 128");
+    }
+    width = std::getenv("STRATA_MUSE_PREFILL_BATCH");
+    if (!width) return int(Runner::kDefaultPrefillRows);
+    if (*width >= '2' && *width <= '8' && !width[1]) return *width - '0';
+    return 1;
+}
 
 void cuda_check(cudaError_t st, const char* what) {
     if (st != cudaSuccess) throw std::runtime_error(std::string("Muse-Glimmer CUDA: ") + what + ": " + cudaGetErrorString(st));
@@ -84,6 +107,27 @@ struct DevFree {
 using DevPtr = std::unique_ptr<void, DevFree>;
 
 int blocks_of(int64_t n) { return (int) ((n + kThreads - 1) / kThreads); }
+
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && __CUDACC_VER_MAJOR__ >= 12
+// Pass the IDs by value. CUDA copies the launch arguments before returning,
+// so no pageable H2D or outstanding host buffer needs to be synchronized.
+template<int Max> struct MuseInputIds { int32_t value[Max]; };
+template<int Max>
+__global__ void k_muse_input(int* cursor, int position, int32_t* dst, int rows,
+                             const __grid_constant__ MuseInputIds<Max> packet) {
+    const int t = int(threadIdx.x);
+    if (!t) *cursor = position;
+    if (t < rows) dst[t] = packet.value[t];
+}
+
+template<int Max>
+void submit_input(int* cursor, int position, int32_t* dst, int rows, const int32_t* src) {
+    MuseInputIds<Max> packet{};
+    std::copy_n(src, rows, packet.value);
+    k_muse_input<Max><<<1, (Max < 32 ? 32 : Max)>>>(cursor, position, dst, rows, packet);
+    cuda_check(cudaGetLastError(), "prompt IDs and graph position");
+}
+#endif
 
 /// F16 rows as Q8_0 blocks ({half d; int8 qs[32]}): iq_mmvq has no F16 kernel, and Q8_0 keeps an 8-bit
 /// mantissa per 32 values at half the bytes.  The CPU reference still reads the file's F16 exactly.
@@ -119,6 +163,33 @@ struct GpuMat {
 };
 
 // ---- kernels ---------------------------------------------------------------------------------------
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// Audit only. Keep Q4_K on the card and form the same F32 dot products
+// as k_gemv on dequantized weights, including the reduction order. This
+// isolates activation quantization from architecture and packing errors.
+__global__ void k_q4k_f32_gemv(const uint8_t* weights, const float* x, float* y, int cols) {
+    extern __shared__ float sh[];
+    const int g = int(threadIdx.x) / 32;
+    const int lane = int(threadIdx.x) & 31;
+    const int nb = cols / 256;
+    x += size_t(blockIdx.y) * cols;
+    y += size_t(blockIdx.y) * gridDim.x;
+    const uint8_t* row = weights + size_t(blockIdx.x) * nb * 144;
+    float sum = 0.f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* block = row + b * 144;
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
+        const int2 u = q4_batch::detail::scales(block, g/2, g & 1);
+        const int q = (block[16+(g/2)*32+lane] >> ((g&1)*4)) & 15;
+        const float w = __fmul_rn(dm.x * float(u.x), float(q)) - dm.y * float(u.y);
+        sum += w * x[b * 256 + threadIdx.x];
+    }
+    sum = block_sum(sum, sh);
+    if (!threadIdx.x) y[blockIdx.x] = sum;
+}
+
+#endif
 
 // Matvec output is token-major. Store K and V interleaved by token
 // before attention, which still ends at the individual query position.
@@ -199,13 +270,14 @@ std::vector<MatFootprint> footprints_of(const Config& cfg, const WeightSource& w
 // every matrix. Never turn a resident model into a streaming one just to
 // rebalance. The regular tier planner remains the final admission check.
 size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const PlacementOptions& o,
-                        uint64_t left, uint64_t right, size_t preferred) {
+                        uint64_t left, uint64_t right, size_t preferred, bool mapped_embedding = false) {
     const auto& g = cfg.g;
     std::vector<uint64_t> cost(size_t(g.n_layers), 0);
     auto feet = footprints_of(cfg, w);
-    if (!o.julietta_layer0.empty()) account_julietta(feet);
+    if (!o.julietta_layer0.empty()) account_julietta(feet, g.n_ff == 4992);
     for (const auto& m : feet) {
         if (m.layer < 0) {
+            if (mapped_embedding && m.name == "token_embd.weight") continue;
             auto& available = m.name == "token_embd.weight" ? left : right;
             if (available < m.bytes) return 0;
             available -= m.bytes;
@@ -219,7 +291,16 @@ size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const Placemen
     // planning. Charge those layers only. Leave the existing reserve for
     // the KV cache, workspace, CUDA runtime and later graph allocations.
     if (!o.qsa_path.empty()) {
-        constexpr uint64_t bytes = (640ull*6656 + 256)*sizeof(float);
+        uint64_t bytes = (640ull*6656 + 256)*sizeof(float);
+        if (o.host_map_embedding) {
+            const auto* gate = std::getenv("STRATA_HP_LIGHTCONE");
+            if (!gate || *gate != '0') bytes += sizeof(MuseCone);
+            const uint64_t scratch = 640ull * sizeof(float) *
+                                     std::max(int(Runner::kDefaultPrefillRows), requested_prefill_rows());
+            if (left < scratch || right < scratch) return 0;
+            left -= scratch;
+            right -= scratch;
+        }
         for (int64_t i=0; i<g.n_layers; ++i) {
             if (!full_attention_layer(g, i)) continue;
             if (cost[size_t(i)] > UINT64_MAX-bytes) return 0;
@@ -230,11 +311,28 @@ size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const Placemen
 }
 #endif
 
-TierBudget budget_of(const PlacementOptions& o, int device) {
+void check_mapped_options(const PlacementOptions& o) {
+    if (!o.host_map_embedding) return;
+#ifndef STRATA_MUSE_WIN_RELAY
+    throw std::runtime_error("Muse mapped embedding requires Windows CUDA");
+#else
+    if (o.vram_only) throw std::runtime_error("VRAM-only inference excludes host-mapped token embeddings");
+    const auto* direct = std::getenv("STRATA_MUSE_DIRECT_LOAD");
+    if (direct && !std::strcmp(direct, "0"))
+        throw std::runtime_error("Muse mapped embedding requires direct GGUF reads");
+    constexpr int64_t upper = INT64_MAX >> 20;
+    if (o.reserve_mib > upper || o.vram_budget_mib > upper || o.ram_budget_mib > upper)
+        throw std::runtime_error("Muse mapped embedding: budget overflow");
+#endif
+}
+
+TierBudget budget_of(const PlacementOptions& o, int device, uint64_t pending_index = 0) {
     TierBudget b;
     cuda_check(cudaSetDevice(device), "cudaSetDevice");
     size_t free_b = 0, total_b = 0;
     cuda_check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    // --print-placement has not allocated the QSA sidecar and scratch.
+    free_b = pending_index <= free_b ? free_b - size_t(pending_index) : 0;
     const int64_t reserve = (o.reserve_mib >= 0 ? o.reserve_mib : 1024) << 20;
     int64_t usable = (int64_t) free_b - reserve;
     if (o.vram_budget_mib >= 0) usable = std::min(usable, o.vram_budget_mib << 20);
@@ -250,17 +348,79 @@ TierBudget budget_of(const PlacementOptions& o, int device) {
     return b;
 }
 
-/// One forward matrix and where it lives: resident on the card, a host copy (pinned or pageable),
-/// or a range of the NVMe spill file, streamed into a staging slot when it is used.
+// Also used by the dry-run table, which never pins or reads a tensor.
+PlacementPlan model_placement(const std::vector<MatFootprint>& feet, const TierBudget& budget,
+                              const PlacementOptions& o, const Config& cfg, const WeightSource& w,
+                              int device, bool owns_input, int64_t& stage) {
+    auto result = plan_staged_matrices(feet, budget, stage);
+#ifdef STRATA_MUSE_WIN_RELAY
+    // Charge both staging slots and host memory to each GPU's plan
+    // before allocating. This does not enable host mapping for Q8_0.
+    if (!o.host_map_embedding && (!stage || cfg.g.n_expert != 4 || cfg.g.n_expert_used != 4 ||
+                                  cfg.g.n_ff % 256 == 0 ||
+                                  w.mat("blk.0.ffn_down_exps.weight").raw_type != 8))
+        return result;
+    // An opt-in request may still keep the ordinary staging plan, for
+    // instance when the table exceeds its pinned quota. Apply the same
+    // Windows floors to both shards and account for BOTH device slots.
+    // Delay this check until the mapping alternative has been considered:
+    // the original plan may exceed the limit while the mapped one fits.
+    const auto keep_original = [&]() -> PlacementPlan {
+        if (result.fits && stage) {
+            if (budget.vram_bytes >= 0) {
+                const auto limit = uint64_t(budget.vram_bytes);
+                if (uint64_t(stage) > limit / 2 ||
+                    result.tier_bytes[int(Tier::kVram)] > limit - 2 * uint64_t(stage))
+                    throw std::runtime_error("Muse embedding: ordinary staging slots exceed the VRAM budget");
+            }
+            host_embedding::check_plan_memory(result);
+        }
+        return std::move(result);
+    };
+    if (!o.host_map_embedding || !owns_input) return keep_original();
+    if (result.fits && !stage) {
+        std::fprintf(stderr, "CUDA %d Muse embedding stays in VRAM: resident placement fits\n", device);
+        return result;
+    }
+    const Mat table = w.mat("token_embd.weight");
+    if (table.raw_type != 12) {
+        std::fprintf(stderr, "CUDA %d Muse mapped embedding skipped: GGML type %u is not Q4_K\n",
+                     device, unsigned(table.raw_type));
+        return keep_original();
+    }
+    const auto bytes = host_embedding::table_bytes(table, cfg.g.n_vocab, cfg.g.n_embd);
+    if (bytes > uint64_t(budget.pinned_bytes)) {
+        std::fprintf(stderr, "CUDA %d Muse embedding needs %zu pinned bytes, budget %lld; using original plan\n",
+                     device, bytes, (long long)budget.pinned_bytes);
+        return keep_original();
+    }
+    if (!plan_mapped_embedding(feet, budget, bytes, result, stage)) {
+        std::fprintf(stderr, "CUDA %d Muse embedding: keeping original plan (no feasible transfer reduction)\n",
+                     device);
+        return keep_original();
+    }
+    const auto bus = host_embedding::device_bus(device);
+    host_embedding::check_plan_memory(result);
+    std::fprintf(stderr, "CUDA %d PCI %s Muse mapped embedding plan: %zu bytes, stage %lld bytes/slot\n",
+                 device, bus.c_str(), bytes, (long long)stage);
+#else
+    (void)o; (void)cfg; (void)w; (void)device; (void)owns_input;
+#endif
+    return result;
+}
+
+/// One forward matrix and where it lives: directly addressable on the device,
+/// or a host or NVMe copy streamed into a staging slot when it is used.
 struct TieredMat {
-    GpuMat resident;          // Tier::kVram
+    GpuMat resident;          // VRAM or the device alias of the mapped embedding
     std::string name;         // for the messages
     int64_t order = -1;       // its place in the forward's use order
     Tier tier = Tier::kVram;
     void* host = nullptr;     // the pinned or pageable host copy
     uint64_t spill_offset = 0;
     uint64_t bytes = 0;
-    int type = -1;            // the raw ggml type; -1: F32
+    int type = -1;            // the device type after any F16 conversion
+    bool source_q8 = false;   // tag 8 in the source, never an F16 upload
     int64_t rows = 0, cols = 0;
     int slot = -1;            // the staging slot, while a copy is in flight or the tensor is in use
     cudaEvent_t ready = nullptr;
@@ -294,6 +454,7 @@ public:
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
+        if (placement) check_mapped_options(*placement);
         if (placement && placement->reserve_mib >= 0)
             reserve_mib_ = uint64_t(placement->reserve_mib);
         const bool strict = placement && placement->vram_only;
@@ -301,9 +462,9 @@ public:
                        std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
             throw std::runtime_error("VRAM-only inference excludes diagnostic readback");
         const bool routed = placement && !placement->julietta_layer0.empty();
-        if (routed && (N != 6656 || FF != 5120 || g.n_layers != 52 ||
+        if (routed && (N != 6656 || (FF != 5120 && FF != 4992) || g.n_layers != 52 ||
                        g.n_expert != 4 || g.n_expert_used != 4))
-            throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K MoE-4 layout");
+            throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K or Q8_0 MoE-4 layout");
         if (placement && !placement->qsa_path.empty()) load_index(placement->qsa_path);
         if (placement != nullptr) plan(*placement, w);
         if (!first_) emb_ = make_tiered(w, "token_embd.weight", V, N);
@@ -344,7 +505,7 @@ public:
                 if (L.fixed_route.experts.empty())
                     L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
                 const auto dn = t("ffn_down_exps.weight");
-                if (!(l == 0 && routed) && !L.fixed_route.experts.empty() && N <= 6656 && FF == 5120 &&
+                if (!(l == 0 && routed) && !L.fixed_route.experts.empty() && N <= 6656 && FF > 0 && FF <= 5120 && FF % 256 == 0 &&
                     !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
                     L.compact = compact_down(w, dn, L.down_exps);
                 if (L.compact && !std::getenv("STRATA_MUSE_SEPARATE_GATE_UP"))
@@ -353,7 +514,7 @@ public:
                     L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
                     L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
                 }
-                if (l == 0 && routed) {
+                if (l == 0 && routed && FF == 5120) {
                     if (L.fixed_route.experts.empty() || L.gate_exps.tier != Tier::kVram ||
                         L.up_exps.tier != Tier::kVram || L.gate_exps.type != 12 || L.up_exps.type != 12)
                         throw std::runtime_error("Julietta requires resident Q4_K gate/up and a mechanical router");
@@ -362,6 +523,22 @@ public:
                     continue;
                 }
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
+                const bool q8_route = l == 0 && routed && FF == 4992;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+                if (!L.fixed_route.experts.empty() && !L.compact && L.down_exps.source_q8 &&
+                    FF > 0 && FF <= 5120 && FF % 32 == 0 && (sm_ == 86 || sm_ == 120) &&
+                    !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
+                    !std::getenv("STRATA_MUSE_SEPARATE_DOWN")) {
+                    L.q8_group = true;
+                    xq_cols_ = std::max<int64_t>(xq_cols_, 4 * FF);
+                }
+#endif
+                if (q8_route) {
+                    if (!L.q8_group || !L.gate_exps.source_q8 || !L.up_exps.source_q8)
+                        throw std::runtime_error("Julietta Q8_0 needs grouped mechanical experts on SM86 or SM120");
+                    load_julietta_q8(placement->julietta_layer0);
+                    L.julietta_q8 = true;
+                }
             } else {
                 L.fg = make_tiered(w, t("ffn_gate.weight"), FF, N);
                 L.fu = make_tiered(w, t("ffn_up.weight"), FF, N);
@@ -385,6 +562,9 @@ public:
         }
         const auto fused = std::count_if(layers_.begin(), layers_.end(),
             [](const Layer& l) { return !l.julietta && !l.fixed_route.experts.empty(); });
+        const auto grouped = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.q8_group; });
+        if (grouped)
+            std::fprintf(stderr, "CUDA %d Muse Q8_0 grouped down, four experts, %lld layers\n", dev_, (long long)grouped);
         if (fused) {
             std::fprintf(stderr, "CUDA %d Muse fused gate/up for %lld all-active layers\n", dev_, (long long) fused);
             moe_up_ = alloc((size_t) (4 * FF));
@@ -411,28 +591,78 @@ public:
         if ((!evolve || std::strcmp(evolve, "0") != 0) &&
             !std::getenv("STRATA_MUSE_SERIAL_PREFILL") && !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
             !std::getenv("STRATA_MUSE_GLIMMER_DUMP") && !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
-            std::all_of(stream_order_.begin(), stream_order_.end(), [](const auto* m) { return m->tier == Tier::kVram; }) &&
+            std::all_of(stream_order_.begin(), stream_order_.end(), [](const auto* m) { return directly_addressable(m->tier); }) &&
             std::none_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.julietta || (l.moe && !l.paired); })) {
-            const char* width = std::getenv("STRATA_MUSE_PREFILL_BATCH");
-            if (!width) batch_ = (int) kMaxPrefillRows;
-            else if (*width >= '2' && *width <= '8' && !width[1]) batch_ = *width - '0';
+            const int requested = requested_prefill_rows();
+            batch_ = std::min(requested, int(kDefaultPrefillRows));
             size_t free_bytes, total_bytes;
             cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "batch capacity");
             const size_t per_row = sizeof(float) * (4*N + 3*QW + 2*KVW + 2*FF +
                                                     (fused ? 3*19968 : 0) + xq_cols_ / 32 * 9);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (requested > int(kDefaultPrefillRows) && (sm_ == 86 || sm_ == 120)) {
+                // Include optional workspaces before committing to a width.
+                // The head and open-page snapshots never scale with the prompt.
+                const size_t extra_row = sizeof(float) * (g.n_head * muse_attn_stride + D)
+                                       + 512 * sizeof(int);
+                const size_t moe_scratch = g.n_expert > 1 ?
+                    size_t(g.n_expert) + size_t(g.n_expert_used) * FF + 2 * N : 0;
+                const size_t fixed = sizeof(float) * (
+                    kMaxVerifyRows * size_t(V) + index_.size() * (513 * 129 + kMaxVerifyRows * 128)
+                    + moe_scratch)
+                    + sizeof(draft::Network) + draft::window * sizeof(int32_t) + sizeof(draft::Prediction);
+                const uint64_t floor_mib = std::max<uint64_t>(64, reserve_mib_);
+                if (floor_mib <= (free_bytes >> 20)) {
+                    const size_t room = free_bytes - (floor_mib << 20);
+                    for (int width = requested; width > int(kDefaultPrefillRows); width /= 2) {
+                        if (room >= fixed && (room - fixed) / size_t(width) >= per_row + extra_row) {
+                            batch_ = width;
+                            break;
+                        }
+                    }
+                }
+            }
+#endif
             if (free_bytes < per_row * batch_ + V * sizeof(float) + (64u << 20)) batch_ = 1;
+            if (requested > int(kDefaultPrefillRows) && batch_ != requested)
+                std::fprintf(stderr, "CUDA %d Muse prefill requested %d rows, admitted %d\n",
+                             dev_, requested, batch_);
         }
         const int B = batch_;
+        constexpr int verify_rows = int(kMaxVerifyRows);
         // Allocate the additional head and QSA snapshots only when a
         // resident runner requests greedy suffix proposals.
         const auto* lookup = std::getenv("STRATA_MUSE_LOOKUP");
-        if (B == 8 && (sm_ == 86 || sm_ == 120) && lookup && !std::strcmp(lookup,"1") &&
-            V <= INT32_MAX / B && N >= 256) {
+        const bool neural = placement && !placement->julietta_draft.empty();
+        if (B >= verify_rows && (sm_ == 86 || sm_ == 120) && (neural || (lookup && !std::strcmp(lookup,"1"))) &&
+            V <= INT32_MAX / verify_rows && N >= 256) {
             size_t bytes=0, total=0;
             cuda_check(cudaMemGetInfo(&bytes,&total),"verification head capacity");
-            history_enabled_ = bytes > size_t(B) * (V + index_.size()*128) * sizeof(float) + (64u << 20);
+            history_enabled_ = bytes > size_t(verify_rows) * (V + index_.size()*128) * sizeof(float) + (64u << 20);
         }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (neural) {
+            serial_draft_ = !history_enabled_ && (sm_ == 86 || sm_ == 120) && g.n_expert == 4 &&
+                            g.n_expert_used == 4 && FF % 32 == 0 && FF % 256 != 0 &&
+                            std::all_of(layers_.begin() + first_, layers_.begin() + last_, [](const Layer& layer) {
+                                return layer.moe && !layer.fixed_route.experts.empty() && layer.down_exps.source_q8 &&
+                                       layer.gate_exps.source_q8 && layer.up_exps.source_q8;
+                            });
+            if (!history_enabled_ && !serial_draft_)
+                throw std::runtime_error("Julietta proposal needs eight resident rows or all-active Q8_0 on SM86 or SM120");
+            if (serial_draft_)
+                std::fprintf(stderr, "CUDA %d Muse Julietta Q8_0 target, sequential token verification\n", dev_);
+            if (first_ == 0) {
+                const auto weights = draft::read(placement->julietta_draft);
+                proposal_net_ = static_cast<draft::Network*>(alloc_bytes(sizeof(weights)));
+                proposal_in_ = static_cast<int32_t*>(alloc_bytes(draft::window*sizeof(int32_t)));
+                proposal_out_ = static_cast<draft::Prediction*>(alloc_bytes(sizeof(draft::Prediction)));
+                cuda_check(cudaMemcpy(proposal_net_, &weights, sizeof(weights), cudaMemcpyHostToDevice),
+                           "Julietta draft upload");
+                std::fprintf(stderr, "CUDA %d Muse Julietta neural draft, %d visible tokens, %d predictions\n",
+                             dev_, draft::window, draft::rows-1);
+            }
+        }
         const auto* active = std::getenv("STRATA_MUSE_QSA_PARALLEL");
         parallel_index_ = !index_.empty() && B > 1 && (sm_ == 86 || sm_ == 120) &&
                           (!active || std::strcmp(active,"0") != 0);
@@ -456,7 +686,11 @@ public:
         }
 #endif
         const char* tensor = std::getenv("STRATA_MUSE_IMMA");
-        allow_imma_ = B == 8 && (!tensor || std::strcmp(tensor, "0") != 0);
+        const auto* fp32 = std::getenv("STRATA_MUSE_Q4_ACTIVATION_FP32");
+        audit_q4_ = fp32 && !std::strcmp(fp32, "1");
+        if (audit_q4_)
+            std::fprintf(stderr, "CUDA %d Muse Q4_K audit using FP32 activations\n", dev_);
+        allow_imma_ = !audit_q4_ && B >= 8 && (!tensor || std::strcmp(tensor, "0") != 0);
         if (B > 1) {
             const auto* graph = std::getenv("STRATA_MUSE_GRAPH");
             if ((!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
@@ -464,7 +698,7 @@ public:
             for (auto& [layer, ix] : index_) {
                 // Positions 0..2050 touch pages 0..512. Reserve the partial
                 // page too so its first three keys survive the graph boundary.
-                if (history_enabled_) ix.partial = alloc(B * 128);
+                if (history_enabled_) ix.partial = alloc(verify_rows * 128);
                 ix.capacity = 513;
                 ix.keys.reset(alloc_raw(ix.capacity * 128));
                 if (ix.cone) ix.scores.reset(alloc_raw(ix.capacity));
@@ -473,13 +707,28 @@ public:
             value_batch_ = alloc(B * KVW);
             std::fprintf(stderr, "CUDA %d Muse prefill batch %d, causal KV\n", dev_, B);
         }
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        const auto* tail = std::getenv("STRATA_MUSE_PP_TAIL");
+        prompt_tail_ = B > 1 && (sm_ == 86 || sm_ == 120) && tail && !std::strcmp(tail, "1");
+#if __CUDACC_VER_MAJOR__ >= 12
+        const auto* input = std::getenv("STRATA_MUSE_GRAPH_INPUT");
+        // cursor_ is allocated only for stable device pointers, including
+        // an immutable mapped embedding owned by this model.
+        graph_input_ = cursor_ && input && !std::strcmp(input, "1");
+        packed_ids_ = graph_input_ && !first_ && tok_dev_ && directly_addressable(emb_.tier) &&
+                      emb_.type >= 0 && emb_.resident.raw;
+#endif
+        if (prompt_tail_ || graph_input_)
+            std::fprintf(stderr, "CUDA %d Muse prompt tail=%d graph input=%d packed IDs=%d\n",
+                         dev_, int(prompt_tail_), int(graph_input_), int(packed_ids_));
+#endif
         if (fused && std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.compact; }))
             compact_fg_ = alloc(B * 2 * 19968);
         x_ = alloc(B * N); h_ = alloc(B * N); q_ = alloc(B * QW); z_ = alloc(B * QW);
         o_ = alloc(B * QW); aout_ = alloc(B * N);
         fg_ = alloc(B * (B > 1 && fused ? std::max<int64_t>(FF, 19968) : FF));
         fu_ = alloc(B * FF); fd_ = alloc(B * N);
-        logits_ = alloc((history_enabled_ && last_ == g.n_layers ? B : 1) * V);
+        logits_ = alloc((history_enabled_ && last_ == g.n_layers ? verify_rows : 1) * V);
         if (std::getenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY") != nullptr) {
             // the test hook: both slots look occupied by not-yet-used tensors, so every streamed use
             // must take the cancel path (the state the real MoE-4 run once hit)
@@ -497,6 +746,15 @@ public:
 
     ~CudaModel() override {
         cudaSetDevice(dev_);
+#ifdef STRATA_MUSE_WIN_RELAY
+        if (mapped_embedding_) {
+            // A cancelled GEN may have a final graph or prefill in flight.
+            // Wait once at teardown, never per lookup or per graph replay.
+            const auto e = cudaDeviceSynchronize();
+            if (e != cudaSuccess)
+                std::fprintf(stderr, "CUDA %d Muse mapped teardown: %s\n", dev_, cudaGetErrorString(e));
+        }
+#endif
         graphs_.clear();
         for (TieredMat* m : stream_order_)
             if (m->ready != nullptr) cudaEventDestroy(m->ready);
@@ -577,13 +835,55 @@ public:
             return false;
         }
     }
-    size_t prefill_width() const override { return (size_t) batch_; }
+    size_t prefill_width() const override {
+        // Do not send an entire wide batch through the serial QSA transition.
+        // Consume the prefix, then use the existing scalar initializer at 2051.
+        if (batch_ > int(kDefaultPrefillRows) && !index_.empty() && pos_ <= 2051)
+            return size_t(std::min<int64_t>(batch_, std::max<int64_t>(1, 2051 - pos_)));
+        return size_t(batch_);
+    }
 
     size_t verify_width() const override {
         // Let the scalar step initialize each temporal bound at 2051.
-        if (!history_enabled_ || (!index_.empty() && pos_ + batch_ > 2051 &&
+        if (!history_enabled_ || (!index_.empty() && pos_ + int64_t(kMaxVerifyRows) > 2051 &&
                                   !(parallel_index_ && pos_ > 2051))) return 0;
-        return (size_t) batch_;
+        return kMaxVerifyRows;
+    }
+
+    bool serial_verification() const override { return serial_draft_; }
+    bool has_neural_draft() const override { return proposal_net_ != nullptr; }
+    bool propose(std::span<const int32_t> history, std::span<int64_t> ids,
+                 bool& offered, std::string& err) override {
+        offered = false;
+        if (!proposal_net_ || history.empty() || ids.size() != draft::rows ||
+            (!serial_draft_ && ids.size() != verify_width())) {
+            err = "invalid Julietta proposal request";
+            return false;
+        }
+        try {
+            const auto tail = history.last(std::min<size_t>(history.size(),draft::window));
+            cuda_check(cudaSetDevice(dev_), "Julietta draft device");
+            cuda_check(cudaMemcpy(proposal_in_, tail.data(), tail.size_bytes(), cudaMemcpyHostToDevice),
+                       "Julietta draft context");
+            cuda_check(draft::run(proposal_net_,proposal_in_,int(tail.size()),int(cfg_.g.n_vocab),proposal_out_),
+                       "Julietta proposal");
+            draft::Prediction p{};
+            cuda_check(cudaMemcpy(&p,proposal_out_,sizeof(p),cudaMemcpyDeviceToHost), "Julietta draft IDs");
+            if (!std::isfinite(p.margin) || p.ids[0] != history.back() || (p.offered != 0 && p.offered != 1))
+                throw std::runtime_error("invalid Julietta prediction");
+            if (p.offered) {
+                for (size_t j=0; j<ids.size(); ++j) {
+                    if (p.ids[j]<0 || p.ids[j]>=cfg_.g.n_vocab)
+                        throw std::runtime_error("Julietta proposal outside vocabulary");
+                    ids[j]=p.ids[j];
+                }
+                offered=true;
+            }
+            return true;
+        } catch (const std::exception& e) {
+            err=e.what();
+            return false;
+        }
     }
 
     bool history_forward(std::span<const int64_t> ids, std::span<int64_t> predictions,
@@ -636,14 +936,34 @@ public:
             return Runner::prefill_many(ids, scratch, err);
         return forward_step(ids.front(), scratch, err, last_ == cfg_.g.n_layers, nullptr, ids);
     }
+    bool can_finish_prompt(size_t rows) const override {
+        // No sparse-boundary changes, no speculative rows and no extra
+        // vocabulary storage. Earlier shards still forward the whole batch.
+        return prompt_tail_ && rows >= 2 && rows <= size_t(batch_) &&
+               rows <= kMaxPrefillRows && pos_ <= 2048 - int64_t(rows);
+    }
+    bool finish_prompt(std::span<const int64_t> ids, std::vector<float>& scratch,
+                       int64_t* best, std::string& err) override {
+        if (!can_finish_prompt(ids.size()) || last_ != cfg_.g.n_layers) {
+            err = "invalid final Muse prompt group";
+            return false;
+        }
+        return forward_step(ids.front(), scratch, err, false, best, ids, true);
+    }
     bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only,
-                      int64_t* best = nullptr, std::span<const int64_t> batch = {}) {
+                      int64_t* best = nullptr, std::span<const int64_t> batch = {}, bool last_only = false) {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab)
                 throw std::runtime_error("Muse-Glimmer CUDA: token " + std::to_string(token) + " is outside the vocabulary");
             cuda_check(cudaSetDevice(dev_), "cudaSetDevice");
             const int rows = batch.empty() ? 1 : (int) batch.size();
+            const int outputs = last_only ? 1 : rows;
+            if (rows > batch_ || rows > int(kMaxPrefillRows) ||
+                (best && outputs > int(kMaxVerifyRows)) ||
+                (last_only && (kv_only || last_ != g.n_layers || !can_finish_prompt(batch.size()))) ||
+                (rows > 1 && !last_only && last_ == g.n_layers && !kv_only && (!best || !history_enabled_)))
+                throw std::runtime_error("invalid Muse prompt or verification width");
             int32_t ids[kMaxPrefillRows];
             ids[0] = (int32_t) token;
             for (size_t i = 0; i < batch.size(); ++i) {
@@ -658,11 +978,21 @@ public:
             // Do not leave speculative copies of unused final-layer tensors in the slots.
             prefetch_skip_ = kv_only ? &layers_.back().wq : nullptr;
             prefetch_end_ = kv_only ? size_t(layers_.back().wv.order + 1) : stream_order_.size();
+            if (graph_input_) prefetch_end_ = 0;  // no staged tensors in this mode
             prefetch_next();
             if (first_ && !peer_input_) {
                 if (logits.size() != (size_t) (rows * N)) throw std::runtime_error("invalid layer handoff");
                 cuda_check(cudaMemcpy(x_, logits.data(), rows * N * sizeof(float), cudaMemcpyHostToDevice), "receive hidden state");
-            } else if (!first_) {   // the embedding: a quantized table through iq_embed_rows, else its row copied
+            }
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && __CUDACC_VER_MAJOR__ >= 12
+            else if (packed_ids_) {
+                if (rows <= int(kDefaultPrefillRows))
+                    submit_input<int(kDefaultPrefillRows)>(cursor_, int(pos_), tok_dev_, rows, ids);
+                else
+                    submit_input<int(kMaxPrefillRows)>(cursor_, int(pos_), tok_dev_, rows, ids);
+            }
+#endif
+            else if (!first_) {   // the embedding: a quantized table through iq_embed_rows, else its row copied
                 const GpuMat& E = use(emb_);
                 if (emb_.type >= 0 && E.raw != nullptr) {
                     cuda_check(cudaMemcpy(tok_dev_, ids, rows * sizeof(*ids), cudaMemcpyHostToDevice), "the token ids");
@@ -684,18 +1014,21 @@ public:
                 for (auto& entry : index_) reserve_index(entry.second, pos_ + rows - 1);
                 reserve_masks(size_t((pos_ + rows) / 4 + 1));
             }
-            // Keep file I/O, embedding, the two-GPU handoff and host
+            // Keep file I/O, changing IDs, the two-GPU handoff and host
             // readback outside capture. Each slot has one invariant shape.
             bool submitted = false;
-            if (cursor_ && (rows == 1 || rows == 8) && (index_.empty() || pos_ + rows <= 2051 || sparse)) {
-                muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
-                const int shape = sparse ? 10 : use_parallel_attention(rows) ? 5 : 0;
-                const int slot = shape + (rows == 8 ? (best ? 4 : 0) : kv_only ? 1 : best ? 2 : 3);
+            const int phase = sparse ? 2 : use_parallel_attention(rows) ? 1 : 0;
+            int slot = last_only ? -1 : MuseGraphs::slot(phase, rows, kv_only, best != nullptr);
+            if (cursor_ && slot < 0 && prompt_tail_ && rows > 1 && pos_ + rows <= 2048 &&
+                (last_only || !best))
+                slot = graphs_.recurring_tail(phase, rows, kv_only, best != nullptr, last_only);
+            if (cursor_ && slot >= 0 && (index_.empty() || pos_ + rows <= 2051 || sparse)) {
+                if (!packed_ids_) muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
                 submitted = graphs_.submit(dev_, slot, [&](cudaStream_t stream) {
-                    enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_);
+                    enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_, last_only);
                 });
             }
-            if (!submitted) enqueue_layers(rows, kv_only, best != nullptr, nullptr, nullptr);
+            if (!submitted) enqueue_layers(rows, kv_only, best != nullptr, nullptr, nullptr, last_only);
             if (kv_only) {
                 cuda_check(cudaGetLastError(), "prefill cache update");
                 if (!relay_prefill_) cuda_check(cudaDeviceSynchronize(), "prefill completion");
@@ -724,8 +1057,8 @@ public:
             }
             if (best) {
                 cuda_check(cudaGetLastError(), "greedy selection");
-                cuda_check(cudaMemcpy(ids, x_, rows*sizeof(*ids), cudaMemcpyDeviceToHost), "greedy token");
-                for (int j=0; j<rows; ++j) {
+                cuda_check(cudaMemcpy(ids, x_, outputs*sizeof(*ids), cudaMemcpyDeviceToHost), "greedy token");
+                for (int j=0; j<outputs; ++j) {
                     if (ids[j] < 0 || ids[j] >= V) throw std::runtime_error("invalid GPU token");
                     best[j] = ids[j];
                 }
@@ -744,11 +1077,19 @@ public:
     }
 
 private:
-    void enqueue_layers(int rows, bool kv_only, bool greedy, cudaStream_t stream, const int* cursor) {
+    void enqueue_layers(int rows, bool kv_only, bool greedy, cudaStream_t stream, const int* cursor,
+                        bool last_only) {
         const auto& g = cfg_.g;
         const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
         const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (packed_ids_) {
+            // Capture only reads of the permanent device ID buffer. In
+            // eager fallback the same work runs on the normal stream.
+            const auto& E = emb_.resident;
+            kernels::iq_embed_rows(E.type, E.raw, emb_row_bytes_, tok_dev_, rows, N, x_, stream);
+            launch_rms_norm(x_, nullptr, N, rows, 0.0f, stream);
+        }
         if (phase_) k_rope_table<<<rows,128,0,stream>>>(phase_,int(D),int(pos_),float(cfg_.rope_base),cursor);
 #endif
         // a gemv whose weight may be streamed: prefetch the next one while this runs
@@ -776,7 +1117,7 @@ private:
                                    cfg_.rms_eps,cursor,static_cast<uint64_t*>(ranks_.get()),
                                    static_cast<uint8_t*>(page_mask_.get()),mask_capacity_,ix.cone,
                                    static_cast<float*>(ix.scores.get()),stream,page_ids_,
-                                   greedy && rows>1 ? ix.partial : nullptr);
+                                   greedy && !last_only && rows>1 ? ix.partial : nullptr);
                 masks = static_cast<const uint8_t*>(page_mask_.get());
             } else
 #endif
@@ -788,7 +1129,7 @@ private:
                     ix.projection + 512 * 6656, h_, projected_, 6656);
                 muse_index_append_keys<<<(rows + 6) / 4, 128, 0, stream>>>(
                     projected_, static_cast<float*>(ix.keys.get()), ix.norms, (int) pos_, rows, cfg_.rms_eps, cursor,
-                    greedy && rows>1 ? ix.partial : nullptr);
+                    greedy && !last_only && rows>1 ? ix.partial : nullptr);
             } else if (indexed && (!per_row || (kv_only && l + 1 == g.n_layers))) {
                 for (int j = 0; j < rows; ++j) select_pages(it->second, h_ + j * N, pos_ + j);
             }
@@ -852,18 +1193,20 @@ private:
                            jt_weights_ + 4 * N, moe_fg_, fd_, true);
                 cuda_check(cudaGetLastError(), "Julietta top-3 dispatch");
             } else if (L.paired) {
+                const int width = int(L.down_exps.cols);
                 gemv_t(L.gate_exps, h_, compact_fg_);
                 if (rows == 1) {
-                    k_swiglu<<<blocks_of(19968), kThreads, 0, stream>>>(compact_fg_, compact_fg_ + 19968, 19968);
+                    k_swiglu<<<blocks_of(width), kThreads, 0, stream>>>(compact_fg_, compact_fg_ + width, width);
                     gemv_t(L.down_exps, compact_fg_, fd_);
                 } else {
-                    k_paired_swiglu<<<dim3(blocks_of(19968), rows), kThreads, 0, stream>>>(compact_fg_, fg_, 19968);
+                    k_paired_swiglu<<<dim3(blocks_of(width), rows), kThreads, 0, stream>>>(compact_fg_, fg_, width);
                     gemv_t(L.down_exps, fg_, fd_);
                 }
             } else if (L.compact) {
                 gemv_t(L.gate_exps, h_, moe_fg_);
                 gemv_t(L.up_exps, h_, moe_up_);
-                k_compact_swiglu<<<blocks_of(19968), kThreads, 0, stream>>>(moe_fg_, moe_up_, compact_fg_);
+                const int width = int(L.down_exps.cols);
+                k_compact_swiglu<<<blocks_of(width), kThreads, 0, stream>>>(moe_fg_, moe_up_, compact_fg_, width);
                 gemv_t(L.down_exps, compact_fg_, fd_);
             } else if (L.moe) {
                 Routing dynamic;
@@ -871,8 +1214,11 @@ private:
                 if (fixed) {
                     // Concatenated rows share the same input. Keep the four separate
                     // down projections and their original double-precision reduction.
-                    gemv_t(L.gate_exps, h_, moe_fg_);
-                    gemv_t(L.up_exps, h_, moe_up_);
+                    if (L.julietta_q8)
+                        jt_q8_rank<<<1, 256, 0, stream>>>(h_, jt_weights_, jt_order_, jt_mix_);
+                    int64_t shared_width = 0;
+                    gemv_t(L.gate_exps, h_, moe_fg_, &shared_width);
+                    gemv_t(L.up_exps, h_, moe_up_, &shared_width);
                     k_swiglu<<<blocks_of(4 * FF), kThreads, 0, stream>>>(moe_fg_, moe_up_, (int) (4 * FF));
                 } else {
                     gemv_t(L.router, h_, rl_);
@@ -891,6 +1237,17 @@ private:
                     done(L.gate_exps);
                     done(L.up_exps);
                 }
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+                if (L.q8_group) {
+                    kernels::quantize_q8_1_rows(moe_fg_, 4, FF, xq_, stream);
+                    const auto& dn = use(L.down_exps);
+                    jt_q8_down<<<unsigned(N), dim3(32, 4), 0, stream>>>(
+                        static_cast<const uint16_t*>(dn.raw), reinterpret_cast<const uint32_t*>(xq_),
+                        L.julietta_q8 ? jt_order_ : nullptr, fd_, int(FF / 32), int(N));
+                    done(L.down_exps);
+                } else
+#endif
+                {
                 const Routing& rt = fixed ? L.fixed_route : dynamic;
                 cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
                 const GpuMat& Dn = use(L.down_exps);
@@ -921,6 +1278,7 @@ private:
                 }
                 done(L.down_exps);
                 k_moe_finalize<<<blocks_of(N), kThreads, 0, stream>>>(moe_acc_, fd_, (int) N);
+                }
             } else {
                 // The paired Dense projection reads the two original matrices
                 // in a single grid. No repacking or duplicate weight allocation.
@@ -928,11 +1286,12 @@ private:
                 const auto& up = L.fu.resident;
                 int64_t ffn_cols = 0;
                 bool paired = false;
-                if (rows == 8 && allow_imma_ && gate.type == 12 && up.type == 12 &&
+                if (rows >= 8 && rows % 8 == 0 && allow_imma_ && gate.type == 12 && up.type == 12 &&
                     gate.raw && up.raw && gate.rows == up.rows && gate.cols == up.cols && FF * N >= (1 << 20)) {
                     kernels::quantize_q8_1_rows(h_, rows, N, xq_, stream);
                     ffn_cols = N;
-                    paired = q4_batch::tensor8(gate.raw, xq_, fg_, (int) N, (int) FF, sm_, stream, up.raw, fu_);
+                    paired = q4_batch::tensor8(gate.raw, xq_, fg_, (int) N, (int) FF, sm_, stream,
+                                               up.raw, fu_, rows / 8);
                     if (paired && !logged_pair_) {
                         cuda_check(cudaGetLastError(), "paired Dense Q4_K launch");
                         std::fprintf(stderr, "CUDA %d Muse Dense Q4_K IMMA 16x8x16 paired gate/up\n", dev_);
@@ -950,8 +1309,15 @@ private:
             dump_hidden(l, N);
         }
         if (last_ != g.n_layers) return;
-        launch_rms_norm(x_, out_norm_, N, rows, 0.0f, stream);
-        gemv_t(out_, x_, logits_);
+        // Verification needs all rows. A completed prompt needs exactly
+        // one distribution even if its last transformer pass was wide.
+        float* head = x_;
+        if (last_only) {
+            head += (rows - 1) * N;
+            rows = 1;  // gemv_t captures this local by reference
+        }
+        launch_rms_norm(head, out_norm_, N, rows, 0.0f, stream);
+        gemv_t(out_, head, logits_);
         k_head_finalize<<<blocks_of(rows*V), kThreads, 0, stream>>>(
             logits_, (int)(rows*V), cfg_.logit_softcap, cfg_.logit_scale);
         if (greedy) {
@@ -986,6 +1352,28 @@ private:
 
     float* jt_weights_ = nullptr;
     JuliettaRoute* jt_route_ = nullptr;
+
+    int* jt_order_ = nullptr;
+    bool jt_mix_ = true;
+    void load_julietta_q8(const std::string& path) {
+        constexpr size_t n = 4 * 6656;
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        char tag[8];
+        std::vector<float> coeff(n);
+        if (!file || file.tellg() != std::streamoff(8 + n * sizeof(float)) ||
+            !file.seekg(0).read(tag, 8) || std::memcmp(tag, "MGJQ8001", 8) ||
+            !file.read(reinterpret_cast<char*>(coeff.data()), n * sizeof(float)) ||
+            !std::all_of(coeff.begin(), coeff.end(), [](float x) { return std::isfinite(x); }))
+            throw std::runtime_error("invalid Julietta Q8_0 routing coefficients");
+        jt_order_ = static_cast<int*>(alloc_bytes(4 * sizeof(int)));
+        jt_weights_ = alloc(n);
+        cuda_check(cudaMemcpy(jt_weights_, coeff.data(), n * sizeof(float), cudaMemcpyHostToDevice),
+                   "Julietta Q8_0 router upload");
+        const char* mix = std::getenv("STRATA_MUSE_ROUTER_MIX");
+        jt_mix_ = !mix || *mix != '0';
+        std::fprintf(stderr, "CUDA %d Julietta Q8_0 layer 0, GPU ranked 4/4, canonical sum, mix %d\n",
+                     dev_, int(jt_mix_));
+    }
 
     void load_julietta(const std::string& path) {
         constexpr size_t bytes = julietta_bytes;
@@ -1033,7 +1421,7 @@ private:
             if (!gate || *gate != '0') ix.cone = static_cast<MuseCone*>(alloc_bytes(sizeof(MuseCone)));
             ix.norms = (const float*) upload_bytes(decoded.data() + weights, 256 * sizeof(float), "QSA norms");
         }
-        projected_ = alloc(640 * kMaxPrefillRows);
+        projected_ = alloc(640 * std::max(int(kDefaultPrefillRows), requested_prefill_rows()));
         std::fprintf(stderr, "CUDA %d Muse QSA loaded %zu layers, 512 pages of 4 tokens\n", dev_, index_.size());
     }
 
@@ -1102,6 +1490,8 @@ private:
         bool compact = false;
         bool paired = false;
         bool julietta = false;
+        bool julietta_q8 = false;
+        bool q8_group = false;
         Routing fixed_route;   // mechanical four-way split only
         TieredMat fg, fu, fd;            // the dense FFN
         TieredMat router, gate_exps, up_exps, down_exps;   // the expertified FFN
@@ -1120,20 +1510,10 @@ private:
                              : (m.name == "token_embd.weight" ? !first_ : last_ == cfg_.g.n_layers))
                 feet.push_back(m);
         }
-        if (!o.julietta_layer0.empty()) account_julietta(feet);
+        if (!o.julietta_layer0.empty()) account_julietta(feet, cfg_.g.n_ff == 4992);
         const TierBudget budget = budget_of(o, dev_);
         int64_t stage = 0;
-        PlacementPlan best;
-        for (int it = 0; it < 4; ++it) {
-            TierBudget b = budget;
-            if (b.vram_bytes >= 0) b.vram_bytes = std::max<int64_t>(0, b.vram_bytes - 2 * stage);
-            best = plan_matrix_placement(feet, b);
-            int64_t want = 0;
-            for (const PlacedMat& m : best.mats)
-                if (m.tier != Tier::kVram) want = std::max<int64_t>(want, (int64_t) m.bytes);
-            if (want == stage) break;
-            stage = want;
-        }
+        auto best = model_placement(feet, budget, o, cfg_, w, dev_, first_ == 0, stage);
         if (best.resident_overflow)
             throw std::runtime_error("Julietta layer-zero weights exceed available VRAM");
         if (o.vram_only && stage > 0)
@@ -1209,7 +1589,7 @@ private:
             // a tensor already used is skipped, never copied again: the cursor can fall behind the
             // use cursor (a deferred prefetch, then a use that prefetches its tensor directly), and
             // re-prefetching used tensors filled both slots with stale work
-            if (&m == prefetch_skip_ || m.tier == Tier::kVram || m.slot >= 0 || m.order <= use_seen_) {
+            if (&m == prefetch_skip_ || directly_addressable(m.tier) || m.slot >= 0 || m.order <= use_seen_) {
                 ++prefetch_cursor_;
                 continue;
             }
@@ -1249,7 +1629,7 @@ private:
         verify_staged(m, "copy");
     }
     const GpuMat& use(TieredMat& m) {
-        if (m.tier == Tier::kVram) return m.resident;
+        if (directly_addressable(m.tier)) return m.resident;
         if (m.slot < 0) {
             if (free_slot() < 0) {
                 // Both slots hold tensors ahead of this use: cancel the farthest one (it was never
@@ -1287,7 +1667,7 @@ private:
         return m.staged;
     }
     void done(TieredMat& m) {
-        if (m.tier == Tier::kVram) return;
+        if (directly_addressable(m.tier)) return;
         if (verify_stage()) std::fprintf(stderr, "DONE %s slot %d\n", m.name.c_str(), m.slot);
         cuda_check(cudaEventRecord(slot_done_[m.slot], nullptr), "the staging done event");
         if (stage_sync()) cuda_check(cudaDeviceSynchronize(), "the staging sync");
@@ -1392,15 +1772,17 @@ private:
         const int64_t n = cfg_.g.n_embd;
         if (n % 256) return false;
         const size_t stride = (n / 256) * 144;
+        const int64_t full = 4 * cfg_.g.n_ff;
+        const int64_t width = full == 20480 ? 19968 : full;
         for (const auto& name : {gate, up}) {
             const auto it = plan_index_.find(name);
             if (it != plan_index_.end() && plan_.mats[it->second].tier != Tier::kVram) return false;
             const Mat m = w.mat(name);
-            if (!m || !m.raw || m.raw_type != 12 || m.rows != 20480 || m.cols != n ||
+            if (!m || !m.raw || m.raw_type != 12 || m.rows != full || m.cols != n ||
                 m.raw_row_bytes != stride) return false;
         }
         out.name = gate;
-        out.rows = out.resident.rows = 2 * 19968;
+        out.rows = out.resident.rows = 2 * width;
         out.cols = out.resident.cols = n;
         out.type = out.resident.type = 12;
         out.bytes = stride * out.rows;
@@ -1408,9 +1790,13 @@ private:
         out.resident.raw = dst;
         for (const auto& name : {gate, up}) {
             const Mat m = w.mat(name);
-            copy_range(dst, m, 0, 15104 * stride, "gate/up prefix");
-            copy_range(dst + 15104 * stride, m, 15360 * stride, 4864 * stride, "gate/up suffix");
-            dst += 19968 * stride;
+            if (width == full) {
+                copy_range(dst, m, 0, width * stride, "gate/up aligned");
+            } else {
+                copy_range(dst, m, 0, 15104 * stride, "gate/up prefix");
+                copy_range(dst + 15104 * stride, m, 15360 * stride, 4864 * stride, "gate/up suffix");
+            }
+            dst += width * stride;
         }
         xq_cols_ = std::max(xq_cols_, n);
         return true;
@@ -1422,9 +1808,13 @@ private:
         if (it != plan_index_.end() && plan_.mats[it->second].tier != Tier::kVram) return false;
         const Mat m = w.mat(name);
         const size_t n = (size_t) cfg_.g.n_embd;
-        constexpr size_t block = 144, row = 78 * block;
+        constexpr size_t block = 144;
+        const int blocks = int(cfg_.g.n_ff / 256);
+        const bool padded = blocks == 20;
+        const int width = padded ? 19968 : 4 * blocks * 256;
+        const size_t row = (width / 256) * block;
         if (!m || !m.raw || m.raw_type != 12 || m.rows != 4 * n ||
-            m.cols != 5120 || m.raw_row_bytes != 20 * block) return false;
+            m.cols != cfg_.g.n_ff || m.raw_row_bytes != blocks * block) return false;
         size_t free_bytes = 0, total = 0;
         cuda_check(cudaMemGetInfo(&free_bytes, &total), "compact VRAM availability");
         const size_t bytes = 4 * n * m.raw_row_bytes;
@@ -1437,14 +1827,14 @@ private:
         auto src = temp(bytes), dst = temp(n * row), bad = temp(sizeof(unsigned));
         copy_range(src.get(), m, 0, bytes, "upload expert blocks");
         cuda_check(cudaMemset(bad.get(), 0, sizeof(unsigned)), "clear compact status");
-        k_pack_down<<<n, kThreads>>>((const unsigned*) src.get(), (unsigned*) dst.get(), (unsigned*) bad.get());
+        k_pack_down<<<n, kThreads>>>((const unsigned*) src.get(), (unsigned*) dst.get(), (unsigned*) bad.get(), blocks, padded);
         cuda_check(cudaGetLastError(), "compact Q4_K launch");
         unsigned invalid = 0;
         cuda_check(cudaMemcpy(&invalid, bad.get(), sizeof(invalid), cudaMemcpyDeviceToHost), "compact status");
         if (invalid) return false;
         out.name = name;
         out.rows = out.resident.rows = n;
-        out.cols = out.resident.cols = 19968;
+        out.cols = out.resident.cols = width;
         out.type = out.resident.type = 12;
         out.bytes = n * row;
         out.resident.raw = dst.get();
@@ -1465,6 +1855,7 @@ private:
         t.rows = rows;
         t.cols = cols;
         t.type = (m.raw != nullptr && m.raw_type != 0) ? (int) m.raw_type : -1;
+        t.source_q8 = t.type == 8;
         t.bytes = t.type >= 0 ? (uint64_t) m.raw_row_bytes * (uint64_t) rows
                              : (uint64_t) rows * (uint64_t) cols * sizeof(float);
         std::vector<uint8_t> requantized;   // F16 -> Q8_0, when the file's matrix is F16
@@ -1487,6 +1878,28 @@ private:
             cuda_check(cudaMalloc(&tok, kMaxPrefillRows * sizeof(int32_t)), "cudaMalloc for the token id");
             owned_.emplace_back(tok);
             tok_dev_ = (int32_t*) tok;
+        }
+        if (t.tier == Tier::kMappedEmbedding) {
+#ifdef STRATA_MUSE_WIN_RELAY
+            if (first_ || name != "token_embd.weight" || !tok_dev_ || t.type != 12 ||
+                t.bytes != plan_.tier_bytes[int(Tier::kMappedEmbedding)])
+                throw std::runtime_error("Muse mapped embedding: unexpected tensor or device");
+            t.resident.raw = host_embedding::load(mapped_embedding_, dev_, m, rows, cols, t.bytes);
+            // WDDM and other applications can change the free allocation
+            // budget while the table is loaded. Do not spend the reserve.
+            size_t available = 0, total = 0;
+            cuda_check(cudaMemGetInfo(&available, &total), "post-map VRAM capacity");
+            if (reserve_mib_ > (available >> 20) ||
+                plan_.tier_bytes[int(Tier::kVram)] > available - (reserve_mib_ << 20))
+                throw std::runtime_error("Muse mapped embedding: insufficient VRAM after host mapping");
+            t.resident.rows = rows;
+            t.resident.cols = cols;
+            t.resident.type = t.type;
+            xq_cols_ = std::max<int64_t>(xq_cols_, cols);
+            return t;
+#else
+            throw std::runtime_error("Muse mapped embedding requires Windows CUDA");
+#endif
         }
         if (t.tier == Tier::kVram) {
             if (!requantized.empty()) {
@@ -1563,23 +1976,36 @@ private:
             k_gemv<<<dim3((unsigned) nrows, batch), kThreads, (size_t) kThreads * sizeof(float), stream>>>(W.f32 + row0 * W.cols, x, y, (int) W.cols);
             return;
         }
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+        if (audit_q4_ && W.type == 12) {
+            const auto* src = static_cast<const uint8_t*>(W.raw) + size_t(row0) * (W.cols/256) * 144;
+            k_q4k_f32_gemv<<<dim3((unsigned)nrows, batch), 256, 256*sizeof(float), stream>>>(
+                src, x, y, (int)W.cols);
+            return;
+        }
+#endif
         if (!shared_cols || *shared_cols != W.cols) {
             kernels::quantize_q8_1_rows(x, batch, W.cols, xq_, stream);
             if (shared_cols) *shared_cols = W.cols;
         }
         const auto* ptr = (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols);
-        // Only use the measured Q4_K shapes. A partial prompt, an unaligned
-        // matrix, another GGML type or another device uses the normal kernel.
-        if (allow_imma_ && batch == 8 && W.type == 12 && W.cols * nrows >= (1 << 20) &&
-            q4_batch::tensor8(ptr, xq_, y, (int) W.cols, (int) nrows, sm_, stream)) {
+        // Run all complete eight-token groups in one grid. Tail rows and
+        // unsupported matrices use MMVQ with at most the original eight rows.
+        int done_rows = 0;
+        if (allow_imma_ && batch >= 8 && W.type == 12 && W.cols * nrows >= (1 << 20) &&
+            q4_batch::tensor8(ptr, xq_, y, (int) W.cols, (int) nrows, sm_, stream,
+                              nullptr, nullptr, batch / 8)) {
+            done_rows = (batch / 8) * 8;
             if (!logged_imma_) {
                 cuda_check(cudaGetLastError(), "Q4_K Tensor Core launch");
-                std::fprintf(stderr, "CUDA %d Muse Q4_K IMMA 16x8x16 prefill, 8 rows\n", dev_);
+                std::fprintf(stderr, "CUDA %d Muse Q4_K IMMA 16x8x16 prefill, %d rows\n", dev_, done_rows);
                 logged_imma_ = true;
             }
-            return;
         }
-        kernels::iq_mmvq(W.type, ptr, xq_, y, (int) W.cols, (int) nrows, batch, stream);
+        const size_t q8_stride = size_t(W.cols / 32) * 9;
+        for (; done_rows < batch; done_rows += 8)
+            kernels::iq_mmvq(W.type, ptr, xq_ + size_t(done_rows) * q8_stride, y + done_rows * nrows,
+                             (int) W.cols, (int) nrows, std::min(8, batch - done_rows), stream);
     }
 
     // ---- the tensors as files (the F32 widening is the default path's) ------------------------------
@@ -1640,8 +2066,19 @@ private:
     float* value_batch_ = nullptr;
     int batch_ = 1;
     bool history_enabled_ = false;
+    bool serial_draft_ = false;
+    draft::Network* proposal_net_ = nullptr;
+    int32_t* proposal_in_ = nullptr;
+    draft::Prediction* proposal_out_ = nullptr;
+#ifdef STRATA_MUSE_WIN_RELAY
+    // Declared before graphs_ so even exceptional teardown destroys graph
+    // resources before cudaFreeHost. Never store the alias in owned_.
+    host_embedding::Storage mapped_embedding_;
+#endif
     MuseGraphs graphs_;
     int* cursor_ = nullptr;
+    bool graph_input_ = false, packed_ids_ = false, prompt_tail_ = false;
+    bool audit_q4_ = false;
     bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;
     float* peer_out_ = nullptr;
     int peer_device_ = -1;
@@ -1747,6 +2184,7 @@ public:
         if (a == b || layers < 2) throw std::runtime_error("need two devices and at least two layers");
         int64_t cut = std::clamp<int64_t>(layers * pa.totalGlobalMem / (pa.totalGlobalMem + pb.totalGlobalMem), 1, layers - 1);
         PlacementOptions local = options ? *options : PlacementOptions{};
+        check_mapped_options(local);
         int peer = 0;
         if (local.vram_only) {
             cuda_check(cudaDeviceCanAccessPeer(&peer, a, b), "peer access check");
@@ -1792,7 +2230,9 @@ public:
             }
         }
         if (!peer && enabled("STRATA_HAKUA_EVOLVE") && enabled("STRATA_PSEUDO_P2P")) {
-            relay_ = std::make_unique<link::CudaPseudoP2PChannel>(a, b, size_t(cfg.g.n_embd) * sizeof(float) * 8, 2);
+            const auto relay_rows = std::max(int(kDefaultPrefillRows), requested_prefill_rows());
+            relay_ = std::make_unique<link::CudaPseudoP2PChannel>(
+                a, b, size_t(cfg.g.n_embd) * sizeof(float) * relay_rows, 2);
             if (!relay_->init()) {
                 // A failed pinned allocation may be recoverable on the old relay.
                 relay_.reset();
@@ -1806,6 +2246,26 @@ public:
         }
 #endif
         if (local.ram_budget_mib > 0) local.ram_budget_mib /= 2;
+#ifdef STRATA_MUSE_WIN_RELAY
+        if (local.host_map_embedding) {
+            // Prefer any all-VRAM split in the requested PCI order. Only
+            // the first shard may hold the input table. Neither GPU may
+            // borrow the other one's RAM or VRAM budget.
+            const auto left = budget_of(local, a), right = budget_of(local, b);
+            auto fit = fit_resident_cut(cfg, w, local, left.vram_bytes, right.vram_bytes, size_t(cut));
+            const bool resident = fit != 0;
+            if (!fit) {
+                const auto table = w.mat("token_embd.weight");
+                if (table.raw_type == 12 &&
+                    host_embedding::table_bytes(table, cfg.g.n_vocab, cfg.g.n_embd) <= uint64_t(left.pinned_bytes))
+                    fit = fit_resident_cut(cfg, w, local, left.vram_bytes, right.vram_bytes, size_t(cut), true);
+            }
+            if (fit) cut = int64_t(fit);
+            std::fprintf(stderr, "Muse embedding split: %s, PCI %s then %s, cut %lld/%lld\n",
+                         resident ? "VRAM" : fit ? "mapped candidate" : "tiered candidate",
+                         pci_address(a).c_str(), pci_address(b).c_str(), (long long)cut, (long long)layers);
+        }
+#endif
         a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
         b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
         if (peer) {
@@ -1856,9 +2316,29 @@ public:
         }
         return a_->prefill_many(ids, x, err) && b_->prefill_many(ids, x, err);
     }
+    bool can_finish_prompt(size_t rows) const override {
+        return !pending_.valid() && a_->position() == b_->position() &&
+               a_->can_finish_prompt(rows) && b_->can_finish_prompt(rows);
+    }
+    bool finish_prompt(std::span<const int64_t> ids, std::vector<float>& scratch,
+                       int64_t* best, std::string& err) override {
+        if (!can_finish_prompt(ids.size())) {
+            err = "invalid split Muse prompt tail";
+            return false;
+        }
+        return a_->prefill_many(ids, scratch, err) && b_->finish_prompt(ids, scratch, best, err);
+    }
     size_t verify_width() const override {
         if (pending_.valid() || a_->position()!=b_->position()) return 0;
         return std::min(a_->verify_width(),b_->verify_width());
+    }
+    bool serial_verification() const override {
+        return a_->serial_verification() || b_->serial_verification();
+    }
+    bool has_neural_draft() const override { return a_->has_neural_draft(); }
+    bool propose(std::span<const int32_t> history, std::span<int64_t> ids,
+                 bool& offered, std::string& err) override {
+        return drain(err) && a_->propose(history,ids,offered,err);
     }
     bool verify_history(std::span<const int64_t> ids, std::span<int64_t> predictions,
                         size_t& keep, std::vector<float>& scratch, std::string& err) override {
@@ -1935,13 +2415,27 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
         }
         auto feet = footprints_of(cfg, weights);
         if (!placement.julietta_layer0.empty()) {
-            if (cfg.g.n_embd != 6656 || cfg.g.n_ff != 5120 || cfg.g.n_layers != 52 ||
+            if (cfg.g.n_embd != 6656 || (cfg.g.n_ff != 5120 && cfg.g.n_ff != 4992) || cfg.g.n_layers != 52 ||
                 cfg.g.n_expert != 4 || cfg.g.n_expert_used != 4)
-                throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K MoE-4 layout");
-            account_julietta(feet);
+                throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K or Q8_0 MoE-4 layout");
+            account_julietta(feet, cfg.g.n_ff == 4992);
         }
-        const TierBudget budget = budget_of(placement, device);
-        return placement_table(plan_matrix_placement(feet, budget));
+        check_mapped_options(placement);
+        if (!placement.host_map_embedding)
+            return placement_table(plan_matrix_placement(feet, budget_of(placement, device)));
+        uint64_t pending_index = 0;
+        if (!placement.qsa_path.empty()) {
+            const auto* gate = std::getenv("STRATA_HP_LIGHTCONE");
+            const auto per_layer = (640ull * 6656 + 256) * sizeof(float) +
+                                   ((!gate || *gate != '0') ? sizeof(MuseCone) : 0);
+            pending_index = 640ull * sizeof(float) *
+                            std::max(int(Runner::kDefaultPrefillRows), requested_prefill_rows());
+            for (int64_t l = 0; l < cfg.g.n_layers; ++l)
+                if (full_attention_layer(cfg.g, l)) pending_index += per_layer;
+        }
+        const auto budget = budget_of(placement, device, pending_index);
+        int64_t stage = 0;
+        return placement_table(model_placement(feet, budget, placement, cfg, weights, device, true, stage));
     } catch (const std::exception& e) {
         err = e.what();
         return {};

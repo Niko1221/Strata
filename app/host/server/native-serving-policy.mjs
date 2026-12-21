@@ -5,7 +5,10 @@ import { q36KvFields, parseQ36KvCapabilities, verifiedQ36MemoryCapability } from
 import { q36MemoryRequest } from './q36-run-contract.mjs';
 
 const Q38_FAMILIES = new Set(['qwen', 'swift', 'coder', 'unsloth', 'gyro']);
-const RUNTIME_ARCH = {q38:'qwen4exp',q38dense:'qwen38_dense',q36:'qwen35moe',deepseek41:'deepseek41',hy4flash:'hy4flash',inkling2_loop:'inkling2_loop',ling32:'ling32'};
+const RUNTIME_ARCH = {q38:'qwen4exp',q38dense:'qwen38_dense',q36:'qwen35moe',deepseek41:'deepseek41',hy4flash:'hy4flash',inkling2_loop:'inkling2_loop',ling32:'ling32',nemochonk:'nemochonk'};
+// NemoChonk's GGUF launcher can persist these tokens (nemochonk_family.KV_FORMATS).
+// Pack launches plan their own KV. Neither adapter offers the Qwen menu.
+const NEMOCHONK_ENGINE_KV = new Set(['bf16', 'q8_0', 'q4_0']);
 export const DENSE_KV = ['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'];
 export const ORDINARY_KV = ['fp16', 'int8', 'q4_0', 'k8v4'];
 export const SERVING_FLAGS = {
@@ -21,6 +24,7 @@ export function nativeServingPolicy(config = {}, family = null, capability = nul
     : identity === 'hy4flash' || identity === 'hy4-flash' ? 'hy4flash'
     : identity === 'inkling2_loop' || identity === 'inkling-2-mini' ? 'inkling2_loop'
     : identity === 'ling32' || identity === 'ling-3.2-air' ? 'ling32'
+    : identity === 'nemochonk' ? 'nemochonk'
     : identity === 'qwen4exp' || Q38_FAMILIES.has(identity) ? 'q38' : 'unknown';
   const { binarySha256, ...marker } = capability ?? {};
   const kvCapability = id === 'q36' && /^[a-f0-9]{64}$/.test(binarySha256 ?? '') &&
@@ -31,6 +35,7 @@ export function nativeServingPolicy(config = {}, family = null, capability = nul
     : id === 'hy4flash' ? 'Tencent Hy4-Flash uses its own strata-hy4 engine with FP16 KV and DFly2 drafting.'
     : id === 'inkling2_loop' ? 'Inkling-2-Mini uses its own strata-inkling engine with native KV and DSpark drafting.'
     : id === 'ling32' ? 'Ling-3.2-Air uses its own context cache and MTP sidecar.'
+    : id === 'nemochonk' ? 'NemoChonk uses its own cache and draft layer. Generic KV and Spin(8) choices are unavailable.'
     : 'The serving adapter is unknown. Generic KV and Spin(8) choices are unavailable.';
   return { id, runtimeArch: RUNTIME_ARCH[id] ?? null, ordinaryKv: id === 'q38dense' ? [...DENSE_KV] : id === 'q38' ? [...ORDINARY_KV] : [], note, kvCapability,
     memoryCapability: id === 'q36' ? verifiedQ36MemoryCapability(memoryCapability) : null };
@@ -76,7 +81,10 @@ export function servingSettingsIssues(config, policy, { negotiating = false, mem
       reject('q36_memory', 'the retained run expectation does not match this engine or mode. Load the model again to create a new run.');
   }
   const combined = options(args, ['--kv']);
-  if (combined.length && (!['q38','q38dense'].includes(policy.id) || combined.some(o => o.malformed) || !policy.ordinaryKv.includes(combined.at(-1).value)))
+  if (combined.length && policy.id === 'nemochonk') {
+    if (config.arch !== 'nemochonk' || combined.length !== 1 || combined[0].malformed || !NEMOCHONK_ENGINE_KV.has(combined[0].value))
+      reject('kv', 'the saved NemoChonk configuration must specify --kv once with bf16, q8_0 or q4_0.');
+  } else if (combined.length && (!['q38','q38dense'].includes(policy.id) || combined.some(o => o.malformed) || !policy.ordinaryKv.includes(combined.at(-1).value)))
     reject('kv', 'ordinary --kv is unsupported or has an unknown format.');
   for(const field of ['output_language','dense_kv'])if(present(config[field])&&policy.id!=='q38dense')reject(field,'only supported by dense native.');
   if (policy.id === 'deepseek41') {

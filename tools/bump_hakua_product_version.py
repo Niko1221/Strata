@@ -254,7 +254,7 @@ def collect() -> dict[str, str]:
         (ROOT / "README.md").read_text(encoding="utf-8"),
     )
     sys.path.insert(0, str(ROOT / "tools" / "packaging"))
-    import full_windows as fw  # noqa: WPS433
+    import full_windows as fw
 
     nsi = (ROOT / "tools" / "packaging" / "full_installer.nsi").read_text(encoding="utf-8")
     m_nsi = re.search(r'FileVersion" "([^"]+)"', nsi)

@@ -719,6 +719,7 @@ ISSUE_WORDS = {
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
     "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
     "hy4_flash_gguf_needs_cuda13": hy4_flash.NO_GGUF_CUDA12,
+    "nemochonk_gguf_unsupported": nemochonk_family.GGUF_UNSUPPORTED_WORDS,
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -1195,16 +1196,21 @@ def plan_import(raw_path: str) -> dict:
     official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
     if official_deepseek is not None:
         return official_deepseek
-    nemo = nemochonk_files(path)                            # NemoChonk-Nano-95B-A7B: the Strata engine runs it
+    # The installed ncx component accepts packs only. An explicit integrated engine can preview
+    # a GGUF for the local path. A CLI executable on PATH is no evidence of a compatible engine.
+    nemo = None
+    if os.environ.get(nemochonk_family.EXE_ENV, "").strip():
+        selected = nemochonk_family.local_engine()
+        if selected and selected.name.lower() in ("strata", "strata.exe"):
+            nemo = nemochonk_files(path)
     if nemo:
         return {"source": str(path), "model_dir": str(nemo[0].parent), "scope": "local_gguf_candidate",
                 "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in nemo],
                 "file_count": len(nemo), "total_bytes": sum(f.stat().st_size for f in nemo), "metadata": None,
                 "candidate_selection": {"family": "nemochonk", "model": "local", "basis": "gguf_architecture", "expected_expert_types": [],
-                                        "expected_tensor_count": None,
-                                        "setup_args_hint": ["--family", "nemochonk", "--model", "local", "--gguf-dir", str(nemo[0].parent)]},
+                                        "expected_tensor_count": None, "launch_only": True},
                 "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
-                "messages": ["This is NemoChonk-Nano-95B-A7B: it runs in the Strata engine (strata.exe)."],
+                "messages": ["NemoChonk GGUF recognized for the selected local engine. Compatibility is unverified. The ncx component accepts .strata packs only."],
                 "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
                 "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
                 "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
@@ -1346,7 +1352,7 @@ def plan_import(raw_path: str) -> dict:
                 issues.append("unsupported_or_incomplete_tokenizer_metadata")
         elif metadata["tokenizer_model"] != "gpt2" or not metadata["tokenizer_tokens_present"] or \
                 not metadata["tokenizer_merges_present"]:
-            if arch == "qwen4exp":
+            if arch in ("qwen4exp", "nemochonk"):
                 issues.append("unsupported_or_incomplete_tokenizer_metadata")
     total_bytes = sum(item["bytes"] for item in files)
     model_dir = shards[0].parent
@@ -1402,12 +1408,10 @@ def plan_import(raw_path: str) -> dict:
             label = "Qwen3.8-27B" if (candidate or {}).get("geometry") != "q38-9b" else "Qwen3.5/3.8 dense 9B"
             messages.append(f"Plausible {label} native model. Native tensor admission and answer quality remain unverified. Original weights stay in place; MTP is off.")
     if metadata is not None and metadata["architecture"] == "nemochonk":
-        # Mistral 5 NemoChonk-Nano-95B-A7B as a community GGUF (Unsloth's UD-Q4_K_XL, AtomicChat's MXFP4_MOE ...): the engine strata-nemochonk reads it as it is, from the terminal.  The size name
-        # is the quant word of the file (strata_control/nemochonk_family.py community_size); the expert quantization is the maker's own, so no expert-type list is held against it.
-        candidate = {"family": "nemochonk", "model": nemochonk_family.community_size(shards[0]) or "GGUF", "basis": "nemochonk_gguf", "launch_only": True,
-                     "expected_expert_types": sorted(observed_experts)}
-        if not issues:
-            messages.append(f'NemoChonk GGUF runs from the terminal in this release: strata launch --family nemochonk --model-path "{shards[0]}"')
+        # #10327: the shipped ncx engine reads Strata's .strata packs only, never community .gguf files.
+        candidate = None
+        issues.append("nemochonk_gguf_unsupported")
+        messages.append(nemochonk_family.GGUF_UNSUPPORTED_WORDS)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1518,7 +1522,7 @@ def plan_import(raw_path: str) -> dict:
         )
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13", "nemochonk_gguf_unsupported"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
         expected = set(candidate["expected_expert_types"])

@@ -1657,7 +1657,7 @@ async function api(req, res, path, method, url) {
     }
     try {
       if (museChat.active()) return error(res,409,'Stop Muse chat first');
-      const result = await museBench.benchmark(key,prompt,selection?.local);
+      const result = await museBench.benchmark(key,prompt,selection?.local,undefined,selection?.qsa);
       return json(res,200,selection ? {...result, cards:selection.chosen} : result);
     }
     catch { return json(res,500,{error:'Muse-Glimmer benchmark failed. Check the local paths and memory budgets.'}); }

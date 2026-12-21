@@ -4214,6 +4214,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BLOB_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1974,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43e44ac3b7",
+   "first_date": "2026-11-19",
+   "since": "v0.2.17",
+   "last_commit": "43e44ac3b7",
+   "last_date": "2026-11-19",
+   "status": "research",
+   "owner": "program",
+   "note": "[reviewed] #6166, opt-in diagnostic (Windows file tier, off by default): re-read every expert blob the direct reader delivered through a buffered handle and compare, to tell a corrupt direct read from a poisoned cache slot (#879).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BLOB_VERIFY_DELAY_SEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1977,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43e44ac3b7",
+   "first_date": "2026-11-19",
+   "since": "v0.2.17",
+   "last_commit": "43e44ac3b7",
+   "last_date": "2026-11-19",
+   "status": "research",
+   "owner": "program",
+   "note": "[reviewed] #6166: seconds the blob verifier (STRATA_BLOB_VERIFY) holds off at start, so the start-up fill is not slowed.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BW_Q4",
    "backends": [
     "cuda-hip"
@@ -10615,6 +10681,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ERGO_FULL_LOGITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ergo/ergo_main.cpp",
+     "line": 237,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GREEDY_READBACK.md:10"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Return the full vocabulary to the host for reference checks.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ESIMD_DBG",
    "backends": [
     "sycl"
@@ -11216,6 +11312,41 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/EXPERTDEC.md:27)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXPERTS_SEQ_READAHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1092,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:332"
+   ],
+   "first_commit": "dc3ace6a0c",
+   "first_date": "2026-11-19",
+   "since": "v0.2.17",
+   "last_commit": "dc3ace6a0c",
+   "last_date": "2026-11-19",
+   "status": "research",
+   "owner": "program",
+   "note": "[reviewed] #5561, opt-in (Linux file tier, off by default): mark the mapped expert files MADV_SEQUENTIAL so each page fault reads the drive's read-ahead window; for experts much larger than the file cache. Author's numbers only (follow-up turns 65 to 24 s on one PC).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16908,6 +17039,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HAKUA_EVOLVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 570,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:177",
+    "docs/CUDA_MUSE_135.md:383",
+    "docs/MUSE_MOE4.md:283"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Allow eligible acceleration paths. Set to 0 for the scalar reference.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HALO_Q4",
    "backends": [
     "cuda-hip",
@@ -18520,6 +18683,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_COS_DEBUG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 198,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Inspect mixing agreement in the prefill diagnostics.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_PERSIST",
    "backends": [
     "cuda-hip"
@@ -19014,6 +19205,34 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:1118), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_SHRINK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 205,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Control the experimental shrinkage applied to the mixing matrix.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52115,6 +52334,949 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MUSE_CLI_TOP1",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 872,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Copy a single greedy result on supported CLI requests.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DIRECT_LOAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 320,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 718,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 765,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:221"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Windows uses the same exclusive handles for bounded direct transfers.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DISABLE_FUSION",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 493,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_RESEARCH.ja.md:105"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Keep expert gate and up matrices separate for comparison.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_EXPERT_PROBE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 460,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 508,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 573,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 777,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 1212,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_RESEARCH.ja.md:37"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Capture expert values for an offline check.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FULL_LOGITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 389,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 874,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/strata_cli/muse_bench.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:53"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Request the original full vocabulary for comparison.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FULL_PROMPT_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 572,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 775,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:147"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Keep intermediate prompt output projections in reference runs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FUSED_QK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 653,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:290"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Combine query and key work on supported shapes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GLIMMER_DUMP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 461,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 573,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 776,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 1884,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 2123,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Write layer values to the selected diagnostic folder.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GLIMMER_STAGE_SYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 1503,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Synchronize each transfer for stage debugging.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GLIMMER_TEST_OCCUPY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 704,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use a synthetic allocation in placement tests.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GLIMMER_VERIFY_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 1477,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Compare weights before and after staging.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 667,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:174"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use a reusable CUDA graph when the selected layout permits.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GRAPH_INPUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 686,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Reuse the graph input buffer for supported token steps.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_HOST_MAP_EMBED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 570,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Read selected Q4_K embedding rows from mapped pinned RAM under VRAM pressure.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 660,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:173"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Allow eligible integer Tensor Core tiles in Q4_K prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_KV_HINT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 788,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:343"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use the attention history hint in compatible configurations.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_LOOKUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 615,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Allow verified prompt lookup proposals.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PARALLEL_ATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 641,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:235"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Run independent attention work concurrently where possible.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PP_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 683,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use the batched path for supported partial prompt tiles.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PREFILL_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 92,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:171",
+    "docs/CUDA_MUSE_135.md:172"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Legacy prefill width control.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PREFILL_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 83,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Requested number of prompt positions in one batch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_Q4_ACTIVATION_FP32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 661,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use FP32 activations in the Q4_K reference path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_QSA_PARALLEL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 638,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:236"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Parallelize supported QSA index work.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_ROOFLINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 2143,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CUDA_MUSE_135.md:310"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Report the transfer and compute estimate for diagnostics.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_ROUTER_MIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_julietta.cuh",
+     "line": 103,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:141"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Mix router scores before ordering experts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_SEPARATE_DOWN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 508,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use independent down projections for comparison.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_SEPARATE_GATE_UP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 510,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:143"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use separate gate and up projections for comparison.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_SERIAL_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 572,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 2122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:53"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Use the serial prefill reference.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_VRAM_ONLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 568,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "app/host/server/muse-bench.mjs",
+    "app/host/server/muse-chat.mjs",
+    "app/host/server/muse-selection.mjs",
+    "terminal/strata_cli/muse_bench.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "app/host/server/muse-selection.mjs",
+     "line": 30,
+     "value": "'1'"
+    }
+   ],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/muse_bench.py",
+     "line": 109
+    }
+   ],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:197"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Require device residency and hardware P2P for a two-card run.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NAN_GUARD",
    "backends": [
     "cuda-hip"
@@ -52417,6 +53579,36 @@
    "status": "",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEMO_FULL_LOGITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nemochonk_main.cpp",
+     "line": 332,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:53"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Keep the full host sampling path for Nemo.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66897,6 +68089,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_CKPT_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2233,
+     "backend": "cuda-hip",
+     "fn": "envn"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6508: token interval between GDN state checkpoints in strata-q36",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_CKPT_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2232,
+     "backend": "cuda-hip",
+     "fn": "envn"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6508: max GDN state checkpoints kept in strata-q36 serve mode",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_DRAFT_VOCAB",
    "backends": [
     "cuda-hip"
@@ -67084,6 +68342,102 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_KEEP_STAGING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4361,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e420271229",
+   "first_date": "2026-11-19",
+   "since": "v0.2.17",
+   "last_commit": "e420271229",
+   "last_date": "2026-11-19",
+   "status": "rollback",
+   "owner": "core",
+   "note": "=1: the old q36 hybrid-fit plan with the staging pair, no fallback without it (RESULTS-0217-FIXENG.md)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_MTP_SAMPLED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4777,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4777,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4903,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4903,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5180,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5180,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6536: allow MTP drafting on sampled (non-greedy) strata-q36 requests",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_NO_EXT",
    "backends": [
     "cuda-hip"
@@ -67220,6 +68574,222 @@
    "status": "default",
    "owner": "qwen35",
    "note": "[auto] on unless set to 0 (src/qwen35/q36_engine.cu:1577)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_FIXED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3510,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: keep strata-q36 peer-device expert placement fixed without dynamic swaps",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_SWAPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3513,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: dynamic expert swaps on strata-q36 peer device",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_SWAP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3518,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "512",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: VRAM budget in MiB for strata-q36 peer-device expert swaps",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_SWAP_QUIET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3524,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: suppress per-swap diagnostic logs in strata-q36 peer mode",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4476,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "research",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: diagnostic check comparing peer-device vs local expert outputs",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_PEER_VS_C0",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3210,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3365,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4391,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4476,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "research",
+   "owner": "qwen35/q36",
+   "note": "PR #6425: diagnostic benchmark comparing peer-device vs card-0 latency",
    "retire_after": "",
    "retired_in": ""
   },
@@ -95176,6 +96746,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_WDDM_SHARED_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4234,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2048",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d4ed2dfefa",
+   "first_date": "2026-11-19",
+   "since": "v0.2.17",
+   "last_commit": "d4ed2dfefa",
+   "last_date": "2026-11-19",
+   "status": "rollback",
+   "owner": "core",
+   "note": "Windows: the WDDM shared-segment cut of the resident complement (two or more CUDA devices) keeps this many MiB (default 2048) (RESULTS-0217-FIXWIN.md, #3725)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_WDDM_VRAM_FLOOR",
    "backends": [
     "cuda-hip"
@@ -96099,6 +97702,164 @@
    "note": "Off switch of the calibrated expert profile (0.2.33): on a CUDA GGUF install setup / `strata update` / Load publishes terminal/data/qwen4_strp_ranks.bin as expert-profile-40x256.bin and migrates an unmodified uniform profile (sha 2d2b771d...) to it (golden top-1 / KL equal or slightly better, decode +4..+30% on a spilling 12 GB card; answers change at noise level). STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the environment those commands run in: no profile is published or migrated (the uniform profile is written when none exists), and an already-published profile is never touched in either direction. SYCL / HIP / Metal are not affected. Python-side only: no engine code reads it.",
    "where": {
     "terminal/strata_control/qwen4_family.py": "STRP_PROFILE_ENV = \"STRATA_QWEN4_STRP_PROFILE\""
+   }
+  },
+  {
+   "name": "STRATA_NEMOCHONK_SOURCE",
+   "kind": "env",
+   "family": "nemochonk",
+   "status": "opt-in",
+   "default": "",
+   "note": "a base URL that holds the NemoChonk-Nano-95B-A7B files (the packs at its root, the tokenizer files under tokenizer/); the shipped sources of data/nemochonk-sources.json count only once `released` is true",
+   "where": {
+    "terminal/strata_control/nemochonk_family.py": "SOURCE_ENV = \"STRATA_NEMOCHONK_SOURCE\""
+   }
+  },
+  {
+   "name": "STRATA_NEMOCHONK_SHOW",
+   "kind": "env",
+   "family": "nemochonk",
+   "status": "research",
+   "default": "",
+   "note": "1 lists NemoChonk-Nano-95B-A7B in the model list without a source or a file (the tests use it); the release itself is the one word released in data/nemochonk-sources.json",
+   "where": {
+    "terminal/strata_control/nemochonk_family.py": "SHOW_ENV = \"STRATA_NEMOCHONK_SHOW\""
+   }
+  },
+  {
+   "name": "--tier auto/A/B/C",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "auto",
+   "note": "where the experts go: auto lets Strata choose from video memory, RAM and disk (A all on the card, B the hot ones on the card and the rest in RAM, C part read from the SSD). The community engine has no flag for it yet: the choice is the run config's key nemochonk_tier and the words of the plan (nemochonk_fit.ENGINE_FLAGS[\"tier\"])",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "nemochonk_tier",
+    "terminal/strata_control/nemochonk_fit.py": "\"tier\": None"
+   }
+  },
+  {
+   "name": "--effort off/low/high/xhigh",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "high",
+   "note": "how much it thinks: low / high / max (xhigh) are the model card's levels, off leaves the [MODEL_SETTINGS] block out; written as the run config's reasoning_effort, a request can still ask the other way",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "reasoning_effort"
+   }
+  },
+  {
+   "name": "--kv bf16/q8_0/q4_0",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "bf16",
+   "note": "the attention memory format for the legacy PR #10138 engine's --kv; ncx (.strata packs) plans BF16 KV itself (1280 bytes a token and layer across the 8 sparse-attention layers) and does not take --kv",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
+    "terminal/strata_control/nemochonk_family.py": "KV_FORMATS"
+   }
+  },
+  {
+   "name": "--vision on/off",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "on",
+   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 40 GB discrete, gpu on 40 GB+ and unified memory, or --vision gpu|cpu / --vision-mode gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
+    "terminal/setup.py": "nemochonk_fetch_optional"
+   }
+  },
+  {
+   "name": "--mtp on/off (DMTP5)",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB VRAM) and Apple Silicon Mac; off elsewhere",
+   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): Fast Partial-MTP (0.35 GiB) is on by default on bw_big, bw_small (16 GB+), ada (24 GB+), ampere (24 GB+), volta (16 GB+), rdna4, rdna3 (20 GB+), rdna35 Strix Halo, sycl Arc Pro B70, gb10 DGX Spark, and Apple Silicon Mac (--spec-pack); refused on unsupported cards; explicit --mtp on|off or --drafting mtp|off always wins",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "dmtp5_wanted",
+    "terminal/strata_cli/launch/runner.py": "NemoChonk-Nano-95B-A7B"
+   }
+  },
+  {
+   "name": "--mtp-dir FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): the file that supplies the MTP head; not emitted for ncx .strata packs (which use --dmtp5)",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"mtp_file\": \"--mtp-dir\""
+   }
+  },
+  {
+   "name": "--mmproj FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): the picture reader; not emitted for ncx .strata packs (which use --vision / --vision-mode)",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"mmproj\": \"--mmproj\""
+   }
+  },
+  {
+   "name": "--elastic 1",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "auto in CUDA ncx (<=24.5 GiB or ctx > 128K)",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): CUDA VMM elastic KV/expert borrowing; CUDA ncx auto-enables elastic KV + VMM shrinkable PoolArena on <=24.5 GiB cards or ctx > 128K without needing this CLI flag",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"elastic\": \"--elastic\""
+   }
+  },
+  {
+   "name": "--ctx N",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "131072",
+   "note": "the context in tokens (4K to 1M); the model's own contexts are the list of nemochonk_family.CONTEXTS",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"ctx\": \"--ctx\""
+   }
+  },
+  {
+   "name": "--dmtp5 FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB); off elsewhere",
+   "note": "ncx/ncsy (the runtime of our .strata packs): the DMTP5 drafter shard (0.35 GiB Fast Partial-MTP); written by default on verified winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+, volta 16 GB+, rdna4, rdna3 20 GB+, rdna35, sycl B70, gb10) when the shard is on disk",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"dmtp5\": \"--dmtp5\""
+   }
+  },
+  {
+   "name": "--vision FILE --vision-mode cpu/gpu",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "cpu under 40 GB discrete, gpu on 40 GB+ and unified memory",
+   "note": "ncx/ncsy: the Vision shard and where its encoder runs (discrete cards <40 GB default to cpu to save ~2 GiB VRAM for hot experts; `--vision gpu|cpu`, `--vision-mode gpu|cpu`, config `nemochonk_vision_device`/`vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"vision_mode\": \"--vision-mode\""
+   }
+  },
+  {
+   "name": "--peer-device N",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "ncx (CUDA only): emitted only when two discrete CUDA cards hold 100 % of the routed experts in VRAM (tier A; peer EP-2 has no pool); otherwise runs single-GPU pool+RAM on the lead card",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"peer_device\": \"--peer-device\""
    }
   }
  ]

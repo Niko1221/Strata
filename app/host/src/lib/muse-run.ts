@@ -1,9 +1,18 @@
 import { useSyncExternalStore } from 'react';
 import { api } from './client';
 import { currentLanguage } from './i18n';
+import { Q8_LABEL, Q8_PRESET, Q8_ROUTE, Q8_DRAFT, Q8_BOTH } from './muse-variant';
 
 export const museText = (ja: string, en: string) => currentLanguage() === 'ja' ? ja : en;
-export const museLabel = (key: string) => key === 'julietta' ? 'Julietta Top-3' : key === 'dense' ? 'Dense' : 'MoE-4';
+export function museLabel(key: string) {
+  if (key === Q8_PRESET) return Q8_LABEL;
+  if (key === Q8_BOTH) return Q8_LABEL + ' · Julietta 4/4 + ' + museText('提案', 'draft');
+  if (key === Q8_ROUTE) return Q8_LABEL + ' · Julietta 4/4';
+  if (key === Q8_DRAFT) return Q8_LABEL + ' · ' + museText('Julietta 提案', 'Julietta draft');
+  if (key === 'julietta') return 'Julietta Top-3';
+  const model = key === 'dense' || key === 'dense-draft' ? 'Dense' : 'MoE-4';
+  return key.endsWith('-draft') ? model + ' · ' + museText('Julietta 提案', 'Julietta draft') : model;
+}
 export type MuseCard = {index: number; name: string; bus?: string};
 type Result = { text?: string; tokens: number[]; decode_tps: number; prefill_tps: number; cards: MuseCard[] };
 type Run = { key: string; busy: boolean; cards: MuseCard[]; result?: Result; error?: boolean };

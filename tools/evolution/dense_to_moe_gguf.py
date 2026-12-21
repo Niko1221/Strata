@@ -66,6 +66,7 @@ LIMITS (what this does not claim)
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import logging
 import re
 import struct
@@ -169,7 +170,7 @@ class GgufArray:
 class GgufHeader:
     """A GGUF's metadata records (raw bytes, in file order) and tensor directory; data stays on disk."""
 
-    def __init__(self, path: Path, *, external_payload_bytes: int = 0):
+    def __init__(self, path: Path, *, external_payload_bytes: int = 0, reader=None):
         self.path = Path(path)
         self.records: list[tuple[str, bytes]] = []      # (key, key + type + value, exactly as in the file)
         self.values: dict[str, object] = {}
@@ -177,15 +178,18 @@ class GgufHeader:
         self.version = 0
         self.alignment = DEFAULT_ALIGNMENT
         self.data_start = 0
-        self._size = self.path.stat().st_size + external_payload_bytes
-        with self.path.open("rb") as fh:
+        # Borrow an already exclusive, sequential stream without reopening its path.
+        self._size = (reader.size if reader is not None else self.path.stat().st_size) + external_payload_bytes
+        with (nullcontext(reader) if reader is not None else self.path.open("rb")) as fh:
             buf = bytearray()
             pos = 0
 
             def take(n: int) -> bytes:
                 nonlocal buf, pos
+                if reader is not None and pos + n > 64 << 20:
+                    raise ValueError("Muse GGUF header exceeds the 64 MiB reader limit")
                 while pos + n > len(buf):
-                    more = fh.read(max(64 << 20, n))
+                    more = fh.read(1 << 20 if reader is not None else max(64 << 20, n))
                     if not more:
                         raise ValueError(f"{self.path.name}: the header ends early")
                     buf += more

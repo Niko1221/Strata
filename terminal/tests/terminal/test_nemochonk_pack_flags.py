@@ -24,6 +24,10 @@ def card(i, gb):
     return {"index": i, "name": f"card{i}", "compute_cap": "8.6", "vram_gb": gb}
 
 
+def draft_card(i, gb):
+    return {"index": i, "name": "NVIDIA GeForce RTX 5090", "compute_cap": "12.0", "vram_gb": gb}
+
+
 def flags_of(args):
     return {a for a in args if str(a).startswith("--")}
 
@@ -47,10 +51,10 @@ class Sets(unittest.TestCase):
 class PackStarts(unittest.TestCase):
     def test_every_machine_ultra_and_compact(self):
         for build in ("Ultra", "Compact"):
-            for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "gpu"), (96.0, 128.0, "gpu")):
+            for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "cpu"), (32.0, 64.0, "cpu"), (96.0, 128.0, "gpu")):
                 for vision in (False, True):
                     for drafting in (False, True):
-                        out = N.launch_plan(build, [card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)
+                        out = N.launch_plan(build, [draft_card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)
                         a = out["args"]
                         tag = (build, gb, vision, drafting)
                         self.assertEqual(a[:2], ["--ctx", str(F.DEFAULT_CONTEXT)], tag)
@@ -59,7 +63,7 @@ class PackStarts(unittest.TestCase):
                         self.assertEqual("--vision" in a, vision, tag)
                         if vision:
                             self.assertEqual(a[a.index("--vision") + 1], "/m/V")
-                            self.assertEqual(a[a.index("--vision-mode") + 1], device, tag)              # the owner rule: under 24 GB the processor, from 24 GB the card
+                            self.assertEqual(a[a.index("--vision-mode") + 1], device, tag)              # 0.2.36 policy: <40 GB discrete defaults CPU, 40 GB+ GPU
                         else:
                             self.assertNotIn("--vision-mode", a)
                         self.assertEqual("--dmtp5" in a, drafting, tag)
@@ -73,18 +77,26 @@ class PackStarts(unittest.TestCase):
         self.assertEqual(out["args"][out["args"].index("--vision-mode") + 1], "cpu")
 
     def test_a_missing_shard_is_no_flag(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", vision=True)           # drafting asked for, pictures on, but neither file is on the disk
+        out = N.launch_plan("Ultra", [draft_card(0, 24)], 64.0, dmtp5="on", vision=True)     # drafting asked for, pictures on, but neither file is on the disk
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT)])
         self.assertFalse(out["dmtp5"])
         self.assertTrue(out["dmtp5_planned"])
 
     def test_two_cards_name_the_peer(self):
-        out = N.launch_plan("Ultra", [card(0, 24), card(1, 24)], 64.0)
+        # Peer mode requires 100 % expert VRAM fit (tier == "vram") on CUDA (#10329)
+        out = N.launch_plan("Compact", [card(0, 24), card(1, 24)], 64.0)
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT), "--peer-device", "1"])
         self.assertEqual(out["mode"], "split_pipeline")
-        asym = N.launch_plan("Ultra", [{**card(0, 12), "compute_cap": "8.9"}, {**card(1, 24), "compute_cap": "12.0"}], 64.0)
+        asym = N.launch_plan("Ultra", [{**card(0, 24), "compute_cap": "8.9"}, {**card(1, 32), "compute_cap": "12.0"}], 64.0)
         self.assertEqual(asym["args"][asym["args"].index("--peer-device") + 1], "0")           # the stronger card (index 1) leads, the other is the expert tier
         self.assertEqual(asym["mode"], "peer_direct")
+        # 2x12 GB (2x3060) Compact or 2x24 GB Ultra cannot fit 100 % of experts in VRAM -> single-GPU pool+RAM, no --peer-device
+        small_pair = N.launch_plan("Compact", [card(0, 12), card(1, 12)], 64.0)
+        self.assertNotIn("--peer-device", small_pair["args"])
+        self.assertEqual(small_pair["mode"], "single_gpu")
+        ultra_pair = N.launch_plan("Ultra", [card(0, 24), card(1, 24)], 64.0)
+        self.assertNotIn("--peer-device", ultra_pair["args"])
+        self.assertEqual(ultra_pair["mode"], "single_gpu")
 
     def test_a_vram_budget_is_ncxs_vram_gib(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, vram_budget_gib=20.0, cpu_threads=6)

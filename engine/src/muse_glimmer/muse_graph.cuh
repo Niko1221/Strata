@@ -11,9 +11,14 @@ namespace strata::muse_glimmer {
 // No weights or activation buffers are owned by the graph.
 class MuseGraphs {
     cudaStream_t capture_ = nullptr;
-    // Each attention phase has prompt, scalar KV, greedy, full-logit
-    // and multi-row verification shapes. Only verification writes every head.
-    std::array<cudaGraphExec_t, 15> exec_{};
+    // Each phase has distinct scalar, verification and prompt launch
+    // shapes. Never replay a wide prompt graph for a shorter tail.
+    static constexpr int shapes = 9;
+    // A single extra slot for repeated final groups, per model/device.
+    // A first sighting runs eagerly. Never alias a verification graph.
+    static constexpr int tail_slot = 3 * shapes;
+    std::array<cudaGraphExec_t, tail_slot + 1> exec_{};
+    int last_tail_ = -1, captured_tail_ = -1;
     bool disabled_ = false;
     unsigned replays_ = 0;
     unsigned recordings_ = 0;
@@ -28,6 +33,38 @@ class MuseGraphs {
     }
 
 public:
+    static int slot(int phase, int rows, bool kv_only, bool greedy) {
+        const int base = phase * shapes;
+        if (rows == 1) return base + (kv_only ? 1 : greedy ? 2 : 3);
+        if (rows == 8) return base + (greedy ? 4 : 0);
+        if (greedy) return -1;
+        switch (rows) {
+            case 16: return base + 5;
+            case 32: return base + 6;
+            case 64: return base + 7;
+            case 128: return base + 8;
+            default: return -1;
+        }
+    }
+
+    int recurring_tail(int phase, int rows, bool kv_only, bool greedy, bool last_only) {
+        if (disabled_ || phase < 0 || phase > 2 || rows < 2 || rows > 128) return -1;
+        const int key = ((phase * 129 + rows) << 3) | (int(kv_only) << 2) |
+                        (int(greedy) << 1) | int(last_only);
+        const bool repeated = last_tail_ == key;
+        last_tail_ = key;
+        if (captured_tail_ == key) return tail_slot;
+        if (!repeated) return -1;
+        auto& graph = exec_[tail_slot];
+        if (graph) {
+            const auto e = cudaGraphExecDestroy(graph);
+            if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+            graph = nullptr;
+        }
+        captured_tail_ = key;
+        return tail_slot;
+    }
+
     MuseGraphs() = default;
     MuseGraphs(const MuseGraphs&) = delete;
     MuseGraphs& operator=(const MuseGraphs&) = delete;
@@ -38,6 +75,7 @@ public:
             std::fprintf(stderr, "CUDA %d Muse graph recordings=%u replays=%u\n", device_, recordings_, replays_);
     }
     void clear() {
+        last_tail_ = captured_tail_ = -1;
         for (auto& graph : exec_) {
             if (graph) cudaGraphExecDestroy(graph);
             graph = nullptr;

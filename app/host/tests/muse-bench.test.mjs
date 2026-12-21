@@ -53,3 +53,35 @@ test('Julietta has a separate preset and shares the compact GGUF', async () => {
     });
   }
 });
+
+test('Julietta proposals use only an opted-in, absolute, host-configured sidecar', async () => {
+  const local = {
+    ...env, STRATA_MUSE_DENSE: resolve('dense.gguf'),
+    STRATA_MUSE_JULIETTA_LAYER0: resolve('layer0.mgjt'),
+    STRATA_MUSE_JULIETTA_DRAFT: resolve('下書き weights.bin'),
+  };
+  assert.deepEqual(presets(local), ['dense', 'moe4', 'julietta', 'dense-draft', 'moe4-draft']);
+  assert.deepEqual(presets({...local, STRATA_MUSE_MOE4: ''}), ['dense', 'dense-draft']);
+  for (const path of [undefined, '', 'relative', resolve('bad')+'\0', 123]) {
+    const bad = {...local, STRATA_MUSE_JULIETTA_DRAFT: path};
+    assert.deepEqual(presets(bad), ['dense', 'moe4', 'julietta']);
+    await assert.rejects(benchmark('moe4-draft', '', bad, assert.fail), /Unknown/);
+  }
+  for (const key of ['julietta-draft', '../mine', local.STRATA_MUSE_JULIETTA_DRAFT]) {
+    await assert.rejects(benchmark(key, '', local, assert.fail), /Unknown/);
+  }
+  for (const key of presets(local)) {
+    for (const prompt of ['', '東京は']) {
+      await benchmark(key, prompt, local, async (_, args) => {
+        const draft = key.endsWith('-draft');
+        assert.equal(args.includes('--prompt-env'), Boolean(prompt));
+        assert.equal(args[args.indexOf('--model-path') + 1], key.startsWith('dense') ? local.STRATA_MUSE_DENSE : local.STRATA_MUSE_MOE4);
+        assert.equal(args.includes('--julietta-layer0'), key === 'julietta');
+        assert.equal(args.includes('--julietta-draft'), draft);
+        assert.equal(args.includes(local.STRATA_MUSE_JULIETTA_DRAFT), draft);
+        if (draft) assert.equal(args[args.indexOf('--julietta-draft') + 1], local.STRATA_MUSE_JULIETTA_DRAFT);
+        return {stdout: '{}'};
+      });
+    }
+  }
+});

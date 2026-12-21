@@ -67,6 +67,8 @@ export const Q36_VALUE_FLAGS = new Set([
   '--model', '--native', '--max-new', '--pool-workers', '--gpu', '--max-context', '--ctx',
   '--chunk', '--prefill', '--tokens', '--n', '--force', '--emb', '--dump-full-logits',
   '--bench-pp', '--bench-tg', '--mtp', '--draft-vocab', '--batch', '--slots',
+  '--expert-profile', '--dump-expert-profile',
+  '--peer-device', '--peer-slots', '--peer-reserve-mib', '--peer-reserve',
   '--expert-vram', '--cpu-threads', '--expert-slots', '--hybrid-rows', '--q36-expert-store', '--q36-memory',
   '--prompt-cache', '--conversation-cache-mib', '--cache-type-k', '--cache-type-v',
 ]);
@@ -74,7 +76,9 @@ export const Q36_VALUE_FLAGS = new Set([
 export const Q36_SWITCH_FLAGS = new Set([
   '--no-token-graph', '--greedy', '--serve', '--no-graph', '--no-warmup', '--vision', '--batch-mtp', '--private-conversation-cache',
 ]);
-export const Q36_SUPPORTED_FLAGS = new Set([...Q36_VALUE_FLAGS, ...Q36_SWITCH_FLAGS]);
+// The native parser also accepts its own KV mode. The app uses verified typed
+// K/V capabilities and cannot forward an unverified generic --kv override.
+export const Q36_SUPPORTED_FLAGS = new Set([...Q36_VALUE_FLAGS, ...Q36_SWITCH_FLAGS, '--kv']);
 
 const PRIVATE_CACHE_FLAGS = new Set(['--prompt-cache', '--conversation-cache-mib']);
 
@@ -341,6 +345,10 @@ export function prepareQ36Launch(input = {}) {
     }
     if (takes) {
       if (!n) return fail('unsupported_setting', `${item} needs a value. The model was not started.`);
+      if (item.startsWith('--peer-') && (!/^\d+$/.test(value) || Number(value) > 2147483647 ||
+          (item === '--peer-device' && Number(value) < 1))) {
+        return fail('unsupported_setting', `${item} needs a valid peer value. The model was not started.`);
+      }
       if ((item === '--max-context' || item === '--ctx' || item === '--mtp' || item === '--batch' || item === '--slots') && !/^\d+$/.test(value)) {
         return fail('unsupported_setting', `${item} needs an integer. The model was not started.`);
       }

@@ -1,20 +1,152 @@
 """Run a fixed greedy Muse-Glimmer smoke benchmark through the native line protocol."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import re
+import struct
 import subprocess
 import sys
 
 
+Q8_PRESET = "moe4-q8_0"
+Q8_ROUTE = Q8_PRESET + "-julietta"
+Q8_DRAFT = Q8_PRESET + "-draft"
+Q8_BOTH = Q8_ROUTE + "-draft"
+Q8_KEYS = (Q8_PRESET, Q8_ROUTE, Q8_DRAFT, Q8_BOTH)
+PRESET_ENV = {"dense": "STRATA_MUSE_DENSE", "moe4": "STRATA_MUSE_MOE4",
+              **dict.fromkeys(Q8_KEYS, "STRATA_MUSE_MOE4_Q8_0")}
+
+
+def configure_target(parser, *, required):
+    choice = parser.add_mutually_exclusive_group(required=required)
+    choice.add_argument("--model-path", type=Path)
+    choice.add_argument("--preset", choices=tuple(PRESET_ENV),
+                        help="local Muse model, e.g. moe4-q8_0 uses STRATA_MUSE_MOE4_Q8_0")
+    parser.add_argument("--qsa-index", help="index path, auto for adjacent muse.qsa, or off (Q8_0 default)")
+
+
+def is_q8(args, model):
+    if getattr(args, "preset", None) in Q8_KEYS:
+        return True
+    table = os.getenv(PRESET_ENV[Q8_PRESET])
+    for name in (model, getattr(args, "model_path", None)):
+        if not name:
+            continue
+        path = Path(name)
+        if table and path.absolute() == Path(table).absolute():
+            return True
+        if re.search(r"(?:^|[-_. ])MoE[-_ ]?4[-_. ]+Q8_0(?:[._ -]|$)", path.name, re.IGNORECASE):
+            return True
+    return False
+
+
+def qsa_value(args, model):
+    q8 = is_q8(args, model)
+    if args.qsa_index == "auto":
+        return None
+    if q8 and args.qsa_index is None:
+        return "off"
+    return args.qsa_index
+
+
+def validate_layer0(path, q8):
+    # Q8 holds a router only and never skips an expert. Q4 stores the
+    # projection as well and places its identifier at the END of the file.
+    file = Path(path).expanduser().resolve(strict=True)
+    expected = b"MGJQ8001" if q8 else b"MGJT0001"
+    size = 8 + 4 * 6656 * (4 if q8 else 4 + 19968)
+    if file.is_file() and file.stat().st_size == size:
+        with file.open("rb") as stream:
+            if not q8:
+                stream.seek(-8, os.SEEK_END)
+            if stream.read(8) == expected:
+                if q8:
+                    body = stream.read(size - 8)
+                    if (len(body) != size - 8 or stream.read(1) or
+                            not all(math.isfinite(value) for (value,) in struct.iter_unpack("<f", body))):
+                        raise ValueError("Invalid MGJQ8001 router weights")
+                return file
+    raise ValueError(f"--julietta-layer0 requires {expected.decode('ascii')} ({size} bytes)")
+
+
+def configure_julietta(parser):
+    # Compatibility depends on the target, which may appear after either flag.
+    parser.add_argument("--julietta-layer0", type=Path, metavar="FILE",
+                        help="Q8_0 MGJQ8001 orders all 4 experts. Q4_K MGJT0001 selects 3.")
+    parser.add_argument("--julietta-draft", type=Path, metavar="FILE",
+                        help="same-vocabulary MGDRAFT1 file, can combine with the Q8_0 router only")
+
+
+def prepare_target(args, *, chat=False):
+    preset = getattr(args, "preset", None)
+    if preset:
+        key = PRESET_ENV[preset]
+        value = os.getenv(key)
+        if not value or not Path(value).is_absolute():
+            raise ValueError(f"{preset} needs an absolute path in {key}")
+        args.model_path = Path(value)
+    elif chat and not args.model_path:
+        args.model_path = os.getenv("STRATA_MUSE_MOE4")
+    if not args.model_path:
+        raise ValueError("Provide --model-path or configure --preset")
+    args.model_path = Path(args.model_path)
+    q8 = is_q8(args, args.model_path)
+    # Resolve the route and proposal independently. Never borrow a Q4
+    # sidecar implicitly, even if both model presets are configured.
+    for target, field, key in ((Q8_ROUTE, "julietta_layer0", "STRATA_MUSE_JULIETTA_Q8_LAYER0"),
+                               (Q8_DRAFT, "julietta_draft", "STRATA_MUSE_JULIETTA_Q8_DRAFT")):
+        if preset in (target, Q8_BOTH) and getattr(args, field) is None:
+            sidecar = os.getenv(key)
+            if not sidecar or not Path(sidecar).is_absolute():
+                raise ValueError(f"{preset} needs an absolute path in {key}")
+            setattr(args, field, Path(sidecar))
+    if args.julietta_layer0 is not None:
+        if args.julietta_draft is not None and not q8:
+            raise ValueError("Julietta routing and draft can only be combined on Q8_0")
+        args.julietta_layer0 = validate_layer0(args.julietta_layer0, q8)
+    if not q8:
+        if chat and args.qsa_index is None:
+            args.qsa_index = os.getenv("STRATA_MUSE_QSA_INDEX")
+        return
+    if getattr(args, "device", None) is None and not args.gpus:
+        args.gpus = os.getenv("STRATA_MUSE_GPUS")
+    for attr in ("vram_budget_mib", "ram_budget_mib"):
+        if attr == "ram_budget_mib" and (args.vram_only or os.getenv("STRATA_MUSE_VRAM_ONLY") == "1"):
+            continue
+        value = getattr(args, attr)
+        if value is None:
+            setting = os.getenv("STRATA_MUSE_" + attr.upper())
+            value = int(setting) if setting else None
+        if value is not None and not 0 <= value <= 1048576:
+            raise ValueError(f"Invalid {attr} for Q8_0")
+        setattr(args, attr, value)
+
+
+def check_experts(args, model, header):
+    # Check the stored expert blocks too. Renaming a Q8 file must not make
+    # it eligible for the Q4_K-only layer-zero projection.
+    q8 = is_q8(args, model)
+    if args.julietta_layer0 is None and not q8:
+        return
+    names = {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"}
+    experts = [t for t in header.tensors if t.name in names]
+    expected = 8 if q8 else 12
+    if (len(experts) != 2 or {t.name for t in experts} != names or
+            any(t.type_id != expected for t in experts)):
+        label = "Q8_0" if q8 else "Q4_K"
+        raise ValueError(f"Expected Muse MoE-4 with {label} gate and up tensors on layer 0")
+
+
 def configure(parser):
-    parser.add_argument("--engine", required=True, type=Path)
-    parser.add_argument("--model-path", required=True, type=Path)
+    engine = os.getenv("STRATA_MUSE_ENGINE") or None
+    parser.add_argument("--engine", required=not engine, default=engine, type=Path)
+    configure_target(parser, required=True)
     device = parser.add_mutually_exclusive_group()
     device.add_argument("--device", type=int)
-    device.add_argument("--gpus", help="two CUDA indices, e.g. 0,1 (auto-detect by default)")
-    parser.add_argument("--julietta-layer0", type=Path, help="research top-3 sidecar for compact MoE-4")
-    parser.add_argument("--qsa-index", help="custom packed index or off (default: adjacent muse.qsa)")
+    device.add_argument("--gpus", help="one or two CUDA ordinals or PCI bus IDs, helper first (auto-detect by default)")
+    configure_julietta(parser)
     parser.add_argument("--vram-only", action="store_true", help="no weight streaming or CPU hidden-state relay after load")
     parser.add_argument("--vram-budget-mib", type=int)
     parser.add_argument("--ram-budget-mib", type=int)
@@ -22,6 +154,21 @@ def configure(parser):
     parser.add_argument("--prompt", help="complete raw text instead of benchmarking (up to 8192 tokens)")
     parser.add_argument("--prompt-env", action="store_true", help=argparse.SUPPRESS)
     return parser
+
+
+def validate_julietta_draft(args):
+    """Check the small sidecar before touching the model. The engine verifies its checksum and weights."""
+    if args.julietta_layer0 is not None and not is_q8(args, args.model_path):
+        raise ValueError("Julietta routing and draft can only be combined on Q8_0")
+    if "STRATA_MUSE_FULL_LOGITS" in os.environ:
+        raise ValueError("--julietta-draft requires greedy decoding. Unset STRATA_MUSE_FULL_LOGITS.")
+    path = Path(args.julietta_draft).expanduser().resolve(strict=True)
+    # engine/src/muse_glimmer/muse_draft.hpp stores an eight-byte tag, Network, and a four-byte checksum.
+    if path.is_file() and path.stat().st_size == 8 + 134272 + 4:
+        with path.open("rb") as sidecar:
+            if sidecar.read(8) == b"MGDRAFT1":
+                return path
+    raise ValueError("--julietta-draft requires an MGDRAFT1 file")
 
 
 def parse_result(stdout):
@@ -80,15 +227,34 @@ def run(args):
 
 def _run(args):
     try:
-        cmd = [str(args.engine.resolve(strict=True)), "--model",
-               str(args.model_path.resolve(strict=True)), "--serve", "--ctx", "8224"]
+        prepare_target(args)
+        if args.julietta_draft is not None:
+            args.julietta_draft = validate_julietta_draft(args)
+        model = args.model_path.resolve(strict=True)
+        if args.julietta_layer0 is not None or is_q8(args, model):
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+            try:
+                from gguf_reader import GGUFFile
+                check_experts(args, model, GGUFFile(model))
+            finally:
+                sys.path.pop(0)
+        cmd = [str(args.engine.resolve(strict=True)), "--model", str(model), "--serve", "--ctx", "8224"]
         flags = gpu_flags(args)
+        if args.julietta_draft is not None and (not flags or (args.device is not None and args.device < 0)):
+            raise ValueError("--julietta-draft requires a CUDA device")
         cmd.extend(flags)
-        if getattr(args, "vram_only", False) or os.environ.get("STRATA_MUSE_VRAM_ONLY") == "1":
+        strict = args.vram_only or os.getenv("STRATA_MUSE_VRAM_ONLY") == "1"
+        if strict:
             cmd.append("--vram-only")
-        elif flags and args.ram_budget_mib is None:
-            cmd.extend(["--ram-budget-mib", "12288"])
-        for key in ("julietta_layer0", "qsa_index", "vram_budget_mib", "ram_budget_mib", "nvme_dir"):
+        else:
+            if args.ram_budget_mib is not None or flags:
+                cmd.extend(["--ram-budget-mib", str(12288 if args.ram_budget_mib is None else args.ram_budget_mib)])
+            if args.nvme_dir:
+                cmd.extend(["--nvme-dir", str(args.nvme_dir)])
+        index = qsa_value(args, model)
+        if index is not None:
+            cmd.extend(["--qsa-index", index])
+        for key in ("julietta_layer0", "julietta_draft", "vram_budget_mib"):
             value = getattr(args, key)
             if value is not None:
                 cmd.extend(["--" + key.replace("_", "-"), str(value)])

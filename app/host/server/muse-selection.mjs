@@ -36,5 +36,5 @@ export async function museSelection(options, env = process.env, query = run) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 1048576) throw Error('Invalid budget');
     local['STRATA_MUSE_'+key+'_BUDGET_MIB'] = String(value);
   }
-  return { local, chosen };
+  return { local, chosen, qsa };
 }

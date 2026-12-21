@@ -76,6 +76,24 @@ PyTorch arithmetic result, KL was 5.14e-6 for the installed path and
 scores across engine versions, whole-engine superiority over other
 projects, or reliable memory hardware follows from these checks.
 
+## Q8_0 CUDA validation
+
+The [PTX ISA for CUDA 13.5](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#integer-arithmetic-instructions-dp4a)
+defines the integer dot product of four signed byte pairs. The Muse kernel
+uses two instructions per eight-value part. A Q8_0 weight block is 34
+bytes. Two 16-bit reads form each packed word so an unaligned 32-bit
+read is never required. Quantized activation blocks occupy 36 bytes.
+The output reduction uses the original lane order and a double-precision
+sum over four canonical expert IDs. This is the DP4A path. The Q4_K
+prefill path separately uses integer matrix instructions on Tensor Cores.
+
+`engine/tests/muse_glimmer/muse_q8_group_test.cu` compares the four
+independent calls to `iq_mmvq` against direct, ranked and mixed
+dispatch at widths 128 and 4,992. Compile for SM86 and SM120 and link
+the same kernels used for inference. Use the [CUDA binary tools](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-binary-utilities/index.html)
+to inspect the generated SASS with `cuobjdump --dump-sass` for each
+architecture. Separate results for one kernel from end-to-end throughput.
+
 ## Synthetic tests
 
 ### Prefill and decode

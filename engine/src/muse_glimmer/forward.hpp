@@ -179,13 +179,29 @@ public:
     virtual bool prefill_step(int64_t token, std::vector<float>& scratch, std::string& err) {
         return step(token, scratch, err);
     }
-    // Only non-final prompt tokens may be grouped. Keep the last token on
-    // step/step_top1 so the LM head and the chosen sampler run exactly once.
-    static constexpr size_t kMaxPrefillRows = 8;
+    // Ordinary prefill_many is KV-only. A backend can separately consume
+    // a final group if it runs the LM head only on its last row.
+    // Wider prompts are opt-in. The proposal protocol and verification
+    // head keep their own fixed width regardless of the prompt setting.
+    static constexpr size_t kDefaultPrefillRows = 8;
+    static constexpr size_t kMaxPrefillRows = 128;
+    static constexpr size_t kMaxVerifyRows = 8;
     virtual size_t prefill_width() const { return 1; }
+    virtual bool can_finish_prompt(size_t) const { return false; }
+    virtual bool finish_prompt(std::span<const int64_t>, std::vector<float>&, int64_t*, std::string& err) {
+        err = "batched prompt head unavailable";
+        return false;
+    }
     // Exact greedy verification consumes only the accepted input prefix.
     // A zero width disables proposals, including around a QSA phase change.
     virtual size_t verify_width() const { return 0; }
+    virtual bool has_neural_draft() const { return false; }
+    // A streamed Q8 model owns a single target row. No speculative KV writes.
+    virtual bool serial_verification() const { return false; }
+    virtual bool propose(std::span<const int32_t>, std::span<int64_t>, bool&, std::string& err) {
+        err = "Julietta proposal unavailable";
+        return false;
+    }
     virtual bool verify_history(std::span<const int64_t>, std::span<int64_t>,
                                 size_t&, std::vector<float>&, std::string& err) {
         err = "Muse history verification unavailable";

@@ -18,6 +18,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
 
+from serve import nemochonk_kind
 from serve.server_parts.base import ENGINE_SILENCE_S
 
 
@@ -488,7 +489,8 @@ def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
     order = visible_device_order(env, cfg.get("backend"))
     if len(order) < 2:
         return []
-    args = [str(a) for a in (cfg.get("args") or [])]
+    route = nemochonk_kind.cuda_pack_route(cfg)
+    args = route[1] if route is not None else [str(a) for a in (cfg.get("args") or [])]
     found: list[tuple[int, str]] = []
     for i, a in enumerate(args[:-1]):
         value = args[i + 1]
@@ -686,7 +688,10 @@ class VisionNoRoom(RuntimeError):
 
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
-    numbers them; [] when it names none."""
+    numbers them; [] when it names none. For a CUDA ncx pack the lead GPU is first."""
+    route = nemochonk_kind.cuda_pack_route(cfg)
+    if route is not None:
+        return route[0]
     roles, _ = gpu_roles.saved_roles(cfg)       # "gpu_roles" (Main / Helper / Off per card) wins unless "gpu" was edited by hand
     if roles is not None:
         legacy = _gpu_numbers(cfg.get("gpu"))
@@ -791,7 +796,10 @@ def layer_split_value(cfg: dict) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
+    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+    NemoChonk (ncx) never uses --layer-split (#10329)."""
+    if str(cfg.get("arch") or "").lower() == "nemochonk" or nemochonk_kind.is_nemochonk(cfg):
+        return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 

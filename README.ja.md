@@ -1,10 +1,21 @@
 ﻿# Hakua / Strata
 
+> Windows 版の `Strata-0.13.1-windows-x64-setup.exe` は未公開のテスト候補です。
+
 ## Muse-Glimmer をローカルで試す
 
-> 実機の重みは再読み取りでハッシュが変化したため配布を保留しています。[実機試験と制約](docs/MUSE_RESEARCH.ja.md)
+開発版は上流 [v0.2.36.1](https://github.com/Niko1221/Strata/releases/tag/v0.2.36.1) を取り込んでいます。アプリ、Terminal、Control、エンジンの版は個別に管理しています。公開版のインストーラーは下にあります。
 
-[開発版の実行手順](docs/MUSE_MOE4.md)からDenseとMoE-4を比較できます。Q4_K版は15.99 GBです。[Juliettaの研究実装](docs/MUSE_MOE4.md#julietta-top-3)では第0層のルーターと出力射影を学習し、CUDAで4個中3個のエキスパートを実行します。30B全体の品質と速度は未検証です。
+[実行手順](docs/MUSE_MOE4.md) に沿って、モデル一覧で Muse-Glimmer を選び、メインと補助の GPU を指定します。Q4_K の通常版と MoE-4 版を比較できます。日本語の計算問題では、復旧後にハッシュを確認した両モデルが「2」と答えました。以前にハッシュが変わったファイルは使わないでください。
+
+| Q4_K 開発版 | 入力処理（トークン/秒） | 生成（トークン/秒） |
+| --- | ---: | ---: |
+| Dense | 173.14 | 26.59 |
+| MoE-4 | 174.21 | 26.70 |
+
+[RTX 3080 と RTX 5060 Ti での記録](docs/CUDA_MUSE_135.md#resident-30b-on-21-december) です。512 入力・32 出力をウォームアップ後に 3 回測った中央値です。5 入力の先頭予測は語彙全体のスコアが一致しました。目標の 2,000／150 には届いていません。[実用試験](docs/MUSE_MOE4.md#practical-generation-tasks) の Python は 22 件を通過し、Pagoda は未完了です。
+
+[Q8_0 版の変換・学習・チャット](docs/MUSE_MOE4.md#q8_0-on-four-experts) では、Julietta が第 0 層の 4 個の専門家を GPU の処理単位に割り当てます。次トークンの候補は本体が逐次照合します。全専門家を使うため、この構成では RAM も必要です。Q4_K の [Top-3 実験](docs/MUSE_MOE4.md#julietta-top-3) は別設定です。
 
 ## 公開済みの Windows 版
 

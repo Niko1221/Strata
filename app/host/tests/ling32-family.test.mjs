@@ -208,7 +208,7 @@ test('the host installs and loads Ling like the other native programs, with a 30
   assert.match(control, /isLing32\(cfg\)\?LING32_ARCH:(isQwen4\(cfg\)\?QWEN4_ARCH:)?\(cfg\.arch\?\?null\)/, 'the instance says arch ling32');
   assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air'/, 'a missing picture reader is fetched for Ling');
   assert.match(control, /!isNativeStrata\(cfg\)&&cfg\.vram_reserve_mib/, 'no Flash-Next memory flag reaches it');
-  assert.match(control, /packaged&&!deepSeek&&!isQ36&&!isHy4\(cfg\)&&!isLing32\(cfg\)&&!isQwen4\(cfg\)\?chooseParallel/, 'one slot');
+  assert.match(control, /parallelChoice=packaged&&!deepSeek&&!isQ36&&!isNemochonk\(cfg\)&&!isHy4\(cfg\)&&!isLing32\(cfg\)&&!isQwen4\(cfg\)\?chooseParallel/, 'one slot');
   assert.match(control, /isLing32Family\(args\.family\)\|\|(isQwen4Family\(args\.family\)\|\|)?\(args\.family==='hy4-flash'/, 'no Qwen draft pack is planned for it');
   assert.match(src('server/native-resources.mjs'), /isNativeStrata\(config\)\)return \{args/, 'no resource profile rewrites its arguments');
   assert.match(src('server/native-settings.mjs'), /arch==='ling32'(\|\|arch==='qwen4exp_q4_lite')?\)return false/, 'the Qwen environment switches do not apply');
@@ -225,7 +225,7 @@ test('Ling\'s settings: a thinking default of its own, the draft layer switch, n
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\['mtp'/, 'the boolean switch is replaced by the Auto / On / Off choice');
   assert.match(src('src/lib/qwen4.ts'), /id === 'ling_mtp'/, 'only Ling shows the choice');
   assert.match(src('server/native-settings.mjs'), /id:'ling_mtp',label:'Draft layer \(MTP\)',group:'Serving',type:'enum',choices:\['auto','on','off'\]/);
-  assert.match(src('server/native-control.mjs'), /else if\(key==='ling_mtp'\)\{for\(const \[k,v\] of Object\.entries\(ling32MtpPatch\(value\)\)\)/, 'the checked patch entry is converted to Ling MTP config words');
+  assert.match(src('server/native-control.mjs'), /else if\(key==='ling_mtp'\)\{for\(const \[k,v\] of Object\.entries\(isNemochonk\(next\)\?nemochonkMtpPatch\(value\):ling32MtpPatch\(value\)\)\)/, 'the shared field dispatches NemoChonk and Ling to their own MTP config words');
   assert.match(src('server/native-control.mjs'), /values\.ling_mtp=ling32MtpChoice\(config\)/);
   assert.match(src('server/native-settings.mjs'), /id:'thinking',label:'Thinking by default'/);
   assert.match(src('server/native-control.mjs'), /values\.thinking=config\.thinking\?\?'off'/);

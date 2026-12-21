@@ -309,7 +309,18 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         setJobId(result.id);
     }
     else {
-        const prepareValues = installed?.custom === true || selectedSize.custom === true ? { ...downloadValues, customModelId: selectedSize.id } : downloadValues;
+        const custom = installed?.custom === true || selectedSize.custom === true;
+        // Older imports stored only the folder. The host verifies this ID against the
+        // saved config again for both the preview and the confirmed install.
+        const ownFolder = installed && 'ownGgufDir' in installed && typeof installed.ownGgufDir === 'string' ? installed.ownGgufDir : undefined;
+        const source = installed?.custom_source || ownFolder;
+        const label = installed?.display_name || selectedSize.displayName;
+        if (custom && (!source?.trim() || !label?.trim())) {
+            throw new Error(`${tr('Other local models')} · ${tr('Choose a model file or enter its full path.')}`);
+        }
+        const prepareValues = custom
+            ? { ...downloadValues, customModelId: selectedSize.id, custom_label: label, gguf_dir: source }
+            : downloadValues;
         const planned = await api.post<Record<string, any>>('/api/native/plan', prepareValues);
         if (planned?.plan?.disk_short) {
             setPlan(planned);

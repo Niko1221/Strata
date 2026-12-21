@@ -59,6 +59,14 @@ test('NemoChonk with a local engine is listed as available with its size, and ha
  assert.deepEqual(group.sizes.map(s=>[s.id,s.sourceFamily]),[['nemochonk-local','nemochonk']]);
  assert.equal(hasKvChoice('nemochonk'),false);assert.equal(hasKvChoice('deepseek41'),true);
 });
+test('NemoChonk packs retain pictures, order and availability in the same display group',()=>{
+ const packs=family('nemochonk','NemoChonk-Nano-95B-A7B',true,[size('nemochonk-ultra','Ultra'),size('nemochonk-compact','Compact')]);
+ const group=nativeCatalogModels([{...packs,available:true}]).find(item=>item.family==='nemochonk');
+ assert.equal(group.images,true);assert.equal(group.available,true);
+ assert.deepEqual(group.sizes.map(v=>[v.model,v.images,v.sourceFamily]),[['Ultra',true,'nemochonk'],['Compact',true,'nemochonk']]);
+ const blocked=nativeCatalogModels([{...packs,available:false}]).find(item=>item.family==='nemochonk');
+ assert.equal(blocked.available,false);assert.ok(blocked.unavailable_reason);
+});
 test('NemoChonk placement summary names the flags and the knapsack profile state',()=>{
  assert.equal(moePlacementSummary({family:'nemochonk',engineUsable:false}),null);   // no local engine: no card
  assert.equal(moePlacementSummary({family:'qwen',engineUsable:true}),null);          // another family

@@ -67,21 +67,30 @@ __device__ __forceinline__ uint4 four(const unsigned* p) {
     return make_uint4(p[0], p[1], p[2], p[3]);
 }
 
-template<bool Paired>
+template<bool Paired, bool Wide = false>
 __global__ void __launch_bounds__(256) mm8(const uint8_t* __restrict__ w, const unsigned* __restrict__ x,
                                            float* __restrict__ out, int nb, int n_out,
                                            const uint8_t* second, float* out2) {
     if constexpr (Paired) {
-        if (blockIdx.y) {
+        if (Wide ? blockIdx.z : blockIdx.y) {
             w = second;
             out = out2;
         }
     }
+    // Adjacent CTAs use the same eight weight rows for independent groups
+    // of eight tokens. Keep all original integer dots and FP32 reductions.
+    // A Q8_1 token occupies nb * 8 blocks of nine 32-bit words each.
+    if constexpr (Wide) {
+        const size_t token = size_t(blockIdx.x) * 8;
+        x += token * nb * 8 * 9;
+        out += token * n_out;
+    }
+    const int row_start = (Wide ? blockIdx.y : blockIdx.x) * 8;
     constexpr unsigned full = 0xffffffffu;
     const int warp = threadIdx.y, lane = threadIdx.x;
     const int pair = warp & 3, parity = warp >> 2;
     const int group = lane >> 2, sub = lane & 3;
-    const int row = blockIdx.x * 8 + group;
+    const int row = row_start + group;
     const int col = sub * 2;
     float acc[4][2] = {};
     for (int b = parity; b < nb; b += 2) {
@@ -131,23 +140,32 @@ __global__ void __launch_bounds__(256) mm8(const uint8_t* __restrict__ w, const 
     sum[0][s][i] = a + b;
     __syncthreads();
     if (!s)
-        out[(i / 8) * n_out + blockIdx.x * 8 + i % 8] =
+        out[(i / 8) * n_out + row_start + i % 8] =
             (sum[0][0][i] + sum[0][2][i]) + (sum[0][1][i] + sum[0][3][i]);
 }
 } // namespace detail
 #endif
 
 inline bool tensor8(const void* weights, const void* rows, float* y, int n_in, int n_out, int sm,
-                    cudaStream_t stream, const void* second = nullptr, float* out2 = nullptr) {
+                    cudaStream_t stream, const void* second = nullptr, float* out2 = nullptr,
+                    int tiles = 1) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     if ((sm != 86 && sm != 120) || (n_in % 256) || (n_out % 8) || n_in <= 0 || n_out <= 0 ||
         ((uintptr_t) weights & 15) || ((uintptr_t) rows & 3)) return false;
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const unsigned*>(rows);
+    if (tiles < 1 || tiles > 16 || (tiles > 1 && n_out / 8 > 65535)) return false;
     if (second) {
         if (!out2 || ((uintptr_t) second & 15)) return false;
-        detail::mm8<true><<<dim3(n_out / 8, 2), dim3(32, 8), 0, stream>>>(
-            w, x, y, n_in / 256, n_out, static_cast<const uint8_t*>(second), out2);
+        if (tiles > 1)
+            detail::mm8<true, true><<<dim3(tiles, n_out / 8, 2), dim3(32, 8), 0, stream>>>(
+                w, x, y, n_in / 256, n_out, static_cast<const uint8_t*>(second), out2);
+        else
+            detail::mm8<true><<<dim3(n_out / 8, 2), dim3(32, 8), 0, stream>>>(
+                w, x, y, n_in / 256, n_out, static_cast<const uint8_t*>(second), out2);
+    } else if (tiles > 1) {
+        detail::mm8<false, true><<<dim3(tiles, n_out / 8), dim3(32, 8), 0, stream>>>(
+            w, x, y, n_in / 256, n_out, nullptr, nullptr);
     } else {
         detail::mm8<false><<<n_out / 8, dim3(32, 8), 0, stream>>>(
             w, x, y, n_in / 256, n_out, nullptr, nullptr);

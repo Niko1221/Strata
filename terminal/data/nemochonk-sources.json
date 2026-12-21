@@ -1,7 +1,12 @@
 {
- "note": "Download sources for NemoChonk-Nano-95B-A7B (GGUF architecture nemochonk). THE RELEASE SWITCH is the word `released`: false today, because no Strata engine runs the model yet - the sources below are ignored and the family is listed with its unavailable reason. When a runner exists, set released to true; the engine's own support is the other half. Two distributions offer the same model. AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF offers IQ1_S, IQ2_M, IQ2_S, IQ2_XXS, MXFP4_MOE (2 shards), Q3_K_M and Q4_K_M (2 shards); aimlapi/NemoChonk-Nano-95B-A7B-Uncensored-GGUF offers IQ2_XXS, Q3_K_M and Q4_K_M (2 shards). Their headers were compared: both say `nemochonk`, all 1048 tensor names and every metadata value match (except the quant-specific general.file_type), and the only shape difference is that AtomicChat pads tensors to four dimensions while aimlapi writes two. The engine reads either form.",
+ "note": "Hakua keeps automatic NemoChonk downloads disabled pending a distributable engine. The sources below match the pinned .strata packs and tokenizer from upstream v0.2.36.1. The GGUF repositories are historical references for local imports only.",
  "released": false,
  "sources": [
+  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main"},
+  {"kind": "http", "site": "modelscope.cn", "base": "https://www.modelscope.cn/models/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/master"},
+  {"kind": "http", "site": "modelscope.ai", "base": "https://www.modelscope.ai/models/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/master"}
+ ],
+ "gguf_reference_only": [
   {"kind": "http", "base": "https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/resolve/main"},
   {"kind": "http", "base": "https://huggingface.co/aimlapi/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/resolve/main"}
  ]

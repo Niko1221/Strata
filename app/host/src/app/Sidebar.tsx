@@ -7,7 +7,7 @@ import { projectedModelState } from '../lib/native-monitor';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { TaskTree } from './TaskTree';
 import { WorkspaceFiles, type WorkspaceFileCommand } from './WorkspaceFiles';
-import { chosenRemote } from '../lib/composer-model';
+import { chosenRemote, sidebarModel, type SidebarModel } from '../lib/composer-model';
 import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
@@ -116,7 +116,7 @@ export function Sidebar({ containerRef }: {
     const nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
     const nativeFamily = nativeCurrent ? native?.catalog?.families.find(f => f.sizes.some(s => s.id === nativeCurrent.model)) : undefined;
     const nativeSize = nativeFamily?.sizes.find(s => s.id === nativeCurrent!.model);
-    // A model picked from an API connection (chat header) is a model to chat with: the chip names it and its connection while no local model is loaded.
+    // Follow the chat header even if a local instance or a Muse benchmark is active.
     const remoteChoice = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
     const remoteChosen = chosenRemote(remoteProviders, remoteChoice);
     const muse = useMuseRun();
@@ -126,17 +126,18 @@ export function Sidebar({ containerRef }: {
       const timer=setInterval(()=>{ if (resident) void museControl(); },1600);
       return ()=>clearInterval(timer);
     },[!!resident]);
-    const modelName = resident && !remoteChosen ? 'Muse-Glimmer · '+museLabel(resident.key) : muse?.busy ? 'Muse-Glimmer · ' + museLabel(muse.key) : remoteChosen?.model.name ?? nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? tr('No model loaded');
+    const modelName = remoteChosen?.model.name ?? nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? tr('No model loaded');
     // The version from the catalog and the card it runs on ("Q2_0 · GPU 2"), not the file id.
     const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = remoteChosen?.connection.name ?? nativeSecond ?? current?.quant ?? tr('View model versions');
     const modelState = projectedModelState(nativeCurrent, monitor, !!current || !!remoteChosen);
-    const status = resident && !remoteChosen ? ({ready:'Ready',loading:'Loading',generating:'Generating',stopping:'Stopping',error:'Error'} as const)[resident.phase] : muse?.busy ? 'Generating' : modelState.status;
+    const chip = sidebarModel({ modelName, modelQuant, modelState, family: nativeFamily?.title ?? current?.family }, !!remoteChosen,
+        resident ? { label: museLabel(resident.key), phase: resident.phase, phaseLabel: phaseName(resident), cards: resident.cards } :
+        muse?.busy ? { label: museLabel(muse.key), phase: 'generating', phaseLabel: museText('実行中', 'Running'), cards: muse.cards } : null);
     // The model is busy with a chat that is not the one in front of the person: the chip says which one (a title, or how many).
     const awayChats = [...working].filter(id => !(location.route === 'chat' && id === activeSession));
     const awayTitle = awayChats.length === 1 ? sessions.find(s => s.id === awayChats[0]) : undefined;
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
-    const modelLine = resident && !remoteChosen ? phaseName(resident)+' · '+resident.cards.map(c=>'GPU '+(c.index+1)).join(' → ') : muse?.busy ? museText('実行中','Running') + ' · ' + muse.cards.map(c=>'GPU '+(c.index+1)).join(' → ') : modelState.loaded ? workingLine ?? modelQuant : tr(status);
     const menuSession = sessions.find(s => s.id === menuId);
     const menuWorkspace = workspaces.find(w => w.id === workspaceMenu?.id);
     const clearingWorkspace = workspaces.find(w => w.id === clearChats?.workspaceId);
@@ -233,7 +234,7 @@ export function Sidebar({ containerRef }: {
       </div>
       <div className="nav__foot">
         <SidebarUpdateCard collapsed={collapsed}/>
-        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, modelLine, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{modelLine}</span></span></button>
+        <ModelChip {...chip} workingLine={workingLine} active={['models', 'tuning'].includes(location.route)}/>
         {tr(native?.capabilities?.hakuaChatbot ? <button type="button" className="st-btn nav-hakua" disabled={hakuaOpening || (!current && nativeCurrent?.status !== 'ready')} aria-busy={hakuaOpening} title={tr(hakuaOpening ? 'Preparing memory chat…' : 'Open Hakua memory chat for the loaded model.')} aria-label={tr("Hakua memory chat")} onClick={() => { setHakuaOpening(true); const local=nativeCurrent?.status !== 'ready'; void api.post<{profileKey?: string; profileRoot?: string; runtimeId?: string; memorySessionId?: string; transport?: 'native'}>(local?'/api/hakua/access':'/api/native/hakua-chat', { instanceId: nativeCurrent?.id, ...(!local?{mode:'app'}:{}) }).then(access => { if((local||access.transport==='native') && access.profileKey && access.runtimeId) setLlamaAccess({profileKey:access.profileKey,profileRoot:access.profileRoot,runtimeId:access.runtimeId,memorySessionId:access.memorySessionId,transport:access.transport,nativeInstanceId:!local?nativeCurrent?.id:undefined}); else if(access.profileKey) setHakuaAccess({profileKey:access.profileKey,profileRoot:access.profileRoot}); else pushToast('info', 'Hakua memory chat', 'Opened the local memory page. Enter your own memory key there; the Host key is not used.'); }, error => pushToast('warn', 'Could not open Hakua chat', error instanceof Error ? error.message : String(error))).finally(()=>setHakuaOpening(false)); }}><Icon name="chat" size={18}/><span className="nav__rail-hide">{tr("HakuaChat")}</span></button> : null)}
         <DownloadsDock/>
         <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
@@ -332,6 +333,26 @@ export function Sidebar({ containerRef }: {
     </Dialog>
   </>;
 }
+function ModelChip({ modelName, modelQuant, modelState, family, workingLine, active }: SidebarModel & {
+    workingLine: string | null;
+    active: boolean;
+}) {
+    const status = modelState.phaseLine ?? modelState.status;
+    const modelLine = modelState.loaded ? workingLine ?? modelQuant : tr(status);
+    const state = modelState.status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading', 'Stopping'].includes(modelState.status) ? 'busy' : 'off';
+    const label = tr("{0} \u00B7 {1}", [modelName, modelLine]);
+    const title = modelState.phaseLine && modelLine !== workingLine ? label :
+        tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, modelLine, modelLine === workingLine ? modelQuant : tr(modelState.status)]);
+    return <button className="enginechip" data-state={state} data-active={active || undefined}
+        aria-current={active ? 'page' : undefined} onClick={() => go('models')} title={title}
+        aria-label={modelLine === workingLine ? title : label}>
+        <span className="enginechip__family"><Icon name={modelFamilyIcon(family)} size={20}/><span className="enginechip__dot"/></span>
+        <span className="enginechip__text nav__rail-hide">
+            <span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{modelLine}</span>
+        </span>
+    </button>;
+}
+
 function RecentChatLink({ session, active, slot, unread }: {
     session: Session;
     active: boolean;

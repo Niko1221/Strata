@@ -41,3 +41,27 @@ test('wrong PCI order refuses readiness',()=>{
   assert.equal(status().phase,'error');
   stop();
 });
+
+test('resident chat keeps draft opt-in and separate from Top-3', () => {
+  const configured = {...local, STRATA_MUSE_DENSE: resolve('dense.gguf'),
+    STRATA_MUSE_JULIETTA_DRAFT: resolve('draft file.bin'), STRATA_MUSE_JULIETTA_LAYER0: resolve('layer0.mgjt')};
+  assert.throws(() => start('moe4-draft', {local, chosen}, assert.fail), /Unknown/);
+  assert.throws(() => start('julietta-draft', {local:configured, chosen}, assert.fail), /Unknown/);
+  for (const key of ['dense', 'moe4', 'julietta', 'dense-draft', 'moe4-draft']) {
+    const child = worker();
+    try {
+      start(key, {local:configured, chosen}, (_, args) => {
+        assert.ok(args.includes('serve'));
+        assert.equal(args[args.indexOf('--model-path') + 1], key.startsWith('dense') ? configured.STRATA_MUSE_DENSE : configured.STRATA_MUSE_MOE4);
+        assert.equal(args.includes('--julietta-layer0'), key === 'julietta');
+        assert.equal(args.includes('--julietta-draft'), key.endsWith('-draft'));
+        if (key.endsWith('-draft')) assert.equal(args[args.indexOf('--julietta-draft') + 1], configured.STRATA_MUSE_JULIETTA_DRAFT);
+        return child;
+      });
+      assert.equal(status().key, key);
+    } finally {
+      stop();
+      child.emit('close');
+    }
+  }
+});

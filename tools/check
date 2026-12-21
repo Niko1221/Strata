@@ -445,23 +445,59 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
                 return r
-        junit = ctx.scratch.path(name + ".xml")
+        # The fork retains both tools trees. Names such as test_strata_mcp
+        # occur twice. Run them in separate interpreters so neither tree
+        # can satisfy imports belonging to the other. Shard first, then
+        # partition, so the union of shards covers the original file list.
+        groups = [(cwd or ROOT, paths)]
+        if name == "py-tools" and len({os.path.basename(p) for p in paths}) != len(paths):
+            root_tools = os.path.join(ROOT, "tools")
+            groups = [(TERMINAL, [p for p in paths if os.path.dirname(p) != root_tools]),
+                      (ROOT, [p for p in paths if os.path.dirname(p) == root_tools])]
+            groups = [(d, ps) for d, ps in groups if ps]
         log = ctx.scratch.path(name + ".log")
-        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
-               "--junitxml=" + junit, "--maxfail=1000000", *extra, *paths]
-        rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env({"STRATA_TEST_NODE_EXE": node} if need_node else None), ctx.timeout(name), log)
-        r.seconds = secs
-        ok = parse_junit(junit, r)
-        if rc is None and not ok:
-            return finish(r, 1, True, log)
-        if not ok and rc not in (0, 5):
-            r.failures.append("pytest wrote no result file (exit %s)" % rc)
-            r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
-        if rc == 5:  # nothing collected
+        result = 0
+        collected = False
+        merged = ET.Element("testsuites")
+        for index, (run_dir, paths) in enumerate(groups):
+            suffix = "-%d" % index if len(groups) > 1 else ""
+            junit = ctx.scratch.path(name + suffix + ".xml")
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
+                   "--junitxml=" + junit, "--maxfail=1000000", *extra, *paths]
+            if WIN and len(subprocess.list2cmdline(cmd)) > 30000:
+                # Repeating a long checkout path once per test can exceed
+                # CreateProcessW's limit. Keep the exact list and order.
+                cmd[-len(paths):] = [os.path.relpath(p, run_dir) for p in paths]
+                if len(subprocess.list2cmdline(cmd)) > 30000:
+                    # pytest 8.2+ accepts one UTF-8 argument per line.
+                    response = ctx.scratch.path(name + "-paths.txt")
+                    with open(response, "w", encoding="utf-8", newline="\n") as stream:
+                        stream.writelines(p + "\n" for p in paths)
+                    cmd[-len(paths):] = ["@" + response]
+            budget = ctx.timeout(name) - r.seconds
+            if budget <= 0:
+                return finish(r, 1, True, log)
+            rc, secs = run_cmd(cmd, run_dir, ctx.scratch.env({"STRATA_TEST_NODE_EXE": node} if need_node else None), budget, log)
+            r.seconds += secs
+            ok = parse_junit(junit, r)
+            if rc is None:
+                return finish(r, 1, True, log)
+            if ok and len(groups) > 1:
+                root = ET.parse(junit).getroot()
+                merged.extend([root] if root.tag == "testsuite" else list(root))
+            if rc != 5:
+                collected = True
+                result = result or rc
+                if not ok and rc:
+                    r.failures.append("pytest wrote no result file (exit %s)" % rc)
+                    r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+        if len(groups) > 1:
+            ET.ElementTree(merged).write(ctx.scratch.path(name + ".xml"), encoding="utf-8", xml_declaration=True)
+        if not collected:
             r.reason = "pytest collected no tests"
             r.status = "not run"
             return r
-        return finish(r, rc, rc is None, log)
+        return finish(r, result, False, log)
     return run
 
 

@@ -440,6 +440,9 @@ test('#10194: an app update whose installer could not be started says why, with 
     assert.doesNotMatch(job.error, /started again/, 'no longer the unexplained sentence');
     assert.equal(existsSync(record), false, 'the record is said once and removed');
     await again.close();
+    // Recreate the original running job for each independent restart. A graceful close can save the error.
+    const restoreRunningJob = () => writeFileSync(join(f.data, 'native-jobs.json'), JSON.stringify([saved]));
+    restoreRunningJob();
     // no record (an installer that started and failed, or an older shell): the sentence points at the log line that holds the reason
     delete process.env.STRATA_APP_UPDATE_FAILURE_FILE;
     const plain = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
@@ -447,6 +450,7 @@ test('#10194: an app update whose installer could not be started says why, with 
     assert.match(none.error, /old version 0\.2\.33 started again/);
     assert.match(none.error, /Save logs.*\[shell\] app update:/s);
     await plain.close();
+    restoreRunningJob();
     // a record about another update is not used
     writeFileSync(record, JSON.stringify({ from: '0.2.30', to: '0.2.31', reason: 'old news (Windows error 5)', at: 1 }));
     process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;

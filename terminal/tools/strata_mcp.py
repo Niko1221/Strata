@@ -28,6 +28,8 @@ if sys.platform == "win32":
 
 import argparse
 import glob
+import hashlib
+import importlib.machinery
 import importlib.util
 import itertools
 import json
@@ -581,6 +583,38 @@ def _intel_route_here(md: dict | None = None, model: str | None = None, family: 
         return True
 
 
+# Catalog constructs fresh Strata objects. Share the compiled code of this checkout's
+# setup.py only. Its globals, environment-dependent tables and feed remain per instance.
+_SETUP_CODE = None
+_SETUP_CODE_LOCK = threading.RLock()
+
+
+def _exec_setup(spec, module):
+    global _SETUP_CODE
+    loader = spec.loader
+    path = str(DEFAULT_ROOT / "setup.py")
+    if (type(loader) is not importlib.machinery.SourceFileLoader or
+            spec.origin != path or loader.path != path or str(Path(path).resolve()) != path):
+        # An explicit source tree or a custom loader keeps its normal import behavior.
+        loader.exec_module(module)
+        return
+
+    # Read once. The bytes we compare are the bytes compiled, even for a same-size
+    # edit with restored timestamps. Never retain a module, a loader or the source.
+    source = loader.get_data(path)
+    key = (path, hashlib.sha256(source).digest())
+    with _SETUP_CODE_LOCK:
+        entry = _SETUP_CODE
+        if entry is None or entry[0] != key:
+            code = loader.source_to_code(source, path)
+            _SETUP_CODE = (key, code)
+        else:
+            code = entry[1]
+    # As in SourceFileLoader.exec_module, execute in the new module's namespace.
+    # The caller still handles stdout, import failures and post-import setup.
+    exec(code, module.__dict__)
+
+
 class Strata:
     """One Strata folder: what is installed there, the PC, and the processes this server started."""
 
@@ -615,7 +649,7 @@ class Strata:
                 real = sys.stdout
                 sys.stdout = sys.stderr                 # nothing it prints may reach the protocol stream
                 try:
-                    spec.loader.exec_module(mod)
+                    _exec_setup(spec, mod)
                 finally:
                     sys.stdout = real
                 if all(hasattr(mod, a) for a in ("MODELS", "FAMILIES", "CONTEXTS")):
@@ -871,7 +905,7 @@ class Strata:
         except Exception:                               # noqa: BLE001 - no feed is no answer
             return None
 
-    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
+    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, ram_available_gib: float | None = None) -> dict | None:
         """Where NemoChonk-Nano-95B-A7B `build`'s experts go on this PC (strata_control/nemochonk_fit.py, the engine's own arithmetic): tier A / B / C (video memory / RAM / SSD), the placement in GiB,
         the words, the warnings, and whether this build is the one recommended here; None when the RAM is not known.  `mode` is "cross_tier_ssd" when part of the experts is read from the SSD (tier C), the
         word the other families use.  No speed figure: the measured speeds are the release notes'."""
@@ -893,7 +927,7 @@ class Strata:
         backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
         vendor0 = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
         metal = vendor0 == "apple" or mac
-        kw = dict(unified=unified, mac=mac, vision=False if metal else vision)
+        kw = dict(unified=unified, mac=mac, vision=False if metal else vision, ram_available_gib=ram_available_gib)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, backend="metal" if metal else "cuda", **kw)
         rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
@@ -908,6 +942,8 @@ class Strata:
         if not d or model not in d["models"]:
             return None
         from strata_control import nemochonk_family, nemochonk_fit
+        if model not in nemochonk_family.BUILDS:
+            return self._nemochonk_local_size(family, model)
         tok = sum(nemochonk_family.TOKENIZER_FILES[n][0] for n in nemochonk_family.TOKENIZER_NEEDED)
         foot = round(nemochonk_fit.memory_gb(model), 1)
         return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
@@ -1213,7 +1249,7 @@ class Strata:
                 # 0.2.23 lineup: only d["models"] are offered; a legacy quant is listed only because it is installed ("no longer offered", never recommended, never downloaded)
                 "offered": model in d["models"], "credit": known[model].get("credit")}
 
-    def nemochonk_size(self, family, model) -> dict | None:
+    def _nemochonk_local_size(self, family, model) -> dict | None:
         """NemoChonk-Nano-95B-A7B on a local engine build: the person's own GGUF (nothing is downloaded), its size as the memory
         estimate - the engine reads it where it is and pages it.  None when the family or the size is not known."""
         d = (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}).get(family)
@@ -1897,6 +1933,15 @@ class Strata:
             hw["ram_gb"] = round(S.ram_gb(), 1) if S else round(own_ram_gb(), 1)
         except Exception:                               # noqa: BLE001
             hw["ram_gb"] = round(own_ram_gb(), 1)
+        try:
+            avail = S.ram_free_gb() if (S and hasattr(S, "ram_free_gb")) else None
+            if avail is None:
+                from strata_control import split_engine
+                _tot, avail = split_engine.ram_gib()
+            if avail and float(avail) > 0:
+                hw["ram_available_gb"] = round(float(avail), 1)
+        except Exception:                               # noqa: BLE001
+            pass
         if S and WIN:
             try:
                 hw["page_file_gb"] = round(S.page_file_gb(), 1)
@@ -2178,7 +2223,7 @@ class Strata:
                     if not d:
                         continue
                     tag = (fd.get("tag", "") + m).lower()
-                    nemo = self.nemochonk_fit_row(m, ram if ram else None, usable)
+                    nemo = self.nemochonk_fit_row(m, ram if ram else None, usable, ram_available_gib=hw.get("ram_available_gb"))
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"offered": False, "offered_note": nemo["backend_words"]} if (nemo and not nemo.get("shipped", True)) else {}),
@@ -2480,7 +2525,7 @@ class Strata:
                 nemo = None
                 q4 = None
                 if d.get("nemochonk"):                        # Mistral 5 NemoChonk-Nano-95B-A7B: the engine's own placement arithmetic (strata_control/nemochonk_fit.py)
-                    nemo = self.nemochonk_fit_row(m, ram, usable)
+                    nemo = self.nemochonk_fit_row(m, ram, usable, ram_available_gib=hw.get("ram_available_gb"))
                     memory_gb = fit_gb = round(sum(((nemo or {}).get("placement") or {}).values()), 2) if nemo else d.get("footprint_gb", 0.0)
                     verdict = None if nemo is None else ("may run slower" if nemo["mode"] == "cross_tier_ssd" or not nemo["feasible"] else "fits")
                 elif d.get("qwen4"):                            # Qwen Qwen4-35B-A3B: the build rule and the engine-pick table (strata_control/qwen4_fit.py)
@@ -4087,7 +4132,7 @@ class Tools:
                 row = s.ling32_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("nemochonk"):
-                row = s.nemochonk_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
+                row = s.nemochonk_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no", ram_available_gib=hw.get("ram_available_gb"))
                 if row is not None and not row.get("shipped", True):
                     raise ToolError(row["backend_words"])
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" or not row["feasible"] else "fits")

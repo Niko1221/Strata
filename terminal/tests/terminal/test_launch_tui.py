@@ -285,9 +285,19 @@ class ModelStep(Base):
             app.screen.menu().select((last.family, last.model))
             app.screen.paint()
             await press(pilot, "enter")
-            await press(pilot, "enter", "end", "enter")
-            last = ctx.rows[-1]
-            self.assertIn(last.verdict, ("slower", "tight"))           # the last row (DeepSeek UD-Q8_K_XL) does not fit 64 GB + a 12 GB card: said, not refused
+            self.assertEqual((ctx.settings.family, ctx.settings.model), (last.family, last.model))
+            self.assertIn("Where should the model files be stored?", text_of(app))
+        self.run_app(case)
+
+    def test_end_reaches_the_last_row_and_a_large_deepseek_build_can_still_be_chosen(self):
+        async def case(app, pilot, ctx):
+            await press(pilot, "enter", "end")
+            self.assertEqual(app.screen.menu().current.key, ctx.rows[-1].key)
+            last = next(r for r in ctx.rows if r.family == "deepseek41" and r.model.upper() == "UD-Q8_K_XL")
+            self.assertIn(last.verdict, ("slower", "tight"))
+            app.screen.menu().select(last.key)
+            app.screen.paint()
+            await press(pilot, "enter")
             self.assertEqual((ctx.settings.family, ctx.settings.model), (last.family, last.model))
             self.assertIn("Where should the model files be stored?", text_of(app))
         self.run_app(case)

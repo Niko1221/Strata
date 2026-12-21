@@ -84,6 +84,7 @@ terminal/tools/tqp_ref.py
 tools/check_vendored.py
 # fork research note: names the runtime used in a recorded experiment; the file holds no llama.cpp code
 tools/research/inkling-bonsai2/agentic_quality.py
+terminal/tools/image/sdcpp_native/qi21-native.cu
 tools/image/sdcpp_native/qi21-native.cu
 tools/pack_layer.py
 tools/strata_tokenizer.py

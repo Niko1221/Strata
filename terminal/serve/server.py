@@ -95,6 +95,9 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 )
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
     EngineClosing,
+    _gpu_numbers,
+    gpu_list,
+    layer_split_of,
     learned_profile_args,
     start_failure_hint,
     HOOK_REASON_MAX,
@@ -170,6 +173,7 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
+from serve import nemochonk_images  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
@@ -4781,23 +4785,6 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def gpu_list(cfg: dict) -> list[int]:
-    """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
-    numbers them; [] when it names none."""
-    roles, _ = gpu_roles.saved_roles(cfg)       # "gpu_roles" (Main / Helper / Off per card) wins unless "gpu" was edited by hand
-    if roles is not None:
-        legacy = _gpu_numbers(cfg.get("gpu"))
-        return legacy if legacy else gpu_roles.engine_order(roles)     # Main LAST; Off cards left out; [] when every card is Off
-    return _gpu_numbers(cfg.get("gpu"))
-
-
-def _gpu_numbers(g) -> list[int]:
-    if g is None or g == "":
-        return []
-    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
-    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
-
-
 def gpu_roles_active(cfg: dict) -> bool:
     """True when the run settings carry usable "gpu_roles": the card order is the person's (Main last), never re-sorted by speed."""
     return gpu_roles.saved_roles(cfg)[0] is not None
@@ -4979,12 +4966,6 @@ def apply_ready_timeout(cfg: dict) -> None:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
     ENGINE_READY_S = float(v)
-
-
-def layer_split_of(cfg: dict) -> bool:
-    """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
 _CARD_CLASS: list = []
@@ -5865,7 +5846,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     draft and verify have a floor the smaller card cannot afford.  scores/vrams: {index: value} (tests); None asks
     the driver - injected scores without injected vrams means no VRAM check (a test seam is a test seam)."""
     gl = gpu_list(cfg)
-    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
+    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg) or nemochonk_kind.cuda_pack_route(cfg) is not None:
         return gl
     args = cfg.get("args") or []
     if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
@@ -8105,6 +8086,8 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "nemochonk", False) and nemochonk_images.expands_in_serve(getattr(self.engine, "info", None)):
+                    ids = nemochonk_images.expand(ids, written)     # ncx: every grid cell's [IMG] with [IMG_BREAK] / [IMG_END], the template writes one per picture
             images = []
         ds_pics = False
         if images:
@@ -12960,7 +12943,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         if is_nemo and home.name.lower() != "tokenizer":
             search_dirs.append(home / "tokenizer")                  # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
         search_dirs.append(home)
-    for d in (tpath, tpath.parent):
+    for d in (tpath, tpath.parent) + ((tpath.parent / "tokenizer",) if is_nemo else ()):       # NemoChonk: serve's own folder (tokenizer-serve) beside the downloaded tokenizer/ (an own pack folder elsewhere, --model-path)
         if d not in search_dirs:
             search_dirs.append(d)
     bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"      # the template of the pack, for a folder that has the tokenizer but not the template
@@ -13317,7 +13300,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok, embedded_template = dense_tokenizer(model_file)
         except ValueError as exc:
             ap.error(str(exc))
-    if a.engine == "strata" and not dense_native and not inkling_gguf and not (tpath / "vocab.json").exists():
+    needs_vocab = a.engine == "strata" and not dense_native and not inkling_gguf
+    if needs_vocab and not (tpath / "vocab.json").exists():
+        _ensure_shape_tokenizer(cfg, tpath)
+    if needs_vocab and not (tpath / "vocab.json").exists() and str(cfg.get("arch") or "").lower() == "nemochonk":
+        from strata_control import nemochonk_family
+        alt = nemochonk_family.serve_tokenizer_dir(tpath, data_dir=Path(a.config).parent if a.config else None)
+        if alt != tpath and _ensure_shape_tokenizer(cfg, alt) and (alt / "vocab.json").exists():
+            tpath = alt
+    if needs_vocab and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if not dense_native and not inkling_gguf and (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -13444,7 +13435,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
-        elif not groups and len(gpu_list(cfg)) > 1:
+        elif not groups and len(gpu_list(cfg)) > 1 and (not nemochonk_kind.is_nemochonk(cfg) or "--peer-device" in budget_args):
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing

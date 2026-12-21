@@ -188,6 +188,7 @@ class LaunchSettings:
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
     speed: str | None = None                   # DeepSeek only: None = the default for this PC (faster up to 16 GB of graphics memory); faster | full
+    draft_vocab: str | None = None             # explicit --draft-vocab choice for helper families
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
     thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
@@ -203,6 +204,7 @@ class LaunchSettings:
     tune: str = "skip"                         # quick | thorough | skip
     tune_allow_small: bool = False             # the "answer-changing" tick, off by default, as in the app
     access: str = "local"
+    listen: str | None = None                  # the selected local interface for address mode
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
@@ -271,6 +273,31 @@ def closest(word: str, options: list[str]) -> str | None:
     if not hit:
         return None
     return next(o for o in options if o.lower() == hit[0])
+
+
+def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+    """Whether something answers on host:port (the check the launch makes before it starts: Runner.check_port_free)."""
+    import socket
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int | None:
+    """The first port after `port` that nothing answers on (and that a server could take), or None within `tries` ports (T11)."""
+    import socket
+    for p in range(int(port) + 1, min(65535, int(port) + tries) + 1):
+        if port_in_use(p, host):
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((host if host not in ("", "0.0.0.0") else "127.0.0.1", p))
+        except OSError:
+            continue
+        return p
+    return None
 
 
 def check_port(port: Any) -> Notice | None:
@@ -489,19 +516,47 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
+def nemochonk_gguf_path(model: str | None, path) -> bool:
+    """Hakua marks a recognized GGUF or shard folder as 'local'. A saved model file takes precedence."""
+    suffix = Path(str(path or "")).suffix.lower()
+    return suffix == ".gguf" or (suffix != ".strata" and model == "local")
+
+
+def is_nemochonk_gguf(s: LaunchSettings, cfg: dict | None = None) -> bool:
+    if s.family != "nemochonk":
+        return False
+    args = (cfg or {}).get("args") or []
+    path = next((value for flag, value in zip(args, args[1:]) if flag in ("--model", "--native")), s.model_path)
+    return nemochonk_gguf_path(s.model, path)
+
+
+def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
+    """Effective DMTP-5 choice for NemoChonk (PR #10370): explicit --mtp on|off wins, else --drafting mtp|on (Docker DRAFTING=mtp) -> 'on' and --drafting off -> 'off'."""
+    if s.mtp in ("on", "off"):
+        return s.mtp
+    d = str(s.drafting or "").strip().lower()
+    if d in ("mtp", "on"):
+        return "on"
+    if d == "off":
+        return "off"
+    return None
+
+
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
     """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
     another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
-    if s.family != "nemochonk":
+    if s.family != "nemochonk" or is_nemochonk_gguf(s):
         return out
     try:
         from strata_control import nemochonk_family, nemochonk_fit
         build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
-        p = nemochonk_fit.plan(build, [] if unified else gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
-                               vision=s.vision not in ("off", "no"), dmtp5=s.mtp, kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
+        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
+                               vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
+                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
@@ -844,6 +899,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--mtp {s.mtp}")
         if s.drafting:
             parts.append(f"--drafting {s.drafting}")
+        if s.draft_vocab:
+            parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
         if s.speed == "full":
@@ -871,7 +928,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         parts.append(f"--tune {s.tune}")
         if s.tune_allow_small:
             parts.append("--tune-allow-small")
-        parts.append(f"--access {s.access}")
+        parts.append(f"--listen {s.listen}" if s.access == "address" and s.listen else f"--access {s.access}")
         parts.append(f"--port {s.port}")
         if s.gpu_roles:
             parts.append("--gpu-roles " + ",".join(f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: int(kv[0]))))

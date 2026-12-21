@@ -54,6 +54,76 @@ __global__ void jt_route(const float* h, const float* router, JuliettaRoute* rou
     for (int k = 0; k < 3; ++k) route->coefficient[k] *= 3.f / sum;
 }
 
+// MGJQ8001 scores all four Q8 experts. Only the work assignment changes.
+// Each lane sees exactly the same 8-byte parts as iq_mmvq<8>, including
+// the final partial 256-value tile. We never round the 4992-wide row up.
+__global__ void jt_q8_rank(const float* h, const float* router, int* order, bool mix) {
+    float score[4];
+    for (int e = 0; e < 4; ++e) {
+        float value = 0;
+        for (int i = threadIdx.x; i < 6656; i += 256) value += h[i] * router[e * 6656 + i];
+        score[e] = jt_reduce(value);
+    }
+    if (threadIdx.x) return;
+    if (mix) kernels::hp_mix_four_guarded(score);
+    for (int e = 0; e < 4; ++e) {
+        int j = e;
+        while (j && score[order[j - 1]] < score[e]) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = e;
+    }
+}
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+__device__ __forceinline__ int jt_dp4a(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
+    int result;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(result) : "r"(a), "r"(b), "r"(c));
+    return result;
+#else
+    for (int j = 0; j < 4; ++j)
+        c += static_cast<signed char>(a >> (8 * j)) * static_cast<signed char>(b >> (8 * j));
+    return c;
+#endif
+}
+
+// One CTA per hidden row. Four warps dispatch by rank and commit by
+// expert ID. A block is 34 bytes, so a weight vector may be 2-byte aligned.
+__global__ void jt_q8_down(const uint16_t* __restrict__ weights,
+                            const uint32_t* __restrict__ x, const int* order,
+                            float* out, int blocks, int rows) {
+    __shared__ float values[4];
+    const int lane = threadIdx.x;
+    const int e = order ? order[threadIdx.y] : int(threadIdx.y);
+    const int row = blockIdx.x;
+    const auto* w = weights + size_t(e * rows + row) * blocks * 17;
+    const auto* v = x + size_t(e) * blocks * 9;
+    float sum = 0.f;
+    for (int k = lane; k < blocks * 4; k += 32) {
+        const int b = k / 4, i = k % 4;
+        const auto* q = w + b * 17 + 1 + i * 4;
+        const auto* a = v + b * 9 + 1 + i * 2;
+        const int p = jt_dp4a(int(q[0] | (uint32_t(q[1]) << 16)), int(a[0]), 0);
+        const int dot = jt_dp4a(int(q[2] | (uint32_t(q[3]) << 16)), int(a[1]), p);
+        const float dw = __half2float(__ushort_as_half(w[b * 17]));
+        const float dx = __half2float(__ushort_as_half(uint16_t(v[b * 9])));
+        sum += dw * dx * float(dot);
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    if (!lane) values[e] = sum;
+    __syncthreads();
+    if (!lane && !threadIdx.y) {
+        double total = 0.;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) total += 0.25 * double(values[i]);
+        out[row] = float(total);
+    }
+}
+#endif
+
 __device__ float jt_q4(const unsigned char* block, int i) {
     const int group = i / 32;
     const unsigned char* scales = block + 4;

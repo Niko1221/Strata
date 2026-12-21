@@ -24,8 +24,9 @@ const listeners=new Set();export const useNative=()=>useSyncExternalStore(f=>{li
 window.__putNative=value=>{window.__native=value;listeners.forEach(f=>f())};export const refreshNative=async()=>{};
 export const nativeAction=async(path,body)=>{window.__actions.push({path,body});if(path==='operations')return {id:'job-A'};};`,
     client: `const request=(method,path,body)=>new Promise((resolve,reject)=>window.__requests.push({method,path,body,resolve,reject}));export const api={get:path=>request('get',path),post:(path,body)=>request('post',path,body),patch:(path,body)=>request('patch',path,body)};export const synthesizeSpeech=async()=>new Uint8Array();`,
-    store: `export const go=()=>{},setSettingsSection=()=>{},selectRemoteModel=()=>{},pushToast=()=>{},forgetServedModel=async()=>{},loadVariant=async()=>true,unloadModel=async()=>true,useLifecycle=()=>({allowed:true,reason:''}),useStore=select=>select({imageModels:null,hardware:null});`,
-    i18n: 'export const tr=value=>value;',
+    store: `export const newSession=()=>{const s={id:'muse-session'};window.__actions.push({path:'newSession',body:s});return s;},setChatPreferences=(id,prefs)=>{window.__actions.push({path:'setChatPreferences',body:{id,prefs}})};
+export const go=()=>{},setSettingsSection=()=>{},selectRemoteModel=()=>{},pushToast=()=>{},forgetServedModel=async()=>{},loadVariant=async()=>true,unloadModel=async()=>true,useLifecycle=()=>({allowed:true,reason:''}),useStore=select=>select({imageModels:null,hardware:null});`,
+    i18n: "export const tr=value=>value,currentLanguage=()=>'en';",
     features: 'export const IMAGE_GENERATION_VISIBLE=false;',
 };
 const bundle = await build({
@@ -248,6 +249,7 @@ test('changing the CHiPS context plans and prepares the same local build through
         await p.getByRole('button',{name:'Load model',exact:true}).click();
         const index=await p.evaluate(()=>window.__requests.findLastIndex(r=>r.path==='/api/native/plan'));
         const plan=await p.evaluate(i=>window.__requests[i].body,index);
+        assert.equal(plan.customModelId,'inkling-2-mini-custom-chips');
         assert.deepEqual([plan.context,plan.family,plan.model,plan.custom_label,plan.gguf_dir,plan.vision],
             [context,'inkling-2-mini','SQ-20','CHiPS',source,'yes']);
         await settle(p,index,{plan:{disk_short:null}});
@@ -255,6 +257,24 @@ test('changing the CHiPS context plans and prepares the same local build through
         assert.equal(action.body.kind,'install');
         assert.deepEqual(action.body.args,plan);
     }
+});
+
+test('a custom row that keeps only its own folder prepares from that folder with its saved id', async t => {
+    const p = await fixture(t, 'models');
+    const s = installedChips(undefined), folder = 'C:/models/Inkling';
+    s.installed.models[0].ownGgufDir = folder;
+    await p.evaluate(state => window.__putNative(state), s);
+    await p.getByRole('combobox', {name:'Conversation context'}).selectOption('131072');
+    await p.getByRole('button', {name:'Load model', exact:true}).click();
+    const index = await p.evaluate(() => window.__requests.findLastIndex(r => r.path === '/api/native/plan'));
+    const plan = await p.evaluate(i => window.__requests[i].body, index);
+    assert.equal(plan.customModelId, s.installed.models[0].model);
+    assert.equal(plan.gguf_dir, folder);
+    assert.equal(plan.custom_label, 'CHiPS');
+    await settle(p, index, {plan:{disk_short:null}});
+    const action = await p.evaluate(() => window.__actions.at(-1));
+    assert.equal(action.body.kind, 'install');
+    assert.deepEqual(action.body.args, plan);
 });
 
 test('an older custom row without its source prompts for the local files before preparation',async t=>{

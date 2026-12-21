@@ -10,13 +10,25 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from . import muse_bench as muse
+else:
+    # The installed Host starts the chat worker in isolated Python (-I).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import muse_bench as muse
+    finally:
+        sys.path.pop(0)
+
 
 def configure(parser):
     parser.add_argument("mode", choices=["chat", "serve"], help="interactive chat or JSON Lines on stdin/stdout")
-    for flag in ("engine", "model-path", "qsa-index", "gpus", "nvme-dir", "julietta-layer0"):
-        key = "MOE4" if flag == "model-path" else flag.replace("-", "_").upper()
-        parser.add_argument("--" + flag, default=None if flag == "julietta-layer0" else os.getenv("STRATA_MUSE_" + key))
-    parser.add_argument("--ram-budget-mib", type=int, default=12288)
+    muse.configure_target(parser, required=False)
+    for flag in ("engine", "gpus", "nvme-dir"):
+        key = flag.replace("-", "_").upper()
+        parser.add_argument("--" + flag, default=os.getenv("STRATA_MUSE_" + key))
+    muse.configure_julietta(parser)
+    parser.add_argument("--ram-budget-mib", type=int)
     parser.add_argument("--vram-budget-mib", type=int)
     parser.add_argument("--vram-only", action="store_true")
     parser.add_argument("--max-tokens", type=int, default=128)
@@ -142,13 +154,16 @@ def generate(proc, tokenizer, ids, limit, stops, send):
 def engine_command(args, engine, model, selected):
     cmd = [str(engine), "--model", str(model), "--serve", "--ctx", "8224", "--gpus",
            ",".join(c["bus"] for c in selected)]
-    if args.vram_only:
+    if args.vram_only or os.getenv("STRATA_MUSE_VRAM_ONLY") == "1":
         cmd.append("--vram-only")
     else:
-        cmd.extend(["--ram-budget-mib", str(args.ram_budget_mib)])
+        cmd.extend(["--ram-budget-mib", str(12288 if args.ram_budget_mib is None else args.ram_budget_mib)])
         if args.nvme_dir:
             cmd.extend(["--nvme-dir", args.nvme_dir])
-    for flag in ("qsa_index", "vram_budget_mib", "julietta_layer0"):
+    index = muse.qsa_value(args, model)
+    if index is not None:
+        cmd.extend(["--qsa-index", index])
+    for flag in ("vram_budget_mib", "julietta_layer0", "julietta_draft"):
         value = getattr(args, flag)
         if value is not None:
             cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -169,8 +184,11 @@ def run(args):
 
 
 def _run(args):
-    if not args.engine or not args.model_path or not 1 <= args.max_tokens <= 1024:
-        raise ValueError("Provide --engine, --model-path and 1–1024 output tokens")
+    muse.prepare_target(args, chat=True)
+    if not args.engine or not 1 <= args.max_tokens <= 1024:
+        raise ValueError("Provide --engine and 1–1024 output tokens")
+    if args.julietta_draft is not None:
+        args.julietta_draft = muse.validate_julietta_draft(args)
     machine = args.mode == "serve"
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
@@ -181,8 +199,10 @@ def _run(args):
     from jinja2.sandbox import ImmutableSandboxedEnvironment
     model = Path(args.model_path).resolve(strict=True)
     engine = Path(args.engine).resolve(strict=True)
+    header = GGUFFile(model)
+    muse.check_experts(args, model, header)
+    meta = header.metadata
     selected = cards(engine, args.gpus)
-    meta = GGUFFile(model).metadata
     template = ImmutableSandboxedEnvironment().from_string(
         re.sub(r"{%-?\s*(?:end)?generation\s*-?%}", "", meta["tokenizer.chat_template"]))
     tokenizer = Tokenizer.from_gguf(model)

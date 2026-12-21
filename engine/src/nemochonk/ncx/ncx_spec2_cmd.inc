@@ -6,18 +6,14 @@
 static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_mtp) {
     Engine::Mtp& m = e.mtp;
     e.reset();
-    m.mpos = 0;
+    m.reset_ring(0);
+    if (with_mtp) e.mtp_begin_request(prompt.data(), (int)prompt.size());
     const int Pn = (int)prompt.size();
     bool have_prev = false;
     for (int o = 0; o < Pn; o += e.Tmax) {
         const int T = std::min(e.Tmax, Pn - o);
         e.forward(prompt.data() + o, T);
-        if (with_mtp) {
-            if (have_prev) { int t0 = prompt[(size_t)o]; mtp_kv_only(e, &t0, m.h_prev, 1); }
-            if (T > 1) mtp_kv_only(e, prompt.data() + o + 1, e.d_final_h, T - 1);
-            CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-            have_prev = true;
-        }
+        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev);
         if (o + T == Pn) e.logits(T - 1, 1);
     }
 }
@@ -29,6 +25,7 @@ static int spec2_generate(Engine& e, Spec2& S, const std::vector<int>& prompt, i
     { const double tp0 = now_s(); spec2_prefill(e, prompt, e.mtp.loaded); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
     int y = e.argmax_row0();
     out.push_back(y);
+    if (e.mtp.loaded) e.mtp_note_tokens(&y, 1);
     S.begin(prompt, y);
     std::vector<int> emitted;
     while ((int)out.size() < max_new && y != EOS) {
@@ -79,7 +76,10 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
             p = endp;
         }
     }
-    e.cpu_experts_on = false;  // identical expert arithmetic in windows and plain steps
+    e.cpu_experts_on = e.spec_allow_cpu_experts();  // keep calibrated CPU miss compute on slow-PCIe / tight-VRAM cards
+    if (e.cpu_experts_on && e.cpool) {
+        std::fprintf(stderr, "[ncx] spec2: concurrent CPU miss compute ON (set NCX_SPEC_CPU=0 for GPU-only bit-identity)\n");
+    }
     gdp_hist_setup(e);
     Spec2 S(e);
     S.cfg.use_mtp = !no_mtp && e.mtp.loaded;

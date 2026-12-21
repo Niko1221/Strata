@@ -60,6 +60,10 @@ class Pins(unittest.TestCase):
             self.assertFalse(F.is_nemochonk_path(mtp))
             self.assertEqual(F.community_size(gg), "UD-Q4_K_XL")
             self.assertEqual(F.community_size(Path(d) / "NemoChonk-MXFP4_MOE.gguf"), "MXFP4_MOE")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-IQ2_XXS.gguf"), "IQ2_XXS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-UD-IQ2_XXS.gguf"), "UD-IQ2_XXS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-UD-IQ4_XS.gguf"), "UD-IQ4_XS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-IQ3_XS.gguf"), "IQ3_XS")
             self.assertEqual(F.community_size(Path(d) / "NemoChonk-x.gguf"), "GGUF")
             self.assertEqual(F.local_model_in(d), gg)
 
@@ -69,6 +73,21 @@ class Pins(unittest.TestCase):
             (Path(d) / "tekken.json").write_text("{}", encoding="utf-8")
             self.assertEqual(F.community_size(d), F.SAFETENSORS_SIZE)
             self.assertEqual(F.local_model_in(d), Path(d))
+
+    def test_explicit_model_path_coexists_when_compact_and_ultra_share_a_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / F.MODEL_FILES["Compact"]
+            u = Path(d) / F.MODEL_FILES["Ultra"]
+            v = Path(d) / F.VISION_FILE
+            c.write_bytes(b"STRP")
+            u.write_bytes(b"STRP")
+            v.write_bytes(b"STRP")
+            self.assertEqual(F.local_model_in(c), c)
+            self.assertEqual(F.local_model_in(u), u)
+            self.assertIsNone(F.local_model_in(v))
+            self.assertIsNone(F.local_model_in(d))
+            self.assertEqual(F.local_model_in(d, build="Compact"), c)
+            self.assertEqual(F.local_model_in(d, build="Ultra"), u)
 
 
 class Tokens(unittest.TestCase):
@@ -100,7 +119,7 @@ class Tokens(unittest.TestCase):
 
 class Sources(unittest.TestCase):
     def setUp(self):
-        # the by-hand and on-disk cases are about a build whose shipped file says released:false; the real file is released:true (0.2.35)
+        # Isolate manual source and on-disk tests from the shipped pack list.
         self._tmp = tempfile.TemporaryDirectory()
         unreleased = Path(self._tmp.name) / "nemochonk-sources-unreleased.json"
         unreleased.write_text(json.dumps({"released": False, "sources": []}), encoding="utf-8")
@@ -113,10 +132,15 @@ class Sources(unittest.TestCase):
     def _patched(self):
         return mock.patch.object(F, "SOURCES_FILE", self._unreleased)
 
-    def test_the_shipped_file_is_released_and_lists_the_three_sources(self):
-        self.assertTrue(F.released())
-        self.assertEqual([s.get("site") for s in F.sources(env={})], ["huggingface.co", "modelscope.cn", "modelscope.ai"])
-        self.assertTrue(F.shown(env={}))
+    def test_hakua_keeps_the_three_pinned_pack_sources_disabled(self):
+        shipped = json.loads(self._real.read_text(encoding="utf-8"))
+        self.assertIs(shipped["released"], False)
+        self.assertFalse(F.released())
+        self.assertEqual(F.sources(env={}), [])
+        self.assertFalse(F.shown(env={}))
+        self.assertEqual([s.get("site") for s in shipped["sources"]], ["huggingface.co", "modelscope.cn", "modelscope.ai"])
+        for source in shipped["sources"]:
+            self.assertIn("/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/", source["base"])
 
     def test_not_released_uses_no_shipped_source(self):
         with tempfile.TemporaryDirectory() as d:
@@ -175,6 +199,31 @@ class Engine(unittest.TestCase):
         self.assertEqual(updater._config_component_id({"arch": "nemochonk", "args": []}), "strata-nemochonk")
         self.assertEqual(updater._config_component_id({"exe": "C:/e/strata-nemochonk.exe", "args": []}), "strata-nemochonk")
         self.assertEqual(updater._config_component_id({"args": ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"]}), "strata-nemochonk")
+
+
+    def test_serve_tokenizer_dir_falls_back_when_model_dir_is_read_only(self):
+        # #10337: when MODEL_PATH parent is read-only (:ro in Docker) and lacks tokenizer-serve/vocab.json, fall back to writable data_dir
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="strata-nc-ro-") as td:
+            root = Path(td)
+            ro_dir = root / "ro_models"
+            ro_dir.mkdir()
+            data_dir = root / "writable_data"
+            data_dir.mkdir()
+            pack = ro_dir / F.MODEL_FILES["Compact"]
+            # Writable case: beside the model
+            self.assertEqual(F.serve_tokenizer_dir(pack, data_dir=data_dir), ro_dir / F.SERVE_TOKENIZER_DIR)
+            # Read-only case: falls back into data_dir
+            real_w = F._dir_writable
+            with mock.patch.object(F, "_dir_writable", side_effect=lambda p: False if str(ro_dir) in str(p) else real_w(p)):
+                got = F.serve_tokenizer_dir(pack, data_dir=data_dir)
+                self.assertEqual(got, data_dir / "models" / F.FAMILY / F.SERVE_TOKENIZER_DIR)
+            # Pre-populated vocab.json inside read-only dir: still reused directly
+            (ro_dir / F.SERVE_TOKENIZER_DIR).mkdir()
+            (ro_dir / F.SERVE_TOKENIZER_DIR / "vocab.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(F, "_dir_writable", return_value=False):
+                self.assertEqual(F.serve_tokenizer_dir(pack, data_dir=data_dir), ro_dir / F.SERVE_TOKENIZER_DIR)
 
 
 if __name__ == "__main__":

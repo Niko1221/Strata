@@ -21,3 +21,32 @@ export function hasModelToChat(input: { remote: unknown; localLoaded: unknown; n
 export function showNoModelHint(input: { streaming: boolean; canChat: boolean; hasText: boolean; hasPhotos: boolean; bareSlash: boolean; isTimeSkip: boolean }): boolean {
   return !input.streaming && !input.canChat && (input.hasText || input.hasPhotos) && !input.bareSlash && !input.isTimeSkip;
 }
+
+/** Keep the header's selected API model independent of local loads and benchmarks. */
+export type SidebarModel = {
+  modelName: string;
+  modelQuant: string;
+  modelState: { status: string; loaded: boolean; phaseLine?: string };
+  family?: string;
+};
+type MuseModel = {
+  label: string;
+  phase: 'loading' | 'ready' | 'generating' | 'stopping' | 'error';
+  phaseLabel: string;
+  cards: readonly { index: number }[];
+};
+
+export function sidebarModel(base: SidebarModel, remote: boolean, muse: MuseModel | null): SidebarModel {
+  if (remote) {
+    return { modelName: base.modelName, modelQuant: base.modelQuant, modelState: { loaded: true, status: 'Ready' } };
+  }
+  if (!muse) return base;
+  const status = { loading: 'Loading', ready: 'Ready', generating: 'Generating', stopping: 'Stopping', error: 'Error' }[muse.phase];
+  const cards = muse.cards.map(card => 'GPU ' + (card.index + 1)).join(' → ');
+  const detail = [muse.phaseLabel, cards].filter(Boolean).join(' · ');
+  return {
+    modelName: 'Muse-Glimmer · ' + muse.label,
+    modelQuant: detail,
+    modelState: { status, loaded: muse.phase === 'ready' || muse.phase === 'generating', phaseLine: detail },
+  };
+}

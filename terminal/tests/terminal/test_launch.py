@@ -1208,8 +1208,10 @@ class FlagsCommand(unittest.TestCase):
     def test_vision_help_says_the_picture_rule(self):
         code, out, err = run_cli(["launch", "--help"])
         text = " ".join(out.split())
-        self.assertIn("CPU reader under 24 GB", text)
-        self.assertIn("GPU reader from 24 GB", text)
+        self.assertIn("NemoChonk: CPU under 40 GB discrete", text)
+        self.assertIn("GPU on 40 GB+ and unified memory", text)
+        self.assertIn("CPU under 24 GB", text)
+        self.assertIn("GPU from 24 GB", text)
         self.assertIn("off turns pictures off", text)
         self.assertNotIn("for NVIDIA and AMD", text)
 

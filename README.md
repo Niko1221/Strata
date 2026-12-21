@@ -1,6 +1,21 @@
 # Hakua / Strata
 
+> The Windows build `Strata-0.13.1-windows-x64-setup.exe` is an unpublished test candidate.
+
+## Windows build and upstream changes
+
+Hakua keeps its own app, Control and engine versions. The three-way merge
+uses [Strata v0.2.36.1](https://github.com/Niko1221/Strata/releases/tag/v0.2.36.1)
+and its [v0.2.36 app and Terminal](https://github.com/Niko1221/Strata/releases/tag/v0.2.36).
+Find model packs and hardware requirements in the [model list](docs/MODELS.md),
+[NemoChonk guide](docs/NEMOCHONK.md) and [upstream setup guide](docs/INSTALL.md).
+The local tests below cover the listed devices and builds only.
+
 ## Local Windows CUDA build
+
+[Convert Muse Q8_0 and train its Julietta router](docs/MUSE_MOE4.md#q8_0-on-four-experts).
+The Q8 path uses all four experts and can check draft tokens one at a time.
+Allow RAM for the 29.62 GB model on this two-card configuration.
 
 [Run Muse-Glimmer 1.5 30B](docs/MUSE_MOE4.md#resident-text-chat) in the
 desktop app or Terminal. The compact Q4_K model keeps all four experts
@@ -84,11 +99,11 @@ Before you install:
 2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
 3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
 
-Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.35, not Hakua.
+Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.36.
 
 ## Desktop or terminal?
 
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.35](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.36](docs/INSTALL.md)
 
 With Strata Terminal installed, preview the plan before downloading anything. Check the GPU, free disk space and context size. The last command lists client connections; it does not start a server.
 

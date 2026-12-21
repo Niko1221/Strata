@@ -8,11 +8,11 @@ of key hints. Esc goes back, Enter goes on, q leaves (and says what is kept). Ch
 from __future__ import annotations
 
 import os
+import re
 import textwrap
 from pathlib import Path
 
 from rich.text import Text
-from rich.console import Console
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
@@ -79,6 +79,30 @@ def middle_shorten(text: str, width: int, dots: str = "…") -> str:
     return head + dots + tail
 
 
+MIN_STAGE_BAR = 8        # the shortest a stage's bar is drawn
+
+
+def stage_bar_width(wide: int, screen_width: int, text_len: int) -> int:
+    """The cells of a stage's bar. `wide` (40 at most) is the bar's own width. It gives way so the phase words after it are whole in a small
+    window (0217 item 14), but only when giving way gets the words onto the line: a phrase that cannot fit beside even the shortest bar
+    ("Checking the files downloaded so far (54.8 of 84.5 GB); the download goes on after it", 89 characters) wraps under the bar at any width,
+    so the bar keeps its width there (the 0.2.17 retest saw it cut to 8 cells in a 110-column window, 0.2.16 drew 40)."""
+    room = screen_width - 14 - 7 - text_len
+    if room < MIN_STAGE_BAR:
+        return wide
+    return min(wide, room)
+
+
+def tuned_sentence(row) -> str:
+    """The Advanced step's note for a narrow window (the Tuned column is left out there): what the tuner chose. Said only when the tuned value is
+    not the default: "The tuner chose off." for a switch that is off by default, in a launch whose tuning step said Skip, claimed work nobody did
+    (GUI-TUI 0.2.17 QA)."""
+    tuned = getattr(row, "tuned", None)
+    if tuned in ("-", "", None) or str(tuned) == str(getattr(row, "default", "") or ""):
+        return ""
+    return f" The tuner chose {tuned}."
+
+
 def drafting_choice_available(ctx, family: str | None = None) -> bool:
     """The Drafting step exists only where there is something to choose: Qwen3.8-Flash-Next (qwen, gyro) on a computer whose engine can run DFlash2
     (CUDA or HIP, strata_control/drafting.py). Every other model has no step: the rest have only the MTP. `family`: the model family to ask for
@@ -107,9 +131,9 @@ def flow_for(ctx, family: str | None = None) -> list[str]:
     ids = [sid for sid, _ in STEPS]
     if len(ctx.computer.usable_gpus) < 2:
         ids.remove("cards")
-    if getattr(getattr(ctx, "settings", None), "family", None) == "deepseek41" and speed_choice_available(ctx):
+    if fam == "deepseek41" and speed_choice_available(ctx):
         ids.insert(ids.index("context") + 1, "speed")
-    if drafting_choice_available(ctx):
+    if drafting_choice_available(ctx, family):
         ids.insert(ids.index("pictures") + 1, "drafting")
     return ids
 
@@ -182,7 +206,7 @@ class Base(Screen):
         return self.g.rule * self.width()
 
     def head_text(self) -> Text:
-        flow = flow_for(self.ctx)
+        flow = self.flow()
         out = Text(no_wrap=True, overflow="crop")
         out.append("STRATA  ", style=f"bold {ACCENT}")
         out.append(f"{self.title_line}", style=f"bold {ACCENT}")
@@ -306,7 +330,8 @@ class StartScreen(Base):
     help_text = ("Pick a saved preset to start it at once, or set up from the beginning. A preset remembers the model, "
                  "context size, parallel requests, tuned settings and who can reach it.")
 
-    BINDINGS = Base.BINDINGS + [Binding("e", "edit", "Edit", show=False), Binding("d", "delete", "Delete", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("e", "edit", "Edit", show=False), Binding("d", "delete", "Delete", show=False),
+                                Binding("delete", "delete", show=False)]
 
     def body(self) -> ComposeResult:
         yield Static("", id="intro", markup=False)
@@ -354,13 +379,13 @@ class StartScreen(Base):
 
     def explain(self) -> Text:
         c = self.ctx.computer
-        return Text(f"This computer: {c.line()}.  " + ("Preset: model, context, parallel requests, tuned settings, access. "
+        return Text(f"This computer: {self.ctx.computer_line()}.  " + ("Preset: model, context, parallel requests, tuned settings, access. "
                     "Shared with the Strata app." if self.presets else "Choose how to begin."), style=MUTE)
 
     def head_text(self) -> Text:
         out = Text(no_wrap=True, overflow="crop")
         out.append("STRATA  Launch", style=f"bold {ACCENT}")
-        info = self.ctx.computer.line()
+        info = self.ctx.computer_line(self.width() - len("STRATA  Launch") - 2)       # (0217 item 11: the card's name gives way, "free" stays)
         gap = max(2, self.width() - len("STRATA  Launch") - len(info))
         out.append(" " * gap + info, style=MUTE)
         return out
@@ -494,9 +519,10 @@ class ModelScreen(Base):
 
     def widths(self) -> list[tuple[str, int]]:
         w = self.width()
+        longest = max((len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
         if w >= 100:
-            return [("Model", 42), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
-        return [("Model", 41), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
+            return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
+        return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
 
     def build_menu(self, initial: bool = False) -> None:
         s = self.ctx.settings
@@ -508,7 +534,7 @@ class ModelScreen(Base):
         sel = 0
         m = self.query_one(Menu)
         cols = self.widths()
-        room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])
+        room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])     # what is left of the line for the verdict (a scrollbar takes two cells: S2)
         for i, r in enumerate(self.rows):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
             tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
@@ -525,8 +551,7 @@ class ModelScreen(Base):
             items.append(Item([r.title, f"{r.download_gb:.0f} GB", need, Cell(verdict, col)], key=r.key))
             if (r.custom and s.custom_id == r.id) or (not r.custom and not s.custom_id and (s.family, s.model) == (r.family, r.model)):
                 sel = i
-        m = self.query_one(Menu)
-        m.columns = self.widths()
+        m.columns = cols
         m.show_header = True
         m.window = max(4, (self.size.height or 30) - 12)
         m.set_items(items, sel if (initial or not m.items) else None)
@@ -543,7 +568,7 @@ class ModelScreen(Base):
         if s.model_path:
             q.append(f"   your files: {s.model_path}", style=MUTE)
         else:
-            info = "This computer: " + self.ctx.computer.line()
+            info = "This computer: " + self.ctx.computer_line()
             if len("Which model?") + len(info) + 3 <= self.width():
                 q.append(" " * (self.width() - len("Which model?") - len(info)) + info, style=MUTE)
         self.query_one("#question", Static).update(q)
@@ -1369,9 +1394,11 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
-        self.not_on_card = False
+        self.not_on_card = False if self.is_native_strata() or self.own_tower() else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
         items = [Item(["No pictures"], key="off")]
-        if self.supported:
+        if self.supported and self.not_on_card:              # T14: an Intel Arc card starts text-only for now: do not offer what does not work
+            items.append(Item([Cell("Yes, read pictures: not available on Intel Arc cards yet", MUTE)], key="on", enabled=False))
+        elif self.supported:
             items.append(Item(["Yes, read pictures" + ("  (this engine has no picture reader)" if self.reader() == "missing" else "")], key="on"))
         else:
             items.append(Item([Cell("Yes, read pictures: not available for this model yet", MUTE)], key="on", enabled=False))
@@ -1405,13 +1432,13 @@ class PicturesScreen(Base):
                  "(text is a few % slower)." if on_card else
                  "a 0.9 GB download (if it is not on this computer yet). The picture reader runs on the CPU: a few seconds per picture, nothing "
                  "taken from the graphics card.")
-        if not self.supported:
-            return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)
+        if getattr(self, "not_on_card", False):
+            return Text("Intel Arc cards cannot read pictures with Strata yet, so pictures stay off and the model answers text only. "
+                        "Pictures work on NVIDIA and AMD cards and on a Mac.", style=WARN)
         out = Text("Pictures are on by default. They add " + extra + " Say No if you only chat in text.", style=MUTE)
         if self.reader() == "missing":
             out.append("\nHeads up: the engine installed here does not carry the picture reader, so the model would answer text only. "
                        "Update the engine, or say No.", style=WARN)
-        return out
         return out
 
     def commit(self) -> None:
@@ -1582,7 +1609,6 @@ class ParallelScreen(Base):
 
     def on_mount(self) -> None:
         vram = self.ctx.computer.main_vram_gb
-        self.fit = S.fit_parallel(vram) if vram else 1
         s = self.ctx.settings
         if self.deepseek():
             items = [Item(["One at a time", Cell("default", "")], key=None)]
@@ -1592,13 +1618,33 @@ class ParallelScreen(Base):
             self.query_one(Menu).set_items(items, sel)
             self.paint()
             return
-        items = [Item([f"Fit to my graphics card ({self.fit})", Cell("recommended", "")], key=None)]
-        for n in (1, 2, 3, 4):
+        is_inkling = s.family == "inkling-2-mini"
+        if is_inkling:
+            self.fit = 8 if (vram or 0) >= 22 else (4 if (vram or 0) >= 15 else 1)
+            choices = (1, 4, 8, 32, 64)
+        else:
+            self.fit = S.fit_parallel(vram) if vram else 1
+            choices = (1, 2, 3, 4)
+        shared = not vram and bool(self.ctx.computer.usable_gpus)
+        room = self.shared_room() if shared else None
+        items = [Item([f"Fit to this computer ({self.fit})" if shared else f"Fit to my graphics card ({self.fit})", Cell("recommended", "")], key=None)]
+        for n in choices:
             note, style = "", ""
-            if n > self.fit:
+            if room is not None and n > 1:
+                note = f"+{(n - 1) * room['each']:.1f} GB more"
+                if n - 1 > room["more"]:
+                    note, style = f"may not fit: slower answers ({note})", WARN
+            elif not is_inkling and n > self.fit and room is None:
                 note, style = "may not fit: slower answers", WARN
+            elif is_inkling and n >= 32 and (vram or 0) < 22:
+                note, style = "high concurrency: uses more KV memory", WARN
             items.append(Item([f"{n} request" + ("s" if n != 1 else ""), Cell(note, style)], key=n))
-        sel = 0 if s.parallel is None else min(4, max(1, s.parallel))
+        if s.parallel is None:
+            sel = 0
+        elif s.parallel in choices:
+            sel = 1 + choices.index(s.parallel)
+        else:
+            sel = 1
         self.query_one(Menu).columns = [("", 36), ("", 0)]
         self.query_one(Menu).set_items(items, sel)
         self.paint()
@@ -1609,7 +1655,23 @@ class ParallelScreen(Base):
             from strata_control import dsv41_parallel
             return Text("Several conversations at once (chats, agents, sub-agents): each answer is slower while the others run, and each extra one takes "
                         "graphics memory the experts would use. " + dsv41_parallel.SPEED_LINES[0] + " " + dsv41_parallel.SPEED_LINES[1], style=MUTE)
-        return Text(f"Your card has {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Strata's rule "
+        if not vram and self.ctx.computer.usable_gpus:      # T3: a Mac or a Strix Halo PC has a chip whose memory is the computer's own, not a card with a size
+            room = self.shared_room()
+            if room is not None:                            # S3: a figure from the shared memory
+                fits = "so every choice fits" if room["more"] >= 3 else f"so {room['more']} more fit" if room["more"] > 1 else "so one more fits"
+                tail = (f"About {room['left']:.0f} GB is left, and each further request takes about {room['each']:.1f} GB, {fits}" if room["more"] else
+                        f"Not much is left, and each further request takes about {room['each']:.1f} GB")
+                return Text(f"This computer's graphics use the same memory as everything else ({room['total']:.0f} GB in all; the model takes about "
+                            f"{room['model']:.0f} GB). {tail}. 1 is the safe default; a team or several coding agents: more.", style=MUTE)
+            return Text("This computer's graphics use the same memory as everything else, so Strata cannot count graphics memory to say how many "
+                        "requests fit. 1 is the safe choice; more at once need more of that memory. One person: pick 1. A team or several coding "
+                        "agents: more.", style=MUTE)
+        many = len(self.ctx.computer.usable_gpus) > 1
+        if self.ctx.settings.family == "inkling-2-mini":
+            return Text(f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Inkling-2-Mini's rule "
+                        "(12 GB: 1, 16 GB: 4, 24 GB or more: 8; continuous batching supports up to 64). One person: pick 1. A team or several coding agents: 4 to 64."
+                        if vram else "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.", style=MUTE)
+        return Text(f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Strata's rule "
                     "(12 GB: 1, 20 GB: 2, 24 GB: 3, 32 GB or more: 4). One person: pick 1. A team or several coding agents: more. "
                     "More than fits still starts, only slower." if vram else
                     "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.", style=MUTE)
@@ -1642,22 +1704,26 @@ class TuningScreen(Base):
                      Item(["Thorough", "about 10-15 minutes", "also tries every CPU thread"], key="thorough"),
                      Item(["Skip", "", "use the default settings (already good on most computers)"], key="skip")]
         else:
-            items = [Item(["Quick", "about 20 minutes", "checks the most likely gains" + ("; suggested the first time" if first else "")], key="quick"),
+            items = [Item(["Quick", "about 20 minutes", "checks the most likely gains"], key="quick"),
                      Item(["Thorough", "up to 2 hours", "tries more settings, measures each one several times"], key="thorough"),
                      Item(["Skip", "", "use the default settings (already good on most computers)"], key="skip")]
-        if not self.ctx.tune_chosen and s.tune == "skip" and not s.is_tuned and self.ctx.fresh_setup:
-            s.tune = "quick"
-        self.query_one(Menu).set_items(items, {"quick": 0, "thorough": 1, "skip": 2}.get(s.tune, 0))
+        # T5: a first setup starts on Skip (the default of s.tune): Quick is one key down and a person who presses Enter all the way does not wait 20 minutes
+        self.query_one(Menu).set_items(items, {"quick": 0, "thorough": 1, "skip": 2}.get(s.tune, 2))
         self.paint()
 
     def refresh_body(self) -> None:
         on = self.ctx.settings.tune_allow_small
+        # (S2: at 80 columns the "press a to change" half wrapped in the middle of its words; the key hint line under the screen says the same)
+        tail = "   press a to change" if self.width() >= 90 else ""
         self.query_one("#allowline", Static).update(Text(
-            f"\n  [{'x' if on else ' '}] Allow settings that change answers very slightly (same quality)   press a to change", style=MUTE))
+            f"\n  [{'x' if on else ' '}] Allow settings that change answers very slightly (same quality){tail}", style=MUTE))
 
     def explain(self) -> Text:
+        later = ""
+        if self.ctx.fresh_setup and not self.ctx.settings.is_tuned:
+            later = " Skip lets you start sooner; you can tune any time later with: strata launch --tune quick."
         return Text("Tuning is optional: it keeps only real gains, and the result is a preset the Strata app can use too. Close other heavy "
-                    "programs while it measures. The command line skips tuning unless you add --tune.", style=MUTE)
+                    "programs while it measures." + later, style=MUTE)
 
     def action_allow(self) -> None:
         self.ctx.settings.tune_allow_small = not self.ctx.settings.tune_allow_small
@@ -1672,19 +1738,20 @@ class TuningScreen(Base):
 
 class AdvancedScreen(Base):
     step_id = "advanced"
-    hints = "n next   ↑↓ choose   Enter edit   Esc back   Del reset   x experimental   / filter   a add by name   c copy command   Tab scroll command"
+    hints = "Enter next   ↑↓ choose   e edit   Esc back   Del reset   x experimental   / filter   a add by name   c copy command   Tab scroll command"
     help_text = ("Every engine setting with its default, the value the tuner chose and your own value. You never have to touch this. "
                  "A name the engine does not list gets a warning, not a refusal.")
 
-    BINDINGS = [b for b in Base.BINDINGS if b.key != "enter"] + [
-        Binding("enter", "edit", show=False), Binding("delete", "reset", show=False), Binding("backspace", "reset", show=False),
+    BINDINGS = Base.BINDINGS + [
+        Binding("e", "edit", show=False), Binding("delete", "reset", show=False), Binding("backspace", "reset", show=False),
+        Binding("ctrl+h", "reset", show=False),
         Binding("x", "experimental", show=False), Binding("slash", "filter", show=False), Binding("a", "add", show=False),
         Binding("c", "copy", show=False), Binding("n", "go_next", show=False), Binding("right", "go_next", show=False),
         Binding("tab", "scroll_command", show=False)]
 
     def body(self) -> ComposeResult:
         yield Static("", id="advhead", markup=False)
-        yield Menu([("Setting", 24), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)], id="menu", window=8)
+        yield Menu([("Setting", 26), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)], id="menu", window=8, wrap_last=False)   # S2: one line per setting; the selected one's full text is under the table
         with VerticalScroll(id="cmdbox"):                    # the long command has its own scroll area (Tab, then the arrows) instead of running off the screen
             yield Static("", id="cmdline", markup=False)
         yield Input(id="edit", classes="field", disabled=True)
@@ -1710,15 +1777,35 @@ class AdvancedScreen(Base):
                 continue
             d, t, y = r.cells()[1:]
             desc = ("[experimental] " if r.experimental else "") + r.description
-            items.append(Item([r.name, d, t, Cell(y, ACCENT if y != "-" else ""), Cell(desc, WARN if r.experimental else (BAD if not r.known else ""))],
-                              key=r.name))
-        items.append(Item([Cell("+ Add a setting by name…", ""), "", "", "", Cell("for flags of newer engine versions", MUTE)], key="__add__"))
+            cells = [r.name, d, t, Cell(y, ACCENT if y != "-" else ""), Cell(desc, WARN if r.experimental else (BAD if not r.known else ""))]
+            if self.narrow():
+                del cells[2]                                 # the Tuned column: its value is in the line under the table
+            items.append(Item(cells, key=r.name))
+        add = [Cell("+ Add a setting by name…", ""), "", "", "", Cell("for flags of newer engine versions", MUTE)]
+        items.append(Item(add[:3] + add[4:] if self.narrow() else add, key="__add__"))
+        m = self.query_one(Menu)
+        # 0217 item 11: at 80 columns the description had 16 cells ("Qwen: 0.2.6 beh…"); without the Tuned column (said under the table instead) it has 29
+        m.columns = ([("Setting", 26), ("Default", 10), ("Yours", 9), ("What it does", 0)] if self.narrow() else
+                     [("Setting", 26), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)])
+        self.fit_box()
+        m.set_items(items, min(m.index, len(items) - 1))
+
+    def fit_box(self) -> None:
+        """The command box is as tall as its text (the title, the command, "Same as", a note) while the list keeps at least three rows; it was a third of the body, so "Same as"
+        lost its end at 80x24 (0217 item 11)."""
+        import textwrap
         m = self.query_one(Menu)
         body_h = self.query_one("#body").size.height or max(6, (self.size.height or 30) - 8)
-        box_h = max(3, min(8, body_h // 3))
+        wrap_w = max(20, self.width() - 8)                     # (the box has a scroll bar and the words wrap a little earlier than a plain count says: one spare line below)
+        texts = ["  " + self.ctx.command_text(), "  Same as: " + self.ctx.flags_line(), *(["  " + self.ctx.engine_note] if self.ctx.engine_note else [])]
+        need = 2 + sum(len(textwrap.wrap(text, wrap_w)) or 1 for text in texts)
+        room = body_h - 7 if body_h >= 14 else body_h // 3                  # (a small body keeps the old third: the list needs its rows)
+        box_h = max(3, min(need, room))
         self.query_one("#cmdbox").styles.height = box_h
         m.window = max(3, body_h - box_h - 4)                # the heading, the column titles, the "n of m" line and the box's rule
-        m.set_items(items, min(m.index, len(items) - 1))
+
+    def narrow(self) -> bool:
+        return self.width() < 100
 
     def on_resize(self, _e) -> None:
         if hasattr(self, "rows"):
@@ -1729,9 +1816,12 @@ class AdvancedScreen(Base):
         eng = self.ctx.engine_note
         t = Text(no_wrap=True, overflow="ellipsis")
         t.append("All settings", style=f"bold {ACCENT}")
-        if self.width() >= 70:
+        if self.width() >= 90:
             t.append("   (optional · for tinkerers)", style=MUTE)
             extra = "   / filter" + (f": {self.filter}" if self.filter else "") + "   x show experimental only" + (" (on)" if self.only_experimental else "")
+        elif self.width() >= 70:                             # 80 columns: the line was one word too long and wrapped ("only" alone on a second row)
+            t.append("   (optional)", style=MUTE)
+            extra = "   / filter" + (f": {self.filter}" if self.filter else "") + "   x experimental only" + (" (on)" if self.only_experimental else "")
         else:
             extra = "  (optional)" + (f"  filter: {self.filter}" if self.filter else "") + ("  experimental only" if self.only_experimental else "")
         t.append(extra, style=MUTE)
@@ -1741,14 +1831,19 @@ class AdvancedScreen(Base):
         out = Text()
         out.append("Command that will run (your choices above are in it)\n", style=f"bold {ACCENT}")
         out.append("  " + cmd + "\n")
-        out.append("  Same as: " + S.flags_text(s) + "\n", style=MUTE)
+        out.append("  Same as: " + self.ctx.flags_line() + "\n", style=MUTE)
         if eng:
             out.append("  " + eng, style=WARN)
         self.query_one("#cmdline", Static).update(out)
+        try:                                                 # the box follows its text (a flag typed just now makes the command longer)
+            self.fit_box()
+            self.query_one(Menu)._refresh()
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            pass
 
     def hints_text(self) -> str:
         if (self.size.width or 80) < 60:
-            return "n next  Enter edit  Esc back  Tab command"
+            return "Enter next  e edit  Esc back  Tab command"
         return super().hints_text()
 
     def explain(self) -> Text:
@@ -1759,8 +1854,9 @@ class AdvancedScreen(Base):
         if cur is not None and cur.key not in (None, "__add__"):
             r = next((x for x in self.rows if x.name == cur.key), None)
             if r:
-                return Text(f"{r.name}: {r.description}" + (" This one is experimental: it may change answers or not work on every card." if r.experimental else ""), style=MUTE)
-        return Text("Press Enter on a row to set your own value; Del puts the tuned value back. You can go on without touching anything: n.", style=MUTE)
+                tuned = tuned_sentence(r) if self.narrow() else ""     # (the Tuned column is left out of a narrow window)
+                return Text(f"{r.name}: {r.description}" + tuned + (" This one is experimental: it may change answers or not work on every card." if r.experimental else ""), style=MUTE)
+        return Text("Press e on a row to set your own value; Del puts the tuned value back. You can go on without touching anything: Enter.", style=MUTE)
 
     # ---- editing
     def action_edit(self) -> None:
@@ -1825,12 +1921,33 @@ class AdvancedScreen(Base):
         cur = self.menu().current
         if cur is None or cur.key in (None, "__add__"):
             return
-        if self.ctx.settings.extra.pop(cur.key, None) is not None:
+        key = cur.key
+        extra = self.ctx.settings.extra
+        popped = extra.pop(key, None)
+        if popped is None and isinstance(key, str) and key.startswith("--"):
+            popped = extra.pop(key[2:], None)
+        if popped is not None:
             self.ctx.invalidate_rows()
             self.rows = self.ctx.advanced_rows()
             self.build()
-            self.say(f"{cur.key} is back to the tuned value.")
+            self.say(f"{key} is back to the tuned value.")
             self.paint()
+            return
+        row = next((x for x in self.rows if x.name == key), None)
+        if row is not None and not row.known:
+            # #6519: an unknown (red-marked) flag coming from the installed or tuned config is not in s.extra yet;
+            # turning it off in s.extra removes it from this launch's command (pressing Del again puts it back).
+            extra[key] = "off"
+            self.ctx.invalidate_rows()
+            self.rows = self.ctx.advanced_rows()
+            self.build()
+            self.say(f"{key} turned off for this launch (Del again puts it back).")
+            self.paint()
+            return
+        if row is not None and row.tuned and row.tuned != row.default:
+            self.say(f"{key} is already at its tuned value.")
+        else:
+            self.say(f"{key} is already at its default value.")
 
     def action_experimental(self) -> None:
         if self.mode:
@@ -1842,7 +1959,7 @@ class AdvancedScreen(Base):
     def action_copy(self) -> None:
         if self.mode:
             return
-        text = self.ctx.command_text() + "\n" + S.flags_text(self.ctx.settings)
+        text = self.ctx.command_text() + "\n" + self.ctx.flags_line()
         try:
             self.app.copy_to_clipboard(text)
             self.say("Copied the command to the clipboard (if your terminal allows it).")
@@ -1864,7 +1981,7 @@ class AdvancedScreen(Base):
         self.app.advance()           # type: ignore[attr-defined]
 
     def action_next(self) -> None:
-        self.action_edit()
+        self.action_go_next()
 
     def action_back(self) -> None:
         if self.mode:
@@ -1883,24 +2000,6 @@ class AdvancedScreen(Base):
             return
         super().action_move(step)
 
-    def fit_box(self) -> None:
-        """The command box is as tall as its text (the title, the command, "Same as", a note) while the list keeps at least three rows; it was a third of the body, so "Same as"
-        lost its end at 80x24 (0217 item 11)."""
-        import textwrap
-        m = self.query_one(Menu)
-        body_h = self.query_one("#body").size.height or max(6, (self.size.height or 30) - 8)
-        wrap_w = max(20, self.width() - 8)                     # (the box has a scroll bar and the words wrap a little earlier than a plain count says: one spare line below)
-        texts = ["  " + self.ctx.command_text(), "  Same as: " + self.ctx.flags_line(), *(["  " + self.ctx.engine_note] if self.ctx.engine_note else [])]
-        need = 2 + sum(len(textwrap.wrap(text, wrap_w)) or 1 for text in texts)
-        room = body_h - 7 if body_h >= 14 else body_h // 3                  # (a small body keeps the old third: the list needs its rows)
-        box_h = max(3, min(need, room))
-        self.query_one("#cmdbox").styles.height = box_h
-        m.window = max(3, body_h - box_h - 4)                # the heading, the column titles, the "n of m" line and the box's rule
-
-
-    def narrow(self) -> bool:
-        return self.width() < 100
-
 
 
 # ------------------------------------------------------------------------------------------------ 9 access
@@ -1912,7 +2011,10 @@ class AccessScreen(Base):
                  "for you (recommended); press t if you would rather have no key: it still starts, but anyone who can reach it can use it. "
                  "To see the key later: strata launch --show-key. To use a key of your own: strata launch --api-key YOUR-KEY (or --api-key-env NAME).")
 
-    BINDINGS = Base.BINDINGS + [Binding("p", "port", show=False), Binding("k", "newkey", show=False), Binding("t", "keytoggle", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("p", "port", show=False), Binding("k", "newkey", show=False), Binding("t", "keytoggle", show=False),
+                                Binding("n", "go_next", show=False), Binding("u", "use_free_port", show=False)]
+
+    free_port: int | None = None             # S12: the next free port, while the one in the settings is held by another program
 
     def body(self) -> ComposeResult:
         yield Static(Text("Who can use it?", style=f"bold {ACCENT}"), markup=False)
@@ -1924,7 +2026,48 @@ class AccessScreen(Base):
         # #5812: the key this launch had when the step opened, and the one moving the highlight made (None: none made)
         self._entry_key, self._cursor_key = self.ctx.settings.api_key, None
         self.build()
+        self.check_port_busy()
         self.paint()
+
+    def on_resize(self, _e) -> None:
+        try:
+            self.build()                                     # the columns follow the window's width
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            return
+        self.paint()
+
+    def check_port_busy(self, announce: bool = True) -> None:
+        """S12: the port in the settings (8080 unless the person or a preset chose another) is held by another program: say so here and offer the next free
+        one (u), as the failure screen does, instead of letting the start fail at the end. A server of this very launch is not "another program" (the
+        start asks what to do with that one itself)."""
+        s = self.ctx.settings
+        self.free_port = None
+        host = "127.0.0.1"                                   # (a "one address only" launch is checked by the start itself: a screen never connects to a network address)
+        try:
+            port = int(s.port)
+            if not S.port_in_use(port, host):
+                return
+            from strata_cli.launch.runner import Runner
+            if any(int(r.get("port", -1)) == port for r in Runner(s, catalog=self.ctx.catalog).serving_launches()):
+                return
+            self.free_port = S.next_free_port(port, host)
+        except Exception:                                    # noqa: BLE001 - a hint, never a reason to stop the screen
+            return
+        if announce and self.free_port:
+            self.say(f"Port {s.port} is already in use by another program. Press u to use port {self.free_port} (the next free one), or p to choose another.", True)
+
+    def action_use_free_port(self) -> None:
+        if self.input_open() or not self.free_port:
+            return
+        self.ctx.settings.port = self.free_port
+        self.free_port = None
+        self.build()
+        self.say(f"Port {self.ctx.settings.port}.")
+        self.paint()
+
+    def hints_text(self) -> str:
+        text = super().hints_text()
+        return text.replace("p port", f"p port   u use port {self.free_port}") if self.free_port else text
 
     def drop_cursor_key(self) -> bool:
         """Back on 'This computer only': a key that only moving the highlight made goes again, so a local launch keeps none (#5812).
@@ -1938,7 +2081,7 @@ class AccessScreen(Base):
 
     def build(self) -> None:
         s = self.ctx.settings
-        opts = acc.options(s.port)
+        opts = acc.options(s.port, listen=s.listen)
         items = []
         sel = 0
         for i, o in enumerate(opts):
@@ -1948,7 +2091,9 @@ class AccessScreen(Base):
             if o.kind == s.access:
                 sel = i
         self.opts = {o.kind: o for o in opts}
-        self.query_one(Menu).set_items(items, sel)
+        m = self.query_one(Menu)
+        m.columns = [("", 20), ("", 36), ("", 0)] if self.width() < 100 else [("", 22), ("", 46), ("", 0)]      # S2: at 80 columns the address column gives room to the note
+        m.set_items(items, sel)
 
     def refresh_body(self) -> None:
         s = self.ctx.settings
@@ -1957,7 +2102,9 @@ class AccessScreen(Base):
         t = Text()
         t.append(f"\n   Port      [ {s.port} ]   press p to change\n")
         t.append(f"   API key   [ {'on' if on else 'off'} ]   {acc.mask_key(s.api_key)}  ", style=FG if on else WARN)
-        t.append(("(recommended for anything beyond this computer; t = no key)" if on else "(t = make a key)") if beyond else "(not needed on this computer)", style=MUTE)
+        # #5948: a key that is on is checked on this computer too, so a local launch with one does not say it is not needed
+        t.append(("(recommended for anything beyond this computer; t = no key)" if on else "(t = make a key)") if beyond else
+                 "(apps on this computer must send it too; t = no key)" if on else "(not needed on this computer)", style=MUTE)
         self.query_one("#portkey", Static).update(t)
 
     def explain(self) -> Text:
@@ -1972,8 +2119,10 @@ class AccessScreen(Base):
                 out.append(fw + "\n", style=WARN)
             if cur.key == "cloudflare":
                 out.append("A Cloudflare quick tunnel gives a temporary public address; anyone with it can try to use the server, so an API key keeps others out.", style=MUTE)
-            elif cur.key == "lan":
+            elif cur.key in ("lan", "address"):
                 out.append("Other computers on your network can use it at the address shown. An API key is recommended.", style=MUTE)
+                if cur.key == "address" and len(acc.local_addresses()) > 1:
+                    out.append("\nEnter = next address   n next", style=MUTE)        # #5917
             elif cur.key == "tailscale":
                 out.append("Only devices signed in to your Tailscale network can reach it.", style=MUTE)
             else:
@@ -1984,6 +2133,9 @@ class AccessScreen(Base):
         kind = self.menu().current.key
         s = self.ctx.settings
         s.access = kind
+        if kind == "address" and s.listen not in acc.local_addresses():
+            found = acc.local_addresses()
+            s.listen = found[0] if found else None
         if kind == "local" and self.drop_cursor_key():
             self.say("")
         elif kind != "local" and not s.api_key and not s.no_key:
@@ -2008,6 +2160,7 @@ class AccessScreen(Base):
         self.close_field("portfield")
         self.build()
         self.say(n.line() if n else f"Port {self.ctx.settings.port}.", bool(n))
+        self.check_port_busy(announce=not n)               # (a port that is taken is said, with the next free one, in place of "Port N.")
         self.paint()
 
     def action_newkey(self) -> None:
@@ -2030,12 +2183,27 @@ class AccessScreen(Base):
     def action_next(self) -> None:
         if self.input_open():
             return
+        s = self.ctx.settings
+        found = acc.local_addresses() if self.menu().current.key == "address" else []
+        if len(found) > 1:                                   # #5917: Enter on "One address only" goes to the next address; n goes on
+            s.listen = found[(found.index(s.listen) + 1) % len(found)] if s.listen in found else found[0]
+            self.build()
+            self.paint()
+            return
+        self.action_go_next()
+
+    def action_go_next(self) -> None:
+        if self.input_open():
+            return
         self.commit()
         self.app.advance()           # type: ignore[attr-defined]
 
     def commit(self) -> None:
         s = self.ctx.settings
         s.access = self.menu().current.key
+        if s.access == "address" and not s.listen:
+            found = acc.local_addresses()
+            s.listen = found[0] if found else None
         if s.access == "local":
             self.drop_cursor_key()
         elif not s.api_key and not s.no_key:
@@ -2046,56 +2214,6 @@ class AccessScreen(Base):
             self.close_field("portfield")
             return
         super().action_back()
-
-    def on_resize(self, _e) -> None:
-        try:
-            self.build()                                     # the columns follow the window's width
-        except Exception:                                    # noqa: BLE001 - a screen that is closing
-            return
-        self.paint()
-
-
-    def check_port_busy(self, announce: bool = True) -> None:
-        """S12: the port in the settings (8080 unless the person or a preset chose another) is held by another program: say so here and offer the next free
-        one (u), as the failure screen does, instead of letting the start fail at the end. A server of this very launch is not "another program" (the
-        start asks what to do with that one itself)."""
-        s = self.ctx.settings
-        self.free_port = None
-        host = "127.0.0.1"                                   # (a "one address only" launch is checked by the start itself: a screen never connects to a network address)
-        try:
-            port = int(s.port)
-            if not S.port_in_use(port, host):
-                return
-            from strata_cli.launch.runner import Runner
-            if any(int(r.get("port", -1)) == port for r in Runner(s, catalog=self.ctx.catalog).serving_launches()):
-                return
-            self.free_port = S.next_free_port(port, host)
-        except Exception:                                    # noqa: BLE001 - a hint, never a reason to stop the screen
-            return
-        if announce and self.free_port:
-            self.say(f"Port {s.port} is already in use by another program. Press u to use port {self.free_port} (the next free one), or p to choose another.", True)
-
-
-    def action_use_free_port(self) -> None:
-        if self.input_open() or not self.free_port:
-            return
-        self.ctx.settings.port = self.free_port
-        self.free_port = None
-        self.build()
-        self.say(f"Port {self.ctx.settings.port}.")
-        self.paint()
-
-
-    def hints_text(self) -> str:
-        text = super().hints_text()
-        return text.replace("p port", f"p port   u use port {self.free_port}") if self.free_port else text
-
-
-    def action_go_next(self) -> None:
-        if self.input_open():
-            return
-        self.commit()
-        self.app.advance()           # type: ignore[attr-defined]
 
 
 
@@ -2119,6 +2237,10 @@ class SaveScreen(Base):
         items = [Item(["Save as a preset and launch"], key="save_launch"), Item(["Launch without saving"], key="launch"),
                  Item(["Save the preset and stop here"], key="save")]
         self.query_one(Menu).set_items(items, 0)
+        plan = self.ctx.download_plan()
+        if plan is not None and (plan.get("parts") or not plan.get("engine_usable", True)):     # S6: something would be downloaded: is there a way to?
+            self.ctx.check_offline(lambda: self.app.call_from_thread(self.paint))
+        self.ctx.check_tuned(lambda: self.app.call_from_thread(self.paint))          # 0217 item 3: is the small drafter in the feed? (else the 1.2 GB one is what comes)
         self.paint()
 
     def hints_text(self) -> str:
@@ -2154,9 +2276,14 @@ class SaveScreen(Base):
                      ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]),
                  ]),
                  ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key else ", no API key")),
-                 ("Storage", s.data_dir or str(self.ctx.default_folder()))]
-        if s.extra:
+                 # S9: with the person's own files, "Storage" was the folder ABOVE their model files and read like where the model is kept
+                 *([("Your files", f"{s.model_path} (used where they are)")] if s.model_path else []),
+                 # 0217 item 8: one name for the folder, with and without the person's own files; the note names the drafter this launch uses (item 10)
+                 ("Strata data", (s.data_dir or str(self.ctx.default_folder())) + self.data_note())]
+        if s.extra and not is_native_strata:
             lines.append(("Advanced", ", ".join(f"{k}={v}" for k, v in s.extra.items())))
+        for n, text in enumerate(self.download_lines()):                       # T2: everything that will be downloaded, with its size
+            lines.append(("Download" if n == 0 else "", text))
         return lines
 
     def data_note(self) -> str:
@@ -2260,18 +2387,8 @@ class SaveScreen(Base):
         s = self.ctx.settings
         lines = self.summary_lines()
         warnings = self.ctx.warnings()
-        body = self.query_one("#body")
-        body_h = body.size.height
-        # Paths and warnings can occupy several terminal rows. Counting fields
-        # alone can hide a Save choice below the viewport at 80x24.
-        width = max(1, body.size.width - 4)
-        console = Console(width=width, color_system=None)
-        rows = lambda value: len(Text(value).wrap(console, width))
-        # Count the path as it will be rendered; its unshortened length must not
-        # force a compact summary that then hides the destination's last folder.
-        lines = [(k, middle_shorten(v, self.width() - 14, "…" if self.g.unicode else "...")) if k == "Storage" else (k, v)
-                 for k, v in lines]
-        full_need = 2 + sum(rows(f"  {k:<10}{v}") for k, v in lines) + sum(rows(f"  ! {n}") for n in warnings) + 3 + 3
+        body_h = self.query_one("#body").size.height
+        full_need = 2 + len(self.full_rows(lines, warnings)) + 3 + 3        # (the title, the name row, the rows with what wraps, the field, the three choices)
         compact = bool(body_h) and full_need > body_h
         name = self.query_one("#name", Input)
         name.set_class(compact, "slim")
@@ -2303,7 +2420,8 @@ class SaveScreen(Base):
                 rows.append(f"{'Your files':<13}" + middle_shorten(str(s.model_path), room, ellipsis))
             rows.append(f"{'Strata data':<13}" + middle_shorten(str(s.data_dir or self.ctx.default_folder()), room, ellipsis))
             t.append("Save, then launch   name:\n" if tiny else "Save as preset, then launch   name:\n", style=f"bold {ACCENT}")
-            for ln in rows[:2 if tiny else 3]:
+            limit = 2 if tiny else 3 if body_h < 12 else max(4, body_h - 6 - (1 if warnings else 0))
+            for ln in rows[:limit]:
                 t.append("  " + ln + "\n")
             if warnings and not tiny:
                 t.append(f"  ! {warnings[0]}" + (f"  (+{len(warnings) - 1} more)" if len(warnings) > 1 else "") + "\n", style=WARN)
@@ -2313,10 +2431,8 @@ class SaveScreen(Base):
             t.append("Save as preset, then launch\n", style=f"bold {ACCENT}")
             t.append("  Name   ")
             t.append("(type below)\n", style=MUTE)
-            for k, v in lines:
-                t.append(f"  {k:<10}{v}\n")
-            for n in warnings:
-                t.append(f"  ! {n}\n", style=WARN)
+            for text, style in self.full_rows(lines, warnings):
+                t.append(text + "\n", style=style)
             t.rstrip()
         self.query_one("#summary", Static).update(t)
         if getattr(self, "_compact", None) != compact:       # the body's height changes with it: look again once the layout has settled
@@ -2326,14 +2442,19 @@ class SaveScreen(Base):
     def explain(self) -> Text:
         if (self.size.height or 30) < 20:
             return Text("")                                  # a small window: the choices matter more than the sentence
-        st = self.ctx.model_state()
-        if st.remaining_gb < 0.05:
-            fetch = "Nothing needs to be downloaded."
-        elif st.only_helpers:
-            fetch = "The model is already downloaded; Strata fetches " + st._names() + "."        # noqa: SLF001
+        plan = self.ctx.download_plan()
+        if plan is not None:                                 # T2: the same list as under Download above
+            if plan.get("engine_usable", True) and float(plan.get("gb") or 0) < 0.05:
+                fetch = "Nothing needs to be downloaded."
+            elif self.ctx.offline:                           # S6
+                fetch = ("This computer is offline, so what is listed under Download cannot be fetched now. Put it in place first, as it says." if (self.size.height or 30) >= 30
+                         else "This computer is offline: put what is listed under Download in place first.")       # (item 5: a small window needs the lines for the list)
+            else:
+                fetch = "Strata downloads what is listed under Download first."
         else:
-            fetch = f"Strata downloads about {st.remaining_gb:.0f} GB first."
-        tune = " It tunes first." if self.ctx.settings.tune != "skip" else ""
+            st = self.ctx.model_state()
+            fetch = "Nothing needs to be downloaded." if st.remaining_gb < 0.05 else f"Strata downloads about {st.remaining_gb:.0f} GB first."
+        tune = " It tunes first." if self.ctx.settings.tune != "skip" and self.ctx.settings.family not in ("hy4-flash", "inkling-2-mini") else ""
         return Text(f"Press Enter on the first choice to save and start. {fetch}{tune} The Strata monitor opens in this window when it is serving; "
                     "no web page opens by itself.", style=MUTE)
 
@@ -2399,7 +2520,7 @@ class RunScreen(Base):
     title_line = "Launch"
     hints = "s stop   q quit"
     BINDINGS = [Binding("s", "stop_run", show=False), Binding("q", "stop_run", show=False), Binding("escape", "stop_run", show=False),
-                Binding("r", "retry", show=False)]
+                Binding("r", "retry", show=False), Binding("u", "use_port", show=False)]
 
     STAGE_WORDS = (("engine", "Engine"), ("model", "Model"), ("config", "Settings"), ("tune", "Tuning"), ("start", "Starting"),
                    ("access", "Access"))
@@ -2412,7 +2533,9 @@ class RunScreen(Base):
         super().__init__()
         self.state: dict[str, dict] = {k: {"text": "", "pct": None, "status": "wait"} for k, _ in self.STAGE_WORDS}
         self.failed: str | None = None
+        self.free_port: int | None = None
         self.tune_info: dict = {}
+        self.notes: list[str] = []              # sentences that stay under the rows for the whole launch (0217 item 7: a last run that did not end normally)
 
     def on_mount(self) -> None:
         self.paint()
@@ -2427,6 +2550,11 @@ class RunScreen(Base):
     def handle_event(self, ev) -> None:
         if ev.stage == "done":
             return
+        if ev.stage == "note":                  # not a stage: a note that stays on the screen
+            if ev.text and ev.text not in self.notes:
+                self.notes.append(ev.text)
+                self.paint()
+            return
         st = self.state.get(ev.stage)
         if st is None:
             return
@@ -2435,6 +2563,8 @@ class RunScreen(Base):
                 break
             if self.state[k]["status"] in ("wait", "run"):
                 self.state[k]["status"] = "done" if self.state[k]["text"] else "skip"
+        if st["text"] and st["pct"] is not None and st["pct"] >= 95 and ev.pct is not None and ev.pct < 50 and ev.text != st["text"]:
+            st.setdefault("past", []).append(st["text"])       # 0217 item 14: a new phase starts its own bar at 0 %; the finished one stays on the screen by name
         st["text"] = ev.text
         st["pct"] = ev.pct
         st["level"] = ev.level
@@ -2445,7 +2575,20 @@ class RunScreen(Base):
 
     def on_failure(self, text: str) -> None:
         self.failed = text
+        self.free_port = None
+        busy = re.search(r"Port (\d+) is already in use", text)
+        if busy:                                             # T11: the screen offers the next free port itself, no walk back through seven screens
+            s = self.ctx.settings
+            host = s.listen if s.access == "address" and s.listen else "127.0.0.1"
+            self.free_port = S.next_free_port(int(busy.group(1)), host)
         self.paint()
+
+    def action_use_port(self) -> None:
+        """u: start again on the next free port (the choice is kept in this launch's settings, and in the preset when it is saved)."""
+        if self.failed and self.free_port:
+            self.ctx.settings.port = self.free_port
+            self.free_port = None
+            self.app.run_launch()          # type: ignore[attr-defined]
 
     def on_finished(self) -> None:
         for k, st in self.state.items():
@@ -2465,12 +2608,23 @@ class RunScreen(Base):
             style = ACCENT if st["status"] in ("run", "done") else MUTE
             if st.get("level") == "warn" and st["status"] != "run":
                 style = WARN
+            for past in (st.get("past") or [])[-2:]:                       # the phases of this stage that are finished (item 14: the next one's bar starts at 0 % again)
+                t.append(f"  {g.tick} {label:<10}", style=f"bold {ACCENT}")
+                t.append(past + "\n", style=MUTE)
             t.append(f"  {mark}{label:<10}", style=f"bold {style}")
             if st["pct"] is not None and st["status"] == "run":
-                t.append(bar(st["pct"] / 100.0, width, g) + f" {st['pct']:.0f}%  ", style=ACCENT)
+                # the bar gives way so the words after it (the phase: "Downloading the DFlash2 drafter ...") are whole in a small window (item 14: at 80 columns they wrapped under it)
+                own = stage_bar_width(width, self.width(), len(st["text"] or ""))
+                t.append(bar(st["pct"] / 100.0, own, g) + f" {st['pct']:.0f}%  ", style=ACCENT)
             t.append((st["text"] or "") + "\n", style=FG if st["status"] == "run" else MUTE)
+        for note in getattr(self, "notes", None) or []:       # 0217 item 7: stays under the rows for the whole launch
+            t.append("\n")
+            for ln in textwrap.wrap(note, max(30, self.width() - 4)):
+                t.append("  " + ln + "\n", style=WARN)
         if self.failed:
             t.append("\n  " + self.failed + "\n", style=BAD)
+            if self.free_port:
+                t.append(f"  Press u to use port {self.free_port} (the next free one) and start. ", style=ACCENT)
             t.append("  Press r to try again, Esc to go back to the screens, q to quit.\n", style=MUTE)
         try:
             self.query_one("#stages", Static).update(t)
@@ -2514,10 +2668,3 @@ class RunScreen(Base):
 
     def action_next(self) -> None:
         pass
-
-    def action_use_port(self) -> None:
-        """u: start again on the next free port (the choice is kept in this launch's settings, and in the preset when it is saved)."""
-        if self.failed and self.free_port:
-            self.ctx.settings.port = self.free_port
-            self.free_port = None
-            self.app.run_launch()          # type: ignore[attr-defined]

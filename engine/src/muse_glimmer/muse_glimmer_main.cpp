@@ -92,7 +92,9 @@ public:
         m.raw_type = type;
         m.raw_row_bytes = row_bytes;
 #ifdef _WIN32
-        if (direct_ && type == 12) {
+        // Preserve Q8_0 blocks during VRAM uploads and host staging. Both
+        // formats use the same guarded shard handle and bounded reader.
+        if (direct_ && (type == 12 || type == static_cast<uint32_t>(quant::Type::Q8_0))) {
             const auto& file = model_.shard(shard);
             const auto offset = file.data_start() + t->offset;
             if (rows <= 0 || !row_bytes || offset < file.data_start() || offset > file.file_size() ||
@@ -294,16 +296,22 @@ std::vector<int32_t> parse_ids(const char* p) {
     return ids;
 }
 
-// Advance i to the last consumed prompt token. The caller owns the final token.
+// Advance i to the last consumed prompt token. A successful final group
+// produces just one distribution, or just one greedy ID when best is set.
 template<class Id>
 bool prefill_chunk(Runner& m, const std::vector<Id>& ids, size_t& i, std::vector<float>& scratch,
-                   std::string& err) {
+                   int64_t* best, std::string& err) {
+    const auto left = ids.size() - i;
+    if (left == 1)
+        return best ? m.step_top1(ids[i], scratch, *best, err) : m.step(ids[i], scratch, err);
     if (i == 0 && !m.prepare_prompt(ids.size(), err)) return false;
-    const auto n = std::min({Runner::kMaxPrefillRows, m.prefill_width(), ids.size() - i - 1});
+    const bool finish = left <= Runner::kMaxPrefillRows && m.can_finish_prompt(left);
+    const auto n = finish ? left : std::min({Runner::kMaxPrefillRows, m.prefill_width(), left - 1});
     if (n <= 1) return m.prefill_step(ids[i], scratch, err);
     int64_t tokens[Runner::kMaxPrefillRows];
     std::copy_n(ids.data() + i, n, tokens);
-    if (!m.prefill_many({tokens, n}, scratch, err)) return false;
+    if (!(finish ? m.finish_prompt({tokens, n}, scratch, best, err)
+                 : m.prefill_many({tokens, n}, scratch, err))) return false;
     i += n - 1;
     return true;
 }
@@ -384,8 +392,7 @@ struct Serve {
             return greedy ? m.step_top1(id, logits, picked, err) : m.step(id, logits, err);
         };
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (!(i + 1 == ids.size() ? (prompt_logits ? m.step(ids[i], logits, err) : next(ids[i]))
-                                      : prefill_chunk(m, ids, i, logits, err))) {
+            if (!prefill_chunk(m, ids, i, logits, greedy && !prompt_logits ? &picked : nullptr, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 return;
@@ -414,12 +421,27 @@ struct Serve {
         std::mt19937_64 rng(smp.seed);
         std::vector<int32_t> hist(ids.begin(), ids.end());
         long long produced = 0;
-        int64_t proposal[Runner::kMaxPrefillRows], predicted[Runner::kMaxPrefillRows];
-        size_t pending = 0, verified = 0, calls = 0, returned = 0;
+        int64_t proposal[Runner::kMaxVerifyRows], predicted[Runner::kMaxVerifyRows];
+        size_t pending = 0, verified = 0, calls = 0, returned = 0, attempts = 0;
+        const bool neural = greedy && m.has_neural_draft();
+        const bool serial = neural && m.serial_verification();
+        size_t candidate = 0, compared = 0, matches = 0, neural_offers = 0, ngrams = 0;
+        const char* lookup = std::getenv("STRATA_MUSE_LOOKUP");
+        const bool fallback = neural && (!lookup || std::strcmp(lookup, "0") != 0);
+        MuseNgramCache cache;
         const char* finish = "length";
         const auto d0 = Clock::now();
         for (;;) {
             const int64_t nx = picked >= 0 ? picked : smp.pick(logits, hist, rng);
+            // Compare against the actual greedy target ID. A mismatch only
+            // discards the remaining proposal, never rewinds a streamed KV row.
+            if (candidate) {
+                ++compared;
+                if (nx == proposal[candidate]) {
+                    ++matches;
+                    if (++candidate == Runner::kMaxVerifyRows) candidate = 0;
+                } else candidate = 0;
+            }
             emit((int32_t) nx);
             ++produced;
             hist.push_back((int32_t) nx);
@@ -436,10 +458,30 @@ struct Serve {
                 picked = predicted[pending++];
                 continue;
             }
-            const size_t width = greedy ? m.verify_width() : 0;
-            if (width >= 2 && width <= Runner::kMaxPrefillRows &&
-                max_new - produced >= 2 && ctx - m.position() >= (int64_t)width &&
-                muse_history_proposal(hist, {proposal, width})) {
+            const size_t width = serial ? Runner::kMaxVerifyRows : (greedy ? m.verify_width() : 0);
+            bool offered = false;
+            if (!candidate && width >= 2 && width <= Runner::kMaxVerifyRows &&
+                max_new - produced >= (serial ? 1 : 2) &&
+                (serial ? width == Runner::kMaxVerifyRows && ctx > m.position()
+                        : ctx - m.position() >= (int64_t)width)) {
+                if (neural) {
+                    ++attempts;
+                    if (!m.propose(hist, {proposal,width}, offered, err)) {
+                        std::printf("ERR Julietta draft: %s\n", err.c_str());
+                        std::fflush(stdout);
+                        return;
+                    }
+                    if (offered) ++neural_offers;
+                }
+                if (!offered && (!neural || fallback)) {
+                    offered = cache.propose(hist, {proposal, width});
+                    if (offered) ++ngrams;
+                }
+            }
+            if (offered && serial) {
+                ++calls;
+                candidate = 1;  // proposal[0] is the just-emitted anchor.
+            } else if (offered) {
                 if (!m.verify_history({proposal,width}, {predicted,width}, verified, logits, err) ||
                     !verified || verified > width) {
                     std::printf("ERR history verification: %s\n", err.c_str());
@@ -461,7 +503,12 @@ struct Serve {
                 return;
             }
         }
-        if (calls) std::fprintf(stderr, "Muse history verification: %zu batches, %zu predictions delivered\n",
+        if (attempts) std::fprintf(stderr, "Muse Julietta draft: %zu attempts, %zu accepted for verification\n",
+                                    attempts,neural_offers);
+        if (ngrams) std::fprintf(stderr, "Muse n-gram: %zu continuations offered to target verification\n", ngrams);
+        if (serial) std::fprintf(stderr, "Muse Julietta Q8_0 target: %zu checked, %zu matched, %zu rejected\n",
+                                 compared, matches, compared - matches);
+        if (calls && !serial) std::fprintf(stderr, "Muse history verification: %zu batches, %zu predictions delivered\n",
                                 calls,returned-(verified-pending));
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms,
                     ms_since(d0), finish, ids.size());
@@ -524,7 +571,11 @@ void usage() {
                 "  keeps N MiB free beside them (default 1024), --ram-budget-mib N is the host RAM for the\n"
                 "  streamed weights (a quarter pinned, the rest pageable) and --nvme-dir DIR holds the overflow\n"
                 "  spill file.  --print-placement prints the decision table and exits without serving.\n"
-                "  --julietta-layer0 FILE uses a research top-3 router and learned output projection in layer 0\n"
+                "  --trace-logits writes every teacher-forced row with --tokens, --n 0 and --dump-logits FILE\n"
+                "  --julietta-draft FILE proposes greedy tokens in CUDA --serve and verifies them on the target\n"
+                "  --julietta-layer0 FILE uses a Q4_K top-3 projection or a Q8_0 4/4 ranking in layer 0\n"
+                "  --host-map-embedding permits a direct Q4_K token table in pinned Windows RAM when VRAM is short\n"
+                "     requires CUDA, direct loading and room in the pinned part of --ram-budget-mib\n"
                 "  --vram-only keeps weights and hidden states on GPU after loading, requires P2P for two GPUs\n"
                 "  --serve speaks the engine line protocol (READY, then GEN requests answered with PP / T / DONE;\n"
                 "  STOP cancels), the same one the NemoChonk runner speaks; --ctx caps its context.\n");
@@ -537,11 +588,13 @@ int run(int argc, char** argv) {
     std::vector<int64_t> tokens;
     int64_t max_new = 0, device = -1, ctx_flag = 0;
     int second = -1;
-    bool serve_mode = false;
+    bool serve_mode = false, trace_logits = false;
     PlacementOptions placement;
     const char* local_vram_only = std::getenv("STRATA_MUSE_VRAM_ONLY");
     placement.vram_only = local_vram_only && std::string(local_vram_only) == "1";
-    bool placement_flags = placement.vram_only;
+    const char* map_embedding = std::getenv("STRATA_MUSE_HOST_MAP_EMBED");
+    placement.host_map_embedding = map_embedding && !std::strcmp(map_embedding, "1");
+    bool placement_flags = placement.vram_only || placement.host_map_embedding;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -572,6 +625,8 @@ int run(int argc, char** argv) {
             serve_mode = true;
         } else if (a == "--ctx") {
             ctx_flag = std::atoll(next("--ctx"));
+        } else if (a == "--trace-logits") {
+            trace_logits = true;
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
         } else if (a == "--device" || a == "--gpus" || a == "--gpu") {
@@ -605,6 +660,10 @@ int run(int argc, char** argv) {
                 std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices or PCI bus IDs\n");
                 return 2;
             }
+        } else if (a == "--julietta-draft") {
+            placement.julietta_draft = next("--julietta-draft");
+            if (placement.julietta_draft.empty()) return 2;
+            placement_flags = true;
         } else if (a == "--julietta-layer0") {
             placement.julietta_layer0 = next("--julietta-layer0");
             if (placement.julietta_layer0.empty()) return 2;
@@ -622,6 +681,9 @@ int run(int argc, char** argv) {
             placement_flags = true;
         } else if (a == "--nvme-dir") {
             placement.nvme_dir = next("--nvme-dir");
+            placement_flags = true;
+        } else if (a == "--host-map-embedding") {
+            placement.host_map_embedding = true;
             placement_flags = true;
         } else if (a == "--vram-only") {
             placement.vram_only = true;
@@ -654,11 +716,20 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse-glimmer: --model is required (--help)\n");
         return 2;
     }
+    if (trace_logits && (dump.empty() || tokens.empty() || serve_mode || max_new || placement.print_placement)) {
+        std::fprintf(stderr, "--trace-logits requires --tokens, --n 0 and --dump-logits FILE\n");
+        return 2;
+    }
     if (tokens.empty() && !serve_mode && !placement.print_placement) {
         std::fprintf(stderr, "strata-muse-glimmer: --tokens is required: this runner takes token ids, not text\n");
         return 2;
     }
     try {
+        if (!placement.julietta_draft.empty() &&
+            (!serve_mode || device < 0 || placement.print_placement)) {
+            std::fprintf(stderr, "--julietta-draft requires CUDA --serve and the all-active target\n");
+            return 2;
+        }
         if (!placement.julietta_layer0.empty() && device < 0) {
             std::fprintf(stderr, "--julietta-layer0 requires CUDA execution\n");
             return 2;
@@ -666,6 +737,18 @@ int run(int argc, char** argv) {
         if (device < 0 && !placement.qsa_path.empty() && placement.qsa_path != "off") {
             std::fprintf(stderr, "--qsa-index needs a CUDA device\n");
             return 2;
+        }
+        if (placement.host_map_embedding) {
+#if defined(_WIN32) && defined(STRATA_HAVE_MUSE_GLIMMER_CUDA) && !defined(STRATA_USE_HIP)
+            const char* direct_load = std::getenv("STRATA_MUSE_DIRECT_LOAD");
+            if (device < 0 || placement.vram_only || (direct_load && !std::strcmp(direct_load, "0"))) {
+                std::fprintf(stderr, "--host-map-embedding needs an explicit CUDA device and direct load, excludes --vram-only\n");
+                return 2;
+            }
+#else
+            std::fprintf(stderr, "--host-map-embedding requires Windows CUDA\n");
+            return 2;
+#endif
         }
         if (placement.vram_only) {
             if (device < 0 || placement.ram_budget_mib > 0 || !placement.nvme_dir.empty()) {
@@ -702,15 +785,39 @@ int run(int argc, char** argv) {
                      (long long) cfg.g.n_head, (long long) cfg.g.n_head_kv, (long long) cfg.g.head_dim,
                      (long long) cfg.g.n_ff, (long long) cfg.sliding_window, (long long) cfg.g.n_qsa_layers(),
                      (long long) cfg.g.n_vocab);
+        if (!placement.julietta_draft.empty() && !placement.julietta_layer0.empty() &&
+            cfg.g.n_ff != 4992) {
+            std::fprintf(stderr, "Julietta draft and router together require the all-active Q8_0 target\n");
+            return 2;
+        }
         bool direct = false;
 #ifdef _WIN32
         const char* choice = std::getenv("STRATA_MUSE_DIRECT_LOAD");
         direct = device >= 0 && (!choice || std::strcmp(choice, "0") != 0);
+        // The unpadded Q8_0 MoE-4 has a partial 256-value tile. Avoid
+        // unbudgeted resident uploads and buffered weight reads on Windows.
+        if (device >= 0 && cfg.g.n_expert == 4 && cfg.g.n_expert_used == 4 && cfg.g.n_ff % 256 != 0) {
+            const TensorInfo* down = model.find("blk.0.ffn_down_exps.weight");
+            if (down && down->type == static_cast<uint32_t>(quant::Type::Q8_0)) {
+                if (!direct) {
+                    std::fprintf(stderr, "Muse Q8_0 MoE-4 requires direct CUDA uploads on Windows\n");
+                    return 2;
+                }
+                placement_flags = true;
+            }
+        }
 #endif
         GgufWeights weights(model, direct);
         if (second >= 0 && placement.print_placement) {
             std::fprintf(stderr, "--print-placement requires a single device\n");
             return 2;
+        }
+        if (placement.host_map_embedding && placement.print_placement) {
+            if (placement.qsa_path.empty()) {
+                const auto sidecar = std::filesystem::path(model_path).parent_path() / "muse.qsa";
+                if (std::filesystem::is_regular_file(sidecar)) placement.qsa_path = sidecar.string();
+            }
+            if (placement.qsa_path == "off") placement.qsa_path.clear();
         }
         if (placement.print_placement) {
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
@@ -774,20 +881,43 @@ int run(int argc, char** argv) {
             return s.run();
         }
         std::vector<float> logits;
+        if (trace_logits) {
+            // One causal pass for independent oracle comparisons. Keep the
+            // last-row-only --dump-logits protocol unchanged in all other modes.
+            std::ofstream out(dump, std::ios::binary | std::ios::trunc);
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            for (int64_t t : tokens) {
+                if (!m.step(t, logits, err)) throw std::runtime_error(err);
+                if (logits.size() != (size_t) cfg.g.n_vocab)
+                    throw std::runtime_error("incomplete teacher-forced logits");
+                out.write(reinterpret_cast<const char*>(logits.data()),
+                          (std::streamsize)(logits.size()*sizeof(float)));
+            }
+            out.close();
+            std::printf("trace: %zu rows\n", tokens.size());
+            return 0;
+        }
+        // Match --serve's unpenalized greedy path. A requested final dump
+        // still performs a full step *after* the last generated token.
+        const char* compact = std::getenv("STRATA_MUSE_CLI_TOP1");
+        const bool ids_only = device >= 0 && max_new > 0 && compact && !std::strcmp(compact, "1") &&
+                              !std::getenv("STRATA_MUSE_FULL_LOGITS");
+        int64_t picked = -1;
         for (size_t i = 0; i < tokens.size(); ++i)
-            if (!(i + 1 == tokens.size() ? m.step(tokens[i], logits, err)
-                                         : prefill_chunk(m, tokens, i, logits, err))) {
+            if (!prefill_chunk(m, tokens, i, logits, ids_only ? &picked : nullptr, err)) {
                 std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
                 return 2;
             }
         std::vector<int64_t> gen;
         for (int64_t i = 0; i < max_new; ++i) {
-            int64_t best = 0;
-            for (int64_t v = 1; v < (int64_t) logits.size(); ++v)
-                if (logits[(size_t) v] > logits[(size_t) best]) best = v;
+            int64_t best = ids_only ? picked : 0;
+            if (!ids_only)
+                for (int64_t v = 1; v < (int64_t) logits.size(); ++v)
+                    if (logits[(size_t) v] > logits[(size_t) best]) best = v;
             gen.push_back(best);
             if (i + 1 == max_new && dump.empty()) break;
-            if (!m.step(best, logits, err)) {
+            if (!(ids_only && i + 1 < max_new ? m.step_top1(best, logits, picked, err)
+                                              : m.step(best, logits, err))) {
                 std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
                 return 2;
             }
@@ -802,6 +932,8 @@ int run(int argc, char** argv) {
                 return 2;
             }
             out.write((const char*) logits.data(), (std::streamsize) (logits.size() * sizeof(float)));
+            out.close();
+            if (!out) throw std::runtime_error("failed to write logits");
         }
         return 0;
     } catch (const std::exception& e) {

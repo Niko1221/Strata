@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { presets, busy } from './muse-bench.mjs';
+import { modelArgs, placementArgs, busy } from './muse-bench.mjs';
 
 let current;
 let failed;
@@ -21,19 +21,16 @@ export function stop() {
   job.force.unref();
 }
 
-export function start(key, {local, chosen}, launch = spawn) {
-  if (current || busy() || !presets(local).includes(key)) throw Error('Muse unavailable');
+export function start(key, {local, chosen, qsa}, launch = spawn) {
+  if (current || busy()) throw Error('Muse unavailable');
   const args = ['-I','-B',join(dirname(local.STRATA_MUSE_SCRIPT),'muse_chat.py'),'serve',
-    '--model-path',key === 'dense' ? local.STRATA_MUSE_DENSE : local.STRATA_MUSE_MOE4];
-  if (key === 'julietta') args.push('--julietta-layer0',local.STRATA_MUSE_JULIETTA_LAYER0);
-  if (local.STRATA_MUSE_VRAM_ONLY === '1') args.push('--vram-only');
-  for (const type of ['RAM','VRAM']) {
-    const size = local['STRATA_MUSE_'+type+'_BUDGET_MIB'];
-    if (size) args.push('--'+type.toLowerCase()+'-budget-mib',size);
-  }
+    ...modelArgs(key, local, qsa), ...placementArgs(local, chosen)];
   const child = launch(local.STRATA_MUSE_PYTHON,args,{env:local,windowsHide:true});
+  const detail = (key.includes('-julietta') ? ' · Julietta 4/4' : '') + (key.endsWith('-draft') ? ' · Julietta draft' : '');
+  const model = key.startsWith('moe4-q8_0') ? 'Muse-Glimmer 1.5 30B · MoE-4 Q8_0 · isichan-ai' + detail
+    : 'Muse-Glimmer 30B · ' + key;
   const info = {key,cards:chosen,phase:'loading',turns:0};
-  const job = current = {child,info};
+  const job = current = {child,info,model};
   failed = null;
   function fail() {
     if (current !== job || info.phase === 'stopping') return;
@@ -92,7 +89,7 @@ export async function chat(pid,messages,send,signal) {
   const abort = ()=>{ if (current === job && job.pending) stop(); };
   signal.addEventListener('abort',abort,{once:true});
   try {
-    send({type:'start',model:'Muse-Glimmer 30B · '+job.info.key,contextMax:8224,demo:false});
+    send({type:'start',model:job.model,contextMax:8224,demo:false});
     await new Promise((resolve,reject)=>{
       job.pending = {send,resolve,reject};
       job.child.stdin.write(JSON.stringify({messages})+'\n');

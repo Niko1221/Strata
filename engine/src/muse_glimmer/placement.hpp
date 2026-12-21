@@ -26,9 +26,14 @@
 
 namespace strata::muse_glimmer {
 
-/// Where one weight matrix lives for the run.  The order is the fill order.
-enum class Tier : uint8_t { kVram = 0, kRamPinned, kRam, kNvme };
-inline constexpr int kTierCount = 4;
+/// The last tier is reserved for the explicit token-embedding plan.
+enum class Tier : uint8_t { kVram = 0, kRamPinned, kRam, kNvme, kMappedEmbedding };
+inline constexpr int kAutomaticTiers = int(Tier::kMappedEmbedding);
+inline constexpr int kTierCount = kAutomaticTiers + 1;
+
+inline bool directly_addressable(Tier t) {
+    return t == Tier::kVram || t == Tier::kMappedEmbedding;
+}
 
 inline const char* tier_name(Tier t) {
     switch (t) {
@@ -36,6 +41,7 @@ inline const char* tier_name(Tier t) {
         case Tier::kRamPinned: return "RAM pinned";
         case Tier::kRam: return "RAM";
         case Tier::kNvme: return "NVMe";
+        case Tier::kMappedEmbedding: return "RAM mapped";
     }
     return "?";
 }
@@ -52,6 +58,7 @@ struct TierCosts {
 inline double tier_ms_per_gib(Tier t, const TierCosts& c = {}) {
     switch (t) {
         case Tier::kVram: return 0.0;
+        case Tier::kMappedEmbedding: return 0.0;  // selected rows excluded from bulk transfers
         case Tier::kRamPinned: return 1000.0 / c.pcie_gbps;
         case Tier::kRam: return 1000.0 / c.pcie_gbps * c.pageable_factor;
         case Tier::kNvme: return std::max(1000.0 / c.nvme_gbps, 1000.0 / c.pcie_gbps);
@@ -99,9 +106,16 @@ struct PlacementPlan {
 
 inline constexpr uint64_t julietta_bytes = 6656ULL * (4 + 19968) * sizeof(float);
 
-inline void account_julietta(std::vector<MatFootprint>& feet) {
+inline void account_julietta(std::vector<MatFootprint>& feet, bool q8 = false) {
     for (auto& m : feet) {
         if (m.layer != 0) continue;
+        if (q8) {
+            if (m.name == "blk.0.ffn_gate_inp.weight") {
+                m.bytes = 4ULL * 6656 * sizeof(float) + 4 * sizeof(int);
+                m.resident_only = true;
+            }
+            continue;   // Q8_0 keeps the original quantized down weights.
+        }
         if (m.name == "blk.0.ffn_gate_inp.weight") {
             m.bytes = 4ULL * 6656 * sizeof(float);
         } else if (m.name == "blk.0.ffn_down_exps.weight") {
@@ -133,7 +147,7 @@ inline PlacementPlan plan_matrix_placement(const std::vector<MatFootprint>& foot
         const MatFootprint& f = footprints[i];
         const int64_t bytes = (int64_t) f.bytes;
         int t = 0;
-        for (; t < kTierCount; ++t) {
+        for (; t < kAutomaticTiers; ++t) {
             if (t == 0 && b.vram_bytes < 0) break;                    // unbounded: everything resident
             if (used[t] + bytes <= budgets[t]) break;
         }
@@ -142,7 +156,7 @@ inline PlacementPlan plan_matrix_placement(const std::vector<MatFootprint>& foot
             p.fits = false;
             t = 0;  // report the required VRAM even when the plan is infeasible
         }
-        if (t == kTierCount) {
+        if (t == kAutomaticTiers) {
             // no tier has room: the spill file overflows (the runner refuses rather than silently
             // reading past it); the entry is listed at the end of the NVMe tier
             t = (int) Tier::kNvme;
@@ -163,6 +177,66 @@ inline PlacementPlan plan_matrix_placement(const std::vector<MatFootprint>& foot
     return p;
 }
 
+// Use the existing four-pass staging calculation. A mapped table
+// must never increase either slot or be copied again during inference.
+inline PlacementPlan plan_staged_matrices(const std::vector<MatFootprint>& feet, const TierBudget& budget,
+                                          int64_t& stage) {
+    stage = 0;
+    PlacementPlan best;
+    for (int it = 0; it < 4; ++it) {
+        TierBudget b = budget;
+        if (b.vram_bytes >= 0) b.vram_bytes = std::max<int64_t>(0, b.vram_bytes - 2 * stage);
+        best = plan_matrix_placement(feet, b);
+        int64_t want = 0;
+        for (const PlacedMat& m : best.mats)
+            if (!directly_addressable(m.tier)) want = std::max<int64_t>(want, (int64_t) m.bytes);
+        if (want == stage) break;
+        stage = want;
+    }
+    return best;
+}
+
+// Only a validated Q4_K token table is eligible. The caller supplies
+// its actual compressed size. No other matrix can enter this tier.
+inline bool plan_mapped_embedding(const std::vector<MatFootprint>& feet, const TierBudget& budget,
+                                  uint64_t bytes, PlacementPlan& current, int64_t& stage) {
+    if (!bytes || budget.vram_bytes < 0 || budget.pinned_bytes < 0 ||
+        bytes > uint64_t(budget.pinned_bytes) || (current.fits && !stage)) return false;
+    uint64_t room = uint64_t(budget.vram_bytes);
+    bool pressure = false;
+    for (const auto& m : feet) {
+        if (m.bytes > room) { pressure = true; break; }
+        room -= m.bytes;
+    }
+    if (!pressure) return false;
+    auto rest = feet;
+    const auto is_embedding = [](const MatFootprint& m) { return m.name == "token_embd.weight"; };
+    auto at = std::find_if(rest.begin(), rest.end(), is_embedding);
+    if (at == rest.end() || at->layer != -1 || at->resident_only || at->bytes != bytes ||
+        std::find_if(at + 1, rest.end(), is_embedding) != rest.end()) return false;
+    const size_t index = size_t(at - rest.begin());
+    rest.erase(at);
+
+    // The mapped table shares the pinned quota with regular RAM staging.
+    // It is accounted once, in its own row, outside the bulk copy estimate.
+    TierBudget available = budget;
+    available.pinned_bytes -= int64_t(bytes);
+    int64_t next_stage = 0;
+    auto next = plan_staged_matrices(rest, available, next_stage);
+    if (!next.fits || next.resident_overflow) return false;
+    const uint64_t limit = uint64_t(budget.vram_bytes);
+    if (uint64_t(next_stage) > limit / 2 ||
+        next.tier_bytes[int(Tier::kVram)] > limit - 2 * uint64_t(next_stage)) return false;
+    if (current.fits && next.ms_per_token >= current.ms_per_token) return false;
+    next.mats.insert(next.mats.begin() + index,
+                     PlacedMat{"token_embd.weight", -1, bytes, Tier::kMappedEmbedding, 0});
+    next.tier_bytes[int(Tier::kMappedEmbedding)] = bytes;
+    next.tier_count[int(Tier::kMappedEmbedding)] = 1;
+    current = std::move(next);
+    stage = next_stage;
+    return true;
+}
+
 /// The plan as the decision table --print-placement prints: one row a tier (matrices, bytes,
 /// ms/GiB, modeled ms a token) and the total.
 inline std::string placement_table(const PlacementPlan& p, const TierCosts& c = {}) {
@@ -176,16 +250,24 @@ inline std::string placement_table(const PlacementPlan& p, const TierCosts& c = 
         return std::string(buf);
     };
     std::string s = "tier        matrices       bytes   ms/GiB   ms/token\n";
-    for (int t = 0; t < kTierCount; ++t) {
+    for (int t = 0; t < kAutomaticTiers; ++t) {
         char row[160];
         std::snprintf(row, sizeof row, "%-10s %8llu %11s %8.2f %10.2f\n", tier_name((Tier) t),
                       (unsigned long long) p.tier_count[t], human(p.tier_bytes[t]).c_str(),
                       tier_ms_per_gib((Tier) t, c), (double) p.tier_bytes[t] / (1024.0 * 1024.0 * 1024.0) * tier_ms_per_gib((Tier) t, c));
         s += row;
     }
+    const auto mapped = p.tier_bytes[int(Tier::kMappedEmbedding)];
+    if (mapped) {
+        char row[160];
+        std::snprintf(row, sizeof row, "%-10s %8d %11s      n/a        n/a\n",
+                      tier_name(Tier::kMappedEmbedding), 1, human(mapped).c_str());
+        s += row;
+    }
     char total[96];
-    std::snprintf(total, sizeof total, "total                    %11s            %10.2f\n", human(p.tier_bytes[0] + p.tier_bytes[1] + p.tier_bytes[2] + p.tier_bytes[3]).c_str(), p.ms_per_token);
+    std::snprintf(total, sizeof total, "total                    %11s            %10.2f\n", human(p.tier_bytes[0] + p.tier_bytes[1] + p.tier_bytes[2] + p.tier_bytes[3] + mapped).c_str(), p.ms_per_token);
     s += total;
+    if (mapped) s += "token_embd.weight uses pinned RAM. PCIe row reads are excluded from ms/token.\n";
     if (p.resident_overflow) s += "required resident matrices exceed the VRAM budget\n";
     else if (!p.fits) s += "note: the NVMe budget is too small for the overflow: raise --nvme-dir's space\n";
     return s;

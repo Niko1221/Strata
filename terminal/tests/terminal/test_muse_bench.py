@@ -12,6 +12,40 @@ class MuseBenchTests(unittest.TestCase):
         self.assertEqual(result["prefill_tps"], round(2000 / 1594.4, 4))
         self.assertEqual(result["decode_tps"], round(3000 / 2179.9, 4))
 
+    def test_julietta_draft_validated_before_launch_and_forwarded_only_on_request(self):
+        import argparse
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from strata_cli import muse_bench as bench
+        parser = bench.configure(argparse.ArgumentParser())
+        base = ["--engine", __file__, "--model-path", __file__, "--device", "1"]
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"STRATA_MUSE_JULIETTA_DRAFT": "configured-only"}), \
+                patch.object(bench.subprocess, "run") as proc:
+            os.environ.pop("STRATA_MUSE_FULL_LOGITS", None)
+            sidecar = Path(tmp) / "下書き draft.bin"
+            argv = base + ["--julietta-draft", str(sidecar)]
+            with self.assertRaisesRegex(ValueError, "only be combined on Q8_0"):
+                bench.prepare_target(parser.parse_args(argv + ["--julietta-layer0", "layer0.mgjt"]))
+            self.assertIsNone(parser.parse_args(base).julietta_draft)
+            self.assertEqual(bench._run(parser.parse_args(argv)), 1)  # missing file
+            for data in (b"MGDRAFT1", b"MGJT0001" + bytes(134276)):
+                sidecar.write_bytes(data)
+                self.assertEqual(bench._run(parser.parse_args(argv)), 1)
+            sidecar.write_bytes(b"MGDRAFT1" + bytes(134276))  # only the engine checks weights
+            with patch.dict(os.environ, {"STRATA_MUSE_FULL_LOGITS": "1"}):
+                self.assertEqual(bench._run(parser.parse_args(argv)), 1)
+            self.assertEqual(bench._run(parser.parse_args(argv + ["--device", "-1"])), 1)
+            proc.assert_not_called()
+            proc.return_value.stdout = self.sample
+            self.assertEqual(bench._run(parser.parse_args(argv)), 0)
+            cmd = proc.call_args.args[0]
+            self.assertIn("--serve", cmd)
+            self.assertNotIn("--julietta-layer0", cmd)
+            self.assertEqual(cmd[cmd.index("--julietta-draft") + 1], str(sidecar.resolve()))
+            self.assertEqual(proc.call_args.kwargs["input"], "GEN 4 temperature=0 15,198\n")
+
     def test_invalid_runs(self):
         for bad in ("", self.sample.replace("T 82", ""), self.sample.replace("length", "cancel"),
                     self.sample.replace("2179.9", "0"), self.sample + "ERR test"):
@@ -50,10 +84,14 @@ class MuseBenchTests(unittest.TestCase):
         parser = configure(argparse.ArgumentParser())
         args = parser.parse_args(["--engine", __file__, "--model-path", __file__, "--device", "1"])
         for setting, strict in (("1", True), ("0", False), ("", False)):
+            # This option forwarding test must not compete with a real resident
+            # engine for the global Windows launch mutex. Verify delegation.
             with patch.dict(os.environ, {"STRATA_MUSE_VRAM_ONLY": setting}), \
+                    patch("strata_cli.muse_io_guard.guarded_run", side_effect=lambda call, a: call(a)) as guard, \
                     patch("strata_cli.muse_bench.subprocess.run") as proc:
                 proc.return_value.stdout = self.sample
                 self.assertEqual(run(args), 0)
+                guard.assert_called_once()
                 command = proc.call_args.args[0]
                 self.assertEqual("--vram-only" in command, strict)
                 self.assertEqual("--ram-budget-mib" in command, not strict)

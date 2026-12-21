@@ -746,8 +746,86 @@ int dot_check(const std::string& path, const std::string& name, int64_t nrows) {
 }
 #endif
 
+static void check_q8_moe4(const fs::path& dir, const fs::path& file) {
+    // 128 = 4 Q8_0 blocks per expert. Just like 4992 = 156 blocks, this
+    // has a partial 256-value tile and must not enter Q4_K compact_down.
+    constexpr uint64_t N = 256, FF = 128, V = 64, E = 4;
+    const Dims dense_dims{4, N, 2, 1, 32, E * FF, 4};
+    const Dims moe_dims{4, N, 2, 1, 32, FF, 4};
+    const Config dense = config_with(dir, "q8-dense-meta.gguf", dense_dims, V);
+    const Config moe = config_with(dir, "q8-moe-meta.gguf", moe_dims, V, E, E);
+    MapWeights source;
+    fill_from_layout(source, dense.g);
+    for (auto& entry : source.mats) quantize(source, entry.first, 8);
+    MapWeights split = source;
+    for (int64_t layer = 0; layer < dense.g.n_layers; ++layer) {
+        split.set(tn(layer, "ffn_gate_inp.weight"), E, N, std::vector<float>(E * N, 0.25f));
+        for (const char* component : {"gate", "up", "down"}) {
+            const std::string stem = "blk." + std::to_string(layer) + ".ffn_" + component;
+            const auto& original = source.mats.at(stem + ".weight");
+            split.mats.erase(stem + ".weight");
+            Tensor& out = split.mats[stem + "_exps.weight"];
+            out = original;
+            out.name = stem + "_exps.weight";
+            if (std::strcmp(component, "down") != 0) continue;
+            out.shape = {FF, E * N};  // MapWeights flattens dimensions 1 and 2.
+            constexpr size_t stride = FF / 32 * 34;
+            for (size_t e = 0; e < E; ++e) {
+                for (size_t r = 0; r < N; ++r) {
+                    const auto* src = original.raw.data() + (r * E + e) * stride;
+                    auto* dst = out.raw.data() + (e * N + r) * stride;
+                    std::memcpy(dst, src, stride);
+                    for (size_t b = 0; b < stride; b += 34) {
+                        uint16_t d;
+                        std::memcpy(&d, src + b, 2);
+                        const auto scaled = f16_bits(4.0f * half_value(d));
+                        if (half_value(scaled) != 4.0f * half_value(d))
+                            throw std::runtime_error("fixture lost a Q8_0 scale");
+                        std::memcpy(dst + b, &scaled, 2);
+                    }
+                }
+            }
+        }
+    }
+    auto tensors = fixture_tensors(split);
+    size_t q8_bytes = 0;
+    for (auto& t : tensors) {
+        if (t.name.ends_with("_exps.weight")) {
+            t.shape[1] /= E;
+            t.shape.push_back(E);
+        }
+        if (t.type == 8) q8_bytes += t.raw.size();
+    }
+    write_gguf(file, metadata(moe_dims, V, true, true, E, E), tensors);
+    const strata::GgufModel model({file.string()});
+    Config parsed;
+    std::string err;
+    const bool valid = strata::muse_glimmer::config_from_gguf(model.meta(), parsed, err)
+                       && parsed.g.n_expert == 4 && parsed.g.n_expert_used == 4 && parsed.g.n_ff == moe.g.n_ff
+                       && strata::core::check_gguf_layout(model, parsed.g, err);
+    check(valid, "Q8_0 MoE-4 GGUF metadata and rank-3 expert layout: " + err);
+    if (!valid) return;
+    Model a(dense, source), b(parsed, split);
+    for (const int64_t id : {2, 63, 7}) {
+        std::vector<float> lhs, rhs;
+        const bool ok = a.step(id, lhs, err) && b.step(id, rhs, err)
+                        && lhs.size() == V && rhs.size() == V && near_vec(lhs, rhs, 1e-4f)
+                        && std::all_of(lhs.begin(), lhs.end(), [](float v) { return std::isfinite(v); })
+                        && std::all_of(rhs.begin(), rhs.end(), [](float v) { return std::isfinite(v); });
+        check(ok, "Q8_0 dense vs four active experts, finite CPU logits: " + err);
+        if (!ok) return;
+    }
+    std::printf("Q8_0 MoE-4 fixture: %zu packed bytes expected from direct GPU load\n", q8_bytes);
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 3 && std::string(argv[1]) == "--emit-model-q8-moe4") {
+        if (fs::exists(argv[2])) return 2;
+        TempDir tmp;
+        check_q8_moe4(tmp.path, argv[2]);
+        return g_fail ? 1 : 0;
+    }
     {
         using namespace strata::muse_glimmer;
         int64_t draft[8]{};
@@ -760,6 +838,21 @@ int main(int argc, char** argv) {
               "unseen suffixes stay on scalar decoding");
         check(muse_history_proposal(copied,draft) && draft[0]==3 && draft[1]==4 && draft[7]==0,
               "a nonoverlapping suffix copies its continuation");
+        MuseNgramCache cache;
+        std::vector<int32_t> stream;
+        int64_t indexed[8]{}, scalar[8]{};
+        bool equal = true;
+        uint32_t state = 42;
+        for (int i = 0; i < 17000; ++i) {
+            state = state * 1664525u + 1013904223u;
+            stream.push_back(i % 73 < 14 ? i % 3 : int32_t((state >> 17) % 41));
+            if (i % 37 != 0 && i < 16900) continue;  // model offers can skip index updates
+            bool a = cache.propose(stream, indexed), b = muse_history_proposal(stream, scalar);
+            if (a != b || (a && !std::equal(indexed, indexed + 8, scalar))) equal = false;
+        }
+        check(equal, "indexed n-gram proposals match the suffix scan after two history wraps");
+        check(cache.propose(cycle, indexed) && indexed[1] == 1 && indexed[7] == 1,
+              "n-gram cache restarts after history reset");
         int64_t predicted[]={4,5,6,7,8,9,0,3};
         check(muse_verified_prefix(draft,predicted)==8, "a complete match returns the final target prediction");
         predicted[2]=3;
@@ -811,6 +904,7 @@ int main(int argc, char** argv) {
     std::printf("muse_glimmer_test\n");
     try {
     TempDir d;
+    check_q8_moe4(d.path, d.path / "q8-moe4.gguf");
     const fs::path real_meta = d.path / "real-meta.gguf";
     write_gguf(real_meta, metadata(kReal, kRealVocab), {});
 

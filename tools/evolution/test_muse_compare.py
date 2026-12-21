@@ -142,6 +142,11 @@ def test_compact_publication_offline(tmp_path, monkeypatch):
         upload.release_files(receipt, result, b"bad")
     with pytest.raises(ValueError, match="unqualified"):
         upload.release_files(receipt, dict(result, exact=False), license_file.read_bytes())
+    from muse_peer_bench import PEERS, RATIO
+    with pytest.raises(ValueError, match="whole-engine"):
+        upload.release_files(receipt, result, license_file.read_bytes())
+    receipt["comparison"] = dict(minimum_ratio=RATIO, manifest_sha256="c" * 64,
+                                 ratios={n: dict(prefill=RATIO, decode=RATIO) for n in PEERS})
     files = upload.release_files(receipt, result, license_file.read_bytes())
     assert b"private-path" not in files["verification.json"]
     for name, data in files.items():

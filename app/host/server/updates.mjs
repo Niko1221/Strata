@@ -1,8 +1,9 @@
 import { OFFLINE_MESSAGE, looksOffline, plainUpdateError } from './update-messages.mjs';
 
 /** Read-only release checks. Installing/rolling back needs a managed installer. */
-const RELEASES = 'https://api.github.com/repos/Niko1221/Strata/releases?per_page=30';
-const RELEASE_PREFIX = 'https://github.com/Niko1221/Strata/releases/';
+const RELEASES = 'https://api.github.com/repos/zapabob/Strata/releases?per_page=30';
+const RELEASE_PREFIX = 'https://github.com/zapabob/Strata/releases/';
+const MANUAL_RELEASE = RELEASE_PREFIX + 'latest';
 
 function versionParts(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[\w.-]+)?$/.exec(value ?? '');
@@ -16,7 +17,7 @@ function compare(a, b) {
 export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetch) {
   let strata;
   try {
-    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
+    const response = await fetcher(RELEASES, { redirect: 'error', headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error(response.status === 403 || response.status === 429 ? 'The release service is busy. Try again later.' : 'Could not reach the Strata release feed. Try again.');
     const releases = await response.json();
     if (!Array.isArray(releases)) throw new Error('The release service returned an invalid response.');
@@ -29,11 +30,11 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
     else {
       const newer = compare(versionParts(latest.tag_name), installed) > 0;
       // Release content is untrusted. Only link back to the known repository.
-      const releaseUrl = typeof latest.html_url === 'string' && latest.html_url.startsWith(RELEASE_PREFIX) ? latest.html_url : undefined;
+      const releaseUrl = latest.html_url === RELEASE_PREFIX + 'tag/' + latest.tag_name ? latest.html_url : undefined;
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
-    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.' };
+    strata = { status: 'error', releaseUrl: MANUAL_RELEASE, message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.' };
   }
   return {
     checkedAt: new Date().toISOString(),
@@ -60,7 +61,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } catch (error) {
     const plain = plainUpdateError(error, 'Strata');
     const message = /update server|aren't available|No internet/.test(plain.headline) ? plain.message : `Couldn't check for updates. Try again in a moment.`;
-    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
+    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, releaseUrl: MANUAL_RELEASE, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
   }
   const mib = bytes => `${Math.round((bytes ?? 0) / 1_000_000)} MB`;      // decimal megabytes, like the Terminal and the release page
   const engine = report.engine ?? {};
@@ -102,6 +103,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   // The signed feed can publish a release for other platforms while keeping this app on its current version.
   const noAppRelease = app.status === 'none-for-this-pc';
   let appNew = app.status === 'available' ? app.offered : null;
+  let shellApproved = false;
   let appNotes = app.notes ?? '';
   let appCheckFailed = null;   // the shell's own (Tauri) check threw: before this, the Settings check hid it and showed only Control's text
   let appCannot = null;   // browser mode: the app window's updater is not running, so the app itself cannot be updated from here
@@ -110,6 +112,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     try {
       const verdict = await appUpdater.check();
       appNew = verdict.available ? verdict.version : null;
+      shellApproved = !!appNew;
       appNotes = verdict.notes ?? appNotes;
       installPathWarning = formatInstallPathWarning(verdict);
     } catch (error) {
@@ -118,13 +121,15 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     }
   }
   const controlNew = control_.status === 'available' ? control_.offered : null;
-  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!((appNew && !appCannot) || controlNew) };
+  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!(shellApproved || controlNew) };
   const appCheckLine = "Strata couldn't check for a new version of the app itself. Try again later.";
   if (appNew || controlNew) Object.assign(strata, { status: 'available', latestVersion: appNew ?? controlNew, message: `A new version of Strata is available.${appNotes ? ` ${appNotes}` : ''}${appNew && appCannot ? ` ${appCannot}` : ''}${appCheckFailed ? ` ${appCheckLine}` : ''}` });
   else if (appCheckFailed) Object.assign(strata, { status: 'error', message: appCheckLine });
   else if (noAppRelease) Object.assign(strata, { status: 'no-releases', message: 'No Strata app update is listed for this platform.' });
   else Object.assign(strata, { status: 'current', message: 'Strata is up to date.' });
   if (appCheckFailed) strata.details = appCheckFailed;
+  // Only a successful shell check may authorize an app install. Control is checked independently.
+  if (appCheckFailed || (!shellApproved && appNew)) strata.releaseUrl = MANUAL_RELEASE;
   if (installPathWarning) strata.installPathWarning = installPathWarning;
   return { checkedAt, feed: report.feed, strata, engine: engineView, serving: report.serving ?? [] };
 }

@@ -313,8 +313,11 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if not shards:
             return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
         native = shards[0]
+        if native.suffix.lower() == ".gguf":
+            return None, [nemochonk_family.GGUF_UNSUPPORTED_WORDS]
         tag = (pack_name or (nemochonk_family.TAG + model)).lower()
-        tokenizer = nemochonk_family.tokenizer_dir_of(native) or (Path(data_dir) / "packs" / tag / "tokenizer")
+        tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
+                     or (Path(data_dir) / "packs" / tag / "tokenizer"))
         if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:
@@ -327,7 +330,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         word = str(drafting or "").strip().lower()
         pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
                                        dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
-        serve_tok = (tokenizer.parent / nemochonk_family.SERVE_TOKENIZER_DIR) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
+        serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
                "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
         if mac:

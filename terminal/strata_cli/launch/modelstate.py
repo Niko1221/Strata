@@ -181,6 +181,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
+        if family == "nemochonk":
+            from strata_cli.launch.settings import nemochonk_gguf_path
+            if nemochonk_gguf_path(model, model_path):
+                return st  # The local GGUF runner uses neither the ncx tokenizer download nor the Vision pack.
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
@@ -188,6 +192,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             own_dir = p if p.is_dir() else p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
+            if family == "nemochonk":
+                tok = nemochonk_tokenizer_part(own_dir, [data, *data_places(catalog, data)])
+                if tok is not None:
+                    st.parts.append(tok)
             if family == "qwen4-35b-a3b" and model:
                 strata_dirs = [Path(d) / "models" / qwen4_family.FAMILY for d in data_places(catalog, data) if d]
                 full = qwen4_ple_part(model, ple, [own_dir, *strata_dirs])
@@ -392,6 +400,17 @@ def mmproj_size(catalog, family: str | None, name: str) -> int | None:
         return int(pin[0]) if pin else None
     except Exception:                                        # noqa: BLE001
         return None
+
+
+def nemochonk_tokenizer_part(own_dir: Path | None, data_folders) -> Part | None:
+    """The NemoChonk tokenizer folder for a pack in the person's own folder (--model-path): None when tokenizer/ is complete beside the pack or in Strata's own <data>/models/nemochonk (where setup
+    fetches it); else the part setup downloads (pinned, ~56 MB).  Live 0.2.35: the plan never listed it and the engine stopped with "the model's tokenizer is missing"."""
+    from strata_control import nemochonk_family as nf
+    places = ([own_dir / "x"] if own_dir else []) + [Path(d) / "models" / nf.FAMILY / "x" for d in (data_folders or []) if d]
+    if any(nf.tokenizer_dir_of(p) is not None for p in places):
+        return None
+    size = sum(int((nf.TOKENIZER_FILES.get(n) or (0,))[0] or 0) for n in nf.TOKENIZER_NEEDED)
+    return Part("tokenizer", "the tokenizer files", round(size / 1e9, 2))
 
 
 def reader_present(catalog, family: str | None, data_folders, own: Path | None = None) -> bool:
