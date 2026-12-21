@@ -424,6 +424,15 @@ struct GlimmerEngine::Impl {
     CudaEventGuard ev_tap_done;
     CudaEventGuard ev_stage_h2d;
     bool stage_h2d_pending = false;
+    bool peer_direct_signal = false;
+    float* h_peer_res = nullptr;
+    volatile uint32_t* h_peer_flag = nullptr;
+    float* d_peer_res_dev0 = nullptr;
+    float* d_peer_res_dev1 = nullptr;
+    uint32_t* d_peer_flag_dev0 = nullptr;
+    uint32_t* d_peer_flag_dev1 = nullptr;
+    int* d_peer_blk_fin = nullptr;
+    uint32_t peer_seq = 0;
     cudaGraphExec_t graph_t1 = nullptr;
     bool graph_t1_tried = false;
     cudaGraphExec_t graph_t16 = nullptr;
@@ -735,6 +744,28 @@ struct GlimmerEngine::Impl {
             ev_stage_h2d.create(1, cudaEventDisableTiming);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * H);
+            const char* env_pds = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
+            peer_direct_signal = (env_pds != nullptr && std::atoi(env_pds) != 0);
+            if (peer_direct_signal) {
+                GLIMMER_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_peer_res),
+                                                 static_cast<size_t>(kMaxChunk) * H * sizeof(float),
+                                                 cudaHostAllocPortable | cudaHostAllocMapped));
+                GLIMMER_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(const_cast<uint32_t**>(&h_peer_flag)),
+                                                 sizeof(uint32_t),
+                                                 cudaHostAllocPortable | cudaHostAllocMapped));
+                *h_peer_flag = 0;
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_peer_res_dev0), h_peer_res, 0));
+                GLIMMER_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_peer_flag_dev0),
+                                                            const_cast<uint32_t*>(h_peer_flag), 0));
+                GLIMMER_CUDA_CHECK(cudaMalloc(&d_peer_blk_fin, sizeof(int)));
+                GLIMMER_CUDA_CHECK(cudaMemset(d_peer_blk_fin, 0, sizeof(int)));
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_peer_res_dev1), h_peer_res, 0));
+                GLIMMER_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_peer_flag_dev1),
+                                                            const_cast<uint32_t*>(h_peer_flag), 0));
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            }
         }
 
         for (int d = 0; d < model.num_gpus; ++d) {
@@ -912,6 +943,9 @@ struct GlimmerEngine::Impl {
         h_out_ids.reset();
         h_out_acc.reset();
         h_stage_res.reset();
+        if (d_peer_blk_fin) { cudaSetDevice(0); cudaFree(d_peer_blk_fin); d_peer_blk_fin = nullptr; }
+        if (h_peer_res) { cudaFreeHost(h_peer_res); h_peer_res = nullptr; }
+        if (h_peer_flag) { cudaFreeHost(const_cast<uint32_t*>(h_peer_flag)); h_peer_flag = nullptr; }
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
     }
 
@@ -1234,22 +1268,40 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
 
             if (model.num_gpus == 2 && l == model.split_layer) {
-                // Pipeline transfer via pinned host staging (safe under Windows WDDM peer=0).
-                // Wait for GPU 1's previous H2D read from h_stage_res before GPU 0 overwrites it.
-                const size_t bytes = static_cast<size_t>(T) * H * sizeof(float);
-                if (stage_h2d_pending) {
-                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d.get()));
-                    stage_h2d_pending = false;
+                const int n_floats = T * H;
+                const size_t bytes = static_cast<size_t>(n_floats) * sizeof(float);
+                if (peer_direct_signal && d_peer_res_dev0 && d_peer_res_dev1) {
+                    const uint32_t seq = ++peer_seq;
+                    const int n4 = n_floats >> 2;
+                    int blocks = ((n4 > 0 ? n4 : n_floats) + 255) / 256;
+                    if (blocks < 1) blocks = 1;
+                    if (blocks > 32) blocks = 32;
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    kernels::k_peer_copy_and_signal<<<blocks, 256, 0, ws[0].stream>>>(
+                        ws[0].res, d_peer_res_dev0, n_floats, d_peer_blk_fin, d_peer_flag_dev0, seq);
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                    kernels::k_wait_flag_ge<<<1, 1, 0, ws[1].stream>>>(d_peer_flag_dev1, seq);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, d_peer_res_dev1, bytes,
+                                                       cudaMemcpyDeviceToDevice, ws[1].stream));
+                    kernels::launch_rmsnorm(
+                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
+                } else {
+                    // Pipeline transfer via pinned host staging (safe under Windows WDDM peer=0).
+                    // Wait for GPU 1's previous H2D read from h_stage_res before GPU 0 overwrites it.
+                    if (stage_h2d_pending) {
+                        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d.get()));
+                        stage_h2d_pending = false;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes, cudaMemcpyHostToDevice, ws[1].stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d.get(), ws[1].stream));
+                    stage_h2d_pending = true;
+                    kernels::launch_rmsnorm(
+                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
                 }
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes, cudaMemcpyHostToDevice, ws[1].stream));
-                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d.get(), ws[1].stream));
-                stage_h2d_pending = true;
-                kernels::launch_rmsnorm(
-                    ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }

@@ -4343,4 +4343,44 @@ __global__ void __launch_bounds__(256, 2) k_gqa_flash_tc_prefill_q8t_async(
 #endif
 }
 
+// ---- Asymmetric Peer Direct Hardware Signaling (ISO from RubenTorney/Strata#2) ----
+__global__ void k_peer_copy_and_signal(const float* __restrict__ src,
+                                       float* __restrict__ dst_mapped,
+                                       int n_floats,
+                                       int* __restrict__ d_blocks_finished,
+                                       uint32_t* __restrict__ d_flag_dev,
+                                       uint32_t val) {
+    const int n4 = n_floats >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    float4* dst4 = reinterpret_cast<float4*>(dst_mapped);
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < n4; i += stride) {
+        dst4[i] = src4[i];
+    }
+    for (int i = (n4 << 2) + tid; i < n_floats; i += stride) {
+        dst_mapped[i] = src[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int prev = atomicAdd(d_blocks_finished, 1);
+        if (prev == static_cast<int>(gridDim.x) - 1) {
+            *d_blocks_finished = 0;
+            __threadfence_system();
+            *d_flag_dev = val;
+            __threadfence_system();
+        }
+    }
+}
+
+__global__ void k_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (*d_flag_dev < want_val) {
+            // Hardware PCIe spin-poll until peer finishes copy + threadfence_system
+        }
+        __threadfence_system();
+    }
+}
+
 } // namespace strata::glimmer::kernels
