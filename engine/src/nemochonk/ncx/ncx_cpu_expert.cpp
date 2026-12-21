@@ -159,6 +159,7 @@ bool cpu_has(const char* what) {
     const unsigned long long xcr0 = _xgetbv(0);
     const bool ymm = (xcr0 & 6) == 6, zmm = (xcr0 & 0xE6) == 0xE6;
     const bool avx2 = ymm && ((r7[1] >> 5) & 1) && ((r1[2] >> 12) & 1) && ((r1[2] >> 29) & 1);
+    if (!std::strcmp(what, "avx1")) return ymm && ((r1[2] >> 28) & 1) && ((r1[2] >> 20) & 1) && ((r1[2] >> 9) & 1);
     if (!std::strcmp(what, "avx2")) return avx2;
     if (!std::strcmp(what, "avx512"))  // F, BW, VL, DQ + BMI2 (pext)
         return avx2 && zmm && ((r7[1] >> 16) & 1) && ((r7[1] >> 30) & 1) && ((r7[1] >> 31) & 1) && ((r7[1] >> 17) & 1) &&
@@ -167,6 +168,8 @@ bool cpu_has(const char* what) {
     return false;
 #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
+    if (!std::strcmp(what, "avx1"))
+        return __builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("ssse3");
     if (!std::strcmp(what, "avx2")) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
     if (!std::strcmp(what, "avx512"))
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
@@ -371,7 +374,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
-        if (!force_isa("avx512") && !force_isa("avx2")) force_isa("scalar");
+        if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
@@ -399,6 +402,9 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
     }
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
         I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
+    }
+    if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
+        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
     }
 #endif
     return false;
@@ -534,3 +540,18 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
 }
 
 }  // namespace ncx
+
+#if defined(NCX_CPUX_HAVE_X86)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("avx,sse4.2,ssse3")
+#elif defined(__clang__)
+#pragma clang attribute push (__attribute__((target("avx,sse4.2,ssse3"))), apply_to = function)
+#endif
+#include "ncx_cpu_expert_avx1.inc"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#elif defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif

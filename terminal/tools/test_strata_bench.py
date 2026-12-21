@@ -465,5 +465,27 @@ class AgentCorpusLayoutTests(unittest.TestCase):
         self.assertIn("not directly comparable", diff)
 
 
+    def test_health_check_accepts_direct_strata_nemochonk_server(self):
+        # PR #10401: direct strata-nemochonk /health returns {"status":"ok","arch":"nemochonk","model":"..."} without "service":"strata" or "loaded":true
+        with mock.patch.object(B, "try_json", return_value={"status": "ok", "arch": "nemochonk", "model": "NemoChonk-Nano-95B-A7B-Ultra", "backend": "cuda"}):
+            self.assertTrue(B.is_strata("http://127.0.0.1:8080", ""))
+            self.assertTrue(B.wait_ready("http://127.0.0.1:8080", "", None, 5))
+        with mock.patch.object(B, "try_json", return_value={"service": "strata", "loaded": True}):
+            self.assertTrue(B.is_strata("http://127.0.0.1:8080", ""))
+            self.assertTrue(B.wait_ready("http://127.0.0.1:8080", "", None, 5))
+        for bad in (
+            {"status": "loading", "arch": "nemochonk", "model": "name"},
+            {"status": "ok", "arch": "nemochonk"},
+            {"status": "ok", "arch": "nemochonk", "model": "   "},
+            {"status": "ok", "arch": "nemochonk", "model": 123},
+            {"status": "ok", "service": "other", "arch": "nemochonk", "model": "name"},
+            {"status": "ok", "arch": "other", "model": "name"},
+            {"status": "ok"},
+            [],
+        ):
+            with mock.patch.object(B, "try_json", return_value=bad):
+                self.assertFalse(B.is_strata("http://127.0.0.1:8080", ""), bad)
+
+
 if __name__ == "__main__":
     unittest.main()

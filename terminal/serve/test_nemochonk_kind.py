@@ -51,6 +51,11 @@ class KindTest(unittest.TestCase):
             self.assertNotIn(banned, K.engine_args({"args": ["--model", "M"]}))
 
     def test_a_packs_drafter_and_pictures_follow_the_run_configs_keys(self):
+        from unittest import mock
+        with mock.patch.object(K, "_card_gib", return_value=None), mock.patch.object(K, "_lead_card", return_value=None):      # (the card cannot be read: no --vram-gib, the key is taken as it is)
+            self._keys_case()
+
+    def _keys_case(self):
         pack = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
         base = ["--model", pack, "--ctx", "32768"]
         # keys set: the flags are made from them (the app's switches edit the keys)
@@ -216,6 +221,108 @@ class MockProtocolTest(unittest.TestCase):
     def test_an_unknown_option_is_refused(self):
         done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--no-such-flag"], capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 2)
+
+
+class DraftingDefaultNote(unittest.TestCase):
+    """0.2.35.1: a pack installed by 0.2.35 (no nemochonk_dmtp5 key) on a card that drafts by default (RTX 5090 / RTX PRO 6000 Blackwell / R9700) starts plain with one line; a drafting start keeps
+    DMTP-5's room (1.25 GiB, + 1.9 GiB for the GPU picture reader) out of the engine's budget (`--vram-gib`); a 0.2.35 opt-in on a card that does not draft is not loaded."""
+
+    PACK_ARGS = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "--ctx", "131072"]
+    RTX5090 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 5090"}
+    RTX3090 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 3090"}
+    RTX2080 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 2080 Ti"}
+    R9700 = {"vendor": "amd", "name": "AMD Radeon AI PRO R9700"}
+
+    def note(self, cfg, card, gib=31.4):
+        from unittest import mock
+        with mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib):
+            return K.drafting_default_note(cfg, list(cfg["args"]))
+
+    def args(self, cfg, card, gib):
+        from unittest import mock
+        with mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
+                mock.patch("builtins.print") as said:
+            return K.engine_args(cfg), said
+
+    def test_the_line(self):
+        from strata_control import nemochonk_family as F
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX5090, 31.4), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, self.R9700, 31.9), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX3090, 23.6), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX2080, 11.0), "")                      # Turing: does not draft
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, None, None), "")                              # the card cannot be read
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "sycl"}, None, None), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "metal"}, None, None), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "mtp": False}, self.RTX5090, 31.4), "")        # the app's Off
+        self.assertEqual(self.note({"args": self.PACK_ARGS, F.DMTP5_CONFIG_KEY: "C:/m/D.strata"}, self.RTX5090, 31.4), "")
+        self.assertEqual(self.note({"args": ["--model", "C:/m/x.gguf"]}, self.RTX5090, 31.4), "")
+
+    def test_the_line_is_said_once_and_the_args_are_unchanged(self):
+        from unittest import mock
+        cfg = {"args": list(self.PACK_ARGS)}
+        with mock.patch.object(K, "_lead_card", return_value=self.RTX5090), mock.patch.object(K, "_card_gib", return_value=31.4), mock.patch("builtins.print") as said:
+            self.assertEqual(K.engine_args(cfg, announce=False), K.engine_args(cfg, announce=False))
+            said.assert_not_called()
+            K.engine_args(cfg)
+            self.assertEqual(said.call_count, 1)
+
+    def test_a_drafting_start_keeps_the_drafters_room(self):
+        dm = {"nemochonk_dmtp5": "C:/m/D.strata"}
+        got, _ = self.args({"args": list(self.PACK_ARGS), **dm}, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (no pictures)
+        vis = {**dm, "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
+        got, _ = self.args({"args": list(self.PACK_ARGS), **vis}, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "29.15")                       # 31.4 - 0.35 - 1.9 for GPU picture reader
+        cpu = {**vis, "nemochonk_vision_device": "cpu"}
+        got, _ = self.args({"args": list(self.PACK_ARGS), **cpu}, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")
+        got, _ = self.args({"args": list(self.PACK_ARGS), **dm, "backend": "hip"}, self.R9700, 31.9)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.55")
+        got, _ = self.args({"args": list(self.PACK_ARGS), **dm}, self.RTX3090, 23.6)
+        self.assertIn("--dmtp5", got)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "23.25")                       # RTX 3090 drafts with Fast Partial-MTP (0.35 GiB hold)
+        plain, _ = self.args({"args": list(self.PACK_ARGS)}, self.RTX5090, 31.4)
+        self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card
+        pics = {"nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
+        plainpic, _ = self.args({"args": list(self.PACK_ARGS), **pics}, self.RTX5090, 31.4)
+        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room
+        cpupic, _ = self.args({"args": list(self.PACK_ARGS), **pics, "nemochonk_vision_device": "cpu"}, self.RTX5090, 31.4)
+        self.assertNotIn("--vram-gib", cpupic)
+        mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
+        self.assertEqual(mine[mine.index("--vram-gib") + 1], "20")                         # a number the person wrote stays
+
+    def test_an_old_opt_in_on_a_card_that_does_not_draft_is_not_loaded(self):
+        from strata_control import nemochonk_family as F
+        got, said = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, self.RTX2080, 11.0)
+        self.assertNotIn("--dmtp5", got)
+        self.assertNotIn("--vram-gib", got)
+        said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+        unknown, _ = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata", "backend": "hip"}, None, 31.9)
+        self.assertIn("--dmtp5", unknown)                                                  # an AMD card on Windows cannot be read: the key's word (setup wrote it from the plan)
+        hand, _ = self.args({"args": list(self.PACK_ARGS), "user_args": ["--dmtp5", "MY"]}, self.RTX2080, 11.0)
+        self.assertIn("--dmtp5", hand)                                                     # the person's own flag stays
+
+    def test_vision_device_override_and_metal_no_vision(self):
+        # Config `vision_device` override and user_args `--vision-mode` both work cleanly on ncx/ncsy; Metal strips vision cleanly
+        vis_cfg = {"args": list(self.PACK_ARGS), "nemochonk_vision": "C:/m/V.strata", "vision_device": "gpu"}
+        got, _ = self.args(vis_cfg, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vision") + 1], "C:/m/V.strata")
+        self.assertEqual(got[got.index("--vision-mode") + 1], "gpu")
+        # user_args --vision-mode gpu still emits --vision from nemochonk_vision
+        ua_cfg = {"args": list(self.PACK_ARGS), "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "cpu", "user_args": ["--vision-mode", "gpu"]}
+        got_ua, _ = self.args(ua_cfg, self.RTX5090, 31.4)
+        self.assertEqual(got_ua[got_ua.index("--vision") + 1], "C:/m/V.strata")
+        self.assertEqual(got_ua[got_ua.index("--vision-mode") + 1], "gpu")
+        # Metal strips --vision / --vision-mode without crashing
+        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata"}
+        got_m = K.engine_args(metal_cfg, announce=False)
+        self.assertNotIn("--vision", got_m)
+        self.assertNotIn("--vision-mode", got_m)
+
+    def test_layer_split_of_is_always_false_for_nemochonk(self):
+        from serve.server_parts.engines import layer_split_of
+        self.assertFalse(layer_split_of({"arch": "nemochonk", "gpu": [0, 1], "args": list(self.PACK_ARGS)}))
+        self.assertTrue(layer_split_of({"arch": "qwen4", "gpu": [0, 1], "args": ["--native", "x"]}))
 
 
 if __name__ == "__main__":
