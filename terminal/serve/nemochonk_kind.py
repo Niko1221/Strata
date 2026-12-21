@@ -282,7 +282,19 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
         want = _gpu_indices(cfg)[0]
         for g in tune_machine.gpus():
             if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
-                return {"vendor": g.get("vendor"), "name": g.get("name")}
+                card = {"vendor": g.get("vendor"), "name": g.get("name")}
+                if amd and nemochonk_family.draft_arch(card, "hip") is None:
+                    # Linux amdgpu does not always name the card (product_name missing -> "AMD GPU N"), and tune_machine's
+                    # index can pick the integrated Radeon beside the discrete one: the detected gfx arch is the engine's
+                    # own class then (the same probe the launcher's plan uses).
+                    try:
+                        from strata_control import qwen4_family
+                        archs = qwen4_family._hip_archs_detected(None)
+                        if archs:
+                            card["gfx"] = " ".join(str(a) for a in archs)
+                    except Exception:  # noqa: BLE001 - not knowing the card keeps the name as it is
+                        pass
+                return card
     except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
         return None
     return None
