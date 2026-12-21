@@ -1,0 +1,991 @@
+{
+  "created_utc": "2026-12-21T02:17:45.408857+00:00",
+  "environment": {
+    "gpu": "AMD Radeon RX 6600 8 GB (gfx1032, RDNA2)",
+    "cpu": "Intel Core i7-10700K",
+    "ram": "32 GB DDR4, configured at 2400 MT/s",
+    "os": "Windows 11 IoT Enterprise LTSC 24H2, build 10.0.26100",
+    "amd_driver": "32.0.21045.35002",
+    "terminal": "Strata Terminal 0.2.35 (build 0.1.85)",
+    "engine": "Qwen4 q4_lite 0.1.85, windows-x86_64-hip-rdna2 release binary",
+    "engine_binary_sha256": "ec684c78a106875400ddc27f182eb2171aaab4f1725af4fa513146c250899dd6",
+    "reasoning": "effort=high, thinking=on in the launch configuration read during the campaign; the request payload did not override it"
+  },
+  "sequence": [
+    {
+      "name": "block1-control-1",
+      "block": 1,
+      "arm": "control",
+      "STRATA_RDNA2_PERF": null
+    },
+    {
+      "name": "block1-test-1",
+      "block": 1,
+      "arm": "test",
+      "STRATA_RDNA2_PERF": "0"
+    },
+    {
+      "name": "block1-test-2",
+      "block": 1,
+      "arm": "test",
+      "STRATA_RDNA2_PERF": "0"
+    },
+    {
+      "name": "block1-control-2",
+      "block": 1,
+      "arm": "control",
+      "STRATA_RDNA2_PERF": null
+    },
+    {
+      "name": "block2-control-1",
+      "block": 2,
+      "arm": "control",
+      "STRATA_RDNA2_PERF": null
+    },
+    {
+      "name": "block2-test-1",
+      "block": 2,
+      "arm": "test",
+      "STRATA_RDNA2_PERF": "0"
+    },
+    {
+      "name": "block2-test-2",
+      "block": 2,
+      "arm": "test",
+      "STRATA_RDNA2_PERF": "0"
+    },
+    {
+      "name": "block2-control-2",
+      "block": 2,
+      "arm": "control",
+      "STRATA_RDNA2_PERF": null
+    }
+  ],
+  "prompt": {
+    "sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+    "bytes": 48823
+  },
+  "payload": {
+    "sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+    "temperature": 0.0,
+    "max_tokens": 512,
+    "seed": 20261221
+  },
+  "strata_version": "strata 0.2.35 (build 0.1.85; python 3.12.15 at <user-profile>\\AppData\\Local\\Strata\\terminal\\current\\python\\python.exe)",
+  "runs": [
+    {
+      "name": "block1-control-1",
+      "block": 1,
+      "arm": "control",
+      "preset": "ON (variable unset)",
+      "env": {
+        "STRATA_RDNA2_PERF": null
+      },
+      "started_utc": "2026-12-21T02:17:45.666362+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": true,
+        "expected_preset_on": true,
+        "block_sha256": "6d83b5c6e52cae87fec79527a85c19e1f7bf68e0d3fa282a8be3ffa428f0ce6b",
+        "raw_block_sha256": "23c79012fa14229e5b927853896ec00b0c4768517632fd892e621ad3bb222fd0"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 222
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.663175100002263,
+          "wall_s": 38.12025420000282,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 527.020545704142,
+          "decode_tok_s": 38.04688938775569
+        },
+        "engine": {
+          "id": "8da1b584795c",
+          "projection": null,
+          "time": 1797819507.1186395,
+          "duration_s": 38.1,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.624,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24578.0,
+          "decode_ms": 13498.2,
+          "decode_tok_s": 37.9,
+          "hit_rate": 0.77,
+          "pcie_share": 0.046,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 449,
+          "drafts_accepted": 279
+        },
+        "output_sha256": "c833094c32380cb134d133df58a95bbb08182d9833761fec3bce7e3cef99cf55",
+        "response_sha256": "c2cf0fabc68fa6cc216c9fa50256b7ae8273bac7ed067a2d8a6af4cecb2e207f",
+        "metrics_sha256": "975974c9fc8c0b3b751792c3e53d75ff20006aa7c020b8d76a20d27b45c17b52",
+        "engine_prefill_tok_s": 528.8469362844821,
+        "engine_decode_tok_s": 37.930983390377975,
+        "mtp_acceptance": 0.621380846325167
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 31,
+      "engine_starts_after": 32,
+      "ended_utc": "2026-12-21T02:19:08.922694+00:00",
+      "trace_sha256": "4dd2b6468ae1994a530a35b607ee0c77ba6bbdf705b873c9253c65a3463568f8",
+      "engine_log_sha256": "6d83b5c6e52cae87fec79527a85c19e1f7bf68e0d3fa282a8be3ffa428f0ce6b",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "c833094c32380cb134d133df58a95bbb08182d9833761fec3bce7e3cef99cf55",
+      "trace_started_unix": 1797819466.6711361,
+      "raw_engine_log_sha256": "c822ceb4a4fbfc8ff52853317d764c3a8882e71c51b5168d65133d1dc544e45e",
+      "output": {
+        "id": "chatcmpl-a15a15149f8843c59a21fb2a",
+        "content": "It looks like you've pasted a chunk of public-domain text without a question attached. Here's what I can see in it:\n\n**1. Victor Hugo, *Les Misérables*, Tome I — Fantine (1862)**\n- The full table of contents (eight books, from \"Un juste\" through \"Tombeau convenable\")\n- Book I, chapters I–II: the arrival of M. Charles-François-Bienvenu Myriel at Digne, his exchange of his bishop's palace for the hospital (\"Vous avez mon logis, et j'ai le vôtre\"), and his handwritten budget note allocating his 15,000-franc stipend\n- The text then breaks off mid-sentence in Tome III, at the opening of \"Paris étudié dans son atome\" / \"Parvulus\" — the passage on the *gamin* de Paris\n\n**2. Xenophon, *The Memorable Thoughts of Socrates*, trans. Edward Bysshe (Cassell & Co., 1888)**\n- Front matter, an introduction by H. M., and Book I, chapters I–II (on the charges of impiety and of corrupting youth)\n\nOne thing worth flagging: the Xenophon translation is **spliced into the middle of the Hugo text** — it interrupts *Les Misérables* between the",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translated by Edward Bysshe (1888, public domain). There's no explicit question. The message ends mid-sentence in the Les Misérables excerpt (\"coiffées d'épis de seigle et de coquelicots\").\n\nI should respond helpfully. Since there's no question, I should acknowledge what's here and ask what they'd like. Maybe offer observations: these are public domain texts, the excerpt is cut off, there's an odd insertion of the Xenophon translation in the middle of Les Misérables Tome I. Perhaps they want me to continue, translate, summarize, or analyze.\n\nI'll give a brief helpful response noting what the text contains and asking what they want. Keep it concise but useful. Maybe note the odd interleaving — the Xenophon text appears inserted between Livre premier chapters II and the continuation, suggesting a merged/OCR'd file.\n\nLet me write a short response.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 222
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.663175100002263,
+        "wall_s": 38.12025420000282,
+        "error": null,
+        "content_sha256": "96e3f2d92efa7e30d64d245067bb3983ccc1ba65e049fbc237ad628d03b81da4",
+        "reasoning_sha256": "703a2c932aee35f439df6d77d568e7d0b76f1cd4e1a50353985059201c6b6668"
+      }
+    },
+    {
+      "name": "block1-test-1",
+      "block": 1,
+      "arm": "test",
+      "preset": "OFF (STRATA_RDNA2_PERF=0)",
+      "env": {
+        "STRATA_RDNA2_PERF": "0"
+      },
+      "started_utc": "2026-12-21T02:19:08.935878+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": false,
+        "expected_preset_on": false,
+        "block_sha256": "e74ad9c6a7dcad4e6b2e7125e51971ef922aaa7c521bc75d253c941e5de803ff",
+        "raw_block_sha256": "8605db185f9f42455c410bbbd1753f4ac02f38b78a226ced89ee9ee3a1ca497c"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 249
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.862481100000878,
+          "wall_s": 35.00467870000284,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 522.7957719794723,
+          "decode_tok_s": 50.48215585938701
+        },
+        "engine": {
+          "id": "3754304421f3",
+          "projection": null,
+          "time": 1797819590.5331664,
+          "duration_s": 35.0,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.825,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24789.9,
+          "decode_ms": 10172.2,
+          "decode_tok_s": 50.3,
+          "hit_rate": 0.766,
+          "pcie_share": 0.039,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 406,
+          "drafts_accepted": 275
+        },
+        "output_sha256": "6ee5fd394195d5e7e37bc89fbd3d6525751e8f44156d8a18fc4634d5c26d236a",
+        "response_sha256": "ddf741896f52ffd931cbfc6eb5db3d60fa56a8357ad5093cba578fc92ed32f7f",
+        "metrics_sha256": "8798c2b6bf4bf15d0d73261c66039b2b21a493a34e8bd2e8888c634850762364",
+        "engine_prefill_tok_s": 524.3264393966897,
+        "engine_decode_tok_s": 50.3332612414227,
+        "mtp_acceptance": 0.6773399014778325
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 32,
+      "engine_starts_after": 33,
+      "ended_utc": "2026-12-21T02:20:29.581988+00:00",
+      "trace_sha256": "ee058373264bed64895073e769861cc303fa67c4809f4a6ef48d5e3bef307309",
+      "engine_log_sha256": "e74ad9c6a7dcad4e6b2e7125e51971ef922aaa7c521bc75d253c941e5de803ff",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "6ee5fd394195d5e7e37bc89fbd3d6525751e8f44156d8a18fc4634d5c26d236a",
+      "trace_started_unix": 1797819549.952644,
+      "raw_engine_log_sha256": "2e20b1c7d08b90393cb9f5874218e14ad5f48559d73da692511bcb85c63ffa72",
+      "output": {
+        "id": "chatcmpl-9eb28f09999a4a48be690794",
+        "content": "It looks like you've pasted a fairly large block of public-domain text without a specific request. Here's what's in it, in case that helps orient things:\n\n1. **Victor Hugo, *Les Misérables*, Tome I — Fantine (1862)**: the full table of contents for Books I–VIII, plus the complete text of **Livre premier, \"Un juste\"** (Chs. I–II, ending mid-way through the bishop's budget and the 3,000-franc carriage allowance voted by the conseil général).\n\n2. **An inserted excerpt from Xenophon, *The Memorable Thoughts of Socrates***, translated by Edward Bysshe (Cassell & Co., 1888) — the introduction by H. M., plus Book I, Chs. I–II. This seems out of place next to Hugo; it may have been caught up from a concatenated file.\n\n3. **Victor Hugo, *Les Misérables*, Tome III — Marius (1862)**: the table of contents for Books I–VIII, and the opening of **Livre premier, \"Paris étudié dans son atome\"** (Chs. I–V), cutting off mid",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translated by Edward Bysshe (1888, public domain). There's no explicit question. The message just ends mid-sentence in the middle of \"Les Misérables\" Tome III, Livre premier, Chapitre V.\n\nI should respond helpfully. Since there's no question, I should ask what they'd like, or offer observations. Perhaps they want me to continue? Or they may be testing. Best: acknowledge what's here, note it's public domain text, and ask what they want — e.g., translation, summary, analysis, continuation, formatting.\n\nI could offer a brief useful summary of what's included and ask for direction. Keep it concise.\n\nLet me note: the text includes Les Misérables Tome I (partial — Livre premier complete, table of contents for books I-VIII), then an inserted chunk of Xenophon's Memorabilia (odd), then Les Misérables Tome III front matter and beginning of Livre premier. It cuts off mid-sentence in Chapter V \"Ses frontières.\"\n\nI'll ask what they need.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 249
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.862481100000878,
+        "wall_s": 35.00467870000284,
+        "error": null,
+        "content_sha256": "bdb1145e4c6be3a7275e511dab6f448ff8b250222e3cb46450e1228ba4d4b8e7",
+        "reasoning_sha256": "81040f85904319a74a8110dc163e52f4ea6b4eb9a91eb165a0f123d2a35f00d2"
+      }
+    },
+    {
+      "name": "block1-test-2",
+      "block": 1,
+      "arm": "test",
+      "preset": "OFF (STRATA_RDNA2_PERF=0)",
+      "env": {
+        "STRATA_RDNA2_PERF": "0"
+      },
+      "started_utc": "2026-12-21T02:20:29.595212+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": false,
+        "expected_preset_on": false,
+        "block_sha256": "0f08eb71937d8e418a8c997066caa521b5b438d85884053aa2d09bc65c0adc77",
+        "raw_block_sha256": "137ef53a0469df47808358feade1559aa917aefcc7cb8fddbe067800e9e10c96"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 229
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.65054919999966,
+          "wall_s": 34.48099860000002,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 527.2904832481453,
+          "decode_tok_s": 52.08307160402872
+        },
+        "engine": {
+          "id": "e47c1a371e70",
+          "projection": null,
+          "time": 1797819670.6149719,
+          "duration_s": 34.4,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.612,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24575.0,
+          "decode_ms": 9859.3,
+          "decode_tok_s": 51.9,
+          "hit_rate": 0.777,
+          "pcie_share": 0.033,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 397,
+          "drafts_accepted": 263
+        },
+        "output_sha256": "4b27d64276f270a68908c241d24eee28260d47b256999801ea794de2c0c9bc01",
+        "response_sha256": "6fea8024235f7663f31a20e824dbddad7517ac0bfc720027284fa5a533e812f0",
+        "metrics_sha256": "22203171466f62e214eb45dd1a7923d7d396fd50b5d283036a3ed67d3a7399f8",
+        "engine_prefill_tok_s": 528.911495422177,
+        "engine_decode_tok_s": 51.930664448794545,
+        "mtp_acceptance": 0.6624685138539043
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 33,
+      "engine_starts_after": 34,
+      "ended_utc": "2026-12-21T02:21:48.636428+00:00",
+      "trace_sha256": "178346e1595ce19bfe2ee059a6e1dba315b81c2b0326dd705240c7a930d0bf59",
+      "engine_log_sha256": "0f08eb71937d8e418a8c997066caa521b5b438d85884053aa2d09bc65c0adc77",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "4b27d64276f270a68908c241d24eee28260d47b256999801ea794de2c0c9bc01",
+      "trace_started_unix": 1797819630.602114,
+      "raw_engine_log_sha256": "e09ce9022249eb41bb68cbca77e0eb4b2c3605ff78e449a3a0be7344f0d02c2a",
+      "output": {
+        "id": "chatcmpl-a68b0905b65e49f3a2c94120",
+        "content": "It looks like you've pasted three unrelated public-domain texts, and the last one breaks off mid-sentence (\"coiffées d'épis de seigle et de coquelicots…\"). I'm not sure what you'd like me to do with them, so here's what's there and some options:\n\n**1. Victor Hugo, *Les Misérables*, Tome I — \"Fantine\" (1862)**\nFront matter, the full table of contents for all eight books, then the opening of Livre premier (\"Un juste\") — chapters I and II, covering M. Charles-François-Bienvenu Myriel's arrival in the diocese of Digne, his sisters-in-residence Mademoiselle Baptistine and Madame Magloire, and the famous scene in which he trades his episcopal palace for the hospital (\"Vous avez mon logis, et j'ai le vôtre\"), followed by his handwritten budget allocating his 15,000-franc stipend. The excerpt ends mid-chapter II.\n\n**2. Xenophon, *The Memorable Thoughts of Socrates*, trans. Edward Bysshe (1888)**\nEditorial introduction (H. M. St. John) on Xenophon's life and works, then Book I, chapters I–II: the defence against the charge of introducing new gods",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translation. There's no explicit question. The message ends mid-sentence in the middle of \"Le gamin\" chapter V.\n\nI should respond helpfully. Perhaps ask what they want. But maybe they want me to continue? The text is cut off. Hmm. The prompt is just a dump of text with no instruction. Best approach: acknowledge and ask what they'd like me to do — summarize, translate, continue, analyze? Also note the text appears truncated.\n\nI could offer a brief observation: it's a mix of three unrelated documents. Let me respond concisely, offering options.\n\nI shouldn't reproduce copyrighted material — these are public domain (Hugo 1862, Bysshe 1888), so fine, but no need to continue.\n\nLet me give a helpful response: identify the contents, note the truncation, ask what they need.\n\nMaybe also offer a short summary of each. Keep it moderate length.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 229
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.65054919999966,
+        "wall_s": 34.48099860000002,
+        "error": null,
+        "content_sha256": "77de0fe89a473f6ce9597f08386cea7dc61e8541067ed11bcf06f7dc5c146fc2",
+        "reasoning_sha256": "31423d8e33b0f0e4268087a79ba5716c1559fff76300fb33aec997fd9e52f93e"
+      }
+    },
+    {
+      "name": "block1-control-2",
+      "block": 1,
+      "arm": "control",
+      "preset": "ON (variable unset)",
+      "env": {
+        "STRATA_RDNA2_PERF": null
+      },
+      "started_utc": "2026-12-21T02:21:48.649100+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": true,
+        "expected_preset_on": true,
+        "block_sha256": "8fc23d341bf2e85d893aeb57f47d9adf4008acf7ebe9b401db3653204f91cb18",
+        "raw_block_sha256": "c924f3269f198f18dc6512f7c474f20faadf0fcc587a6eb48d940d5e4695ba56"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 242
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.757448600001226,
+          "wall_s": 37.51278710000042,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 525.0137124388236,
+          "decode_tok_s": 40.14005586759083
+        },
+        "engine": {
+          "id": "40ef73fe2c31",
+          "projection": null,
+          "time": 1797819751.0515368,
+          "duration_s": 37.5,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.721,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24674.9,
+          "decode_ms": 12780.9,
+          "decode_tok_s": 40.1,
+          "hit_rate": 0.778,
+          "pcie_share": 0.04,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 448,
+          "drafts_accepted": 281
+        },
+        "output_sha256": "b3f586dafe561dbbe61f8ee6a1782ae38419494f25cd11f3336831fed413c7e2",
+        "response_sha256": "2409f7f846054bbc855671edcb4356f22fd93c82f81e9ad45ca83dae4a8cd69b",
+        "metrics_sha256": "c5806747127988744a5f3718ac5c7196867e7eeb5b2a0ba8092928a82b316ca9",
+        "engine_prefill_tok_s": 526.7701186225679,
+        "engine_decode_tok_s": 40.05977669804161,
+        "mtp_acceptance": 0.6272321428571429
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 34,
+      "engine_starts_after": 35,
+      "ended_utc": "2026-12-21T02:23:12.117727+00:00",
+      "trace_sha256": "7a5100de81a019e8d013ed5a185e8384fa4b3211018e4b7cc56d778a75fafb6a",
+      "engine_log_sha256": "8fc23d341bf2e85d893aeb57f47d9adf4008acf7ebe9b401db3653204f91cb18",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "b3f586dafe561dbbe61f8ee6a1782ae38419494f25cd11f3336831fed413c7e2",
+      "trace_started_unix": 1797819709.65179,
+      "raw_engine_log_sha256": "b866024268c7bec0b342e3bc8906d31dfa4a87242a3ab39aa06bb6c930addca1",
+      "output": {
+        "id": "chatcmpl-4a6d5d2f32ae403cac58c24e",
+        "content": "It looks like you've pasted three public-domain texts, and the last one breaks off mid-sentence (\"coiffées d'épis de seigle et de coquelicots...\"):\n\n1. **Victor Hugo, *Les Misérables*, Tome I — Fantine** (1862): the full table of contents, plus the opening of Livre premier (\"Un juste\") — Chapters I and II, ending just after Myriel claims the 3,000-franc carriage allowance from the conseil général.\n2. **Xenophon, *The Memorable Thoughts of Socrates***, trans. Edward Bysshe (1788/1888 ed.): the editor's introduction and Book I, Chapters I–II (cut off mid-sentence in Chapter II).\n3. **Victor Hugo, *Les Misérables*, Tome III — Marius** (1862): the table of contents and Livre premier (\"Paris étudié dans son atome\"), Chapters I–V, cut off in the description of the gamin and the little girls of the banlieue.\n\nThere's no question attached, so I'm not sure what you'd like. A few things I could do:\n\n- **Continue the text** — e.g., finish",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translation. There's no explicit question. The message ends mid-sentence in the middle of \"Les Misérables\" Tome III, Livre premier, Chapitre V \"Ses frontières\".\n\nI should respond helpfully. Since there's no question, I should ask what they'd like, or offer observations. Perhaps they want me to continue? Or they may be testing. Best: acknowledge what's been shared, note it appears to be public domain texts, and ask what they'd like me to do — e.g., continue, translate, analyze, summarize.\n\nI could offer a brief useful summary of what's present and ask for direction. Keep it concise.\n\nLet me note: the text includes Les Misérables Tome I (partial — Livre premier chapters I-II, plus table of contents), then Xenophon's Memorabilia (Introduction, Book I chapters I-II partial), then Les Misérables Tome III (table of contents, Livre premier chapters I-V partial). It cuts off mid-sentence.\n\nI'll ask what they want.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 242
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.757448600001226,
+        "wall_s": 37.51278710000042,
+        "error": null,
+        "content_sha256": "2c854cf7d6289f766946b686709e9558078224ec6dfc1a18c07c48acbc53accd",
+        "reasoning_sha256": "cb5d0ada98862d7ea8a2e9ed45e94257c94c8309e566fccf23d628e029f3c49d"
+      }
+    },
+    {
+      "name": "block2-control-1",
+      "block": 2,
+      "arm": "control",
+      "preset": "ON (variable unset)",
+      "env": {
+        "STRATA_RDNA2_PERF": null
+      },
+      "started_utc": "2026-12-21T02:23:12.131371+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": true,
+        "expected_preset_on": true,
+        "block_sha256": "b977646cd74922ac689ec63eb002e55ccfd705c11f7919d398539436f5870698",
+        "raw_block_sha256": "5626f82ce0eb4dcccf579f4c72c8099cd0946478f502256bc2a19c257d2ed713"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 227
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.84875860000102,
+          "wall_s": 38.098094000000856,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 523.0844811699956,
+          "decode_tok_s": 38.6434477309712
+        },
+        "engine": {
+          "id": "f67fdf5745c2",
+          "projection": null,
+          "time": 1797819834.4894981,
+          "duration_s": 38.1,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.805,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24755.0,
+          "decode_ms": 13290.2,
+          "decode_tok_s": 38.5,
+          "hit_rate": 0.775,
+          "pcie_share": 0.041,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 428,
+          "drafts_accepted": 291
+        },
+        "output_sha256": "bb88322a5cf21122a6b6536f1e258837207360cd6992292252af2065eb9e1fc1",
+        "response_sha256": "1b020228fdd742ea1d34a6d8dfa84bd33093170f603b583b686f69f5f3a5729d",
+        "metrics_sha256": "644a9ff2284eea9d026662ee0b0b74324869451c1292b7da42b3d0512f2c5a1b",
+        "engine_prefill_tok_s": 525.065643304383,
+        "engine_decode_tok_s": 38.524627168891364,
+        "mtp_acceptance": 0.6799065420560748
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 35,
+      "engine_starts_after": 36,
+      "ended_utc": "2026-12-21T02:24:36.100636+00:00",
+      "trace_sha256": "afd6d5ef58c5ff7f3b300cc328dc6b2e8602f48b1040b9702b913ad05f757094",
+      "engine_log_sha256": "b977646cd74922ac689ec63eb002e55ccfd705c11f7919d398539436f5870698",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "bb88322a5cf21122a6b6536f1e258837207360cd6992292252af2065eb9e1fc1",
+      "trace_started_unix": 1797819793.1477451,
+      "raw_engine_log_sha256": "5645da699bf948c20d24ec98e1c73cea35ab0bde0ce25b9b0fd52a0931f2a00f",
+      "output": {
+        "id": "chatcmpl-865883c5f3f440d0a7b29284",
+        "content": "It looks like you've pasted a fairly long stretch of text without a question attached — and it actually contains **three unrelated documents**, one of which is cut off mid-sentence:\n\n1. **Victor Hugo, *Les Misérables*, Tome I — Fantine (1862)** — the table of contents plus the opening of *Livre premier: Un juste* (Chs. I–II, the arrival of M. Myriel at Digne and his exchange of his palace for the hospital), ending just as Ch. II's budget note and the \"rente de trois mille francs\" passage concludes.\n\n2. **Xenophon, *The Memorable Thoughts of Socrates*, trans. Edward Bysshe (1888)** — the front matter, H. M.'s introduction, and Book I, Chapters I–II (the defence against the charges of impiety and of corrupting youth).\n\n3. **Victor Hugo, *Les Misérables*, Tome III — Marius (1862)** — the table of contents plus the start of *Livre premier: Paris étudié dans son atome*, Chs. I–V, breaking off in the middle of Chapter V (\"coiffées d'épis de seigle et de coquelicots…\").\n\nAll three are public domain, so there's no",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translation. There's no explicit question. The message ends mid-sentence in the Les Misérables excerpt (\"coiffées d'épis de seigle et de coquelicots\").\n\nI should respond helpfully. Since there's no question, I should ask what they'd like me to do with this text, while offering some observations. Maybe they want a summary, translation, analysis, or continuation. I should note the text is a mix of two unrelated works and appears truncated.\n\nLet me give a brief useful response: identify the contents, note the truncation, and ask what they want.\n\nI could also offer some substantive content — e.g., a short summary of what's included. Keep it moderate length.\n\nAlso note: the text is public domain (Hugo 1862, Bysshe 1888 translation), so no copyright concerns.\n\nI'll respond concisely and ask for clarification, offering options.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 227
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.84875860000102,
+        "wall_s": 38.098094000000856,
+        "error": null,
+        "content_sha256": "0060c3fc5b7c9b42ba97bfc7b6a108f130e53a41cc9ff3a3aeac95621d4cfd5c",
+        "reasoning_sha256": "8ed2ab36903320735b9020c0b67df305c073090939a3425414c0375eacb9cc18"
+      }
+    },
+    {
+      "name": "block2-test-1",
+      "block": 2,
+      "arm": "test",
+      "preset": "OFF (STRATA_RDNA2_PERF=0)",
+      "env": {
+        "STRATA_RDNA2_PERF": "0"
+      },
+      "started_utc": "2026-12-21T02:24:36.116690+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": false,
+        "expected_preset_on": false,
+        "block_sha256": "2de94d0e2794bb3669789b441228701d9043208e6f8f4b4b4f7cdd97471933da",
+        "raw_block_sha256": "6e748aee592dd54f346ffba7dd1ec914e69dcca7f1320775b5d30bb0cbc23f8d"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 247
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.781594299998687,
+          "wall_s": 36.0249550999979,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 524.5021705484336,
+          "decode_tok_s": 45.537985403798125
+        },
+        "engine": {
+          "id": "1939556cafe2",
+          "projection": null,
+          "time": 1797819919.6494694,
+          "duration_s": 36.0,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.735,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24699.4,
+          "decode_ms": 11273.5,
+          "decode_tok_s": 45.4,
+          "hit_rate": 0.782,
+          "pcie_share": 0.046,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 385,
+          "drafts_accepted": 271
+        },
+        "output_sha256": "62b86450175f20d4ed56c228c3de074eff846e4d764f0309c087d94c54ddb50c",
+        "response_sha256": "c5431e420a6e1a8d4a8802fd19243d7009d5ae01dac8384fee20c519233f81bc",
+        "metrics_sha256": "a94a309990baed53cf1d69eb185f5c7a0d1129bb0edb91a94c0706ba55b7cf11",
+        "engine_prefill_tok_s": 526.2476011563034,
+        "engine_decode_tok_s": 45.41624162859804,
+        "mtp_acceptance": 0.7038961038961039
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 36,
+      "engine_starts_after": 37,
+      "ended_utc": "2026-12-21T02:25:59.527482+00:00",
+      "trace_sha256": "5ea1aa5edcb1859679bd5d9e335f444cf8a7e7184a326f42e7d871e755e689db",
+      "engine_log_sha256": "2de94d0e2794bb3669789b441228701d9043208e6f8f4b4b4f7cdd97471933da",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "62b86450175f20d4ed56c228c3de074eff846e4d764f0309c087d94c54ddb50c",
+      "trace_started_unix": 1797819877.13041,
+      "raw_engine_log_sha256": "39b85822121e0ae94bf0ab1fe6dd059cebd00c93268ccec9f499be4e4c23b120",
+      "output": {
+        "id": "chatcmpl-2065cfa087c8426c97508647",
+        "content": "It looks like you've pasted a chunk of public-domain text — and it's a somewhat mixed bag:\n\n1. **Victor Hugo, *Les Misérables*, Tome I — \"Fantine\"** (1862): the front matter and table of contents, then the opening of *Livre premier — Un juste* (Chs. I–II: M. Charles-François-Bienvenu Myriel, bishop of Digne, and his exchange of the palace for the hospital).\n2. **Xenophon, *The Memorable Thoughts of Socrates***, trans. Edward Bysshe (Cassell & Co., 1888): the publisher's front matter, an editorial introduction signed \"H. M.,\" and Book I, Chapters I–II.\n3. Back to **Hugo, *Les Misérables*, Tome III — \"Marius\"** (1862): table of contents and the start of *Livre premier — Paris étudié dans son atome* (Chs. I–V, on the *gamin* de Paris).\n\nThe last excerpt also breaks off mid-sentence (\"coiffées d'épis de seigle et de coquelicots…\"), so it seems to be",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translation. There's no explicit question. The message ends mid-sentence in the Les Misérables excerpt (\"coiffées d'épis de seigle et de coquelicots\").\n\nI should respond helpfully. Since there's no question, I should ask what they'd like me to do with this text, while offering some observations. Maybe they want a summary, translation, analysis, continuation? I should note the text is cut off and ask what they need.\n\nI could offer a brief note about what's included: Les Misérables Tome I opening (Un juste, Myriel), plus a Xenophon Memorabilia front matter, plus Tome III opening (Paris étudié dans son atome). It seems like a jumble of concatenated public-domain texts, possibly from a Project Gutenberg-style file.\n\nI'll respond concisely: acknowledge, note the content, note the truncation, and ask what they want — summary, translation, analysis, formatting, etc. Maybe offer a short observation or two to be useful.\n\nKeep it reasonably brief.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 247
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.781594299998687,
+        "wall_s": 36.0249550999979,
+        "error": null,
+        "content_sha256": "f0d340987b8e44f249b2d490db525f4522d14b245b3daccc53070eb73e59c257",
+        "reasoning_sha256": "f6bcf1acbb04fcbd803669c04da5f5cb401198155b3bba70e147a6772f94070d"
+      }
+    },
+    {
+      "name": "block2-test-2",
+      "block": 2,
+      "arm": "test",
+      "preset": "OFF (STRATA_RDNA2_PERF=0)",
+      "env": {
+        "STRATA_RDNA2_PERF": "0"
+      },
+      "started_utc": "2026-12-21T02:25:59.540842+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": false,
+        "expected_preset_on": false,
+        "block_sha256": "0df11a48f95052fd6c4c3f24f887e6499e02ce29756ecb0cbc711277116092f9",
+        "raw_block_sha256": "95e5ac583892c73d4e17a69463cb18b0965abe3abdc0c3bad15bf51d74c2000e"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 249
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.699688700002298,
+          "wall_s": 34.489394100000936,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 526.241450160414,
+          "decode_tok_s": 52.29983733729834
+        },
+        "engine": {
+          "id": "e957086098ce",
+          "projection": null,
+          "time": 1797820000.7779853,
+          "duration_s": 34.5,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.674,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24637.9,
+          "decode_ms": 9820.4,
+          "decode_tok_s": 52.1,
+          "hit_rate": 0.765,
+          "pcie_share": 0.04,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 406,
+          "drafts_accepted": 276
+        },
+        "output_sha256": "1f943fab93443828f23a88817f74909ca8c69e247cdb264181a4dd1245f5c343",
+        "response_sha256": "152f8ab821d1e059016b5f840372a5bd0b52ffeba9daee9fafaf10df1d961b97",
+        "metrics_sha256": "c3ae4fd2285c918c9e66ce7dcfac07d23cfddd33ec8956134006c1493f61872d",
+        "engine_prefill_tok_s": 527.5611963681969,
+        "engine_decode_tok_s": 52.13636919066433,
+        "mtp_acceptance": 0.6798029556650246
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 37,
+      "engine_starts_after": 38,
+      "ended_utc": "2026-12-21T02:27:18.669429+00:00",
+      "trace_sha256": "9e24eaaf19d1d6a6185b96a7be294dadc5b87baa33e3cce80fdef0161fe41397",
+      "engine_log_sha256": "0df11a48f95052fd6c4c3f24f887e6499e02ce29756ecb0cbc711277116092f9",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "1f943fab93443828f23a88817f74909ca8c69e247cdb264181a4dd1245f5c343",
+      "trace_started_unix": 1797819960.542915,
+      "raw_engine_log_sha256": "001276f43efdaccb8b38519199432deb732c38aefe436b6c1a89ca745d429a20",
+      "output": {
+        "id": "chatcmpl-8667507622e94a22a43c45d0",
+        "content": "It looks like you've pasted a fairly large block of public-domain text without a specific request. Here's what's in it, in case that helps orient things:\n\n1. **Victor Hugo, *Les Misérables*, Tome I — Fantine (1862)**: the full table of contents for Books I–VIII, plus the complete text of **Livre premier, \"Un juste\"** (Chs. I–II, ending mid-way through the bishop's budget and the 3,000-franc carriage allowance voted by the conseil général).\n\n2. **An inserted excerpt from Xenophon, *The Memorable Thoughts of Socrates***, translated by Edward Bysshe (Cassell & Co., 1888) — the introduction by H. M., plus Book I, Chs. I–II. This seems out of place next to Hugo; it may have been caught up from a concatenated file.\n\n3. **Victor Hugo, *Les Misérables*, Tome III — Marius (1862)**: the table of contents for Books I–VIII, and the opening of **Livre premier, \"Paris étudié dans son atome\"** (Chs. I–V), cutting off mid",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Les Misérables (French, public domain) and Xenophon's Memorabilia translated by Edward Bysshe (1888, public domain). There's no explicit question. The message just ends mid-sentence in the middle of \"Les Misérables\" Tome III, Livre premier, Chapitre V.\n\nI should respond helpfully. Since there's no question, I should ask what they'd like, or offer observations. Perhaps they want me to continue? Or they may be testing. Best: acknowledge what's here, note it's public domain text, and ask what they want — e.g., translation, summary, analysis, continuation, formatting.\n\nI could offer a brief useful summary of what's included and ask for direction. Keep it concise.\n\nLet me note: the text includes Les Misérables Tome I (partial — Livre premier complete, table of contents for books I-VIII), then an inserted chunk of Xenophon's Memorabilia (odd), then Les Misérables Tome III front matter and beginning of Livre premier. It cuts off mid-sentence in Chapter V \"Ses frontières.\"\n\nI'll ask what they need.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 249
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.699688700002298,
+        "wall_s": 34.489394100000936,
+        "error": null,
+        "content_sha256": "bdb1145e4c6be3a7275e511dab6f448ff8b250222e3cb46450e1228ba4d4b8e7",
+        "reasoning_sha256": "81040f85904319a74a8110dc163e52f4ea6b4eb9a91eb165a0f123d2a35f00d2"
+      }
+    },
+    {
+      "name": "block2-control-2",
+      "block": 2,
+      "arm": "control",
+      "preset": "ON (variable unset)",
+      "env": {
+        "STRATA_RDNA2_PERF": null
+      },
+      "started_utc": "2026-12-21T02:27:18.683267+00:00",
+      "status": "complete",
+      "prompt_sha256": "90311da81b91b3beb58efa83e8c738c0b1575238e64c2a8b7d901544c3e1e595",
+      "payload_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "launch_command": "<user-profile>\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd launch --model-path <models>\\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui",
+      "launch_returncode": 0,
+      "preflight": {
+        "engine_mode": "pin-by-need",
+        "preset_on": true,
+        "expected_preset_on": true,
+        "block_sha256": "55df9c2790e2dd382c54a2e9112336c8544257a3cff8383f356e12b32b2b40a3",
+        "raw_block_sha256": "6175ded5caff147614373fcee95a8548e8c82b1af9c103765b9d49e644d59078"
+      },
+      "measurement": {
+        "status": "complete",
+        "error": null,
+        "metrics_error": null,
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 187
+          },
+          "service_tier": "standard"
+        },
+        "client": {
+          "ttft_s": 24.773712199999864,
+          "wall_s": 37.9483939999991,
+          "first_token_kind": "reasoning",
+          "prefill_tok_s": 524.6690481856841,
+          "decode_tok_s": 38.86241867337014
+        },
+        "engine": {
+          "id": "993bfa96eb8a",
+          "projection": null,
+          "time": 1797820079.7703016,
+          "duration_s": 37.9,
+          "finish": "length",
+          "gen": 1,
+          "prompt_tokens": 12998,
+          "reused": 0,
+          "output_tokens": 512,
+          "first_engine_token_s": 24.736,
+          "prompt_total": 12998,
+          "prompt_read": 12998,
+          "reasoning_recoveries": 0,
+          "reasoning_repeat_coverage": 0.0,
+          "engine_generated": 512,
+          "prompt_ms": 24688.2,
+          "decode_ms": 13215.4,
+          "decode_tok_s": 38.7,
+          "hit_rate": 0.769,
+          "pcie_share": 0.044,
+          "ram_blobs": 0,
+          "file_blobs": 0,
+          "file_mb": 0,
+          "drafts_offered": 461,
+          "drafts_accepted": 280
+        },
+        "output_sha256": "b6a9339662994f98951515645c2dbf27f03a635a5e72654ac03182cb50345596",
+        "response_sha256": "344f866c448aba6dac948fcdef1520bb1250c3a74d8d868e704df2354337e879",
+        "metrics_sha256": "07fe1181450a5f9b64a17e5a12a114e8d9fa385a2c3e8d94a528a6d088d50abe",
+        "engine_prefill_tok_s": 526.4863376025793,
+        "engine_decode_tok_s": 38.74267899571712,
+        "mtp_acceptance": 0.6073752711496746
+      },
+      "stop_returncode": 0,
+      "engine_starts_before": 38,
+      "engine_starts_after": 39,
+      "ended_utc": "2026-12-21T02:28:41.630241+00:00",
+      "trace_sha256": "a4d2abd55debbf57461e1992644e94df6ca6321bfac4205d875c1eb2b9861305",
+      "engine_log_sha256": "55df9c2790e2dd382c54a2e9112336c8544257a3cff8383f356e12b32b2b40a3",
+      "payload_file_sha256": "418f54f7f93dcb0583e535011094774e7aed31a4f46e751137d588346acfc1a9",
+      "output_file_sha256": "b6a9339662994f98951515645c2dbf27f03a635a5e72654ac03182cb50345596",
+      "trace_started_unix": 1797820039.688218,
+      "raw_engine_log_sha256": "5e29eea62f4f7ed6952142eb5e8e9f9dee884a1596e0d03c2eee1ef67b3e797d",
+      "output": {
+        "id": "chatcmpl-8b8ce1eba54349ed85c33bda",
+        "content": "It looks like you've pasted a fairly long excerpt without a question attached — and it ends mid-sentence (\"coiffées d'épis de seigle et de coquelicots…\"), so something may have been cut off.\n\nA few observations about what's here, in case they're useful:\n\n**The material is a mash-up of two unrelated public-domain sources:**\n\n1. **Victor Hugo, *Les Misérables*** — the full table of contents for Tome I (*Fantine*, 1862), then the opening of Book I (\"Un juste,\" chapters I–II: M. Myriel's arrival at Digne and his exchange of the episcopal palace for the hospital), and then the opening of Tome III (*Marius*, 1862), Book I, chapters I–V on the Paris *gamin*.\n\n2. **Xenophon, *The Memorable Thoughts of Socrates***, translated by Edward Bysshe (Cassell & Co., 1888) — the editor's introduction (signed \"H. M.\") and Book I, chapters I–II, on the charges of impiety and corrupting youth.\n\nThese are interleaved rather than sequential — the Xenophon text is inserted in the middle of the Hugo material, and then Hugo resumes. That suggests either a corrupted file, an OCR'd compilation, or an accidental paste from two documents.\n\n**What I can do with it — just tell me which:**\n\n- Continue or complete a passage (e.g., finish Book I,",
+        "reasoning_content": "The user has pasted a large chunk of text — excerpts from Victor Hugo's Les Misérables (French, public domain) and Xenophon's Memorabilia translated by Edward Bysshe (1888, public domain). There's no explicit question. The text seems truncated mid-sentence at the end (\"coiffées d'épis de seigle et de coquelicots\").\n\nI should respond helpfully. Since there's no question, I should acknowledge what's here and ask what they'd like. Maybe offer observations: the text is a mashup of two public domain sources, appears to be truncated. I could offer to continue, translate, analyze, etc.\n\nLet me be concise but useful. I'll note what the content is, note the truncation, and ask what they want.\n\nI could also offer some brief analysis to be helpful. Let me keep it moderate length.",
+        "finish_reason": "length",
+        "usage": {
+          "prompt_tokens": 12998,
+          "completion_tokens": 512,
+          "total_tokens": 13510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 187
+          },
+          "service_tier": "standard"
+        },
+        "first_token_kind": "reasoning",
+        "first_token_s": 24.773712199999864,
+        "wall_s": 37.9483939999991,
+        "error": null,
+        "content_sha256": "d4b542c07baa439cbd4f66cf47d0602cc0c56b993c683843b138581bbeeb75ce",
+        "reasoning_sha256": "cd6cce19b8e258c0fe25414fd2084f325edaac3b96305c257287c74a6cfa58e0"
+      }
+    }
+  ],
+  "packaging": {
+    "schema": "strata-rdna2-abba-compact-v1",
+    "evidence": {
+      "responses.jsonl": "run, sha256, encoding, raw (exact SSE text)",
+      "metrics.jsonl": "run, sha256, encoding, raw (exact metrics JSON text)",
+      "engine-logs.jsonl": "run, raw_sha256, sanitized_sha256, encoding, sanitized_text",
+      "traces.jsonl": "run, sha256, started_unix, encoding, raw (exact CSV text)"
+    },
+    "hash_rule": "SHA-256 of the UTF-8 encoding of raw or sanitized_text"
+  }
+}

@@ -20,6 +20,14 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-21: AMD Radeon RX 6600 8 GB (gfx1032), Windows 11](bench-results/2026-12-21-community-rx6600-qwen4-35b-a3b/README.md):
+  Terminal 0.2.35, Qwen4 `q4_lite` 0.1.85, `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS, 32K
+  context. Frozen draft fixtures produced a complete runner report with a custom configuration track
+  (draft protocol, not an approved standard-manifest result): median decode 35.18–36.77 tok/s and
+  sanity 9/12. CPU-vision smoke captured with raw request, SSE
+  response, receipt and engine log. A [separate two-block ABBA campaign](bench-results/2026-12-21-community-rx6600-qwen4-35b-a3b/rdna2-perf/README.md)
+  measured median decode 38.63 → 51.13 tok/s (+32.35%) with `STRATA_RDNA2_PERF=0`, with prefill
+  unchanged; custom workload, preset-level result, not output parity (related to #9911).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

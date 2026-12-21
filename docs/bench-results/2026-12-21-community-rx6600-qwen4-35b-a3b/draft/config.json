@@ -1,0 +1,37 @@
+{
+  "engine_options": {
+    "--pack": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "--native": "trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--native-dense-gguf": "trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--ple-gguf": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile": "expert-profile-40x256.bin",
+    "--expert-cache": "auto",
+    "--prefill": "4096",
+    "--vram-reserve-mib": "640",
+    "--kv": "int8",
+    "--vision": true,
+    "--max-context": "32768",
+    "--conversation-cache-min-free-mib": "7168",
+    "--mtp": "mtp-rt-blk40",
+    "--spec": "3",
+    "--spec-min-p": "0.5"
+  },
+  "other_engine_options": {
+    "--pack": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "--native": "trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--native-dense-gguf": "trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--ple-gguf": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    "--vision": true,
+    "--max-context": "32768",
+    "--conversation-cache-min-free-mib": "7168"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 32768,
+  "source": "effective engine arguments of the profile"
+}

@@ -1,0 +1,22 @@
+: keep-alive
+
+: keep-alive
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"content": "{\""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"content": "color"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"content": "\":\""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"content": "red"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {"content": "\"}"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "timings": {"cache_n": 0, "prompt_n": 114, "prompt_ms": 2304.6, "prompt_per_token_ms": 20.216, "prompt_per_second": 49.5, "predicted_n": 6, "predicted_ms": 163.7, "predicted_per_token_ms": 27.283, "predicted_per_second": 36.7, "draft_n": 4, "draft_n_accepted": 3}}
+
+data: {"id": "chatcmpl-11f6faad57944b63b860b32d", "object": "chat.completion.chunk", "created": 1797818538, "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "choices": [], "usage": {"prompt_tokens": 114, "completion_tokens": 6, "total_tokens": 120, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}, "service_tier": "standard"}}
+
+data: [DONE]
+

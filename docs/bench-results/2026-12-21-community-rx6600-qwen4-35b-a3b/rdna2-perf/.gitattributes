@@ -1,0 +1,2 @@
+payload-template.json binary
+*.jsonl text eol=lf

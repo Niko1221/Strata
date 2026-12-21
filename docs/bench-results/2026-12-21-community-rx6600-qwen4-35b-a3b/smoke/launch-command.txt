@@ -1,0 +1,2 @@
+set STRATA_RDNA2_PERF=0
+strata launch --model-path <models>\Qwen4-35B-A3B-GSQ-RCO-GGUF --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS --gpu 0 --context 32k --vision cpu --port 8081 --yes --no-tui

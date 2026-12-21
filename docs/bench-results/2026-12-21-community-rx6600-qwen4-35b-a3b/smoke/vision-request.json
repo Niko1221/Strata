@@ -1,0 +1,34 @@
+{
+  "model": "local",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Return only JSON {\"color\":\"red\"} if the image contains a red circle on a white background; otherwise name its color."
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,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"
+          }
+        }
+      ]
+    }
+  ],
+  "temperature": 0,
+  "top_p": 0.8,
+  "top_k": 20,
+  "min_p": 0,
+  "presence_penalty": 1.5,
+  "repetition_penalty": 1.0,
+  "seed": 1234,
+  "reasoning_effort": "none",
+  "reasoning_budget_tokens": 0,
+  "max_tokens": 256,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

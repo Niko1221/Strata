@@ -1,0 +1,50 @@
+{
+  "status": "passed",
+  "check": {
+    "passed": true,
+    "expected": {
+      "color": "red"
+    },
+    "reason": "Exact JSON value and finish_reason=stop"
+  },
+  "response": {
+    "completion_id": "chatcmpl-11f6faad57944b63b860b32d",
+    "finish_reason": "stop",
+    "content": "{\"color\":\"red\"}",
+    "reasoning_content": "",
+    "usage": {
+      "prompt_tokens": 114,
+      "completion_tokens": 6,
+      "total_tokens": 120,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "service_tier": "standard"
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 114,
+      "prompt_ms": 2304.6,
+      "prompt_per_token_ms": 20.216,
+      "prompt_per_second": 49.5,
+      "predicted_n": 6,
+      "predicted_ms": 163.7,
+      "predicted_per_token_ms": 27.283,
+      "predicted_per_second": 36.7,
+      "draft_n": 4,
+      "draft_n_accepted": 3
+    },
+    "client_ttft_s": 2.790909699999247,
+    "client_total_s": 2.9236731999990297,
+    "content_sha256": "241889ca0604e33386e9c98ce9b9df036a8d1b1382b710bdef285efe4e943727"
+  },
+  "error": null,
+  "started_utc": "2026-12-21T02:02:18.417892+00:00",
+  "elapsed_s": 2.9236731999990297,
+  "image_sha256": "2e7a93538cc635b6491d00acf9ed52634de65fc7591b55a963c5f19a06c46d8a",
+  "request_sha256": "cb4bc7b3cd5e7f46f2f9c9379ae3209c9edf87dbc302291dd78a29ad8948257a",
+  "response_sse_sha256": "19b7781c7afcdd5e341b19e6aeab0c02e905254ef77e346262af7606f6eb896d"
+}
