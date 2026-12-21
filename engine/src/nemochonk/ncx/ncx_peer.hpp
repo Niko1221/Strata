@@ -203,6 +203,13 @@ private:
     std::vector<int32_t> pc_slot_g_;   // slot -> expert (-1 free)
     std::vector<int32_t> pc_g_slot_;   // expert -> slot, -1 none, -2 requested
     std::vector<uint32_t> pc_last_;    // slot -> tick of its last use
+    // DualGPU: LFU admission + eviction (NCX_PEER_PROMOTE_LFU=0: plain LRU). Uses per expert, halved every pc_half_ ticks; a decode miss is
+    // requested after pc_admit_ uses, and takes a slot from a resident expert only when it has pc_margin_ more uses than that one.
+    std::vector<uint16_t> pc_freq_;
+    bool pc_lfu_ = true;
+    int pc_admit_ = 2, pc_margin_ = 2, pc_half_ = 2048;
+    uint64_t pc_skipped_ = 0;
+    void pc_count(size_t gi, int add) { if (pc_lfu_) { const uint32_t v = (uint32_t)pc_freq_[gi] + (uint32_t)add; pc_freq_[gi] = (uint16_t)(v > 65535u ? 65535u : v); } }
     std::atomic<uint32_t> pc_tick_{0};
     int32_t pc_frontier_ = 0;          // rows of context the running forward writes up to
     int pc_nd_ = 0;
@@ -214,7 +221,7 @@ private:
     void pc_init(const Pack& pack, const PeerPlan& plan);
     void pc_loop();
     void pc_apply(cudaStream_t st0, int upto, int T = 1);
-    int pc_pick_slot(uint32_t tick);
+    int pc_pick_slot(uint32_t tick, int32_t g = -1);
     void pc_install(int slot, int32_t g, const uint8_t* h_src, cudaStream_t st0);
     void pc_demote(int slot, cudaStream_t st0);
 public:
