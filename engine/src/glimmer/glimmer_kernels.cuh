@@ -3121,6 +3121,111 @@ __device__ __forceinline__ double safe_logit_weight_d(float v, float row_max, do
     return exp((static_cast<double>(v) - static_cast<double>(row_max)) * inv_td);
 }
 
+// Exact 256-bit fixed-point accumulator (LSB = 2^-149) for float weights in [0, 1].
+// Strictly commutative and associative across serial Top-64 and parallel fallback reductions.
+struct ExactWeightSum {
+    uint64_t w[4];
+};
+
+__device__ __forceinline__ ExactWeightSum exact_weight_zero() {
+    return ExactWeightSum{{0ULL, 0ULL, 0ULL, 0ULL}};
+}
+
+__device__ __forceinline__ bool exact_weight_nonzero(const ExactWeightSum& a) {
+    return (a.w[0] | a.w[1] | a.w[2] | a.w[3]) != 0ULL;
+}
+
+__device__ __forceinline__ void exact_weight_add_acc(ExactWeightSum& dst, const ExactWeightSum& src) {
+    uint64_t c = 0ULL;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t s0 = dst.w[k] + src.w[k];
+        const uint64_t c0 = (s0 < dst.w[k]) ? 1ULL : 0ULL;
+        const uint64_t s1 = s0 + c;
+        const uint64_t c1 = (s1 < s0) ? 1ULL : 0ULL;
+        dst.w[k] = s1;
+        c = c0 + c1;
+    }
+}
+
+__device__ __forceinline__ void exact_weight_add_f(ExactWeightSum& dst, float val) {
+    if (!(val > 0.0f)) return;
+    if (val >= 1.0f) {
+        // 1.0f = 2^149 * 2^-149 -> limb 2, bit 21 (149 = 2 * 64 + 21).
+        uint64_t carry = (1ULL << 21);
+        for (int k = 2; k < 4 && carry; ++k) {
+            const uint64_t s = dst.w[k] + carry;
+            carry = (s < dst.w[k]) ? 1ULL : 0ULL;
+            dst.w[k] = s;
+        }
+        return;
+    }
+    const uint32_t bits = __float_as_uint(val);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    const uint32_t mant = bits & 0x7FFFFFu;
+    const uint64_t sig = (exp == 0) ? static_cast<uint64_t>(mant) : static_cast<uint64_t>(0x800000u | mant);
+    const int bit = (exp == 0) ? 0 : (exp - 1);
+    const int idx = bit >> 6;
+    const int sh = bit & 63;
+    const uint64_t lo = sig << sh;
+    const uint64_t hi = (sh > 40) ? (sig >> (64 - sh)) : 0ULL;
+    const uint64_t s0 = dst.w[idx] + lo;
+    uint64_t carry = hi + ((s0 < dst.w[idx]) ? 1ULL : 0ULL);
+    dst.w[idx] = s0;
+    for (int k = idx + 1; k < 4 && carry; ++k) {
+        const uint64_t s = dst.w[k] + carry;
+        carry = (s < dst.w[k]) ? 1ULL : 0ULL;
+        dst.w[k] = s;
+    }
+}
+
+__device__ __forceinline__ bool exact_weight_ge_top_p(
+    const ExactWeightSum& cum, const ExactWeightSum& z, float top_p) {
+    const float tp = fmaxf(1e-6f, top_p);
+    if (tp >= 1.0f) {
+        for (int k = 3; k >= 0; --k) {
+            if (cum.w[k] != z.w[k]) return cum.w[k] > z.w[k];
+        }
+        return true;
+    }
+    const uint32_t bits = __float_as_uint(tp);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu); // [107, 126] since 1e-6f <= tp < 1.0f
+    const uint64_t tp_sig = static_cast<uint64_t>(0x800000u | (bits & 0x7FFFFFu));
+    const int lsh = 150 - exp; // [24, 43]: no shift-by-64 UB
+    uint64_t lhs[5];
+    uint64_t lcarry = 0ULL;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        lhs[k] = (cum.w[k] << lsh) | lcarry;
+        lcarry = cum.w[k] >> (64 - lsh);
+    }
+    lhs[4] = lcarry;
+
+    uint64_t rhs[5];
+    uint64_t rcarry = 0ULL;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t lo = z.w[k] * tp_sig;
+        const uint64_t hi = __umul64hi(z.w[k], tp_sig);
+        const uint64_t s0 = lo + rcarry;
+        rhs[k] = s0;
+        rcarry = hi + ((s0 < lo) ? 1ULL : 0ULL);
+    }
+    rhs[4] = rcarry;
+
+    for (int k = 4; k >= 0; --k) {
+        if (lhs[k] != rhs[k]) return lhs[k] > rhs[k];
+    }
+    return true;
+}
+
+__device__ __forceinline__ double exact_weight_to_double(const ExactWeightSum& a) {
+    return static_cast<double>(a.w[3]) * 0x1p43 +
+           static_cast<double>(a.w[2]) * 0x1p-21 +
+           static_cast<double>(a.w[1]) * 0x1p-85 +
+           static_cast<double>(a.w[0]) * 0x1p-149;
+}
+
 // Exact GPU top_k/top_p/min_p + Leviathan speculative verify kernel (eliminates 12.9 MB D2H copy).
 // Global deterministic tie-breaking policy across both Top-64 and fallback paths:
 //   - Ranks tokens strictly by (logit desc, token_id asc).
@@ -3143,6 +3248,8 @@ __global__ void k_verify_leviathan(
     __shared__ int s_ires;
     __shared__ double s_dbuf[8];
     __shared__ double s_dres;
+    __shared__ ExactWeightSum s_ewbuf[8];
+    __shared__ ExactWeightSum s_ewres;
     __shared__ double s_acc;
     __shared__ int s_ihit[8];
     __shared__ int s_ipos[8];
@@ -3177,7 +3284,7 @@ __global__ void k_verify_leviathan(
             }
             const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
             int n_keep = 0;
-            double z = 0.0;
+            ExactWeightSum z = exact_weight_zero();
 #pragma unroll 1
             for (int j = 0; j < top_k; ++j) {
                 const DraftCand c = s_wtop[0][j];
@@ -3185,25 +3292,25 @@ __global__ void k_verify_leviathan(
                 if (j > 0 && c.score < min_cut) break;
                 const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
                 s_prob[j] = pw;
-                z += static_cast<double>(pw);
+                exact_weight_add_f(z, pw);
                 ++n_keep;
             }
-            if (top_p < 1.0f && z > 0.0 && n_keep > 1) {
-                const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
-                double cum = 0.0;
+            if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+                ExactWeightSum cum = exact_weight_zero();
                 int keep_p = 0;
 #pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    cum += static_cast<double>(s_prob[j]);
+                    exact_weight_add_f(cum, s_prob[j]);
                     keep_p = j + 1;
-                    if (cum >= target_p) break;
+                    if (exact_weight_ge_top_p(cum, z, top_p)) break;
                 }
                 n_keep = keep_p;
-                z = 0.0;
+                z = exact_weight_zero();
 #pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) z += static_cast<double>(s_prob[j]);
+                for (int j = 0; j < n_keep; ++j) exact_weight_add_f(z, s_prob[j]);
             }
-            const double inv_z = (z > 0.0) ? (1.0 / z) : 0.0;
+            const double z_d = exact_weight_to_double(z);
+            const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
 
             const uint4 r4 = philox4x32_10(
                 make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
@@ -3381,17 +3488,39 @@ __global__ void k_verify_leviathan(
         return !isnan(v) && ((v > c) || (v == c && i < eq_lim));
     };
 
+    auto reduce_sum_exact = [&](ExactWeightSum val) {
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            ExactWeightSum other;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                other.w[k] = static_cast<uint64_t>(__shfl_xor_sync(0xffffffffu, static_cast<unsigned long long>(val.w[k]), d));
+            }
+            exact_weight_add_acc(val, other);
+        }
+        if (lane == 0) s_ewbuf[warp] = val;
+        __syncthreads();
+        if (tid == 0) {
+            ExactWeightSum t = exact_weight_zero();
+            for (int w = 0; w < 8; ++w) exact_weight_add_acc(t, s_ewbuf[w]);
+            s_ewres = t;
+        }
+        __syncthreads();
+        const ExactWeightSum out_v = s_ewres;
+        __syncthreads();
+        return out_v;
+    };
+
     auto sum_filtered = [&](float c, int eq_lim) {
-        double s = 0.0;
+        ExactWeightSum s = exact_weight_zero();
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (is_kept(i, v, c, eq_lim)) s += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+            if (is_kept(i, v, c, eq_lim)) exact_weight_add_f(s, safe_logit_weight_f(v, row_max, inv_temp));
         }
-        return reduce_sum_d(s);
+        return reduce_sum_exact(s);
     };
-    double z = sum_filtered(cutoff, k_eq_id_lim);
-    if (top_p < 1.0f && z > 0.0) {
-        const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
+    ExactWeightSum z = sum_filtered(cutoff, k_eq_id_lim);
+    if (top_p < 1.0f && exact_weight_nonzero(z)) {
         const float base_cut = cutoff;
         const int base_lim = k_eq_id_lim;
         uint32_t lo_u = float_to_ordered_u32(cutoff);
@@ -3401,31 +3530,34 @@ __global__ void k_verify_leviathan(
             const uint32_t mid_u = lo_u + (diff >> 1) + (diff & 1u);
             const float mid = ordered_u32_to_float(mid_u);
             const int mid_lim = (mid > base_cut) ? vocab : base_lim;
-            if (sum_filtered(mid, mid_lim) >= target_p) lo_u = mid_u; else hi_u = mid_u - 1u;
+            if (exact_weight_ge_top_p(sum_filtered(mid, mid_lim), z, top_p)) lo_u = mid_u; else hi_u = mid_u - 1u;
         }
         const float new_cut = ordered_u32_to_float(lo_u);
         const int max_eq_lim = (new_cut > base_cut) ? vocab : base_lim;
-        double s_gt_local = 0.0;
+        ExactWeightSum s_gt_local = exact_weight_zero();
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (!isnan(v) && v > new_cut) s_gt_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+            if (!isnan(v) && v > new_cut) exact_weight_add_f(s_gt_local, safe_logit_weight_f(v, row_max, inv_temp));
         }
-        const double s_gt = reduce_sum_d(s_gt_local);
+        const ExactWeightSum s_gt = reduce_sum_exact(s_gt_local);
         int id_lo = 0, id_hi = max_eq_lim;
         while (id_lo < id_hi) {
             const int id_mid = id_lo + ((id_hi - id_lo) >> 1);
-            double s_eq_local = 0.0;
+            ExactWeightSum s_eq_local = exact_weight_zero();
             for (int i = tid; i < id_mid; i += blockDim.x) {
                 const float v = lr[i];
-                if (!isnan(v) && v == new_cut) s_eq_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+                if (!isnan(v) && v == new_cut) exact_weight_add_f(s_eq_local, safe_logit_weight_f(v, row_max, inv_temp));
             }
-            if (s_gt + reduce_sum_d(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
+            ExactWeightSum s_tot = s_gt;
+            exact_weight_add_acc(s_tot, reduce_sum_exact(s_eq_local));
+            if (exact_weight_ge_top_p(s_tot, z, top_p)) id_hi = id_mid; else id_lo = id_mid + 1;
         }
         cutoff = new_cut;
         k_eq_id_lim = id_hi;
         z = sum_filtered(cutoff, k_eq_id_lim);
     }
-    const double inv_z = (z > 0.0) ? (1.0 / z) : 0.0;
+    const double z_d = exact_weight_to_double(z);
+    const double inv_z = (z_d > 0.0) ? (1.0 / z_d) : 0.0;
 
     const uint4 r4 = philox4x32_10(
         make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
@@ -3559,8 +3691,8 @@ __global__ void k_verify_exp_race(
     __shared__ float s_buf[8];
     __shared__ float s_res;
     __shared__ int s_ires;
-    __shared__ double s_dbuf[8];
-    __shared__ double s_dres;
+    __shared__ ExactWeightSum s_ewbuf[8];
+    __shared__ ExactWeightSum s_ewres;
     __shared__ double s_best_sc[8];
     __shared__ int32_t s_best_id[8];
     __shared__ int s_best_val[8];
@@ -3578,7 +3710,7 @@ __global__ void k_verify_exp_race(
             } else {
                 const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
                 int n_keep = 0;
-                double z = 0.0;
+                ExactWeightSum z = exact_weight_zero();
 #pragma unroll 1
                 for (int j = 0; j < top_k; ++j) {
                     const DraftCand c = s_wtop[0][j];
@@ -3586,18 +3718,17 @@ __global__ void k_verify_exp_race(
                     if (j > 0 && c.score < min_cut) break;
                     const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
                     s_prob[j] = pw;
-                    z += static_cast<double>(pw);
+                    exact_weight_add_f(z, pw);
                     ++n_keep;
                 }
-                if (top_p < 1.0f && z > 0.0 && n_keep > 1) {
-                    const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
-                    double cum = 0.0;
+                if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+                    ExactWeightSum cum = exact_weight_zero();
                     int keep_p = 0;
 #pragma unroll 1
                     for (int j = 0; j < n_keep; ++j) {
-                        cum += static_cast<double>(s_prob[j]);
+                        exact_weight_add_f(cum, s_prob[j]);
                         keep_p = j + 1;
-                        if (cum >= target_p) break;
+                        if (exact_weight_ge_top_p(cum, z, top_p)) break;
                     }
                     n_keep = keep_p;
                 }
@@ -3706,17 +3837,25 @@ __global__ void k_verify_exp_race(
     const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : row_min;
     float cutoff = fmaxf(min_cut, row_min);
 
-    auto reduce_sum_d = [&](double val) {
-        for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
-        if (lane == 0) s_dbuf[warp] = val;
+    auto reduce_sum_exact = [&](ExactWeightSum val) {
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            ExactWeightSum other;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                other.w[k] = static_cast<uint64_t>(__shfl_xor_sync(0xffffffffu, static_cast<unsigned long long>(val.w[k]), d));
+            }
+            exact_weight_add_acc(val, other);
+        }
+        if (lane == 0) s_ewbuf[warp] = val;
         __syncthreads();
         if (tid == 0) {
-            double t = 0.0;
-            for (int w = 0; w < 8; ++w) t += s_dbuf[w];
-            s_dres = t;
+            ExactWeightSum t = exact_weight_zero();
+            for (int w = 0; w < 8; ++w) exact_weight_add_acc(t, s_ewbuf[w]);
+            s_ewres = t;
         }
         __syncthreads();
-        const double out_v = s_dres;
+        const ExactWeightSum out_v = s_ewres;
         __syncthreads();
         return out_v;
     };
@@ -3779,17 +3918,16 @@ __global__ void k_verify_exp_race(
     };
 
     auto sum_filtered = [&](float c, int eq_lim) {
-        double s = 0.0;
+        ExactWeightSum s = exact_weight_zero();
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (is_kept(i, v, c, eq_lim)) s += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+            if (is_kept(i, v, c, eq_lim)) exact_weight_add_f(s, safe_logit_weight_f(v, row_max, inv_temp));
         }
-        return reduce_sum_d(s);
+        return reduce_sum_exact(s);
     };
     if (top_p < 1.0f) {
-        const double z = sum_filtered(cutoff, k_eq_id_lim);
-        if (z > 0.0) {
-            const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
+        const ExactWeightSum z = sum_filtered(cutoff, k_eq_id_lim);
+        if (exact_weight_nonzero(z)) {
             const float base_cut = cutoff;
             const int base_lim = k_eq_id_lim;
             uint32_t lo_u = float_to_ordered_u32(cutoff);
@@ -3799,25 +3937,27 @@ __global__ void k_verify_exp_race(
                 const uint32_t mid_u = lo_u + (diff >> 1) + (diff & 1u);
                 const float mid = ordered_u32_to_float(mid_u);
                 const int mid_lim = (mid > base_cut) ? vocab : base_lim;
-                if (sum_filtered(mid, mid_lim) >= target_p) lo_u = mid_u; else hi_u = mid_u - 1u;
+                if (exact_weight_ge_top_p(sum_filtered(mid, mid_lim), z, top_p)) lo_u = mid_u; else hi_u = mid_u - 1u;
             }
             const float new_cut = ordered_u32_to_float(lo_u);
             const int max_eq_lim = (new_cut > base_cut) ? vocab : base_lim;
-            double s_gt_local = 0.0;
+            ExactWeightSum s_gt_local = exact_weight_zero();
             for (int i = tid; i < vocab; i += blockDim.x) {
                 const float v = lr[i];
-                if (!isnan(v) && v > new_cut) s_gt_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+                if (!isnan(v) && v > new_cut) exact_weight_add_f(s_gt_local, safe_logit_weight_f(v, row_max, inv_temp));
             }
-            const double s_gt = reduce_sum_d(s_gt_local);
+            const ExactWeightSum s_gt = reduce_sum_exact(s_gt_local);
             int id_lo = 0, id_hi = max_eq_lim;
             while (id_lo < id_hi) {
                 const int id_mid = id_lo + ((id_hi - id_lo) >> 1);
-                double s_eq_local = 0.0;
+                ExactWeightSum s_eq_local = exact_weight_zero();
                 for (int i = tid; i < id_mid; i += blockDim.x) {
                     const float v = lr[i];
-                    if (!isnan(v) && v == new_cut) s_eq_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
+                    if (!isnan(v) && v == new_cut) exact_weight_add_f(s_eq_local, safe_logit_weight_f(v, row_max, inv_temp));
                 }
-                if (s_gt + reduce_sum_d(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
+                ExactWeightSum s_tot = s_gt;
+                exact_weight_add_acc(s_tot, reduce_sum_exact(s_eq_local));
+                if (exact_weight_ge_top_p(s_tot, z, top_p)) id_hi = id_mid; else id_lo = id_mid + 1;
             }
             cutoff = new_cut;
             k_eq_id_lim = id_hi;
