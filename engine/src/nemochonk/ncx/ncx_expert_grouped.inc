@@ -271,9 +271,9 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
 #if !defined(STRATA_USE_HIP)
     const int dev_sm = grouped_device_sm(grouped_device());
-    if (!dp4a && dev_sm < 80) return false;  // TF32 / INT8 mma.sync kernels compile to empty bodies below sm_80
     const bool bw_path = !dp4a && g_bw_on && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
-    const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+    const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && dev_sm >= 75 && sc.aq != nullptr && sc.as != nullptr;
+    if (!dp4a && !i8_path && dev_sm < 80) return false;  // TF32 mma.sync compiles to empty body below sm_80; INT8 mma runs on sm_75+ (#10661 + #10615)
     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
 #else
     if (sc.a == nullptr || sc.h == nullptr) return false;
