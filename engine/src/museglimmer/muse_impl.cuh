@@ -1,6 +1,7 @@
 // src/museglimmer/muse_impl.cuh - the Muse Glimmer 30B load, state and one-token forward that the exactness reference
 // (muse_ref.cu) and the serve engine (muse_engine.cu) share.  Included by one translation unit each.
 #pragma once
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cuda_fp16.h>
@@ -1398,6 +1399,15 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
     }
 }
 
+__global__ void k_f32_half(const float* x, __half* y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
+
+__half* g_pf_half = nullptr;          // TC prefill activation rows (set by init_state)
+uint8_t* g_pf_scratch = nullptr;
+size_t g_pf_bytes = 0;
+
 bool can_gemm_q(const Tensor& w, int nt) {
     return (w.type == T_IQ4_XS || w.type == T_Q6_K) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows;
 }
@@ -1415,6 +1425,17 @@ void gemm_rows_q(const Tensor& w, float* y, int nt) {
 
 /// y[t][o] = W[o] . x[t] for nt tokens (x [nt][n_in], y [nt][n_out]); the same dot as a gemv per row.
 void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
+    // Prompt prefill on tensor cores through the kernel the other families share. It consumes standard
+    // GGUF IQ4_XS, so the row-split repack (decode's layout) keeps the dp4a path.
+    if (nt >= 17 && g_pf_half && g_pf_scratch && strata::kernels::dense_i8_tc_prefill_enabled() &&
+        strata::kernels::dense_i8_tc_type_ok(w.type) && !(w.type == T_IQ4_XS && g_iq4rp)) {
+        const int64_t n_in = w.shape[0], n_out = w.shape[1], rows = nt;
+        k_f32_half<<<(int) ((rows * n_in + 255) / 256), 256>>>(x, g_pf_half, rows * n_in);
+        const auto st = strata::kernels::dense_i8_tc_prefill_ex(
+            (const uint16_t*) g_pf_half, w.type, w.d, y, rows, n_out, n_in, n_out, 0.0f, g_pf_scratch, g_pf_bytes,
+            (void*) 0);
+        if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+    }
     if (can_gemm_q(w, nt)) {
         const int n_in = (int) w.shape[0];
         k_quant_xb<<<nt * (n_in / 32), 32>>>(x, g_xqb, g_dxqb, n_in);
@@ -1831,6 +1852,10 @@ void init_state(const Model& m, State& s, int batch = 1) {
     s.fgb = dalloc(B * FF);
     s.fub = dalloc(B * FF);
     s.fhb = dalloc(B * FF);
+    const int max_k = (int) std::max<int64_t>(m.n_ff, m.n_embd * 5);
+    CK(cudaMalloc(&g_pf_half, B * (size_t) max_k * sizeof(__half)));
+    g_pf_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes((int64_t) B, max_k);
+    if (g_pf_bytes) CK(cudaMalloc(&g_pf_scratch, g_pf_bytes));
     const int kv_splits = std::max(kv_splits_max(H, HKV, D), 1);
     const size_t rows_s = std::min<size_t>(B, 16);   // the split path never runs wider than 16 rows
     s.kvp_o = dalloc(rows_s * (size_t) H * kv_splits * D);
