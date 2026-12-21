@@ -807,7 +807,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
         const bool serve_cap_4k = serve_super_ok && e.peer && e.peer_pool && prefix_cache;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int serve_super_cap = serve_cap_4k ? 4096 : 0;
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
             const int remaining = (pre_tail > o ? pre_tail : n) - o;
             const int to4k = 4096 - (o % 4096);
