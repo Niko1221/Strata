@@ -67,10 +67,13 @@ public:
 
     // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
     // directly into the target KV cache starting at pos0.
-    void ingest_embeddings(const float* emb_f32, int T, int pos0);
+    // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.
+    void ingest_embeddings(const float* emb_f32, int T, int pos0,
+                           const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.
-    bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
+    bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
+                                 const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Invalidate cached prompt prefix and mark explicit-position continuation invalid until a fresh pos0=0 write.
     void invalidate_cache();

@@ -1013,9 +1013,9 @@ struct GlimmerEngine::Impl {
                          &beta, y_f32, CUDA_R_32F, N,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS) {
-                throw std::runtime_error("cublasGemmEx failed status=" + std::to_string(int(st)) +
-                                         " type=" + std::to_string(mat.ggml_type) +
-                                         " N=" + std::to_string(N) + " T=" + std::to_string(T) + " K=" + std::to_string(K));
+                throw CudaError("cublasGemmEx failed status=" + std::to_string(int(st)) +
+                                " type=" + std::to_string(mat.ggml_type) +
+                                " N=" + std::to_string(N) + " T=" + std::to_string(T) + " K=" + std::to_string(K));
             }
             return;
         }
@@ -2086,7 +2086,8 @@ void GlimmerEngine::invalidate_cache() {
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
-                                            int& out_tokens, std::string& err) {
+                                            int& out_tokens, std::string& err,
+                                            const std::function<bool(int done, int total)>& on_chunk) {
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
@@ -2111,7 +2112,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
                 std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
                              from_disk ? "disk" : "ram",
                              static_cast<unsigned long long>(hash), hit->tokens);
-                ingest_embeddings(emb.data(), hit->tokens, pos0);
+                ingest_embeddings(emb.data(), hit->tokens, pos0, on_chunk);
                 out_tokens = hit->tokens;
                 return true;
             }
@@ -2133,7 +2134,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
         impl_->image_cache.put(hash, bf16, res.n_tokens, true);
     }
-    ingest_embeddings(res.emb.data(), res.n_tokens, pos0);
+    ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk);
     out_tokens = res.n_tokens;
     return true;
 }
@@ -2179,7 +2180,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     inv_guard.disarm();
 }
 
-void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
+void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
+                                      const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
     if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
     if (impl_->kv_corrupted && pos0 > 0) {
@@ -2203,6 +2205,18 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
             chunk, pos0 + off, false, impl_->model.df_cfg.enabled);
         if (impl_->model.df_cfg.enabled) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
+        }
+        if (on_chunk) {
+            const int td = impl_->model.num_gpus - 1;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (impl_->model.df_cfg.enabled && impl_->model.draft_device != td) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+            }
+            if (!on_chunk(off + chunk, T)) {
+                return; // inv_guard invalidates cache and sets kv_corrupted = true
+            }
         }
     }
     if (pos0 == 0) impl_->kv_corrupted = false;

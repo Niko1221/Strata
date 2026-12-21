@@ -573,6 +573,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         int gen_pos0 = r.pos0_override;
         int prior_pp_done = 0;
         double prep_ms = 0.0;
+        struct ReqInvalidateGuard {
+            GlimmerEngine& eng;
+            bool active = false;
+            ~ReqInvalidateGuard() { if (active) eng.invalidate_cache(); }
+            void arm() { active = true; }
+            void disarm() { active = false; }
+        } img_inv_guard{engine};
         try {
             if (!r.images.empty()) {
                 if (!engine.has_mmproj()) {
@@ -601,6 +608,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                         if (control()) { img_cancelled = true; break; }
                         const int seg_n = static_cast<int>(seg.size());
                         const int rem_after_seg = std::max(1, static_cast<int>(r.ids.size() - i));
+                        img_inv_guard.arm();
                         engine.prefill_tokens(seg.data(), seg_n, cur_pos, [&](int cdone, int /*ctotal*/) -> bool {
                             if (control()) return false;
                             const int cur_done = prior_pp_done + cdone;
@@ -616,17 +624,28 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                         if (control()) { img_cancelled = true; break; }
                         int n_img = 0;
                         std::string verr;
-                        if (!engine.encode_and_ingest_image(r.images[img_idx++], cur_pos, n_img, verr)) {
+                        const int rem_after_img = std::max(1, static_cast<int>(r.ids.size() - i));
+                        if (!engine.encode_and_ingest_image(
+                                r.images[img_idx++], cur_pos, n_img, verr,
+                                [&](int cdone, int ctotal) -> bool {
+                                    if (control()) return false;
+                                    const int cur_done = prior_pp_done + cdone;
+                                    const int cur_total = prior_pp_done + ctotal + rem_after_img;
+                                    emit_pp(cur_done, cur_total, 0);
+                                    return !control();
+                                })) {
+                            if (cancelled) {
+                                img_cancelled = true;
+                                break;
+                            }
                             std::printf("ERR %s\n", verr.c_str());
                             std::fflush(stdout);
                             img_err = true;
                             break;
                         }
+                        if (cancelled) { img_cancelled = true; break; }
                         cur_pos += n_img;
                         prior_pp_done += n_img;
-                        const int rem_after_img = std::max(1, static_cast<int>(r.ids.size() - i));
-                        if (control()) { img_cancelled = true; break; }
-                        emit_pp(prior_pp_done, prior_pp_done + rem_after_img, 0);
                         seg.push_back(kImgEndId);
                     } else {
                         seg.push_back(r.ids[i]);
@@ -634,6 +653,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 }
                 if (img_cancelled) {
                     finish_img_cancel();
+                    img_inv_guard.disarm();
                     continue;
                 }
                 if (img_err) continue;
@@ -641,31 +661,47 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                     // Fallback if caller sent image=<path> without <|patch|> placeholder: prepend image before ids.
                     if (control()) {
                         finish_img_cancel();
+                        img_inv_guard.disarm();
                         continue;
                     }
-                    const int rem_fallback = std::max(1, static_cast<int>(r.ids.size()));
+                    const int rem_fallback = std::max(1, static_cast<int>(r.ids.size()) + 1);
                     const int32_t is_tok = kImgStartId;
+                    img_inv_guard.arm();
                     engine.prefill_tokens(&is_tok, 1, cur_pos++);
                     prior_pp_done += 1;
                     if (control()) {
                         finish_img_cancel();
+                        img_inv_guard.disarm();
                         continue;
                     }
                     emit_pp(prior_pp_done, prior_pp_done + rem_fallback, 0);
                     int n_img = 0;
                     std::string verr;
-                    if (!engine.encode_and_ingest_image(r.images[0], cur_pos, n_img, verr)) {
+                    if (!engine.encode_and_ingest_image(
+                            r.images[0], cur_pos, n_img, verr,
+                            [&](int cdone, int ctotal) -> bool {
+                                if (control()) return false;
+                                const int cur_done = prior_pp_done + cdone;
+                                const int cur_total = prior_pp_done + ctotal + rem_fallback;
+                                emit_pp(cur_done, cur_total, 0);
+                                return !control();
+                            })) {
+                        if (cancelled) {
+                            finish_img_cancel();
+                            img_inv_guard.disarm();
+                            continue;
+                        }
                         std::printf("ERR %s\n", verr.c_str());
                         std::fflush(stdout);
                         continue;
                     }
-                    cur_pos += n_img;
-                    prior_pp_done += n_img;
-                    if (control()) {
+                    if (cancelled) {
                         finish_img_cancel();
+                        img_inv_guard.disarm();
                         continue;
                     }
-                    emit_pp(prior_pp_done, prior_pp_done + rem_fallback, 0);
+                    cur_pos += n_img;
+                    prior_pp_done += n_img;
                     seg.insert(seg.begin(), kImgEndId);
                 }
                 gen_ids = std::move(seg);
@@ -707,6 +743,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                     emit_pp(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
                     return !control();
                 }, pen_prompt_ptr);
+
+            if (!cancelled) img_inv_guard.disarm();
 
             if (!emitted_resume && stats.cached_tokens > 0) {
                 std::printf("RESUME %d\n", stats.cached_tokens);
@@ -758,6 +796,39 @@ bool json_skip_ws(const std::string& s, size_t& i) {
     return i < s.size();
 }
 
+bool json_parse_hex4(const std::string& s, size_t& i, uint32_t& out) {
+    if (i + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+        const char ch = s[i++];
+        v <<= 4;
+        if (ch >= '0' && ch <= '9') v |= static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') v |= static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') v |= static_cast<uint32_t>(ch - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+void json_append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
 bool json_parse_string(const std::string& s, size_t& i, std::string& out) {
     if (i >= s.size() || s[i] != '"') return false;
     ++i;
@@ -766,8 +837,34 @@ bool json_parse_string(const std::string& s, size_t& i, std::string& out) {
         const char c = s[i++];
         if (c == '\\') {
             if (i >= s.size()) return false;
-            out.push_back(c);
-            out.push_back(s[i++]);
+            const char e = s[i++];
+            switch (e) {
+            case '"':  out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/'); break;
+            case 'b':  out.push_back('\b'); break;
+            case 'f':  out.push_back('\f'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!json_parse_hex4(s, i, cp)) return false;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u') return false;
+                    i += 2;
+                    uint32_t low = 0;
+                    if (!json_parse_hex4(s, i, low) || low < 0xDC00u || low > 0xDFFFu) return false;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return false;
+                }
+                json_append_utf8(out, cp);
+                break;
+            }
+            default:
+                return false;
+            }
         } else if (c == '"') {
             return true;
         } else {
