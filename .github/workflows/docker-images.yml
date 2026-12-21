@@ -59,6 +59,13 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           set -eu
+          if [ "$GITHUB_REPOSITORY" = "zapabob/Strata" ]; then
+            WANT=${WANT:-cuda13,cuda12}
+            case "$WANT" in
+              cuda13|cuda12|cuda13,cuda12|cuda12,cuda13) ;;
+              *) echo "Hakua Docker images support CUDA only" >&2; exit 1 ;;
+            esac
+          fi
           args="--release-tag $TAG --list --skip-missing"
           [ -n "$WANT" ] && args="$args --flavors $WANT"
           python3 tools/docker/fetch-engines.py $args > list.tsv

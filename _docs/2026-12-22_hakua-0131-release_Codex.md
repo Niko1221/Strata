@@ -22,3 +22,11 @@
 ## 公開前に必要な実物確認
 
 Windows 用候補の配布物を確認してから `docs/data/hakua-v0.13.1.SHA256SUMS` を LF のまま固定する。公開対象は認定済みのコミットを完全な SHA で指定した下書き。ブランチからの通常の手動実行では候補を検査し、`audit_draft=true` では同じコミットの下書きまで検査する。いずれも公開操作は行わない。新しいタグの作成イベントだけが公開処理に進む。
+
+## CI の再開と CUDA の対象
+
+- GitHub の権限 API は有効と返したが、フォークの Actions 画面には停止通知があり、手動実行は HTTP 422 で拒否された。承認後に画面で再有効化した。コミット `ced626145103965c66dee6a1b963544a128f7800` で[公開前検査](https://github.com/zapabob/Strata/actions/runs/50863981917)が通過。タグと公開のジョブは未実行。[構成スナップショット](https://github.com/zapabob/Strata/actions/runs/50864111128)は5件成功。
+- [Checks](https://github.com/zapabob/Strata/actions/runs/50864097096) で CPU プリセットが CUDA 専用ベンチを読み込む問題が見つかった。CUDA 言語の初期化後にだけ登録する。Host の HTTP 試験は、ビルド前のクリーンな作業ツリーにも実際の index.html を隔離配置し、サーバーが発行するトークンを検査する。検査内容は維持した。Python のツール試験の失敗は別途調査する。
+- [Docs](https://github.com/zapabob/Strata/actions/runs/50864103885) が指摘した `STRATA_MUSE_QSA_INDEX` と `STRATA_MUSE_VERIFY_PIPELINE` の2項目を設定台帳に追加した。後者は Windows CUDA のオプション。グラフ再生無効時にはグラフ用の候補処理も無効になる。
+- 今回の Hakua では Windows x64 と Ubuntu 24.04 の CUDA 13.5.1 に絞る。HIP、SYCL、Intel 専用ランナー、Metal、macOS の実行はこのフォークでは対象外。ソースと上流向けの定義は残す。両OSの CLI、Host、CPU、設定、ドキュメント検査は維持する。Windows の専用 Q38 エンジンには Windows API が必要。
+- [NVIDIA 再配布一覧](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.1.json) の SHA-256 と [Ubuntu イメージ](https://hub.docker.com/r/nvidia/cuda/tags?name=13.5.1-devel-ubuntu24.04) のダイジェストを固定。SM86 と SM120、5ジョブで統合版をビルドする。DSV4.1 本体だけに残っていた 0.12.6 の固定値は撤去し、CMake の共通定義を使う。ビルドとモデルなしの起動検査は実機速度の評価には含めない。

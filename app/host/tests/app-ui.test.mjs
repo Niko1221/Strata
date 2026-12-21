@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
@@ -96,10 +96,14 @@ async function freePort() { const s = createServer(); await new Promise(r => s.l
 
 async function startHost(extraEnv) {
   const home = await mkdtemp(join(tmpdir(), 'strata-host-appui-'));
+  // CI tests the host before building the web app. Serve the real entry page so the host injects its own launch token.
+  const dist = join(home, 'dist');
+  await mkdir(dist);
+  await copyFile(join(root, 'index.html'), join(dist, 'index.html'));
   const port = await freePort();
   const host = spawn(process.execPath, ['server/index.mjs'], {
     cwd: root, stdio: 'ignore',
-    env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_NO_ACQUIRE: '1', STRATA_NO_BUNDLED_ENGINE: '1', ...extraEnv },
+    env: { ...process.env, STRATA_HOME: home, STRATA_DIST: dist, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_NO_ACQUIRE: '1', STRATA_NO_BUNDLED_ENGINE: '1', ...extraEnv },
   });
   let up = false;
   for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }

@@ -22,7 +22,7 @@ concurrency:
 jobs:
   probe-0178:
     name: "Intel Linux runner probe (container runtime, oneAPI, glibc, disk, GPU)"
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'probe0178' }}
+    if: ${{ github.repository != 'zapabob/Strata' && (github.event_name == 'workflow_dispatch' && inputs.job == 'probe0178') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 10
     steps:
@@ -37,7 +37,7 @@ jobs:
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
-    if: ${{ github.event_name == 'push' || inputs.job == 'hy4' || inputs.job == '' }}
+    if: ${{ github.repository != 'zapabob/Strata' && (github.event_name == 'push' || inputs.job == 'hy4' || inputs.job == '') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 45
     env:
@@ -320,7 +320,7 @@ jobs:
 
   b70-inkling-sycl:
     name: "Arc Pro B70 Inkling 2 Mini 0.2.23 SYCL (SQv2-20 + GSQ-RCO-IQ3_S + UD-Q4_K_XL + DFlash 2 + STRATA_INK_INTELARC)"
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'inkling' }}
+    if: ${{ github.repository != 'zapabob/Strata' && (github.event_name == 'workflow_dispatch' && inputs.job == 'inkling') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 240
     env:
@@ -438,7 +438,7 @@ jobs:
 
   b70-inkspeed:
     name: "Arc Pro B70 Inkling 2 Mini SYCL speed (branch against 96113f298: UD-Q4_K_XL and SQ-20, decode / prefill / C8 / C32, profiler, graph)"
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'inkspeed' }}
+    if: ${{ github.repository != 'zapabob/Strata' && (github.event_name == 'workflow_dispatch' && inputs.job == 'inkspeed') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 240
     env:
@@ -464,7 +464,7 @@ jobs:
 
   b70-inkmix:
     name: "Arc Pro B70 Inkling 2 Mini SYCL mix/router split per kernel (UD-Q4_K_XL, branch against 5ef71af9b)"
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'inkmix' }}
+    if: ${{ github.repository != 'zapabob/Strata' && (github.event_name == 'workflow_dispatch' && inputs.job == 'inkmix') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 90
     env:

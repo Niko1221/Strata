@@ -78,12 +78,12 @@ if(NOT STRATA_BUILD_ID)
   )
 endif()
 if(NOT STRATA_BUILD_ID)
-  set(STRATA_BUILD_ID "hakua-0125")
+  set(STRATA_BUILD_ID "hakua-${PROJECT_VERSION}")
 endif()
 
 set_source_files_properties(
   "${DS4_SRC}/ds4_main.cpp"
-  PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\";STRATA_VERSION=\"0.12.6\""
+  PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\""
 )
 
 target_include_directories(strata_dsv41 PRIVATE

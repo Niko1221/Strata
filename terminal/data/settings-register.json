@@ -53047,6 +53047,53 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MUSE_QSA_INDEX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_main.cpp",
+     "line": 853,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "app/host/server/muse-bench.mjs",
+    "app/host/server/muse-selection.mjs",
+    "terminal/strata_cli/muse_bench.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "app/host/server/muse-selection.mjs",
+     "line": 27,
+     "value": "'off'"
+    }
+   ],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/muse_bench.py",
+     "line": 121
+    }
+   ],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:108",
+    "docs/MUSE_MOE4.md:190",
+    "README.md:25"
+   ],
+   "status": "default",
+   "owner": "Hakua",
+   "note": "Choose a Muse QSA index. By default the CUDA runner looks for muse.qsa next to the model. Use off for a control run.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MUSE_QSA_PARALLEL",
    "backends": [
     "cuda-hip"
@@ -53227,6 +53274,36 @@
    "status": "research",
    "owner": "Hakua",
    "note": "Use the serial prefill reference.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_VERIFY_PIPELINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/muse_glimmer/muse_glimmer_gpu.cu",
+     "line": 792,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_MOE4.md:92"
+   ],
+   "status": "research",
+   "owner": "Hakua",
+   "note": "Set to 1 to overlap verified history batches on two Windows CUDA devices when graph replay, placement and free VRAM allow it.",
    "retire_after": "",
    "retired_in": ""
   },
