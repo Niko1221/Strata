@@ -206,7 +206,11 @@ public:
     /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
     /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
     explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true,
-                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0);
+                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0, bool lazy = false);
+    /// Ensures worker threads and multi-token scratch buffers are started (idempotent; no-op once started).
+    /// With lazy=true, a 100%-VRAM-resident run never calls run*() and therefore spawns 0 worker threads (0 overhead).
+    void ensure_started();
+    bool started() const noexcept { return started_; }
     /// Batched row phases: 0 keeps three tasks per participating thread; explicit counts are capped by rows.
     static constexpr int kMaxTasks = 4096;
     /// The watchdog's view of the pool (issue #31): the batch, the counters, every thread's state.
@@ -477,6 +481,23 @@ private:
     bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
+    // Opt-in dual-CCD local work queues with work-stealing (STRATA_POOL_CCD_LOCAL=1, default OFF).
+    // Splits tasks across 2 cacheline-isolated heads/done counters (for mode 7, partitioned by expert with all
+    // gate/up tasks strictly before down tasks inside each CCD queue so stealing is 100% deadlock-free).
+    struct alignas(64) CcdSync {
+        alignas(64) std::atomic<uint64_t> head{0};
+        alignas(64) std::atomic<uint32_t> done{0};
+        int base = 0;
+        int count = 0;
+    };
+    CcdSync ccd_[2];
+    bool ccd_on_ = false;
+    bool ccd_batch_ = false;
+    bool ccd_mapped_ = false;
+    std::vector<uint16_t> ccd_map_;
+    std::vector<int> wccd_;
+    int hccd_ = 0;
+    int claim_ccd(uint32_t epoch, int q);
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
     uint32_t parked_count() const;
     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
@@ -485,6 +506,9 @@ private:
     std::string numa_counters() const;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    bool started_ = false;
+    bool cpu_gov_ = false;
+    void start_workers();
 };
 
 }  // namespace strata::kernels::cpu

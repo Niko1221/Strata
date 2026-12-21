@@ -52,54 +52,50 @@ int main() {
     apply_arch_defaults("gfx1201", false);
     CHECK(std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "0");
     unset("STRATA_HEAD_MIX_MULTI");
-    apply_arch_defaults("gfx1030", false);
+    apply_arch_defaults("gfx906", false);
     CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
     put("STRATA_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
     CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
-    // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
-    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_WMMA", "1"));
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_ALT_MIN_TOKENS", "28672"));
+    // the value-changing / native Wave32 WMMA prompt & MoE defaults (zero MMQ): gfx12 only, off switches, user overrides win
+    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_GFX12_WMMA_DEFAULTS"); unset("STRATA_DEFAULTS");
+    const auto wm12 = gfx12_value_changing_env("gfx1201", false);
+    CHECK(wm12.size() == 11);
+    for (const auto& kv : wm12) unset(kv.first.c_str());
+    CHECK(has(wm12, "STRATA_HIP_WMMA", "1"));
+    CHECK(has(wm12, "STRATA_PA_FAST", "1"));
+    CHECK(has(wm12, "STRATA_SELECT_WMMA", "1"));
+    CHECK(has(wm12, "STRATA_PF_GEMM", "1"));
+    CHECK(has(wm12, "STRATA_HC_UPMIX", "1"));
+    CHECK(has(wm12, "STRATA_PF_FUSED", "1"));
+    CHECK(has(wm12, "STRATA_PF_F16", "2"));
+    CHECK(has(wm12, "STRATA_PF_DM16", "1"));
+    CHECK(has(wm12, "STRATA_PF_P1A", "1"));
+    CHECK(has(wm12, "STRATA_PF_P1A_L2", "1"));
+    CHECK(has(wm12, "STRATA_HIP_FAST_DEC", "1"));
+    CHECK(!has(wm12, "STRATA_MMQ_KQ", "1"));
+    CHECK(!has(wm12, "STRATA_DFLASH_WMMA", "1"));
     CHECK(gfx12_value_changing_env("gfx1201", true).empty());
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(gfx12_value_changing_env(other, false).empty());
+    put("STRATA_GFX12_WMMA_DEFAULTS", "0");
+    CHECK(gfx12_value_changing_env("gfx1201", false).empty());
+    CHECK(!gfx12_exact_extra_env("gfx1201", false).empty());
+    unset("STRATA_GFX12_WMMA_DEFAULTS");
     apply_arch_defaults("gfx1201", false);
     CHECK(std::getenv("STRATA_SELECT_WMMA") != nullptr && std::string(std::getenv("STRATA_SELECT_WMMA")) == "1");
-    CHECK(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS") != nullptr && std::string(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS")) == "28672");
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    CHECK(std::getenv("STRATA_HIP_WMMA") != nullptr && std::string(std::getenv("STRATA_HIP_WMMA")) == "1");
+    CHECK(std::getenv("STRATA_PF_F16") != nullptr && std::string(std::getenv("STRATA_PF_F16")) == "2");
+    for (const auto& kv : wm12) unset(kv.first.c_str());
     put("STRATA_SELECT_WMMA", "0");   // the off switch
     apply_arch_defaults("gfx1201", false);
     CHECK(std::string(std::getenv("STRATA_SELECT_WMMA")) == "0");
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    for (const auto& kv : wm12) unset(kv.first.c_str());
     apply_arch_defaults("gfx1030", false);
     CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr);
-    // STRATA_MMQ_KQ (the K-quant experts' prompt products on MMQ): Linux gfx12 only, the same off switches, the user's own value wins
-    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_DEFAULTS"); unset("STRATA_MMQ_KQ");
-#if defined(_WIN32)
-    CHECK(!has(gfx12_value_changing_env("gfx1201", false), "STRATA_MMQ_KQ", "1"));
-#else
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_MMQ_KQ", "1"));
-    CHECK(has(gfx12_value_changing_env("gfx1200:xnack-", false), "STRATA_MMQ_KQ", "1"));
-    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(!has(gfx12_value_changing_env(other, false), "STRATA_MMQ_KQ", "1"));
-    CHECK(!has(gfx12_value_changing_env("gfx1201", true), "STRATA_MMQ_KQ", "1"));     // STRATA_DEFAULTS=026
-    apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") != nullptr && std::string(std::getenv("STRATA_MMQ_KQ")) == "1");
-    unset("STRATA_MMQ_KQ"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    put("STRATA_MMQ_KQ", "0");                                                           // the off switch
-    apply_arch_defaults("gfx1201", false);
-    CHECK(std::string(std::getenv("STRATA_MMQ_KQ")) == "0");
-    unset("STRATA_MMQ_KQ"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    apply_arch_defaults("gfx1030", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") == nullptr);
     put("STRATA_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") == nullptr);
+    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_HIP_WMMA") == nullptr);
     unset("STRATA_GFX12_DEFAULTS");
-#endif
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    put("STRATA_GFX12_DEFAULTS", "0");
-    apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_SELECT_ALT_MIN_TOKENS") == nullptr);
     // the gfx12 prompt-chunk ceiling of a bare --prefill auto (gfx12_chunk.hpp): 32768 by default, 16384 with STRATA_GFX12_CHUNK=16, none with =0,
     // and the RAM guard steps 32768 -> 16384 -> 8192
     CHECK(gfx12_chunk_ceiling(nullptr) == 32768);
@@ -124,6 +120,25 @@ int main() {
     // the report's host (7,830 MiB available, 0 MiB pinned, reserve 3,072): 32768 needs 4,685 + 3,072 = 7,757 and fits; with the old full count 12,443 it stepped down twice
     CHECK(7830 >= prefill_loan_ram_mib(9371, false) + prefill_ram_reserve_mib(nullptr, false));
     CHECK(7830 < 9371 + prefill_ram_reserve_mib(nullptr, false));
+    // the RAM the guard compares with: no free CMA pages -> the sample as before (bit for bit)
+    CHECK(prefill_pinnable_mib(18600, 18600, 0) == 18600);
+    CHECK(prefill_pinnable_mib(0, 0, 0) == 0);
+    // Kexec HandOver's scratch as CMA pages (three RTX 3090, a 121 GiB PC after its 91.6 GiB expert arena): 18,600 MiB
+    // available, 17,836 MiB of CMA pages (free or holding page cache) -> 764 can be pinned; a 32768 chunk (3,840 + the 3,072
+    // reserve) and 16384 (1,266 + 3,072) no longer fit, 8192 stays
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) == 764);
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(2532, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a big PC with the same scratch still goes above 8192: 60 GiB available, 17,836 MiB CMA -> 43,604 pinnable
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) == 43604);
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) >= prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a cgroup or the operator's cap below that: the smaller term stays
+    CHECK(prefill_pinnable_mib(500, 18600, 17836) == 500);
+    CHECK(prefill_pinnable_mib(5000, 18600, 15900) == 2700);
+    // more CMA than available: nothing to pin, no underflow
+    CHECK(prefill_pinnable_mib(10000, 10000, 12000) == 0);
+    // MemAvailable unknown (0): the sample itself stands for it
+    CHECK(prefill_pinnable_mib(18600, 0, 15900) == 2700);
     if (fails == 0) std::printf("gfx12_extra_test: OK\n");
     return fails == 0 ? 0 : 1;
 }

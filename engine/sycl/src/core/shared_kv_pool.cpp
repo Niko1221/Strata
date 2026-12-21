@@ -143,7 +143,7 @@ SharedKvBinding::~SharedKvBinding() {
 
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot, int device,
-                                                      std::string& err) {
+                                                      std::string& err, bool /*enable_idx_pool*/) {
     if (n_qsa_layers <= 0 || total_cells <= 0) {
         err = "shared_kv_pool: invalid layer count or cell capacity";
         return nullptr;

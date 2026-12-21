@@ -18,7 +18,7 @@ strata launch --status
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
 startup path for the app. For a fresh desktop install, download the one installer for your system
-(`Strata-0.2.34-windows-x64-setup.exe`, `Strata-0.2.34-linux-x86_64.AppImage` or `Strata-0.2.34-macos-arm64.dmg`), not a
+(`Strata-0.2.37-windows-x64-setup.exe`, `Strata-0.2.37-linux-x86_64.AppImage` or `Strata-0.2.37-macos-arm64.dmg`), not a
 `strata-engine-…` archive.
 
 **`strata` is not found.**
@@ -190,6 +190,22 @@ Control settings; it cannot be turned back on without a reset of Windows) or, if
 without pictures: `strata launch --vision off` (source checkout: `START-HERE.bat --setup --vision no`), which lets text
 requests run. Do not disable system-wide protection as a routine fix, and include the blocked file and the exact message in
 a bug report. Feed signatures and Windows code signing are different checks.
+
+**The in-app update says "Windows would not start the installer ... (Windows error 4551)", or the old version opens again (#10194).**
+The app stops its helpers, saves the installer in your temporary folder, starts it and closes. If Windows refuses to start it, Strata starts again as the
+old version and the update card gives Windows' reason with its number. 4551, 4552 and 1260 mean an application control policy (Smart App Control, App Control
+for Business or AppLocker) refused the installer: it is not code-signed yet (#8681), the same cause as the entry above. The old version keeps working and
+nothing is changed. Download `Strata-<version>-windows-x64-setup.exe` from the [release page](https://github.com/Niko1221/Strata/releases/latest), check its
+SHA-256 against the one on the page, and run it. If Windows blocks that too, the choices are the ones above. 193 means the downloaded installer is not a
+whole program: press Update again. 225, 5 and 32 usually mean security software is holding or removing the file: wait a minute and press Update again.
+With no number in the message (the installer started and then failed), open Settings, Save logs, and read the line that starts with `[shell] app update:`
+and the installer's own window.
+
+**"The installed engine is damaged" (a file is missing or changed), or a model that stopped loading after a broken engine download (#10186).**
+A start checks every file of the engine against the hashes in its signed manifest and refuses a copy that differs. Open Settings, About and press Update
+engine (Terminal: `strata update --check` names the damaged copy and the first file that differs, `strata update` replaces it). Strata downloads the engine
+again from the signed feed, checks the archive, the manifest, the signature and every file, puts the clean copy in place of the damaged one and removes the
+damaged one. Models and settings are not touched. You no longer need to delete the engine folder by hand.
 
 **UPDATE.bat / update.sh say "git pull did not succeed", or "has no commit in common" (#1276).**
 This is for a source checkout. The repository's history was cleaned up on 2026-10-06, so a clone made before that cannot

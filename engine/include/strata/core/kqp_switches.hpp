@@ -33,7 +33,14 @@ inline bool kqp_env_set(const char* name) noexcept {
 
 // ---- Apple Metal M-series kquant optimizations ----
 inline bool kqp_metal_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    // Out-of-the-box default ON for Apple Silicon (STRATA_KQP_METAL=0 explicitly disables).
+    const char* v = std::getenv("STRATA_KQP_METAL");
+    if (v != nullptr && v[0] != '\0') return v[0] != '0';
+    return true;
+#else
     return kqp_env_on("STRATA_KQP_METAL");
+#endif
 }
 
 inline bool kqp_metal_exact() noexcept {

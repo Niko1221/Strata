@@ -112,6 +112,9 @@ bool cpu_gather_fast();
 /// cpu_gather_fast() and the CALLING THREAD runs on a performance core: CPUID 1Ah core type 40h on a hybrid CPU (its
 /// E-cores, 20h, gather slower than they assemble).  Probed once per thread: the pool pins each worker to one core.
 bool cpu_gather_fast_here();
+/// Whether this is a Zen 5 desktop CPU (AMD family 1Ah, models 40h-4Fh: Granite Ridge / Fire Range), for defaults
+/// measured on a Ryzen 9 9950X only.  STRATA_FORCE_ISA answers no; STRATA_CPU_ZEN5=1 / 0 forces the answer.
+bool cpu_zen5_desktop();
 /// Whether the AVX-2 expert kernels take their AVX-VNNI forms (vpdpwssd / vpdpbusd: Alder Lake, Sapphire Rapids and
 /// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4], not capped by
 /// STRATA_FORCE_ISA, and not an older-CPU build (STRATA_ISA_FLOOR, which stays on its floor and AVX2).

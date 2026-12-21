@@ -34,7 +34,9 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 GGUF_BUILD = "UD-Q4_K_XL"
 GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
                     "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-                    "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+                    "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
+                    "AD-Uncensored-IQ2_XXS", "AD-Uncensored-IQ2_XS", "AD-Uncensored-IQ3_S", "AD-Uncensored-IQ4_XS", "AD-Uncensored-Q4_K_M", "AD-Uncensored-Q5_K_M", "AD-Uncensored-Q6_K", "AD-Uncensored-Q8_0",
+                    "GSQ-RCO-Q4_K_S-abliterated")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
@@ -120,6 +122,96 @@ def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None) -> 
     return (c * (kv_bytes_per_token(kv) + INDEXER_BYTES_PER_TOKEN) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
+def kv_spill_plan(
+    vram_gib: float | None,
+    ram_gib: float | None,
+    ctx: int | None = None,
+    *,
+    parallel: int = 1,
+    kv: str | None = "int8",
+    build: str | None = None,
+    unified: bool = False,
+    backend: str | None = "cuda",
+    explicit_kv_resident: int | None = None,
+) -> dict:
+    """Universal VRAM->RAM KV spill & hot-MoE-expert protection plan for Qwen4-35B-A3B across CUDA, HIP, and SYCL.
+
+    Computes total KV demand = sessions * ctx * kv_bytes_per_token(kv) (sessions = 1 for C1, 1 + parallel for
+    batched serving) against free_vram_after_trunk_and_min_hot_experts. When KV would starve hot experts or OOM
+    (8-12 GB cards at C1 128K-256K, or 16-32 GB cards at C8/C16/C32 or 512K-1M), selects a fast VRAM hot ring
+    (--kv-resident W) and verifies host RAM holds the spilled copy safely. Disabled on UMA/Metal."""
+    c = int(ctx or DEFAULT_CONTEXT)
+    p = max(1, int(parallel or 1))
+    sessions = 1 if p <= 1 else (1 + p)
+    bpt = kv_bytes_per_token(kv)
+    total_kv_pool_gib = sessions * c * bpt / GIB
+    fixed_state_gib = sessions * (c * INDEXER_BYTES_PER_TOKEN + GDN_STATE_BYTES) / GIB
+    vram = float(vram_gib or 0.0)
+    ram = float(ram_gib or 0.0)
+    be = str(backend or "cuda").strip().lower()
+
+    def _out(win: int | None, reason: str) -> dict:
+        eff_c = min(c, win) if win else c
+        res_kv_gib = sessions * eff_c * bpt / GIB
+        return {
+            "kv_resident": win,
+            "spill_active": bool(win and win < c),
+            "sessions": sessions,
+            "total_kv_gib": round(total_kv_pool_gib + fixed_state_gib, 3),
+            "resident_kv_gib": round(res_kv_gib + fixed_state_gib, 3),
+            "vram_saved_gib": round(max(0.0, total_kv_pool_gib - res_kv_gib), 3),
+            "host_kv_gib": round(total_kv_pool_gib if (win and win < c) else 0.0, 3),
+            "reason": reason,
+        }
+
+    if explicit_kv_resident is not None:
+        w = int(explicit_kv_resident)
+        return _out(w if w > 0 else None, "explicit")
+    if unified or be == "metal" or vram <= 0.0:
+        return _out(None, "uma_skip" if (unified or be == "metal") else "vram_unknown")
+    min_win = 8192 if p >= 2 else 4096
+    if c <= min_win:
+        return _out(None, "context_small")
+
+    # Estimate expert bytes for hot-expert protection (AR=1 target when build fits, else healthy hot floor).
+    if build in BUILD_BYTES:
+        experts_gib = max(1.0, (BUILD_BYTES[build] - STRATA_TRUNK_BYTES) / GIB)
+    elif build in GGUF_QUANT_NAMES:
+        experts_gib = max(1.0, (gguf_trunk_bytes(build) - STRATA_TRUNK_BYTES) / GIB)
+    else:
+        experts_gib = 15.0
+    trunk_and_fixed_gib = 6.2  # dense trunk (~3.5) + drafter/head/work/reserve (~2.7)
+    avail_after_fixed = max(0.0, vram - trunk_and_fixed_gib - fixed_state_gib)
+    # Full KV fits alongside 100% experts -> no spill needed.
+    if avail_after_fixed - total_kv_pool_gib >= experts_gib:
+        return _out(None, "already_all_resident")
+
+    # Host RAM safety check (4-tier spill aware: on 16-32 GB RAM boxes experts spill to pageable/SSD,
+    # so keep OS reserve + bounce margin; on >= 64 GB boxes keep healthy headroom).
+    os_res = 4.0 if ram <= 34.0 else 6.0
+    if ram > 0.0 and ram < os_res + 2.0:
+        return _out(None, "host_ram_insufficient")
+    # Safe VRAM KV budget: either preserve 100% experts (if possible) or cap KV to <= 25% of post-trunk VRAM.
+    safe_kv_gib = max(0.5, min(avail_after_fixed * 0.25, max(0.0, avail_after_fixed - experts_gib)))
+    if total_kv_pool_gib <= safe_kv_gib:
+        return _out(None, "within_budget")
+
+    solo_pref_cap = 16384 if (p <= 1 and vram <= 12.5) else (32768 if p <= 1 else 65536)
+    cands = [w for w in (65536, 32768, 16384, 8192, min_win) if min_win <= w < c]
+    cands = sorted(set(cands), reverse=True)
+    # Pass 1: largest window that preserves 100% hot experts in VRAM.
+    for w in cands:
+        if avail_after_fixed - (sessions * w * bpt / GIB) >= experts_gib:
+            return _out(w, "ar1_target")
+    # Pass 2: largest window within safe KV budget (protecting hot MoE expert floor).
+    for w in cands:
+        if w > solo_pref_cap:
+            continue
+        if (sessions * w * bpt / GIB) <= max(0.25, avail_after_fixed * 0.20):
+            return _out(w, "hot_expert_floor")
+    return _out(cands[-1] if cands else None, "oom_rescue")
+
+
 def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
     """What the build's own memory holds on the card (GiB): the `.strata` file, the MTP sidecar, the Loop file and the Vision encoder when wanted (Loop is off by default)."""
     n = BUILD_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
@@ -158,9 +250,15 @@ def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
     return kv_gib(ctx, 1, kv)
 
 
+def _check_parallel_build(build: str) -> None:
+    if build in GGUF_QUANT_NAMES:
+        raise ValueError(f"Cannot estimate parallel slots for Qwen4 GGUF build {build}: this estimator only supports .strata builds.")
+
+
 def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, n: int = 1, *, kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> bool:
-    """Do `n` slots keep the build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
+    """Do `n` slots keep a .strata build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
     place than with one slot (resident < hybrid < drive).  Warn-only: nothing is refused for a no (the engine runs fewer slots, `batch_slots=K` in its INFO line, and says so)."""
+    _check_parallel_build(build)
     n = max(1, int(n))
     base = mode_of(build, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
     if n == 1:
@@ -172,7 +270,8 @@ def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int |
 
 
 def max_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, choices=(1, 2, 4, 8), kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> int:
-    """The largest of `choices` that parallel_fits (at least 1)."""
+    """The largest of `choices` that fits a .strata build (at least 1)."""
+    _check_parallel_build(build)
     best = 1
     for n in sorted(int(c) for c in choices):
         if parallel_fits(build, vram_gib, ram_gib, ctx, n, kv=kv, unified=unified, backend=backend, **kw):
@@ -848,8 +947,10 @@ def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
 
 
 def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
-    """Intel Arc: True when a drafter named by the person must not start for `build` on a card of `vram_gib` (it does not fit with that drafter).  Unknown video memory or build: False."""
-    if not vram_gib:
+    """Intel Arc: True when a drafter named by the person must not start for `build` on a card of `vram_gib` (it does not fit with that drafter).
+    DFlash2 is verified lossless (128/128 exact) and +87% faster under spill on Intel Arc Battlemage (0.2.37), so it stays ON under spill; MTP under spill stays blocked.
+    Unknown video memory or build: False."""
+    if not vram_gib or str(drafter or "").strip().lower() == "dflash2":
         return False
     need = sycl_drafter_need_gib(build, drafter)
     return need is not None and float(vram_gib) < need

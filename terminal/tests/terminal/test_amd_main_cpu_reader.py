@@ -29,9 +29,12 @@ def saved(backend="hip", exe="/c/engine/0.1.84-linux-x86_64-hip-rx7900/strata-vi
 
 
 class ReaderKind(unittest.TestCase):
-    def test_amd_reads_on_the_cpu_and_the_others_are_unchanged(self):
-        self.assertEqual(F.main_reader_kind("hip"), "cpu")
-        self.assertEqual(F.main_reader_kind("HIP"), "cpu")
+    def test_amd_follows_vram_and_uma_rule_and_others_are_unchanged(self):
+        self.assertEqual(F.main_reader_kind("hip"), "gpu")               # unknown VRAM: GPU default (matches vision_reader.default_mode)
+        self.assertEqual(F.main_reader_kind("HIP", vram_gb=32.0), "gpu") # R9700 32 GB: GPU vision (#10504)
+        self.assertEqual(F.main_reader_kind("hip", unified=True), "gpu") # Strix Halo UMA: GPU vision (#10504)
+        self.assertEqual(F.main_reader_kind("hip", vram_gb=20.0), "cpu") # RX 7900 XT 20 GB: CPU vision default
+        self.assertEqual(F.main_reader_kind("hip", vram_gb=12.0), "cpu") # RX 6700 XT 12 GB: CPU vision default
         self.assertEqual(F.main_reader_kind("sycl"), "cpu")              # Intel, as before
         self.assertEqual(F.main_reader_kind("cuda"), "gpu")              # NVIDIA, as before
         self.assertEqual(F.main_reader_kind(None), "gpu")
@@ -47,22 +50,28 @@ class ReaderKind(unittest.TestCase):
 
 
 class NewConfig(unittest.TestCase):
-    """setup writes main_vision_section(reader, ..., gpu=main_reader_kind(be) == "gpu"): the section of each backend."""
+    """setup writes main_vision_section(reader, ..., gpu=main_reader_kind(be, ...) == "gpu"): the section of each backend."""
 
-    def section(self, backend, reader, tokens=1024):
-        kind = F.main_reader_kind(backend)
-        return F.main_vision_section(reader, MP, tokens, gpu=kind == "gpu")
+    def section(self, backend, reader, tokens=1024, *, vram_gb=None, unified=False, cpu_exe=None):
+        kind = F.main_reader_kind(backend, vram_gb=vram_gb, unified=unified)
+        return F.main_vision_section(reader, MP, tokens, gpu=kind == "gpu", cpu_exe=cpu_exe)
 
-    def test_windows_and_linux_amd_get_the_cpu_reader(self):
+    def test_windows_and_linux_amd_under_24gb_get_the_cpu_reader(self):
         for reader in (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe", "/c/engine/0.1.84-linux-x86_64-hip-rx6000/strata-vision"):
-            v = self.section("hip", reader)
+            v = self.section("hip", reader, vram_gb=16.0)
             self.assertIs(v["gpu"], False)
             self.assertEqual(v["exe"], reader)
-            self.assertEqual(v["max_tokens"], 1024)                      # the picture budget stays the Qwen4 default (no fall to the CPU default of 300)
+            self.assertEqual(v["max_tokens"], 1024)
             self.assertNotIn("cpu_exe", v)
 
-    def test_a_moved_q4lite_config_with_the_hip_reader_gets_the_cpu_one(self):
-        v = self.section("hip", r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision-hip.exe")
+    def test_amd_24gb_and_uma_get_gpu_hip_reader_with_cpu_fallback(self):
+        v = self.section("hip", r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision-hip.exe", vram_gb=32.0,
+                         cpu_exe=r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe")
+        self.assertEqual((v["exe"], v["gpu"]), (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision-hip.exe", True))
+        self.assertEqual(v["cpu_exe"], r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe")
+
+    def test_a_moved_q4lite_config_on_small_card_gets_the_cpu_one(self):
+        v = self.section("hip", r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision-hip.exe", vram_gb=16.0)
         self.assertEqual((v["exe"], v["gpu"]), (r"C:\c\engine\0.1.83-windows-x86_64-hip-rx9070\strata-vision.exe", False))
 
     def test_cuda_and_sycl_sections_are_as_before(self):
@@ -73,13 +82,12 @@ class NewConfig(unittest.TestCase):
 
     def test_the_budget_of_the_amd_cpu_reader_is_the_qwen4_default(self):
         import setup
-        self.assertEqual(setup.qwen4_main_vision_tokens(None, None, F.main_reader_kind("hip")), 1024)
-        self.assertEqual(setup.qwen4_main_vision_tokens(None, {"gpu": True, "max_tokens": 2048}, F.main_reader_kind("hip")), 2048)   # a budget kept from before
+        self.assertEqual(setup.qwen4_main_vision_tokens(None, None, F.main_reader_kind("hip", vram_gb=12.0)), 1024)
+        self.assertEqual(setup.qwen4_main_vision_tokens(None, {"gpu": True, "max_tokens": 2048}, F.main_reader_kind("hip", vram_gb=12.0)), 2048)
 
 
 class SavedConfig(unittest.TestCase):
-    def test_saved_amd_configs_read_on_the_cpu_whatever_the_card(self):
-        # Windows R9700 (32 GB), Linux 7900 XT (20 GB) and 6700 XT (12 GB): the rule does not look at the card's memory (under or over 23.5 GB: the CPU reader)
+    def test_legacy_plain_strata_vision_with_gpu_true_is_downgraded_to_cpu(self):
         for exe in (r"C:\c\engine\0.1.84-windows-x86_64-hip-rx9070\strata-vision.exe", "/c/engine/0.1.84-linux-x86_64-hip-rx7900/strata-vision",
                     "/c/engine/0.1.84-linux-x86_64-hip-rx6000/strata-vision"):
             for vram in (12.0, 20.0, 24.0, 32.0):
@@ -89,15 +97,33 @@ class SavedConfig(unittest.TestCase):
                 self.assertIs(out["vision"]["gpu"], False, (exe, vram))
                 self.assertEqual(out["vision"]["exe"], exe)
                 self.assertEqual(out["vision"]["max_tokens"], 1024)
-                self.assertEqual({k: v for k, v in out.items() if k != "vision"}, {k: v for k, v in before.items() if k != "vision"})   # nothing else changes
-                self.assertEqual(cfg, before)                                                                                    # the saved dict is not changed in place
+                self.assertEqual({k: v for k, v in out.items() if k != "vision"}, {k: v for k, v in before.items() if k != "vision"})
+                self.assertEqual(cfg, before)
 
-    def test_a_saved_hip_reader_with_its_cpu_fallback(self):
-        out = K.amd_main_cpu_reader(saved(exe="/c/engine/strata-vision-hip", cpu_exe="/c/engine/strata-vision", elastic=True))
-        self.assertEqual(out["vision"]["exe"], "/c/engine/strata-vision")
-        self.assertIs(out["vision"]["gpu"], False)
-        self.assertNotIn("cpu_exe", out["vision"])
-        self.assertNotIn("elastic", out["vision"])
+    def test_a_saved_hip_reader_keeps_gpu_mode(self):
+        cfg = saved(exe="/c/engine/strata-vision-hip", cpu_exe="/c/engine/strata-vision", elastic=True)
+        out = K.amd_main_cpu_reader(cfg)
+        self.assertIs(out, cfg)
+        self.assertEqual(out["vision"]["exe"], "/c/engine/strata-vision-hip")
+        self.assertIs(out["vision"]["gpu"], True)
+
+    def test_docker_missing_qwen4_mtp_key_recovers_sibling_rt(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "main" / "balanced"
+            (root / "pack").mkdir(parents=True)
+            rt = root / "mtp" / "rt"
+            rt.mkdir(parents=True)
+            (rt / "dense.bin").write_bytes(b"x")
+            (rt / "dense.txt").write_text("x", encoding="utf-8")
+            (rt / "experts.txt").write_text("x", encoding="utf-8")
+            cfg = {"exe": "component:strata-q4-lite", "arch": K.ARCH, "model_name": "qwen4-35b-a3b-balanced", "backend": "hip", "drafting": "mtp",
+                   "args": ["--pack", str(root / "pack"), "--native", str(root / "Balanced.gguf"), "--native-dense-gguf", str(root / "Balanced.gguf"), "--ple-gguf", str(root / "PLE.gguf")]}
+            out_args = K.extra_args(cfg, cfg["args"], None, announce=False)
+            self.assertIn("--mtp", out_args)
+            self.assertEqual(out_args[out_args.index("--mtp") + 1], str(rt))
+            off_args = K.extra_args({**cfg, "mtp": False}, cfg["args"], None, announce=False)
+            self.assertNotIn("--mtp", off_args)
 
     def test_a_cpu_reader_already_is_left_alone(self):
         cfg = saved(gpu=False)
