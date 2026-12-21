@@ -27,6 +27,7 @@
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -514,6 +515,115 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
                 history_batch_kernel(history, query_norm, T);
             });
     }
+    launch_check();
+}
+
+void native_ple_postops_batch_indirect(float* key, float* hidden, const float* value, float* const* slot_ple_hist,
+                                       const SyclBatchMeta& meta, int T, const PleWeights& w, float* query_norm,
+                                       float* gated, float* gate, float* hist_snap, bool self_commit, void* stream) {
+    if (!stream || T <= 0 || !key || !hidden || !value || !slot_ple_hist || !query_norm || !gated || !gate)
+        throw std::invalid_argument("native PLE postops batch indirect: null input or empty batch");
+    auto st = strata::q_of(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_kernel_ind_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(key, w.norm_key, key);
+            });
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_kernel_ind_q>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(hidden, w.norm_query, query_norm);
+            });
+    {
+        const float scale = 1.0f / std::sqrt(float(N));
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class gate_kernel_ind>>(
+                sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 512), sycl::range(1, 1, 512)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                    gate_kernel(key, query_norm, gate, scale);
+                });
+    }
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class broadcast_batch_kernel_ind>>(
+            sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                broadcast_batch_kernel(value, gate, gated, T);
+            });
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_kernel_ind_c>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(gated, w.norm_conv, query_norm);
+            });
+
+    // Dilated causal conv + residual + history update/snapshot per group (indirect through slot_ple_hist)
+    const uint16_t* conv_w = w.conv1d_f16;
+    const int32_t* grp_slot = meta.grp_slot;
+    const int32_t* grp_first = meta.grp_first;
+    const int32_t* grp_ntok = meta.grp_ntok;
+    const int32_t* n_groups_p = meta.n_groups;
+    const size_t ch_blocks = (size_t) ((D + 255) / 256);
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class ple_conv_hist_batch_indirect_k>>(
+            sycl::nd_range<3>(sycl::range(1, (size_t) T, ch_blocks) * sycl::range(1, 1, 256),
+                              sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                const int g = (int) item_ct1.get_group(1);
+                if (g >= *n_groups_p) return;
+                const int slot = grp_slot[g];
+                const int first = grp_first[g];
+                const int nt = grp_ntok[g];
+                if (slot < 0 || nt <= 0) return;
+                const int c = (int) (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2));
+                if (c >= D) return;
+                float* hist = slot_ple_hist[slot];
+                float h_old[HISTORY];
+#pragma unroll
+                for (int r = 0; r < HISTORY; ++r) h_old[r] = hist[size_t(c) * HISTORY + r];
+                float wv[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    wv[k] = sycl::vec<sycl::half, 1>(
+                                sycl::bit_cast<sycl::half, unsigned short>(conv_w[c * 4 + k]))
+                                .convert<float, sycl::rounding_mode::automatic>()[0];
+                for (int u = 0; u < nt; ++u) {
+                    const int t = first + u;
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int p = u - 9 + 3 * k;
+                        const float x = (p >= 0) ? query_norm[size_t(first + p) * D + c] : h_old[9 + p];
+                        const float term = x * wv[k];
+                        sum = (k == 0) ? term : (sum + term);
+                    }
+                    const float activation = sum / (1.0f + sycl::native::exp(-sum));
+                    const size_t idx = size_t(t) * D + c;
+                    hidden[idx] = hidden[idx] + gated[idx] + activation;
+                    if (!self_commit && hist_snap != nullptr) {
+                        float* dst = hist_snap + size_t(t) * (size_t(HISTORY) * D) + size_t(c) * HISTORY;
+#pragma unroll
+                        for (int r = 0; r < HISTORY; ++r) {
+                            const int p = (u + 1) - HISTORY + r;
+                            dst[r] = (p >= 0) ? query_norm[size_t(first + p) * D + c] : h_old[u + 1 + r];
+                        }
+                    }
+                }
+                if (self_commit) {
+#pragma unroll
+                    for (int r = 0; r < HISTORY; ++r) {
+                        const int p = nt - HISTORY + r;
+                        hist[size_t(c) * HISTORY + r] =
+                            (p >= 0) ? query_norm[size_t(first + p) * D + c] : h_old[nt + r];
+                    }
+                }
+            });
     launch_check();
 }
 } // namespace strata::kernels

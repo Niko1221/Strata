@@ -22,4 +22,10 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant);
 
+// STRATA_ROUTE_PRIOR=lambda: cache-conditioned top-k routing (arXiv 2412.00099).
+// Selection uses logits[e] + (res_layer[e] >= 0 ? lambda : 0); the weights stay the unbiased softmax
+// renormalised over the picked k.  `res_layer` is the layer's resident table (-1 = not resident).
+void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int n_expert, int k,
+                      int32_t* ids, float* weights, int n_tokens, void* stream);
+
 }  // namespace strata::kernels

@@ -36,17 +36,20 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | RX 7600 XT | gfx1102 | Reported working, not validated |
 | RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
+| Radeon 860M / 840M (Ryzen AI 300, Krackan Point) | gfx1152 | Setup builds the engine for it; the matrix-core kernels are the gfx1151 ones (checked on a Radeon 840M, [report](#community-and-older-card-notes)). No model run reported yet |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
 
-Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
+Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are the integrated Radeons of the Ryzen AI 300
+line; setup compiles the engine for both (`STRATA_EXPERIMENTAL_GFX1150=0` / `STRATA_EXPERIMENTAL_GFX1152=0` turn one
+off); both are unvalidated, neither has tuned defaults or a tuning table. RDNA1
 (gfx1012) builds by hand: [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
 
 <a id="ready-made-packages-023"></a>
 ## Ready-made packages
 
 The Terminal one-liner and `strata update` pick the package whose GPU code covers the card. The app installer
-(`Strata-0.2.33-windows-x64-setup.exe`, `Strata-0.2.33-linux-x86_64.AppImage`) has no engine inside: on its first start the app
+(`Strata-0.2.37-windows-x64-setup.exe`, `Strata-0.2.37-linux-x86_64.AppImage`) has no engine inside: on its first start the app
 downloads the matching package for the card. You can also press **Update engine** in Settings (or run `strata update`).
 
 | Package (variant) | OS | GPU code inside | ROCm |
@@ -128,7 +131,7 @@ reused. The Monitor shows the card's load, VRAM, temperature and power from Linu
 
 ## Windows
 
-Install the [app](INSTALL.md) (`Strata-0.2.33-windows-x64-setup.exe` from the
+Install the [app](INSTALL.md) (`Strata-0.2.37-windows-x64-setup.exe` from the
 [release page](https://github.com/Niko1221/Strata/releases/latest); it downloads the engine for the card), or
 install the [Terminal](INSTALL.md#the-terminal) and run `strata launch`. You need Windows 10 or 11 (64-bit), a supported card
 and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `START-HERE.bat --backend hip` is a
@@ -212,6 +215,11 @@ the card's name, its architecture and the build's list.
 
 - If CMake cannot find the HIP compiler, add `-DCMAKE_HIP_COMPILER=/path/to/rocm/llvm/bin/clang++`. Use the compiler and
   libraries from the same ROCm installation.
+- Large kernel files take minutes each because the per-architecture fatbinary of one file is linked on one core.
+  `-DSTRATA_HIP_LTO_PARTITIONS=auto` (or a number, e.g. `8`; Clang itself accepts no `auto` here) splits that LTO
+  codegen over that many `ld.lld` partitions. It is off by default, Clang-only, and adds `-flto -fuse-ld=lld` to the
+  HIP flags. Measured on an RX 9060 XT at `gfx1200` only: `native_mmvq.cu` 7.2 -> 4.1 minutes, `iq_kernels.cu`
+  5.4 -> 3.2 minutes (#9971). Runtime performance with it is not measured yet.
 - Do not enable both GPU backends in one build.
 - Linux engine packages: `VARIANT=rx6000 tools/packaging/build_hip_linux.sh`.
 - **A hand-built engine has no tuning table.** The packaged engines carry `tuning/<arch>-hipblaslt-<version>.txt` beside the binary
@@ -331,6 +339,18 @@ them in the server config's `env`, or in the shell.
 | `STRATA_PLE_AUTO_RAM=0` | all | On where the RAM fits | Keep the n-gram table in RAM when `--ple-io` was not given (RDNA4: 8K prompt +22.5%, see [RDNA4](#rdna4-gfx1201)); `=0` keeps the direct reads |
 | `STRATA_TOPK_OLD=1`, `STRATA_TOPK_STREAM=0` | HIP | Off | Run the original top-k kernel, or the register kernel in the 90K-135K band |
 
+### Opt-in in-place Q8_0 packing (`STRATA_Q8_INPLACE=1`)
+
+On gfx11 the default `STRATA_Q8_PACKED=1` keeps a second, packed copy of the dense Q8_0 matrices for decode. On Qwen4-35B-A3B
+that copy is 110 matrices and 1,275 MiB of VRAM. When the experts do not all fit on the card, that memory is worth more as expert
+slots. `STRATA_Q8_INPLACE=1` packs the same matrices in place instead: the same decode kernel reads them, so the answers are the
+same bits as with `STRATA_Q8_PACKED=1`, and the start log says `+0.0 MiB VRAM`.
+
+One RX 7900 XTX under Windows 11, engine 0.1.78, nokeepai Qwen4-35B-A3B Q6_K (29.6 GiB of experts), `--kv int8`, MTP `--spec 3`,
+warm server, median of 9 answers of 128 tokens: 5,433 -> 5,923 expert slots, decode 121.2 -> 128.3 tok/s with MTP and
+93.7 -> 97.2 tok/s without, 8K prompt 2,851 -> 3,083 tok/s. A pack with few Q8_0 dense matrices has little to win back (ISTA-DASLab
+IQ3_S: 6 matrices, 51 MiB). It stays opt-in; it was measured on this one card only.
+
 ### Opt-in chunked prompt GDN on gfx11
 
 `STRATA_GDN_CHUNKED=1` runs the prompt's gated DeltaNet recurrence in 16-token chunks on the gfx11 matrix cores, with FP16
@@ -338,7 +358,7 @@ operands and FP32 accumulation, and fuses the output norm. It is off by default 
 token-by-token FP32 recurrence. The CUDA switch of the same name uses a separate FP32 implementation. `=2` is the same as 1
 here.
 
-The HIP path accepts gfx1100, gfx1101, gfx1102, gfx1150 and gfx1151 and prompt chunks of at least 64 tokens. Other cards,
+The HIP path accepts gfx1100, gfx1101, gfx1102, gfx1150, gfx1151 and gfx1152 and prompt chunks of at least 64 tokens. Other cards,
 shorter chunks, an output row stride not divisible by eight, and `STRATA_GDN_REC_HEADS` use the existing recurrence. Speed
 and numerical checks were run on gfx1151 only.
 
@@ -404,6 +424,19 @@ Windows or other ROCm versions.
 Merge the field into the existing config (this is not a complete run config), change one setting at a time, restart the
 engine, and remove it to go back. If the engine runs in a systemd unit, limit it with `MemoryMax`, never `MemoryHigh`:
 `MemoryHigh` counts the page cache that `--mmap-experts` reads from.
+
+**RX 6000 cards (gfx103x) with a large CPU expert complement (#9873).** On a discrete RDNA2 card the engine maps tens of GB
+of host memory through KFD SVM for the experts that stay in RAM. With the IOMMU in Translated mode the kernel's DMA address
+allocator can exhaust itself: `kfd_svm: svm_range_dma_map_dev: failed -12 dma_map_page` repeats tens of thousands of times,
+followed by segfaults and, in the reported case, a kernel oops and a frozen machine. The engine now sets
+`GPU_PINNED_MIN_XFER_SIZE` by default on discrete gfx103x under Linux (pageable copies go through the runtime's staging buffers
+instead of becoming userptr mappings), which keeps most fresh copies off the SVM DMA-map path; the registered expert arena
+itself is still a userptr by design. If the flood still appears, boot with `iommu=pt` (IOMMU Passthrough): it was clean for a
+full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). `HSA_USERPTR_FOR_PAGED_MEM=0`
+is the in-process fallback; it cost about 8-11% decode throughput on that machine (44.7 against 48.7-50.1 tok/s) with
+`iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine; gfx1032 has no other report yet. If you see
+the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`, and whether `iommu=pt` or
+`HSA_USERPTR_FOR_PAGED_MEM=0` cleared it.
 
 ## RDNA4 (gfx1201)
 
@@ -508,8 +541,9 @@ is not the default. A newer `linux-firmware` is the likely cure and is a host ch
 
 ## Community-validated cards
 
-Run by their owners, not on the maintainers' machines. Setup accepts them like gfx1100 and gfx1201. A hipBLASLt table ships
-for gfx1200; gfx1101 has none (make one with [Tuning table](#tuning-table) and compare the prompt speed).
+Run by their owners, not on the maintainers' machines. Setup accepts them like gfx1100 and gfx1201. hipBLASLt tables
+ship in `terminal/tools/hip` for gfx1200 (`100202`) and gfx1101 (`100401`, hipBLASLt 1.4.1); other hipBLASLt versions
+have none (make one with [Tuning table](#tuning-table) and compare the prompt speed).
 
 > **Measured on:** the machine in each row, Coder IQ1_M, MTP, owner-calibrated tables.
 
@@ -528,6 +562,15 @@ The shipped gfx1200 table (`gfx1200-hipblaslt-100202.txt`) against plain hipBLAS
 | 130,091 tokens | 719 tok/s | 363-370 tok/s | 1.98x |
 
 ## RDNA2 (gfx1030)
+
+**A distribution's rocBLAS with only generic RX 6000 kernels.** Fedora 45's rocBLAS 10.2 ships the gfx1030..1036 kernels
+only for the generic target `gfx10-3-generic` and looks for files named after the card (`*gfx1030*`). It finds none,
+and an engine built against it stops at its first prompt with `prefill gemm: cublasGemmEx: cuBLAS status 6` after a
+`rocBLAS warning: No paths matched ... gfx1030`. The server works around it: it makes a folder of links where the
+generic files also answer to the card's names (in `~/.cache/strata/rocblas-generic`) and points `ROCBLAS_TENSILE_LIBPATH`
+at it, and says so at start. A `ROCBLAS_TENSILE_LIBPATH` you set yourself is kept. The released packages carry their
+own rocBLAS and are not affected. Measured on an RX 6900 XT (HIP 0.1.78, 2026-12-09): a 4K prompt at 478 tok/s and
+16K at 509 through the server, with the links.
 
 The RX 6800 / 6800 XT / 6900 XT / 6950 XT run the same kernels: wave32 and 64 KiB of LDS per workgroup. RDNA2 has no
 `v_dot4_i32_iu8`, so `dp4a` uses the plain signed `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`). There is no WMMA; the QSA scorer
@@ -591,18 +634,25 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 | gfx1030, Radeon Pro V620 32 GB, Windows 11 | Windows names it "AMD Radeon Pro V620", which no name rule maps; setup and Control read its PCI id 0x73A1 as gfx1030. Ryzen 7 7840HS, 62 GB RAM, driver 32.0.12033.5037, the card on a 2.8 GB/s host-to-device link (the engine's PCIe probe). GSQ-RCO IQ2_XS, `--max-context 262144 --kv k8v4 --kv-resident 32768`, MTP with `--spec 4 --spec-min-p 0.5`, `--conversation-cache-mib 23000`, a speed-projection control vector (`--cvec-mode project`). Engine 0.1.41: decode 47-60 tok/s, prompts of 43K-118K tokens 308-324 tok/s. Engine 0.1.44.1: decode 39-55 tok/s; a 20K-token prompt 395 tok/s; with `STRATA_HIP_PROMPT_F16=1`, prompts of 44K and 46K tokens 650 and 534 tok/s. Read from the server log, not a benchmark run |
 | gfx1032, RX 6600 / 6600 XT / 6650 XT (#1375) | Unvalidated. In the ready-made RX 6000 engine from 0.2.16 (built, not tested on a real RX 6600). One RX 6650 XT 8 GB (Fedora, ROCm 7.1.1) built the engine for gfx1032 and served a model end to end; no parity or KL run. Ran under Windows as the helper expert GPU of an RX 6800 ([SECOND_GPU.md](SECOND_GPU.md)): +8-18% decode over the 6800 alone. |
 | gfx1150, Radeon 890M (#1217) | Builds and runs as an unvalidated target. MINISFORUM N5 PRO, 96 GB, TheRock ROCm 7.14.1, IQ3_XXS: decode 15-19 tok/s, prompts 125-130 tok/s on plain hipBLAS and 1.5-1.7x faster with `gfx1150-hipblaslt-100401.txt`. Setup does not install for it: build with `-DCMAKE_HIP_ARCHITECTURES=gfx1150` and point `STRATA_HIPBLASLT_TUNING` at the table. [Report](bench-results/2026-10-07-community-gfx1150/README.md). |
-| gfx1152, Radeon 860M / 840M (#1625) | Builds with a warning; portable kernels; no report; setup does not install for it |
+| gfx1152, Radeon 860M / 840M (#1625) | Builds and runs as an unvalidated target; setup installs for it (the same RDNA 3.5 kernels as gfx1151; the engine compiles for `gfx1152` and the wave32 16x16x16 WMMA fragments are the gfx11 form, checked on a Radeon 840M of a Ryzen AI 5 340 with AMD's ROCm 10.2 apt packages, December 2026). No model run reported |
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
-## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
+## RX 7900 XT, Navi 22 cards, RX 6800 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
-host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
-must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
-PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
-default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
-keeps the default CPU code.
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies to the RX 7900 XT (gfx1100), to the
+three desktop Navi 22 cards (RX 6700 XT, RX 6750 XT, and RX 6700 on gfx1031), and to the RX 6800 XT and RX 6900 XT (gfx1030,
+[below](#rx-6800-xt-gfx1030)), which take the RX 6700 XT's RDNA2 path: the card must name itself "RX 7900 XT", "RX 6700 XT",
+"RX 6750 XT", "RX 6700", "RX 6800 XT", or "RX 6900 XT" (an XTX, a GRE, an RX 6800, or a laptop chip with the same PCI ID is refused;
+the PCI ID counts only when the driver reports no model name). On two RX 6900 XT (gfx1030, 80 CUs / 40 WGPs, 16 GB) with a layer
+split and a Zen 3 host (AVX2): Qwen4-35B-A3B UD-IQ4_XS prompt read +50% at 32K to +104% at 4K over the default path, decode +1 to +6%
+([details](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md)). Any other card, NVIDIA included, prints one refusal line and runs
+the default paths. The AVX-512 expert rows and the q4lite CPU expert pool run only on a CPU with AVX-512; an AVX2 CPU keeps the
+default code for those. The `strata` CPU prompt share that the switch arms on the Navi 22 cards (`STRATA_RDNA23_NO_PF_SHARE` below)
+runs on an AVX2 CPU too, with the AVX2 expert kernels. On an RX 6700 with a Ryzen 7 5700X3D (AVX2) it computed about half of the
+missed experts of an 80K and a 128K prompt and took 10% and 22% off their prompt time (the n-gram reads left out); under EXACT it
+computed none.
 
 It changes the answers in the last bits. `STRATA_RDNA23_EXACT=1` (with `STRATA_RDNA23=1`) keeps the parts that are meant to give
 the same bits as the default kernels and leaves the lossy ones off: on a q4lite (`strata-q4-lite`) prompt the CPU takes no expert
@@ -610,7 +660,7 @@ the GPU would run on its matrix cores, on `strata` the adaptive expert overlap (
 turned on, and the drafter's reduced vocabulary is off. EXACT means the same greedy answers and the golden test's top-1 and KL
 inside its band, not bit for bit. What still differs from the switch-off path:
 
-- the `strata` CPU prompt share (the AVX-512 expert rows) uses the C library's `expf` where the GPU expert uses the GPU's `__expf`,
+- the AVX-512 expert rows of the `strata` CPU prompt share use the C library's `expf` where the GPU expert uses the GPU's `__expf`,
   so a SiLU can differ in the last bit;
 - these RDNA23 defaults are believed to give the same bits but are not gated by EXACT and have no identity gate yet:
   `STRATA_FUSE_HITS`, `STRATA_ONE_TOKEN_COMMIT`, `STRATA_QFUSE_HC`, `STRATA_I8_DEFER`, `STRATA_GU_NT512`, `STRATA_PF_SHARE_OWN`,
@@ -633,7 +683,7 @@ The other switches act only when `STRATA_RDNA23=1` took the card:
 | `STRATA_RDNA23_RDNA2_PF=0` | strata-q4-lite | on (6700 XT) | No RDNA2 prompt kernels for chunks of 16+ tokens (EXACT already leaves out the lossy ones: the dense matrix-core floor 16 and the 6700 XT expert rows) |
 | `STRATA_RDNA23_NO_PLE_MMAP=1` | strata-q4-lite | the n-gram table is mapped | Read the n-gram table as without the switch |
 | `STRATA_RDNA23_SELFTEST=1` | strata-q4-lite | off | Print the CPU pool's self-test (the AVX-512 pool against the scalar CPU expert, bit for bit; the GPU is not part of it) and exit; also `--rdna23-selftest` |
-| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the 6700 XT | No CPU share of the prompt experts |
+| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the Navi 22 cards | No CPU share of the prompt experts |
 | `STRATA_RDNA23_FORCE_7900_SHARE=1` | strata | off | Arm that CPU share on the 7900 XT too |
 | `STRATA_RDNA23_NO_I8_CPU=1` | strata | on | No int8 CPU expert pairs in the CPU prompt share (under EXACT they run only for chunks of 1,536 tokens or more) |
 | `STRATA_RDNA23_KEEP_PCIE=1` | strata | `--pcie-frac 0` when not given | Keep the default `--pcie-frac` (missed experts may run on the GPU over PCIe); EXACT keeps it too |
@@ -645,6 +695,44 @@ The other switches act only when `STRATA_RDNA23=1` took the card:
 Two existing settings change with it: `STRATA_Q4_OPT` (the qwen4-opt kernels of a HIP q4_lite build run only on these cards with
 `STRATA_RDNA23=1`; `STRATA_Q4_OPT=0` turns them off) and `STRATA_KQ512_MIN` (the token floor of the AVX-512 CPU expert rows is 1
 instead of 8).
+
+### RX 6800 XT (gfx1030)
+
+The RX 6800 XT (Navi 21: 72 CUs, which HIP counts as 36 on Windows, and 16 GB) takes the RX 6700 XT's path: the guard gives it the
+same card value, so the engine's lines still name an RX 6700 XT. Its PCI ID (0x73BF) is also the RX 6800 and the RX 6900 XT, which
+are not measured and stay refused. Only the shared guard (`rdna23_opt.hpp`, the `strata` binary) takes it; the guard of
+`strata-q4-lite` (`q4_rdna23.cu`) was not measured on it and is unchanged.
+
+Measured on one RX 6800 XT, Windows 11, a Ryzen 7 5700X (AVX2: the AVX-512 parts stay off), PCIe 4.0 x16, 32 GB DDR4; engine
+0.1.76 hip-rdna2 (`strata`, guard patched to the rule above), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, `--kv int8 --max-context 29696
+--vram-reserve-mib 1280 --expert-cache auto`, MTP `--spec 3`, about 8,650 of the 10,240 experts in VRAM. Each start: nine 512-token
+answers at temperature 0.6, three 7,301-token prompts, four 256-token greedy answers; starts interleaved, means of the starts:
+
+| Run config `env` | Starts | Decode, sampled (tok/s) | Prompt, 7.3K tokens (tok/s) | Decode, greedy (tok/s) |
+| --- | --- | --- | --- | --- |
+| none | 8 | 119.9 (108.9-125.7) | 1,126 (1,091-1,159) | 105.0 (93.8-114.7) |
+| `STRATA_RDNA23=1` | 7 | 124.8 (118.7-130.0) | 1,241 (1,200-1,273) | 102.2 (95.3-114.1) |
+| `STRATA_RDNA23=1 STRATA_RDNA23_EXACT=1` | 6 | 130.9 (125.0-137.8) | 1,084 (1,060-1,121) | 110.5 (98.6-125.7) |
+
+On this AVX2 host the two settings trade: `STRATA_RDNA23=1` reads prompts 10% faster (exact permutation test on the start means,
+p < 0.001) and its decode gain (+4%, p = 0.10) is not established; with `STRATA_RDNA23_EXACT=1` decode is 9% faster (p = 0.003)
+and prompts 4% slower (p = 0.01). Under EXACT the engine keeps the default expert placement (the same resident pairs and pinned
+ranges as without the switch), so the decode gain comes from the kernels; without EXACT the placement changes (`--pcie-frac 0`,
+the CPU share), which is where the prompt gain and the decode cost would come from. `STRATA_RDNA23_KEEP_PCIE=1` (1 start) and
+`STRATA_RDNA23_NO_MTP_SUB=1` with it (2 starts) did not change this picture. Greedy answers already differ between two starts of
+the unchanged engine (from the 25th character on), so they cannot show whether the path changes the answers; they read the same.
+No start failed and no refusal line was printed.
+
+## RX 7900 XTX: the opt-in `STRATA_XTX_Q4` path
+
+`STRATA_XTX_Q4=1` turns on the Qwen4-35B-A3B Q4_OPT paths of a HIP q4_lite build (`include/strata/core/q4_opt.hpp`) on an RX 7900
+XTX: among them the fused 256 x 8 router + all-resident expert plan, which runs on wave32 HIP through `hip_compat`'s ballot
+emulation of `__match_any_sync`. It is off by default; unset, the engine runs as without it, and `STRATA_Q4_OPT=0` still turns every
+Q4_OPT path off. It applies only when every visible HIP device is an RX 7900 XTX (gfx1100, 96 CUs, 24 GiB, discrete): any other
+card, or a machine with another GPU visible to strata, prints one refusal line and runs the default paths.
+
+Like the CUDA Q4_OPT build it changes the answers in the last bits: the router on the logits picks the same experts as the full
+softmax, but its weights are within fp32 rounding of it, so greedy text can diverge after some tokens.
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 
@@ -729,8 +817,12 @@ Tables in `terminal/tools/hip`:
 | File | Card, calibrated with | Notes |
 | --- | --- | --- |
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
+| `gfx1100-hipblaslt-100202-qwen4.txt` | RX 7900 XTX, ROCm 7.2.1 | 70 rows with the shapes of Qwen4-35B-A3B. Nothing selects it by itself; point `STRATA_HIPBLASLT_TUNING` at it |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
-| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 94 rows: the 32 original rows plus the Qwen4-35B-A3B shapes (32 measured on an RX 7900 XT, 30 from #9769) |
+| `gfx1100-hipblaslt-100500-rocm102.txt` | RX 7900 XT, ROCm 10.2 release (`/opt/rocm/core-10.2`, hipBLASLt 1.5.0) | 73 rows (36 bf16, 37 f16; T = 8192, 16384, 32768 and smaller). Opt-in: setup does not use it, point `STRATA_HIPBLASLT_TUNING` at it. For the release library only; the file above is for the nightly |
+| `gfx1101-hipblaslt-100401.txt` | RX 7800 XT, ROCm 7.14.1 (`gfx110X-all`) | 63 rows; covers the 43 `gfx1100-hipblaslt-100401.txt` shapes plus `T=4096/8192/20736` buckets; setup uses it only with hipBLASLt 1.4.1 |
+| `gfx1101-hipblaslt-100500.txt` | RX 7800 XT, Windows, ROCm 10.2.0a20260930 (hipBLASLt 1.5.0) | 32 rows, calibrated on one card; opt-in. Per-GEMM 1.3x to 15.5x against plain hipBLAS; end-to-end prompt speed was unchanged where the expert copies dominate (16 GB card, Qwen4-35B-A3B UD-Q2_K_XL). |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |
@@ -745,10 +837,16 @@ Tables in `terminal/tools/hip`:
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, Swift 1.5 IQ3_XXS, 262144 ctx, hipBLASLt 1.4.1, medians of 3 | 1.7K tokens 682 -> 1,038 tok/s; 6.5K tokens 857 -> 1,524 tok/s |
 | 43-row revision | RX 7900 XTX, Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 3,151-token prompt | 711 -> 938 tok/s (+31.9%) |
 | `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, engine 0.1.38 lineage | 131,071-token prompt 926 -> 1,687 tok/s |
+| `gfx1101-hipblaslt-100401.txt` | RX 7800 XT, Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 262144 ctx, hipBLASLt 1.4.1, 3 interleaved pairs | 5.6K tokens 931 -> 1,129 tok/s (+21.4%); 23.4K 1,295 -> 1,701 (+31.3%); 48.9K 1,415 -> 1,911 (+35.0%) |
 | `gfx1201-hipblaslt-100202.txt` | R9700, full IQ3_XXS, `--kv int8 --kv-resident 32768` | 32K prompt 638 -> 1,177 tok/s; 7K prompt 656 -> 1,164 tok/s |
 | `gfx1201-hipblaslt-100500.txt` | One R9700, 4,210-token prompts | 1,531 -> 1,590 tok/s (+3.9%) |
 | `gfx1151-hipblaslt-100400.txt` | Strix Halo | 3.1x to 14.1x faster per GEMM (median 6.2x); whole-model prompt speed not measured |
 | `gfx1103-hipblaslt-100401.txt` | Radeon 780M, Q2_0, 4K prompt, 32K context, MTP | 90 -> 187 tok/s; 277 with the WMMA opt-ins |
+
+Both gfx1100 `100500` files carry the same version number, but their solution ids come from two different hipBLASLt 1.5.0 builds
+(the 20261003 nightly and the ROCm 10.2 release), and the engine checks only the number. Use the file that was tuned on the library
+the engine loads, and look for `fallbacks=0` with `STRATA_HIPBLASLT_VERBOSE=1`; an id that does not exist in the loaded build falls back
+to plain hipBLAS, an id that exists but names another kernel is not detected.
 
 Tuning on the R9700 with hipBLASLt 1.2.0 or 1.4.1 gave 0 to 3% end to end (within noise), so no table ships for those and
 Linux `rx9070` uses plain hipBLAS. A 1.2.0 table is not bit-identical: first-token KL 0.0157 mean against plain over 24
@@ -786,13 +884,14 @@ while its indices name the wrong kernels: the symptom is `rocBLAS solution ... r
 default-kernel fallback after three refusals, and no wrong results. Re-run `tune_rocblas` against the exact library the
 engine loads after any rebuild of the rocBLAS package, even when the version string did not change, and replace the table.
 
-Shipped: `gfx1030-rocblas-5.6.0.8d1ae90e.txt` (ROCm 10.0.0, the `/opt/rocm` setup installs on Ubuntu), measured on an RX 6900 XT.
-Other gfx1030 cards run it too, but a table calibrated for them may pick differently; `tune_rocblas` makes one in about 5
-minutes. Data: [2026-10-05-rdna2-rocblas-table](bench-results/2026-10-05-rdna2-rocblas-table/README.md).
+Shipped: `gfx1030-rocblas-5.6.0.8d1ae90e.txt` (ROCm 10.0.0, the `/opt/rocm` setup installs on Ubuntu), measured on an RX 6900 XT,
+and `gfx1030-rocblas-5.5.0.cd957402.txt` (the rocBLAS of the Ubuntu/Debian `amdrocm-*7.14` packages), measured on a two-card
+gfx1030 32 GB split. Other gfx1030 cards run them too, but a table calibrated for them may pick differently; `tune_rocblas`
+makes one in about 5 minutes. Data: [2026-10-05-rdna2-rocblas-table](bench-results/2026-10-05-rdna2-rocblas-table/README.md).
 
 ### Community-made AMD changes (`STRATA_AMD_COMMUNITY_TUNING`, on by default)
 
-Four changes were made and measured by contributors on cards we do not have (no gfx1010 and no gfx1030 here). They are on by default
+Five changes were made and measured by contributors on cards we do not have (no gfx1010 and no gfx1030 here). They are on by default
 under one switch, `STRATA_AMD_COMMUNITY_TUNING`, and each one applies only to the card or the exact library build it was made for. `STRATA_AMD_COMMUNITY_TUNING=0` turns the tables and the selector default off. On a gfx1010 or gfx103x card the engine prints one line saying what is active. If one of them hurts on your card, set the switch to 0 and
 tell us. The numbers below are the contributors', not ours.
 
@@ -801,15 +900,26 @@ tell us. The numbers below are the contributors', not ours.
 | Integer dot product through the SDWA byte-select sequence, as gfx1012 already had (#4855, Keoian) | gfx1010 only (RX 5700 / 5700 XT), device code | 2x RX 5700 XT, Qwen3.8-Flash-Next Q2_0, decode 22.38 -> 28.77 tok/s (12 of 12 pairs faster), identical greedy text in 6 of 6 fixed-placement runs |
 | `gfx1030-rocblas-5.4.0.ad84daa81c.txt` (#3343, elightcap) | gfx1030, the rocBLAS build `5.4.0.ad84daa81c` (TheRock `gfx103X-all` 7.13.0a20260515 wheels) | RX 6900 XT, UD-Q4_K_XL, `STRATA_HIP_PROMPT_F16=1`: 268-395-token follow-up on a cached conversation 1,851 -> 1,635 ms (median), fresh 745-1,569 tokens -3.3%, fresh 4,859-6,690 tokens -1.0% |
 | `gfx1030-rocblas-5.2.0.dabb6df2b98-dirty.txt` (#3924, schmittcn) | gfx1030, the rocBLAS build `5.2.0.dabb6df2b98-dirty` (Arch Linux ROCm 7.2.4) | RX 6900 XT, Coder IQ1_M, GPU timeline of prompts below 1,152 tokens 12-18% shorter, 1.3K-1.5K tokens 2-4%, 11K-12K tokens 4-9%; 11 of 12 answers identical (one differs by FP16 rounding of a different kernel) |
+| `gfx1030-rocblas-5.5.0.cd957402.txt` (this PR, WhatIsMyOldUserName) | gfx1030, the rocBLAS build `5.5.0.cd957402` (the Ubuntu/Debian `amdrocm-*7.14` packages) | 2x Radeon Pro V620 32 GB layer split, 96 GB RAM, Qwen3.8-Flash-Next IQ3_S, `STRATA_HIP_PROMPT_F16=1` (default on discrete gfx103x), engine 0.1.66: 4K prompt 850 -> 951.5 tok/s (+12.0%), 16K +1.2%, agent TTFT -11.3%, decode exactly flat; generated inside the KVM/VFIO guest against its own libraries |
 | `STRATA_SELECT_SIMT=2` (the simt2 QSA block scorer) as the default (#3073, Vop3p) | gfx103x (RX 6000) only; any `STRATA_SELECT_SIMT` value you set wins, `=0` keeps the warp kernel | 2x RX 6900 XT, IQ3_S, prompt time -1.35% at 31K and -6.53% at 119K tokens (10 of 10 interleaved cold-start pairs each); another summation order than the warp kernel, so values change in the last bits (their KL against a double-precision reference 0.0220, against main 0.0256) |
+| `gfx1030-rocblas-5.8.0.txt` (#9561, elightcap) | gfx1030, the rocBLAS build `5.8.0.` (Arch Linux `rocblas 10.2-2`; the version string ends in the dot, the file name drops it) | RX 6900 XT, UD-Q4_K_XL, `STRATA_HIP_PROMPT_F16=1`, against no table, 2 mirrored rounds: fresh 1,052 / 2,047 / 3,988 / 7,881-token prompts 529 -> 735 / 966 -> 1,038 / 1,088 -> 1,265 / 1,432 -> 1,474 tok/s (median of 6 each); 1,640-token follow-up on a cached conversation 2,011 -> 1,915 ms (median of 18) |
 
 What the exact-build rule leaves out: a table loads only when the architecture and the full rocBLAS version string of the running library match the table's header.
-So these two tables do nothing on a gfx1031 / gfx1032 / other card, on AMD's own Ubuntu ROCm 7.2.4 packages (they report `5.2.0.dabb6df2b9`), on a later TheRock nightly, on
+So these tables do nothing on a gfx1031 / gfx1032 / other card, on AMD's own Ubuntu ROCm 7.2.4 packages (they report `5.2.0.dabb6df2b9`), on a later TheRock nightly, on
 Windows, or on any other rocBLAS build; the engine then logs that the table was refused and rocBLAS's default kernels run. Different GEMM solutions round FP16 differently, so answers can differ in the last bits. The tables need
 `STRATA_HIP_PROMPT_F16=1` and `STRATA_ROCBLAS_TUNING` (setup sets the latter to `terminal/tools/hip` on gfx103x); an engine package that does not carry `terminal/tools/hip` has no table to load.
 
 The dot product change is device code, so the environment variable cannot undo it on a build that has it: build with `-DSTRATA_AMD_COMMUNITY_TUNING=OFF` to compile the portable loop for gfx1010
 again (`-DSTRATA_GFX1012_PORTABLE_DOT=ON` does the same, for gfx1010 and gfx1012). Other architectures compile the same code either way.
+
+## Experimental gfx12 grid padding
+
+Set `STRATA_GRID_PAD=1` before starting the engine to add empty workgroups to selected decode matvecs on gfx12
+near wave-slot boundaries. This includes one-token Q5_K and multi-token MMVQ fallbacks. Padding is off by default.
+CUDA and other AMD architectures keep their original grid sizes, even with `=1`.
+Historic R9700 timings from #2492 are archival; they do not establish a speedup on a later revision or another card.
+The current HIP wave MMVQ path can bypass these padded fallbacks. Compare the default path and an explicit
+`STRATA_MMVQ_WAVE=0` control before attributing a timing change to padding.
 
 ## Strix Halo: 8-bit hyper-connection weights (default on gfx1151)
 

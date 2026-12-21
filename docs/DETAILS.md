@@ -251,7 +251,7 @@ New fields may be added to an event; a reader should ignore fields it does not k
 | `--kv q4_0` | Half the KV memory with a Hadamard rotation before 4-bit rounding. About 4% faster at 128K, measurably less precise on long documents (perplexity +8-12%; needle tests still pass). Setup asks above 8K context. |
 | `--kv k8v4` | Keys at 8 bits, values as rotated 4-bit: 23% less KV memory than 8-bit, so more experts fit in VRAM. More precise than `q4_0` on long documents. Prompts are 2-5% slower. |
 | `--kv-streaming on\|off\|auto` | Keeps the context's KV cache in RAM and only the part attention reads in VRAM (`--kv-resident 32768`), so more experts fit on the GPU. Costs about 13.7 KB of RAM per context token (1.7 GB at 128K). Setup turns it on from 64K when the RAM has room; `on` overrides the RAM test with a note. Never under WSL. |
-| `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
+| `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (off by default on Windows HIP and Linux `gfx103x`; `STRATA_HIP_VMM=1` opts in, `STRATA_HIP_VMM=0` turns it off elsewhere). It pays on cards of about 24 GB or less with contexts of 128K and more. |
 
 `STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
 automatically); `0` forces `cudaHostAlloc` first.
@@ -291,6 +291,8 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
 - Windows, opt-in: `STRATA_FILE_RELEASE=1` trims the file-backed pages of experts after their GPU uploads. It is a
   working-set hint, not an unmap, and it does not reduce committed memory or SSD reads
   ([measurements and limits](bench-results/2026-10-04-windows-mapped-release/README.md)).
+  The same switch enables release of mapped Qwen4 `.strata` expert pages on Windows and with SYCL on Linux.
+  Linux CUDA and HIP retain their existing Q4S release behavior.
 - Windows, opt-in: `STRATA_PIN_BY_NEED=1` (arena on one GPU) registers the profile's non-GPU-resident experts by rank up to
   `STRATA_ARENA_PIN_GIB` (29 by default on Windows) instead of the first ~30 GiB.
 - Windows CUDA keeps 640 MiB then 160 MiB of page-lockable memory free while the arena pins (`STRATA_PIN_RESERVE_MIB=N`, `0`
@@ -375,6 +377,11 @@ decoding a little: use it to compare, not to measure speed. `STRATA_LOOKAHEAD_ST
 prediction every 100 windows and costs CPU. `terminal/tools/replay_cache_policy.py` replays a `--dump-routing` trace through the
 adaptive tier's swap policy offline.
 
+In the GPU stages report, `layer entry to hc0 down` runs from the start of the layer to the start of its first
+HC down projection. On layer 1 this can include PLE work and the wait for its input. Where the report lists
+`hc1 read to down`, that interval starts at the second HC read. If a kernel fuses normalization with a projection,
+some normalization work happens after the start of that projection.
+
 In the serial serve loop the timing line lists the wall-time parts in the order they run: `adapt wait + verify +
 commit/emit + draft + adapt join + other`. `other` is the decode time minus the named parts, not a step of its own.
 The times are host wall times, averaged over every decode window, and the bracketed parts of verify are already inside
@@ -444,7 +451,8 @@ split, the helper caches, `--peer-device` or the resident low-RAM mode.
 **Keep what the expert cache learned across restarts** (opt-in). `"expert_profile_save": "expert-profile-learned.bin"` saves
 the experts in VRAM, then the counted routing, then the shipped order, on a clean exit and every 10 minutes between
 requests (`"expert_profile_save_every": 5` for another interval, `0` for exit only). The next start begins from it when it
-is a profile of the same model. A relative path is in the Strata folder. The file is a fingerprint of what you used the model
+is a profile of the same model. The main `strata` engine also gets this check when the run config sets `--expert-profile-save` in `args`.
+A relative path is in the Strata folder. The file is a fingerprint of what you used the model
 for and stays on your PC. A profile learned from one kind of text speeds that kind up and can slow others, so keep one file
 per kind of work. Setup rewrites the config when run again, so add the key again then.
 
@@ -529,6 +537,16 @@ in the chat page, in `chat.py` (`/think low`) or over the API:
 Without a setting the model uses its own default, **high** (Inkling-2-Mini: **low**, with its own numeric levels: [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels)). `none` answers at once. The levels are instructions the model was
 trained with, not a hard token limit.
 
+### Going on with an unfinished reply
+
+OpenAI requests may end with an assistant message the model has not finished and ask the model to go on from its last
+character: `"continue_final_message": true` (vLLM's name; vLLM's `"add_generation_prompt": false` is accepted with it).
+A last message with text goes on with the answer. A last message with an empty `content` and a `reasoning_content` goes
+on with the thinking, inside the same thinking block (thinking must be on). The reply holds only the new text. A last
+message from the user, one with tool calls or pictures, or a model whose chat template does not write the part to go on
+with, is a 400. Without the option nothing changes. Checked with the bundled Qwen template and the Qwen4-35B-A3B
+template (`serve/test_continue_final_message.py`); other families are not tested.
+
 ### Config keys (`strata-<model>.json`, outside `"args"`)
 
 All are optional. Setup rewrites the config when run again and keeps keys it does not manage. The About tab's Model settings
@@ -541,11 +559,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | --- | --- | --- |
 | `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the web page's shared Chat settings win. Inkling-2-Mini too: with no level in a request, the shared Chat settings level, then this key, and only when neither is set its own default (`low`). |
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+| `reasoning_soft_landing` | off | `true` lands the thinking instead of cutting it at the budget, whatever set the budget (config, request, `POST /settings` or the answer room): when 15 % of the budget is left (128 to 2,048 tokens) a short note in the thinking tells the model how many tokens remain, and at the budget the wrap-up waits for the end of a sentence (`.` `!` `?`) for at most 5 % more of it (32 to 512 tokens, and no more than a quarter of the room `max_tokens` leaves). Budgets under 256 tokens are cut as without it (#7072). |
 | `inkling_thinking_budget` | by level | Inkling-2-Mini only: the default thinking budget, in tokens, for a request (and config) that names none. One number for every level; `0` none. Unset: 1,024 at `none` / `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at `xhigh` / `max`. `STRATA_INKLING_THINKING_BUDGET` in the environment does the same, `STRATA_INKLING_EFFORT` sets the default thinking level (`low`). See [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels). |
 | `inkling_budget_cap` | `true` | Inkling-2-Mini only (#7133): Claude Code's own default request, `thinking.budget_tokens` of exactly 31,999 on `/v1/messages` (level `high`), is held to the default budget of the level it runs at (above): 8,192 tokens at `high`, not 31,999. Every other budget a client sends goes through as it is: any other `budget_tokens`, `reasoning_budget_tokens` and its aliases (`thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), a budget with `reasoning_effort` and `max_completion_tokens`; a request's own `0` still means no budget; the run config's own `reasoning_budget_tokens` is not capped. `false` (or `STRATA_INKLING_BUDGET_CAP=0` in the environment) lets Claude Code's default use the full 31,999. The first request that is held prints one `[strata] the client's default thinking budget of ...` line. |
 | `inkling_image_max_mp` | `0.8` on CUDA and CPU, off on HIP, SYCL and Metal | Inkling-2-Mini only: a picture with more megapixels than this is scaled down (same proportions; JPEG stays JPEG, else PNG) before the engine reads it; a picture at or under it, a 1024x768 one for instance, is passed on unchanged (a 1920x1080 screenshot is scaled to about 1190x670). The engine has no GPU picture reader on CUDA: its CPU reader takes about 15 s for 0.25 MP, 1 minute for 0.8 MP, 5.5 minutes for 2 MP and 12 minutes for 3 MP (measured on a 6-core PC, nothing else running), and says nothing meanwhile. One line in the server window names every picture that was scaled. `0` turns the cap off, any number above 0 sets it on every backend. `STRATA_INKLING_IMAGE_MAX_MP` in the environment does the same (the config wins). **Whatever the cap, a request with pictures on the CPU reader is never ended by `engine_silence_s`**: its silence allowance is 3 times the measured time of its pictures plus a minute (at most 3 hours), or your own `engine_silence_s` when that is larger; one line says so. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
+| `think_eos_ban` | off | Reactively recovers when a turn hits a stop token (`<|im_end|>`, `<|endoftext|>`) mid-thinking with no answer and no pending tool call (#5839, #9245): steps one token with all valid stop-token IDs banned (`logit_bias: -100`, up to 16 times per reply) and resumes the turn unbiased. Normal turns stay single-pass with no bias and no extra prefill. Applies on engines reporting `logit_bias=1` (CUDA, HIP, Metal, single-slot and `--batch`, with or without drafting); no-op otherwise. |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
 | `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. For Qwen4 GGUF, also put `"STRATA_Q4_TAIL_EFFORT": "1"` in the run config's `env`. This moves `low`, `high` and `xhigh` to the end of text histories of at least 8,192 characters including tool definitions. Short prompts, pictures, continuing an assistant message and `off` keep the original format. Switching to or from `off` can still cause a full read. Moving the level can change answers or how much the model thinks. Remove the key to turn it off. |
@@ -584,7 +604,10 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `<function:NAME>` or `<NAME>` instead of `<function=NAME>`) is read as the call when NAME is a declared tool.
 - **What the parser repairs, and what it leaves.** A string argument that quotes a whole tool call, or repeats its own
   `</parameter><parameter=NAME>`, stays exact (#4078). A call whose `</function>` was left out is read as the call (#4427), in the
-  answer and inside the thinking. An argument the tool declares as an array or an object, or declares nothing for, is read as
+  answer and inside the thinking. A call with no `</parameter>` at all (each value runs to the next parameter's opener on a line of its own, the
+  last one to `</tool_call>`) is read too, when the opener names a declared parameter that is not set yet (#10203). A call written inside
+  the thinking counts when its `<tool_call>` starts a line, or follows its prose directly on the same line (`...in the tests:<tool_call>`, #10174);
+  `I could run <tool_call>` (a word, a space, the tag) is a mention and stays reasoning. An argument the tool declares as an array or an object, or declares nothing for, is read as
   written when it has a slip in it: a trailing or doubled comma, single quotes or `True`/`False`/`None`, a bare string between two
   members of an object (`"status": "pending", "in_progress", "pending": false`), brackets left open at the end. The server window
   says `N tool call argument(s) repaired` and `/metrics/prometheus` counts them in `strata:tool_args_repaired_total`. Text that
@@ -606,6 +629,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- **A call sent back in the history is rendered as the model wrote it.** The parser reads a non-string argument into its
+  value (`True` and `true` are both true, #5979), and a template writes it back with `tojson`; when the model spelled it
+  otherwise (`True`, `1.50`, `+4`, `{"a":1}`, a pretty-printed object, `None`), the prompt of the next turn differs from what
+  the slot holds at that token, and a hybrid model (Qwen4) reads the whole conversation again. The server keeps the written
+  text of such values by the call's id (the last 4,096 calls) and, when the same call (id, name and arguments) comes back,
+  gives the template that text. Only for templates that write a string argument as it is (the XML form); a call the client
+  changed renders as before. `STRATA_TOOL_ARGS_AS_WRITTEN=0` in the environment turns it off.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
@@ -619,6 +649,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   comes back with a backspace. Off by default.
 - `logit_bias` and token/bias pair lists work on CUDA, HIP and Metal engines, also with continuous batching (`--batch` / `--parallel`: each slot keeps its own bias) ([LOGIT_BIAS.md](LOGIT_BIAS.md)).
 - Stop strings (`stop`, `stop_sequences`), `temperature`, `top_p`, `top_k`, `min_p` and `seed` are honored per request.
+  `seed: -1` (standard convention) draws a fresh seed for that request; no seed or 0 keeps the engine's own default.
   `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
   `penalty_last_n`; llama.cpp's `repeat_penalty` and `repeat_last_n` work too) apply to every token the speculative check
   verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
@@ -716,7 +747,7 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 - Source setup: `START-HERE.bat --setup --context 393216` picks yarn and derives the factor (final context / 262,144, at least 1).
   `--rope-scaling` and `--rope-scale` override; an explicit `--rope-scaling none` for a context past 262,144 is refused.
 - Engine flags: `--rope-scaling none|linear|yarn`, `--rope-scale F`, `--rope-freq-base`, `--rope-freq-scale`,
-  `--yarn-orig-ctx` (262,144), `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast` (32), `--yarn-beta-slow` (1).
+  `--yarn-orig-ctx` (the model file's `context_length`, else 262,144), `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast` (32), `--yarn-beta-slow` (1).
   A fine-tune's `rope.scaling.*` keys are the defaults the flags override.
 - Within the trained range a scaled run is a slightly different model, so setup turns scaling on only past 262,144.
   Pictures read the same scaled table; that is unmeasured, and the evidence in History is all text.
@@ -874,6 +905,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
 | `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
+| `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed); a graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s; and a snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
@@ -958,7 +990,7 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   no room; `500` for other I/O failures or an engine that ended. `error.published: true` means a save failed after its new
   file had replaced the old one. Requests must be `application/json` (else `415`) and come from no browser page, Strata's own
   page or a trusted origin.
-- Not supported with `--layer-split`, `--peer-device`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
+- Not supported with `--layer-split`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
   only for this feature. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can
   change later output.
 
@@ -1354,6 +1386,28 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
+`STRATA_PREFILL_STAGED_SPARSE_EV=1` (opt-in; the staged prompt walk, chunks below the stream floor, on layers that take the
+staged fused entry): an expert copy records its "copied" event only when a wait reads it. The walk runs a layer's experts in
+batches and waits once per batch, on the batch's last copied expert; the copy stream is in order, so that one event covers
+the batch's earlier copies. Under Windows (WDDM) each event record on the copy stream is a submission of its own, about 84 us
+on an RX 9070 XT, which is longer than the copy of one expert. The same copies go into the same slots, so the results are
+the same bits. On an RX 9070 XT (Windows 11, host link 54.9 GB/s) with a Qwen3.8-Flash-Next IQ3_S model at the 0.1.72 defaults, fresh reads of
+650 and 1,270 tokens took 10% to 14% less time and 2,560 tokens 5% to 9% less (two runs, two instances per setting in each); a 5,200-token
+read, which takes the streamed walk, did not change. With `STRATA_PIN_BY_NEED=0 STRATA_ARENA_PIN_GIB=44` (the whole arena
+pinned) the same reads took 10% to 14% less time. Replies were byte-identical with the switch off and on (greedy, logprobs
+compared, 28 to 2,900 tokens). The streamed walk has its own switch, `STRATA_PREFILL_COPY_EVENT_EVERY` (#4005).
+
+`STRATA_PREFILL_STAGE_GRP=N` (opt-in, 32 to 480; the staged prompt walk, chunks below the stream floor): the ring the walk's
+grouped experts rotate through, in slots (default 32, two groups of 16). With 32 slots a new copy into a slot waits for the
+group that read it two groups back to finish, so copies and compute barely overlap when a layer streams many experts. The
+look-ahead grows with the ring, and the extra slots are borrowed from the expert cache while a prompt is read, like the rest
+of the ring (one largest expert each). On an RX 9070 XT (Windows 11, host link 54.9 GB/s) with a Qwen3.8-Flash-Next IQ3_S
+model at the 0.1.72 defaults, `N=256` made fresh reads of 650, 1,270 and 2,560 tokens 14%, 19% and 18% faster and borrowed
+209 more cache slots (0.40 GiB); with `STRATA_PREFILL_STAGED_SPARSE_EV=1` as well, 35%, 38% and 33% faster. With the whole
+arena pinned (`STRATA_PIN_BY_NEED=0 STRATA_ARENA_PIN_GIB=44`) the same reads were 23% to 25% faster, and 45% to 52% with
+both switches. A 5,200-token read (the streamed walk) changed by 2% or less. Replies were byte-identical with the switch off and
+on (greedy, logprobs compared, 28 to 2,900 tokens).
+
 ### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
@@ -1366,6 +1420,23 @@ that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP
 Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+
+### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
+
+On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT` to try split top-k when a decode
+window ends at or beyond that many context cells (`pos0 + T`). Example thresholds are 49,152 for Ada (`sm_89`)
+and 65,536 for an RTX 3080 with 68 SMs (`sm_86`). Other Ampere configurations keep the existing path.
+Linear windows of 1–16 rows can use a second graph.
+Shorter contexts, wider windows, tree verification, batch graphs and loop adapters keep their existing paths.
+The split kernels support capacities from 16,384 to 1,048,576 index blocks.
+
+Choose a positive threshold up to the context capacity. Unset it or use `0` to disable adaptation. An explicit
+`STRATA_TOPK_SPLIT` or `STRATA_TOPK_OLD`, `STRATA_Q4_OPT=0`, an emulated card or an active `STRATA_SELECT_LONG` disables it.
+`STRATA_SELECT_LONG_AT` controls the [separate long-context selector](OLDER_GPUS.md), which also changes the scorer.
+
+The second graph costs VRAM and capture time. If instantiation runs out of memory, the verifier disables adaptation
+and retries the original graph once. Use one verifier at a time per GPU because the split kernel shares scratch space.
+`STRATA_TOPK_SPLIT_TRACE=1` logs graph switches and split captures to stderr.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
@@ -1536,7 +1607,9 @@ A prompt chunk above 8192 (`--prefill auto:16384` or `auto:32768`) changes the r
 about 1e-4 on plain prompts, UD-Q4_K_XL on an A6000). A bare `--prefill auto` takes a 32768-token ceiling on one NVIDIA card of compute
 capability 8.0 or up (an A6000 that streams half of UD-Q4_K_XL's experts: 20K prompt +43%, 32K +22%, 64K +21%; a card that holds every
 expert: flat). The expert cache still lends the prompt only what it can spare (the chunk shrinks on a small card), the RAM guard steps the
-ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra loan, and a layer split keeps 8192. `STRATA_NV_CHUNK=0`
+ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra loan (CMA pages are not counted: pinned memory cannot
+use them, and Kexec HandOver's scratch memory is such pages on Ubuntu's 7.0 kernels, 17.4 GiB of a 121 GiB PC), and a layer split
+keeps 8192. `STRATA_NV_CHUNK=0`
 or `STRATA_DEFAULTS=026` keep 8192 (`STRATA_NV_CHUNK=16` keeps 16384); `--prefill N`, `auto:N` and `STRATA_PREFILL_AUTO_MAX` are
 never changed. `STRATA_ROUTE_PRIOR` raises KL and is an opt-in again in 0.2.8 (0.2.7 set 1.5 by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that back on 2026-10-29 because of repetition loops and weaker results in long agent sessions, #4402). `STRATA_ROUTE_PRIOR=1.5` on an RTX 3060 12 GB: story +15%, code +37%, 80 tasks with no copy or code errors, but 4.5 of 10 agent tasks against 5.6 with it off.
 

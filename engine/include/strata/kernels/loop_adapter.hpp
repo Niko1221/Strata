@@ -93,6 +93,9 @@ struct LoopAdapter {
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    /// True when pass-0 output must be kept separately from R_mprev for final-pass LoopCD
+    /// (num_passes > 2 on non-dual-coda adapters; at num_passes == 2, R_mprev already holds pass-0 output).
+    bool needs_separate_m0() const { return loaded() && !dual_coda && num_passes > 2; }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;

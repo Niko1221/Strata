@@ -42,6 +42,10 @@ int native_mmvq_b6_rows();
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+bool ad102_qsa_gate_quantize(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream);
+#endif
+
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
@@ -111,8 +115,12 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 void native_q8_0_packed_unregister(const void* gguf_weights);
 /// STRATA_Q8_INPLACE=1 (opt-in): packs eligible dense Q8_0 matrices in-place (+0 MiB extra VRAM) as split qs/d
 /// planes read by both decode MMVQ (q8sm60::kernel with opt-in SMEM on Volta+) and prefill dequant_f16/f16_ld.
+/// HIP: the shapes STRATA_Q8_PACKED=1 copies, read by the same packed kernel (bitwise the packed copy's outputs).
 bool native_q8_0_inplace_enabled();
 bool native_q8_0_inplace_eligible(int n_in, int n_out);
+/// Is `weights` a matrix packed in place (its GGUF blocks are gone)?  A kernel that reads Q8_0 GGUF blocks directly
+/// (not through native_mmvq / native_q8_0_mmvq or dequant_*) must leave such a matrix alone.
+bool native_q8_0_is_inplace(const void* weights);
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out);
 /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
@@ -128,13 +136,26 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
 
-/// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
-/// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
-/// owned here: native_q6_k_pack builds it from the device matrix (false: not eligible or failed; nothing changes),
-/// native_q6_k_unpack frees it. STRATA_Q6P_SELFTEST=1 checks it bitwise and times it at load.
+/// STRATA_Q6_PACKED=1 (default on GB10 sm_121; =0 disables): a packed copy of a Q6_K matrix (the output heads and
+/// dense Q6_K projections) - the same bytes as ql / qh / scales / d planes - that native_q6_k_mmvq / native_mmvq_il
+/// calls on `weights` read instead (bitwise equal outputs). The copy is owned here for native_q6_k_pack / unpack;
+/// native_q6_k_packed_register / unregister let a caller own the device buffer (as native_dense does for Q8_0).
 bool native_q6_k_packed_enabled();
+std::size_t native_q6_k_packed_bytes(int n_in, int n_out);
+void native_q6_k_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
+void native_q6_k_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
+void native_q6_k_packed_unregister(const void* gguf_weights);
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
+
+/// STRATA_Q45_PACKED=1 (default on GB10 sm_121; =0 disables): lossless load-time repack of Q4_K (12) / Q5_K (13)
+/// dense projections into lane-coalesced planar qs / (qh) / scales / dm planes for 1-warp streaming decode MMVQ
+/// (bitwise equal to native_q4_k_mmvq / native_q5_k_mmvq / native_mmvq_il). Caller owns the packed device buffer.
+bool native_q45_k_packed_enabled();
+std::size_t native_q45_k_packed_bytes(int ggml_type, int n_in, int n_out);
+void native_q45_k_pack_host(int ggml_type, const void* gguf_blocks, void* out, int n_in, int n_out);
+void native_q45_k_packed_register(int ggml_type, const void* gguf_weights, const void* packed, int n_in, int n_out);
+void native_q45_k_packed_unregister(const void* gguf_weights);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
@@ -158,10 +179,26 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
+/// Opt-in 0-ULP Q8_0 INT8 Tensor Core v2 multi-matrix MMVQ (STRATA_Q8_TC_EXACT_V2=1|2|3, ncols = 5..16, sm_80+):
+/// evaluates 1, 2, or 3 Q8_0 matrices sharing x_q8_1 in ONE launch (bitwise native_mmvq's exact layout, +0 B VRAM).
+/// Returns false (nothing launched) when disabled, non-CUDA, packed, or ineligible.
+bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
+                                   const void* w0, float* y0, int n0,
+                                   const void* w1, float* y1, int n1,
+                                   const void* w2, float* y2, int n2,
+                                   void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
+/// 512-thread (2 CTAs/SM) single-pass 0-ULP Q8_0 Tensor Core multi-matrix MMVQ for T = 17..32
+/// (1..3 matrices sharing x_q8_1; CUDA sm_80+, opt-in via STRATA_T32_DENSE_EXACT=1|3 on MAX_T>16 builds).
+bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
+                                     const void* w0, float* y0, int n0,
+                                     const void* w1, float* y1, int n1,
+                                     const void* w2, float* y2, int n2,
+                                     void* stream);
+
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
@@ -180,8 +217,20 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the table).
 void native_mmvq_il_tune(int rows);
+/// tests: the unrolled Q8_0 kernel for 2-4 columns (q8_v70_kernel) forced off (0) / on (1, on the cards that build it: sm_70, sm_86), -1 the default;
+/// true: the current card's calls of its shapes run it now
+bool native_mmvq_set_q8_unroll(int on);
 // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
+
+/// Single-pass 0-ULP Q8_0 Tensor Core multi-matrix MMVQ for T = 17..32 (1..3 matrices sharing x_q8_1;
+/// CUDA sm_80+, opt-in via STRATA_BATCH_WINDOW_PLANNER=1|2 on STRATA_WINDOW_MAX_T > 16 builds).
+/// Returns false without launching when disabled, unsupported, or outside T = 17..32.
+bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
+                                    const void* w0, float* y0, int n0,
+                                    const void* w1, float* y1, int n1,
+                                    const void* w2, float* y2, int n2,
+                                    void* stream);
 
 } // namespace strata::kernels

@@ -24,6 +24,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/kqp_amd.hpp"
 
 #include <cuda_runtime.h>
 
@@ -776,7 +777,6 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 }
 
-#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const SamplerSlotRow* rows,
                           int n_blocks, int2* __restrict__ cand) {
@@ -863,8 +863,6 @@ sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const S
     }
 }
 
-#endif
-
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
 __global__ void __launch_bounds__(32)
@@ -886,7 +884,6 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
-#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(32)
 sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const SamplerSlotRow* rows,
                            int gumbel, int* out) {
@@ -909,7 +906,6 @@ sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const Sa
     __syncwarp();
     sampled_tail_warp(sel_ids, sel_logit, k, p, 0, out + row.out_idx, ex);
 }
-#endif
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp): the MTP draft layer samples its draft with the
 // target's chain and the target's Philox draw.  Everything that varies per request or per round - the chain's
@@ -981,7 +977,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
-    if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
+    if (p.greedy || sampler_temperature_greedy(p.temperature)) {   // never launched for greedy requests; the argmax, defensively
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
         sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, ex, prob, sub_to_id);
@@ -1077,7 +1073,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     });
     __syncwarp();
     int n_keep = 1;
-    if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax as a point mass
+    if (p.greedy || sampler_temperature_greedy(p.temperature)) {   // never launched for greedy requests; the argmax as a point mass
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
         __syncwarp();
     } else {
@@ -1374,16 +1370,15 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
 #if defined(__HIPCC__)
-    (void) logits; (void) n_vocab; (void) rows; (void) n_rows; (void) out; (void) stream;
-    return false;
-#else
+    if (!strata::core::kqp_amd_sampler()) return false;
+#endif
     if (!logits || !rows || !out || n_vocab <= 0 || n_rows < 1 || n_rows > kSplitMaxRows ||
         sampled_path() != SampledPath::Split || stream_capturing(stream)) return false;
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
     if (n_blocks > kSplitMaxBlocks) return false;
     for (int i = 0; i < n_rows; ++i) {
         const auto& r = rows[i];
-        if (r.logits_row < 0 || r.out_idx < 0 || r.params.greedy || r.params.temperature <= 0.0f ||
+        if (r.logits_row < 0 || r.out_idx < 0 || r.params.greedy || sampler_temperature_greedy(r.params.temperature) ||
             (r.params.penalty_last_n > 0 && (!r.history || r.history_len <= 0))) return false;
     }
     const size_t entries = (size_t) n_rows * n_blocks * kSelMax;
@@ -1401,7 +1396,6 @@ bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow*
     if (e != cudaSuccess) { std::fprintf(stderr, "sample_tokens_slots launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
     if (stream == nullptr) cudaDeviceSynchronize();
     return true;
-#endif
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -1417,7 +1411,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
                                : 0;
-    if (p.greedy || p.temperature <= 0.0f) {
+    if (p.greedy || sampler_temperature_greedy(p.temperature)) {   // (a NaN or tiny temperature too: kSamplerMinTemperature)
         // Without penalties (shmem == 0: no window) on sm_90+, a cluster of CTAs per token - the same token; see
         // `sampler_greedy_cluster_kernel`.  STRATA_ARGMAX_MULTI=0: always the one-block kernel.
         static const bool multi = [] {
@@ -1520,7 +1514,7 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
             (n_tokens > 1 && dtok == nullptr)) return false;
     }
-    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
+    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || sampler_temperature_greedy(p.temperature)) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
     const int k = sampled_k(p.top_k, n_vocab);
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
@@ -1759,7 +1753,7 @@ spec_draft_merge_select_kernel(const int2* __restrict__ cand, int n_blocks, int 
         });
         __syncwarp();
         int n_keep = 1;
-        if (p.greedy || p.temperature <= 0.0f) {
+        if (p.greedy || sampler_temperature_greedy(p.temperature)) {
             if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
             __syncwarp();
         } else {

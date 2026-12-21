@@ -7,6 +7,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/ar_router_exact.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -110,6 +111,47 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 1] = seq[1];
     hist[c * 3 + 2] = seq[2];
 }
+
+__global__ void gdn_conv_commit_groups_kernel(GdnConvCommitGroups gg, const float* __restrict__ qkv, int C) {
+    const int g = (int) blockIdx.y;
+    if (g >= gg.n) return;
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C) return;
+    const int n = *gg.keep[g];
+    if (n <= 0) return;
+    float* hist = gg.conv[g];
+    const float* qkv_g = qkv + (size_t) gg.first[g] * (size_t) C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv_g[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+#if !defined(__HIPCC__)
+__global__ void gdn_conv_commit_groups_kernel(GdnGroups groups, long long conv_off, const float* __restrict__ qkv0, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int gi = (int) blockIdx.y;
+    const int n = *groups.keep[gi];
+    if (n <= 0) return;
+    float* hist = groups.state[gi] + conv_off;
+    const float* qkv = qkv0 + (size_t) groups.first[gi] * C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+#endif  // !__HIPCC__
 
 // `fast` of gdn_ab_body: bit 0 = STRATA_SMALL_UNR bit 1 (gdn_ab_fast).  The q4_lite 2048-wide read (STRATA_Q4_OPT) takes it on CUDA, as before.  A
 // HIP q4_lite build compiles it only for the STRATA_RDNA23 cards: there it also needs bit 1 (2), which gdn_ab_fast sets when q4_opt_enabled(), so
@@ -231,6 +273,13 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+}
+
+__global__ void __launch_bounds__(64) gdn_ab_slots_kernel(const float* x, const uint16_t* wa, const uint16_t* wb,
+                                                          const float* dt, const float* ssm, float* gate, float* beta, int heads) {
+    const int first = blockIdx.y * 2;
+    gdn_ab_body<2, true>(blockIdx.x, x + first * 2048, wa, wb, dt, ssm,
+                         gate + first * heads, beta + first * heads, 2048, heads, 2, 1);
 }
 
 // Wide tiled-8 GDN alpha/beta fallback (n_embd % 256 != 0): blockIdx.y covers 8-token tiles -> ZERO register spill.
@@ -1682,11 +1731,16 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 }  // namespace
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
-                 const unsigned long long* dst2) {
+                 const unsigned long long* dst2, int blocks) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    const int grid = (blocks > 0 && blocks <= 48 * 8) ? blocks : (48 * 8);
+    fetch_blobs_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
+}
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 const unsigned long long* dst2) {
+    fetch_blobs(src, n, dst, blob_bytes, cap, stream, dst2, 0);
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
@@ -2001,6 +2055,30 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
     check("or_u32_rows");
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+// 0 unknown, 1 default-on wave32 (gfx12: #3264; gfx1101: RX 7800 XT),
+// 2 other wave32 (opt-in via STRATA_MULTI_BLOCK_ARGMAX=1), 3 wave64 / unavailable
+int hip_head_ops_arch() {
+    static int arch[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 3;
+    if (arch[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.warpSize != 32) {
+            arch[dev] = 3;
+        } else if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
+            arch[dev] = 1;
+        } else {
+            arch[dev] = 2;
+        }
+    }
+    return arch[dev];
+}
+}  // namespace
+#endif
+
 bool multi_block_head_ops() {
 #if defined(STRATA_HIP_GFX906)
     return false;
@@ -2011,14 +2089,9 @@ bool multi_block_head_ops() {
     }();
     if (env == 0) return false;
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4: the only HIP target #3264 was run on), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
-    }
-    return arch[dev] == 1;
+    const int a = hip_head_ops_arch();
+    if (env == 1) return a == 1 || a == 2;   // opt-in on any wave32 HIP device
+    return a == 1;
 #else
     return true;
 #endif
@@ -2035,14 +2108,7 @@ bool argmax_rows_wanted() {
     }();
     if (env >= 0) return env != 0 && multi_block_head_ops();
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
-    }
-    return arch[dev] == 1 && multi_block_head_ops();
+    return multi_block_head_ops();
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
@@ -2101,6 +2167,28 @@ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t i
     window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
                                                                                     floor_cell);
     check("window_ids_floor");
+}
+
+namespace {
+__global__ void window_ids_floors_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
+                                         const int32_t* floor_cells) {
+    const int q = blockIdx.y;
+    int32_t* st = steps + q * 4;
+    const int n_kv = st[1];
+    const int start = strata::kernels::window_start(n_kv, window, floor_cells[q]);
+    const int width = n_kv - start;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
+        ids[q * stride + j] = start + j;
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+}
+}  // namespace
+
+void window_ids_floors(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cells,
+                       void* stream) {
+    window_ids_floors_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
+                                                                                     floor_cells);
+    check("window_ids_floors");
 }
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
@@ -2176,6 +2264,62 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+void gdn_conv_commit_groups(const GdnConvCommitGroups& groups, const float* qkv, int channels, void* stream) {
+    if (groups.n <= 0) return;
+    const dim3 grid((unsigned) ((channels + 255) / 256), (unsigned) groups.n);
+    gdn_conv_commit_groups_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(groups, qkv, channels);
+    check("gdn_conv_commit_groups");
+}
+
+#if !defined(__HIPCC__)
+void gdn_conv_commit_groups(const GdnGroups& groups, int64_t conv_off, const float* qkv, int channels, void* stream) {
+    if (groups.n < 1 || groups.n > kGdnGroupsMax || conv_off < 0 || !qkv || channels <= 0) {
+        std::fprintf(stderr, "gdn_conv_commit_groups: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.state[i] || !groups.keep[i] || groups.first[i] < 0) {
+            std::fprintf(stderr, "gdn_conv_commit_groups: invalid group %d\n", i);
+            std::exit(1);
+        }
+    }
+    gdn_conv_commit_groups_kernel<<<dim3((unsigned) ((channels + 255) / 256), (unsigned) groups.n), 256, 0,
+                                    (cudaStream_t) stream>>>(groups, (long long) conv_off, qkv, channels);
+    check("gdn_conv_commit_groups");
+}
+#endif  // !__HIPCC__
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_slots_kernel(GdnGroups groups, int64_t stride, int64_t offset,
+        const float* qkv, const float* hidden, const float* gate, const float* beta, int channels, int keys, int heads, int rows, int layers) {
+    const int slot = blockIdx.z / layers;
+    const int layer = blockIdx.z % layers;
+    const int count = *groups.keep[slot];
+    if (count <= 0 || count > groups.ntok[slot]) return;
+    float* state = groups.state[slot] + layer * stride;
+    const int row = layer * rows + groups.first[slot];
+    if (blockIdx.y < 4) {
+        gdn_step_commit_body(state, hidden + row * channels, channels, gate + row * heads, beta + row * heads, keys, heads, count);
+        return;
+    }
+    for (int channel = blockIdx.x * 32 * RG + threadIdx.y * 32 + threadIdx.x; channel < channels; channel += heads * 32 * RG) {
+        float* history = state + offset + channel * 3;
+        float values[3];
+#pragma unroll
+        for (int step = 0; step < 3; ++step) {
+            const int source = count + step;
+            values[step] = source < 3 ? history[source] : qkv[(row + source - 3) * channels + channel];
+        }
+#pragma unroll
+        for (int step = 0; step < 3; ++step) history[step] = values[step];
+    }
+}
+
+void gdn_commit_slots(GdnGroups groups, int64_t stride, int64_t offset, const float* qkv, const float* hidden,
+                      const float* gate, const float* beta, int channels, int keys, int heads, int rows, int layers, void* stream) {
+    gdn_commit_slots_kernel<<<dim3(heads, 5, layers * groups.n), dim3(32, RG), 0, (cudaStream_t)stream>>>(
+        groups, stride, offset, qkv, hidden, gate, beta, channels, keys, heads, rows, layers);
+    check("gdn_commit_slots");
+}
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
@@ -2267,6 +2411,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+    static const bool slots = [] { const char* flag = std::getenv("STRATA_AD102_GDN_COMMIT"); return flag && flag[0] == '1'; }();
+    if (slots && n_tok == 8 && n_embd == 2048) {
+        gdn_ab_slots_kernel<<<dim3(blocks, 4), 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);
+        check("gdn_ab_slots");
+        return;
+    }
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
@@ -2763,7 +2913,7 @@ constexpr int kResidentPlanMax =
     (kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used > 512) ? 1024
     : (kVerifyMaxT > 16 ? 512 : (kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow));
 static_assert(kVerifyNarrowT * 10 <= kResidentPlanNarrow, "resident_plan: one thread per entry");
-static_assert(kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used <= kResidentPlanMax, "resident_plan: one thread per entry");
+static_assert(kVerifyMaxT == 128 || kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used <= kResidentPlanMax, "resident_plan: one thread per entry");
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 1024 && kResidentPlanMax % 32 == 0, "resident_plan: at most 32 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
@@ -2970,6 +3120,40 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 #if defined(STRATA_Q4_OPT)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.
 // t1 and w64 kernels use zero __match_any_sync and work identically (0-ULP) on HIP gfx1201 (R9700)!
+// FAST_MATH=false (default, STRATA_AR_ROUTER_EXACT=0): stock IEEE expf / div (100% byte-identical).
+// FAST_MATH=true  (opt-in,  STRATA_AR_ROUTER_EXACT=1): .ftz subnormal flush + __expf + div.full.ftz.f32,
+//                 matching native_router.cu (--use_fast_math: --ftz=true --prec-div=false).
+__device__ __forceinline__ float ar_fast_ftz(float v) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("add.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(v), "f"(0.0f));
+    return r;
+#else
+    return (fabsf(v) < 1.175494351e-38f) ? 0.0f : v;
+#endif
+}
+
+__device__ __forceinline__ float ar_fast_sub_ftz(float a, float b) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("sub.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return ar_fast_ftz(a - b);
+#endif
+}
+
+__device__ __forceinline__ float ar_fast_div_ftz(float a, float b) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("div.full.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return a / b;
+#endif
+}
+
+template <bool FAST_MATH = false>
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -2978,7 +3162,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float v = logits[lane + i * 32];
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
@@ -3006,18 +3190,21 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
         }
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
-    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
+    const float w_raw = (lane < 8)
+        ? (FAST_MATH ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit)) : expf(sel_logit - top0_logit))
+        : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = w_raw / selected_sum;
+        weights[lane] = FAST_MATH ? ar_fast_div_ftz(w_raw, selected_sum) : (w_raw / selected_sum);
     }
     return sel_eid;
 }
 
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const float* logits_, int32_t* ids_, float* weights_,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3031,7 +3218,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int32_t* STRATA_PDL_RESTRICT res = res_;
     int32_t* STRATA_PDL_RESTRICT pl = pl_;
     const int lane = threadIdx.x;
-    const int32_t eid = topk_256x8_warp(logits, ids, weights);
+    const int32_t eid = topk_256x8_warp<FAST_MATH>(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
 #if defined(__HIPCC__)
     if (__any(lane < 8 && slot < 0)) {
@@ -3066,8 +3253,9 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)   // wave32 HIP: hip_compat emulates __match_any_sync / __any_sync with ballots
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3083,7 +3271,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     __shared__ int32_t s_ids[32];
     const int lane = threadIdx.x;
     const int tk = threadIdx.y;
-    const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
+    const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
     if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     __syncthreads();
     if (tk != 0) return;
@@ -3143,12 +3331,14 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
 }
 
 #else   // sm_60 / sm_61: no __match_any_sync; never launched there (route_and_plan_256x8_supported() is false), but every pass must see the kernel
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float*, int32_t*, float*, int,
     const int32_t*, const uint8_t*,
     const unsigned long long*, long long,
     int32_t*, long long, volatile uint32_t*) {}
 #endif
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3176,7 +3366,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     if (tid < 64) s_cnt[tid] = 0;
     if (tid == 0) s_err = 0;
 
-    const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
+    const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
     if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     __syncthreads();
 
@@ -3186,7 +3376,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     if (tid < n) {
         eid = s_ids[tid];
         slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
+        if (slot < 0) atomicExch(&s_err, 1);
         else atomicMin(&s_first[eid], tid);
     }
     __syncthreads();
@@ -3257,12 +3447,13 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     }
 }
 
-#endif  // !defined(__HIPCC__) for m4/m8
+#endif  // !__HIPCC__ || !STRATA_HIP_GFX906 for m4/m8
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
 // Ordering active expert groups by descending token count schedules heavy experts in wave 0 of MoE instead of
 // straggling in the tail. Clean PDL ordering: pdl_wait() before reading logits, pdl_trigger() after all writes.
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3292,7 +3483,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     if (tid == 0) s_err = 0;
 
     for (int tk = warp; tk < n_tok; tk += 16) {
-        const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
         if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     }
     __syncthreads();
@@ -3303,7 +3494,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     if (tid < n) {
         eid = s_ids[tid];
         const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
+        if (slot < 0) atomicExch(&s_err, 1);
         else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
     }
     __syncthreads();
@@ -3331,12 +3522,24 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     int rank_in_bin = 0;
     if (tid < 256) {
         my_cnt = s_cnt[tid];
-        if (my_cnt > 0) {
+        if (my_cnt > 64) {
+            atomicExch(&s_err, 1);
+            my_cnt = 0;
+        } else if (my_cnt > 0) {
             my_bin = 64 - my_cnt;
             rank_in_bin = atomicAdd(&s_bin_cnt[my_bin], 1);
         }
     }
     __syncthreads();
+    if (s_err != 0) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        __syncthreads();
+        pdl_trigger();
+        return;
+    }
 
     int b_pack = 0;
     int b_pref = 0;
@@ -3392,6 +3595,165 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err;
 #endif
 }
+#if STRATA_VERIFY_MAX_T > 64
+// Wide-128 fused router top-8 (256 experts) + exact 128-bin O(n) descending-count LPT all-resident plan
+// (n_tok in 65..128, n <= 1024). Launched with dim3(32, 16) = 512 threads (each thread handles 2 entries).
+template <bool FAST_MATH = false>
+__global__ void __launch_bounds__(512) route_and_plan_256x8_w128_kernel(
+    const float* logits_, int32_t* ids_, float* weights_, int n_tok,
+    const int32_t* res_, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob,
+    int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    float* STRATA_PDL_RESTRICT weights = weights_;
+    const int32_t* STRATA_PDL_RESTRICT res = res_;
+    int32_t* STRATA_PDL_RESTRICT pl = pl_;
+    __shared__ int32_t s_ids[1024];
+    __shared__ int32_t s_cnt[256];
+    __shared__ int32_t s_grp_start[256];
+    __shared__ int32_t s_bin_cnt[128];
+    __shared__ int32_t s_bin_grp_base[128];
+    __shared__ int32_t s_bin_ent_base[128];
+    __shared__ int32_t s_wsum[4];
+    __shared__ int32_t s_err;
+
+    const int lane = (int) threadIdx.x;
+    const int warp = (int) threadIdx.y;
+    const int tid = warp * 32 + lane;
+    if (tid < 256) s_cnt[tid] = 0;
+    if (tid < 128) s_bin_cnt[tid] = 0;
+    if (tid == 0) s_err = 0;
+
+    for (int tk = warp; tk < n_tok; tk += 16) {
+        const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
+    }
+    __syncthreads();
+
+    const int n = n_tok * 8;
+    int32_t eid0 = -1, eid1 = -1;
+    int32_t rank0 = 0, rank1 = 0;
+    if (tid < n) {
+        eid0 = s_ids[tid];
+        const int32_t slot0 = (eid0 >= 0 && eid0 < 256) ? res[eid0] : -1;
+        if (slot0 < 0) atomicExch(&s_err, 1);
+        else rank0 = atomicAdd(&s_cnt[eid0], 1);
+    }
+    if (tid + 512 < n) {
+        eid1 = s_ids[tid + 512];
+        const int32_t slot1 = (eid1 >= 0 && eid1 < 256) ? res[eid1] : -1;
+        if (slot1 < 0) atomicExch(&s_err, 1);
+        else rank1 = atomicAdd(&s_cnt[eid1], 1);
+    }
+    __syncthreads();
+    if (s_err != 0) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        __syncthreads();
+        pdl_trigger();
+        return;
+    }
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    int my_cnt = 0;
+    int my_bin = 0;
+    int rank_in_bin = 0;
+    if (tid < 256) {
+        my_cnt = s_cnt[tid];
+        if (my_cnt > 128) {
+            atomicExch(&s_err, 1);
+            my_cnt = 0;
+        } else if (my_cnt > 0) {
+            my_bin = 128 - my_cnt;
+            rank_in_bin = atomicAdd(&s_bin_cnt[my_bin], 1);
+        }
+    }
+    __syncthreads();
+    if (s_err != 0) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        __syncthreads();
+        pdl_trigger();
+        return;
+    }
+
+    int b_pack = 0;
+    int b_pref = 0;
+    if (tid < 128) {
+        const int bg = s_bin_cnt[tid];
+        const int be = bg * (128 - tid);
+        b_pack = (be << 16) | bg;
+        b_pref = b_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, b_pref, d);
+            if (lane >= d) b_pref += up;
+        }
+        if (lane == 31) s_wsum[warp] = b_pref;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        int carry = 0;
+        for (int w = 0; w < warp; ++w) carry += s_wsum[w];
+        b_pref += carry;
+        const int excl = b_pref - b_pack;
+        s_bin_grp_base[tid] = excl & 0xffff;
+        s_bin_ent_base[tid] = excl >> 16;
+        if (tid == 127) {
+            const int n_grp = b_pref & 0xffff;
+            start[n_grp] = n;
+            start2[0] = n;
+            counts[0] = n_grp;
+            counts[1] = n;
+            counts[2] = 0;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 256 && my_cnt > 0) {
+        const int grp_idx = s_bin_grp_base[my_bin] + rank_in_bin;
+        const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
+        const int32_t slot = res[tid];
+        s_grp_start[tid] = ent_start;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        const int out_idx = s_grp_start[eid0] + rank0;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid >> 3;
+    }
+    if (tid + 512 < n) {
+        const int idx = tid + 512;
+        const int out_idx = s_grp_start[eid1] + rank1;
+        dst[out_idx] = idx;
+        tok[out_idx] = idx >> 3;
+    }
+    __syncthreads();
+    pdl_trigger();
+#else
+    (void) logits_; (void) ids_; (void) weights_; (void) n_tok; (void) res_; (void) cache_base;
+    (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err;
+#endif
+}
+#endif  // STRATA_VERIFY_MAX_T > 64
 #endif  // STRATA_VERIFY_MAX_T >= 16
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
@@ -3427,7 +3789,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
     if (tid < n) {
         eid = s_ids[tid];
         const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
+        if (slot < 0) atomicExch(&s_err, 1);
         else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
     }
     __syncthreads();
@@ -3536,7 +3898,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
 #endif
 
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)   // wave32 HIP as m4/m8
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
@@ -3631,7 +3993,9 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
+#endif   // !__HIPCC__ || !STRATA_HIP_GFX906 for resident_plan_warp_kernel
 
+#if !defined(__HIPCC__)
 // Opt-in single-launch 65-CTA 0-ULP fused router GEMV (+ aux CTA) + top-8 (+ optional all-resident plan)
 // for q4_lite (N=2048, NE=256, K=8, NT in {1, 5, 6, 7, 8}; STRATA_ROUTER_FUSED=1).
 // - R=4 rows/CTA -> 64 router CTAs + 1 aux CTA = 65 CTAs (64 if w_aux == nullptr); 4x less X L2 traffic.
@@ -3658,7 +4022,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float v = __ldcg(logits + lane + i * 32);
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
@@ -3687,7 +4051,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
     const float w_raw = (lane < 8)
-        ? (FAST_MATH ? __expf(sel_logit - top0_logit) : expf(sel_logit - top0_logit))
+        ? (FAST_MATH ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit)) : expf(sel_logit - top0_logit))
         : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
@@ -3695,12 +4059,12 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = FAST_MATH ? q81_div(w_raw, selected_sum) : (w_raw / selected_sum);
+        weights[lane] = FAST_MATH ? ar_fast_div_ftz(w_raw, selected_sum) : (w_raw / selected_sum);
     }
     return sel_eid;
 }
 
-template <int NT, int R, bool PLAN>
+template <int NT, int R, bool PLAN, bool FAST_MATH = !PLAN>
 __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const float* x_, int64_t ldx,
     const uint16_t* w_, float* y_, int64_t ldy,
@@ -3847,8 +4211,8 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
         (void) res_; (void) cache_base; (void) slot_off; (void) blob;
         (void) pl_; (void) capx; (void) plan_err;
         if (warp < NT) {
-            topk_256x8_warp_cg<true>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                     weights + (size_t) warp * 8, lane);
+            topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
+                                          weights + (size_t) warp * 8, lane);
         }
         return;
     } else {
@@ -3864,7 +4228,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
         if constexpr (NT == 1) {
             if (warp != 0) return;
-            const int32_t eid = topk_256x8_warp_cg<false>(y, ids, weights, lane);
+            const int32_t eid = topk_256x8_warp_cg<FAST_MATH>(y, ids, weights, lane);
             const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
             if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
                 if (lane == 0) {
@@ -3897,8 +4261,8 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             if (t == 0) smem.plan.s_err = 0;
 
             if (warp < NT) {
-                const int32_t sel_eid = topk_256x8_warp_cg<false>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                                                   weights + (size_t) warp * 8, lane);
+                const int32_t sel_eid = topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
+                                                                       weights + (size_t) warp * 8, lane);
                 if (lane < 8) smem.plan.s_ids[warp * 8 + lane] = sel_eid;
             }
             __syncthreads();
@@ -3909,7 +4273,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             if (t < n) {
                 eid = smem.plan.s_ids[t];
                 slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-                if (slot < 0) smem.plan.s_err = 1;
+                if (slot < 0) atomicExch(&smem.plan.s_err, 1);
                 else atomicMin(&smem.plan.s_first[eid], t);
             }
             __syncthreads();
@@ -3983,7 +4347,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err; (void) ctr_;
 #endif
 }
-#endif   // !__HIPCC__ for resident_plan_warp_kernel and router_gemv_and_plan_256x8_kernel
+#endif   // !__HIPCC__ for router_gemv_and_plan_256x8_kernel
 #endif   // STRATA_Q4_OPT
 
 template <int NT>
@@ -4210,8 +4574,197 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
 }
+__global__ void resident_plan_pcie_fallback_kernel(uint32_t* skip, uint32_t* dev_skip_host) {
+    if (skip != nullptr) *skip = 0;
+    if (dev_skip_host != nullptr) {
+        *(volatile uint32_t*) dev_skip_host = 0u;
+        __threadfence_system();
+    }
+}
+template <int NT>
+__global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
+    const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res, int n_expert,
+    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+    const unsigned long long* __restrict__ host_alias, int max_m,
+    int32_t* __restrict__ pl, long long capx, long long dst2_off,
+    uint32_t* skip, uint32_t ring, uint32_t* dev_skip_host) {
+    constexpr int NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_hit_excl[NT];
+    __shared__ int32_t s_miss_excl[NT];
+    __shared__ int32_t s_hit_wsum[NW];
+    __shared__ int32_t s_miss_wsum[NW];
+    __shared__ int s_bad;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    int32_t eid = -1;
+    int32_t slot = -1;
+    unsigned long long alias = 0ull;
+    bool is_hit = false;
+    bool is_miss = false;
+    if (tid < n) {
+        eid = ids[tid];
+        s_ids[tid] = eid;
+        if (eid < 0 || eid >= n_expert) {
+            atomicOr(&s_bad, 1);
+        } else {
+            slot = res[eid];
+            if (slot >= 0) {
+                is_hit = true;
+            } else {
+                alias = host_alias[eid];
+                if (alias == 0ull) atomicOr(&s_bad, 1);
+                else is_miss = true;
+            }
+        }
+    } else {
+        s_ids[tid] = -1;
+    }
+    __syncthreads();
+    if (s_bad) {
+        if (tid == 0) {
+            if (skip != nullptr) *skip = 0;
+            if (dev_skip_host != nullptr) {
+                *(volatile uint32_t*) dev_skip_host = 0u;
+                __threadfence_system();
+            }
+        }
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = (tid < n && first_j == tid);
+    const int hit_pack = (is_first && is_hit) ? ((count_same << 16) | 1) : 0;
+    const int miss_pack = (is_first && is_miss) ? ((count_same << 16) | 1) : 0;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int hpref = hit_pack;
+    int mpref = miss_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int hup = __shfl_up_sync(0xffffffffu, hpref, d);
+        const int mup = __shfl_up_sync(0xffffffffu, mpref, d);
+        if (lane >= d) { hpref += hup; mpref += mup; }
+    }
+    s_hit_excl[tid] = hpref - hit_pack;
+    s_miss_excl[tid] = mpref - miss_pack;
+    if (lane == 31) {
+        s_hit_wsum[warp] = hpref;
+        s_miss_wsum[warp] = mpref;
+    }
+    __syncthreads();
+
+    int hit_tot_all = 0;
+    int miss_tot_all = 0;
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        hit_tot_all += s_hit_wsum[w];
+        miss_tot_all += s_miss_wsum[w];
+    }
+    const int hit_groups = hit_tot_all & 0xffff;
+    const int hit_entries = hit_tot_all >> 16;
+    const int miss_groups = miss_tot_all & 0xffff;
+    if (miss_groups > max_m) {
+        if (tid == 0) {
+            if (skip != nullptr) *skip = 0;
+            if (dev_skip_host != nullptr) {
+                *(volatile uint32_t*) dev_skip_host = 0u;
+                __threadfence_system();
+            }
+        }
+        return;
+    }
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    auto* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    auto* ptr2 = ptr + capx;
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    auto* dst2 = reinterpret_cast<unsigned long long*>(pl + dst2_off);
+
+    if (is_first) {
+        if (is_hit) {
+            int tot = s_hit_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < warp) tot += s_hit_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        } else {
+            int tot = s_miss_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < warp) tot += s_miss_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = hit_entries + (tot >> 16);
+            ptr2[grp_idx] = alias;
+            start2[grp_idx] = ent_start;
+            dst2[grp_idx] = 0ull;   // fixed placement: staging slot only, never a VRAM cache slot
+        }
+    }
+    if (tid < n) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = is_hit ? s_hit_excl[first_j] : s_miss_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (w < fj_warp) fj_tot += is_hit ? s_hit_wsum[w] : s_miss_wsum[w];
+        }
+        const int out_idx = (is_hit ? 0 : hit_entries) + (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    if (tid == 0) {
+        start[hit_groups] = hit_entries;
+        start2[miss_groups] = n;
+        counts[0] = hit_groups;
+        counts[1] = n;
+        counts[2] = miss_groups;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        if (skip != nullptr) *skip = ring;
+        if (dev_skip_host != nullptr) {
+            *(volatile uint32_t*) dev_skip_host = 1u;
+            __threadfence_system();
+        }
+    }
+}
 }  // namespace
 
+#if defined(STRATA_Q4_OPT) && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// wave32 HIP cards that q4_opt_enabled() switches on (STRATA_RDNA23, the Strix Halo, STRATA_XTX_Q4, STRATA_Q4_ARCH), except the R9700, which has
+// its own route_and_plan_256x8 below: the fused router / plan kernels run as on CUDA, plain launches (no PDL).  A wave64 device keeps the
+// two-launch path.
+static bool hip_wave32_route_plan() {
+    if (strata::core::r9700_q4_active()) return false;
+    if (!strata::core::q4_opt_enabled()) return false;
+    int dev = 0, warp = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
+    return warp == 32;
+}
+#endif
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
@@ -4247,8 +4800,14 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
+        // wave32 HIP, as on CUDA, for the q4_lite shape only (k == 8): the kernel's n == k path takes one token's top-k as distinct, which
+        // the 256 x 8 router guarantees; another shape keeps the general kernel
+        if (n_entries <= 32 && k == 8 && hip_wave32_route_plan()) {
+#else
         if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#endif
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -4596,21 +5155,33 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
     cudaStream_t st = (cudaStream_t) stream;
-    if (n_tok == 1) {
-        launch_router_plan(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), st,
-                   logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
-    } else if (n_tok <= 4) {
-        launch_router_plan(route_and_plan_256x8_m4_kernel, dim3(1), dim3(32, n_tok), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
-    } else if (n_tok <= 8) {
-        launch_router_plan(route_and_plan_256x8_m8_kernel, dim3(1), dim3(32, n_tok), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    const bool fast_math = strata::core::ar_router_exact_fused();
+    auto dispatch_n = [&](auto fm_tag) {
+        (void) fm_tag;
+        constexpr bool FM = decltype(fm_tag)::value;
+        if (n_tok == 1) {
+            launch_router_plan(route_and_plan_256x8_t1_kernel<FM>, dim3(1), dim3(32), st,
+                       logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else if (n_tok <= 4) {
+            launch_router_plan(route_and_plan_256x8_m4_kernel<FM>, dim3(1), dim3(32, n_tok), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else if (n_tok <= 8) {
+            launch_router_plan(route_and_plan_256x8_m8_kernel<FM>, dim3(1), dim3(32, n_tok), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #if STRATA_VERIFY_MAX_T >= 16
-    } else {
-        launch_router_plan(route_and_plan_256x8_w64_kernel, dim3(1), dim3(32, 16), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+#if STRATA_VERIFY_MAX_T > 64
+        } else if (n_tok > 64) {
+            launch_router_plan(route_and_plan_256x8_w128_kernel<FM>, dim3(1), dim3(32, 16), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #endif
-    }
+        } else {
+            launch_router_plan(route_and_plan_256x8_w64_kernel<FM>, dim3(1), dim3(32, 16), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+#endif
+        }
+    };
+    if (fast_math) dispatch_n(std::true_type{});
+    else dispatch_n(std::false_type{});
     check("route_and_plan_256x8");
 }
 
@@ -4664,39 +5235,51 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     cudaStream_t st = (cudaStream_t) stream;
     const dim3 grid(w_aux != nullptr ? 65u : 64u);
     const dim3 block(256u);
-    auto dispatch_t = [&](auto plan_tag) {
+    auto dispatch_t = [&](auto plan_tag, auto fm_tag) {
         (void) plan_tag;
+        (void) fm_tag;
         constexpr bool P = decltype(plan_tag)::value;
+        constexpr bool FM = decltype(fm_tag)::value;
         switch (n_tok) {
-            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P>, grid, block, 0, st,
+            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P>, grid, block, 0, st,
+            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P>, grid, block, 0, st,
+            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P>, grid, block, 0, st,
+            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P>, grid, block, 0, st,
+            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
                                 x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                 res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
         }
     };
-    if (do_plan) dispatch_t(std::true_type{});
-    else dispatch_t(std::false_type{});
+    if (do_plan) {
+        if (strata::core::ar_router_use_fast_math(true, strata::core::ar_router_exact_mode())) {
+            dispatch_t(std::true_type{}, std::true_type{});
+        } else {
+            dispatch_t(std::true_type{}, std::false_type{});
+        }
+    } else {
+        dispatch_t(std::false_type{}, std::true_type{});
+    }
     check("router_gemv_and_plan_256x8");
     return true;
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 (t1 + w64 LPT) on R9700 only; the router_gemv kernels are CUDA-only
+#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
+                                // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv kernels are CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
-    return strata::core::r9700_q4_active() &&
-           strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+    if (strata::core::r9700_q4_active()) return strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+#endif
+#if !defined(STRATA_HIP_GFX906)
+    return hip_wave32_route_plan();
 #else
     return false;
 #endif
@@ -4706,19 +5289,41 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
+  if (strata::core::r9700_q4_active()) {
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tok == 1) {
-        route_and_plan_256x8_t1_kernel<<<dim3(1), dim3(32), 0, st>>>(
+        route_and_plan_256x8_t1_kernel<false><<<dim3(1), dim3(32), 0, st>>>(
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else {
         static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
         if (vsort_mode > 0 && n_tok <= 64) {
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, vsort_mode);
-        } else {
-            route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
+        } else if (n_tok <= 64) {
+            route_and_plan_256x8_w64_kernel<false><<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
+    }
+    check("route_and_plan_256x8");
+    return;
+  }
+#endif
+#if !defined(STRATA_HIP_GFX906)
+    cudaStream_t st = (cudaStream_t) stream;
+    volatile uint32_t* err = (volatile uint32_t*) plan_err;
+    if (n_tok == 1) {
+        route_and_plan_256x8_t1_kernel<false><<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
+    } else if (n_tok <= 4) {
+        route_and_plan_256x8_m4_kernel<false><<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                              plan, capx, err);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x8_m8_kernel<false><<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                              plan, capx, err);
+#if STRATA_VERIFY_MAX_T >= 16
+    } else if (n_tok <= 64) {
+        route_and_plan_256x8_w64_kernel<false><<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                            plan, capx, err);
+#endif
     }
     check("route_and_plan_256x8");
 #else
@@ -4754,6 +5359,28 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+void resident_plan_pcie(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                        const unsigned long long* host_alias_layer, int max_m, int32_t* plan, long long capx,
+                        long long dst2_off, uint32_t* skip, uint32_t ring, uint32_t* dev_skip_host, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    if (n_expert <= 0 || n_entries < 0 || n_entries > kResidentPlanMax || n_entries > capx || k <= 0 || max_m < 0 ||
+        res_layer == nullptr || host_alias_layer == nullptr || plan == nullptr) {
+        resident_plan_pcie_fallback_kernel<<<1, 1, 0, st>>>(skip, dev_skip_host);
+        check("resident_plan_pcie_fallback");
+        return;
+    }
+    if (n_entries > kResidentPlanNarrow) {
+        resident_plan_pcie_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, st>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, host_alias_layer, max_m,
+            plan, capx, dst2_off, skip, ring, dev_skip_host);
+    } else {
+        resident_plan_pcie_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, st>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, host_alias_layer, max_m,
+            plan, capx, dst2_off, skip, ring, dev_skip_host);
+    }
+    check("resident_plan_pcie");
 }
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {

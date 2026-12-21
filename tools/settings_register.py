@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "engine/sycl/include")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
@@ -50,16 +50,18 @@ LAUNCH_KEY = "launch_settings"
 LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
-# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag, RuntimeConfig::value ...
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact|RuntimeConfig::value)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+# RuntimeConfig::resolve (runtime_config.hpp) reads settings through local lookup/flag/number/truthy lambdas
+RUNTIME_CFG_RE = re.compile(r'\b((?:lookup|flag|number|truthy)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
 ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
+FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri", "flag", "truthy"}
+INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env", "number"}
 FLOAT_FNS = {"env_num", "env_f"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
@@ -258,13 +260,19 @@ def _analyze(lines, i, name, fn, col):
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
-        if short in ("env_on", "env_flag"):
+        if short in ("env_on", "env_flag", "truthy"):
             return "flag", "off", "unset is off"
+        if short == "flag":
+            d = "off" if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
+            return "flag", d, arg or "false"
         if short == "kva_env_flag":
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
             return "flag", d, arg
         if short == "env_tri":
             return "flag", None, "unset / 0 / non-zero"
+        if short == "number":
+            vo = re.search(r"\.value_or\(\s*(" + _NUM + r")\s*\)", first)
+            return "int", None, (_num_clean(vo.group(1)) if vo else None)
         if short in INT_FNS:
             return "int", None, (_num_clean(arg) if arg else None)
         if short in FLOAT_FNS:
@@ -277,7 +285,7 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    cut = re.search(r'(?:getenv|RuntimeConfig::value|lookup)\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
@@ -310,7 +318,7 @@ def _analyze(lines, i, name, fn, col):
             default_state = "off"
         elif not on and not off:
             # presence only: getenv("X") != nullptr (set = on) / == nullptr (set = off)
-            pres = re.match(r'getenv\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
+            pres = re.match(r'(?:getenv|RuntimeConfig::value|lookup)\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
             if pres:
                 default_state = "off" if pres.group(1) == "!=" else "on"
     elif kind in ("int", "float"):
@@ -336,7 +344,10 @@ def scan_engine():
         for i, l in enumerate(lines):
             if "STRATA_" not in l:
                 continue
-            for m in [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]:
+            matches = [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]
+            if rel == "engine/include/strata/program/runtime_config.hpp":
+                matches.extend(RUNTIME_CFG_RE.finditer(l))
+            for m in matches:
                 fn, name = m.group(1), m.group(2)
                 if states is None:
                     states = _pp_states(lines)
@@ -592,6 +603,15 @@ def render_page(entries):
     ]
     for e in roll:
         out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {e.get('since') or '-'} | {_doc_links(e)} |")
+    out += [
+        "",
+        "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or",
+        "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), for the K-quant GGUF tiers only (turning them on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start, fix planned), and a single chat also gets `--lookup-max-t 12`. Setting any of their",
+        "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
+        "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
+        "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).",
+        "`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).",
+    ]
     ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
     if ling:
         out += [
