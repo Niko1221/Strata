@@ -978,6 +978,18 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
+#if defined(STRATA_GPU_METAL)
+    // THE METAL DECODE WINDOW KEEPS ITS OWN K/V AND INDEXER per QSA layer (engine/metal/src/engine/window.cpp), sized by
+    // the same max cells, and points the session's QSA states at them (Window::bind_session / bind_draft), so the
+    // session's own pools would never be used.  On Metal a session buffer is one shared MTLBuffer in the residency set,
+    // resident in full whether touched or not (measured: 6.0 GiB of K/V pools at 262K), so its QSA states carry no K/V
+    // pools and no pooled indexer keys.  Until the window binds a state, `n_slots == 0` makes a conversation-snapshot
+    // copy refuse it (conversation_snapshot.cpp `valid`) instead of reading null pools.
+    (void) ring_cells;
+    p.slots = 0;
+    p.pooled_rows = 0;
+    return p;
+#endif
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -1218,6 +1230,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const bool slot_vmm = !use_shared && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 && ring_cells <= 0;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
     float* idx_vmm_ptr = nullptr;
+#if defined(STRATA_GPU_METAL)
+    // no pools (kv_plan): the pool pointers stay null rather than aliasing the page table that follows.  (Neither branch
+    // below applies on Metal: shared_kv_pool_enabled() and vmm_available() are false there.)
+    if (p.slots == 0) {
+    } else
+#endif
     if (use_shared) {
         const SharedKvLayer& ly = shared_arena->layers[(size_t) shared_layer_idx];
         st.k_pool = ly.k_pool; st.v_pool = ly.v_pool;
@@ -1372,6 +1390,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.idx_pooled = idx_vmm_ptr;
         st.idx_pooled_allocation = st.idx_pooled;
         st.idx_pooled_allocation_bytes = (size_t) ((uint64_t) p.pooled_rows * (uint64_t) s.idx_dim * sizeof(float));
+#if defined(STRATA_GPU_METAL)
+    } else if (p.pooled_rows == 0) {
+        // none on Metal (kv_plan): null, not an alias of block_pos (the window binds its own pooled keys)
+        st.idx_pooled = nullptr;
+        st.idx_pooled_allocation = nullptr;
+        st.idx_pooled_allocation_bytes = 0;
+#endif
     } else {
         const uint64_t idx_pooled_begin = c.used;
         st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
