@@ -346,9 +346,10 @@ struct Verify {
 
     std::vector<int> step(const Model& m, State& s, int anchor, int remaining,
                           std::mt19937_64& rng, const Sampling& sampling = {},
-                          const std::vector<int32_t>& history = {}, int eos = -1) {
+                          const std::vector<int32_t>& history = {}, int eos = -1, int eot = -1) {
         const int pos = s.pos;
-        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1), sampling, history);
+        const int budget = draft_budget(limit, remaining, s.ctx - pos);
+        auto ids = g_dflash->propose(anchor, pos, budget - 1, sampling, history);
         if (std::getenv("MUSE_DFLASH_TRACE")) {
             std::fprintf(stderr, "draft anchor=%d pos=%d ids:", anchor, pos);
             for (int v : ids) std::fprintf(stderr, " %d", v);
@@ -363,7 +364,7 @@ struct Verify {
         k_scale<<<(n * vocab + 255) / 256, 256>>>(rows, n * vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<(n * vocab + 255) / 256, 256>>>(rows, n * vocab, m.softcap);
         CK(cudaMemcpy(scores.data(), rows, (size_t) n * vocab * sizeof(float), cudaMemcpyDeviceToHost));
-        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos);
+        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos, eot);
         const int keep = result.keep;
         pending = result.pending;
         written = pos + n;
@@ -1110,6 +1111,38 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "strata-muse: ready: %s K / V at %d positions, %.2f GiB free of %.2f GiB\n",
                  kv_mode < 3 ? (kv_mode == 0 ? "fp32" : kv_mode == 1 ? "fp16" : "q8") : "q4", ctx, (double) free_b / (1 << 30),
                  (double) total_b / (1 << 30));
+    if (draft && draft_tokens == 0) {
+        // --draft-tokens auto must also tune in serve mode, before the protocol loop starts. The state is
+        // rewound to position 0 after the sweep; every KV cell it wrote is overwritten by the first request.
+        int best_n = 4;
+        double best_tps = -1.0;
+        std::vector<float> tlg((size_t) m.n_vocab);
+        for (int n = 2; n <= 7; ++n) {
+            verify.init(m, n);
+            s.pos = 0;
+            g_dflash->span.end = 0;
+            forward_batch(m, s, kCalibPrompt, (int) (sizeof(kCalibPrompt) / sizeof(kCalibPrompt[0])), true);
+            std::mt19937_64 tune_rng(0);
+            const auto t0 = std::chrono::steady_clock::now();
+            int got = 0;
+            for (int g = 0; g < 24 && s.pos < s.ctx; ++g) {
+                CK(cudaMemcpy(tlg.data(), s.logits, tlg.size() * 4, cudaMemcpyDeviceToHost));
+                const int id = (int) (std::max_element(tlg.begin(), tlg.end()) - tlg.begin());
+                const auto blk = verify.step(m, s, id, 24 - g, tune_rng);
+                got += (int) blk.size();
+                g += (int) blk.size() - 1;
+            }
+            const double ms = ms_since(t0);
+            const double tps = 1000.0 * (double) got / std::max(1.0, ms);
+            std::fprintf(stderr, "draft-tune: n=%d %.2f t/s\n", n, tps);
+            if (tps > best_tps) { best_tps = tps; best_n = n; }
+        }
+        verify.init(m, best_n);
+        draft_tokens = best_n;
+        s.pos = 0;
+        g_dflash->span.end = 0;
+        std::fprintf(stderr, "draft-tune: chose n=%d (%.2f t/s)\n", best_n, best_tps);
+    }
     if (serve_mode) {
         if (!mmproj_path.empty()) {   // the img= path of the protocol needs the encoder before READY
             g_vision.reset(new strata::glimmer::GlimmerVision());
@@ -1172,40 +1205,6 @@ int run(int argc, char** argv) {
         return 0;
     }
 
-    if (draft && draft_tokens == 0) {
-        // --draft-tokens auto: time draft lengths 2..7 on a short fixed prompt and keep the best. The state is
-        // rewound to position 0 after tuning; every KV cell the sweep wrote is overwritten by the real prompt.
-        // (--tier-hot auto has already swept n together with the tier depths and set draft_tokens, so this block
-        // only runs for a fixed --tier-hot.)
-        int best_n = 4;
-        double best_tps = -1.0;
-        std::vector<float> tlg((size_t) m.n_vocab);
-        for (int n = 2; n <= 7; ++n) {
-            verify.init(m, n);
-            s.pos = 0;
-            g_dflash->span.end = 0;   // the sweep rewinds between arms
-            forward_batch(m, s, kCalibPrompt, (int) (sizeof(kCalibPrompt) / sizeof(kCalibPrompt[0])), true);
-            std::mt19937_64 tune_rng(0);
-            const auto t0 = std::chrono::steady_clock::now();
-            int got = 0;
-            for (int g = 0; g < 24 && s.pos < s.ctx; ++g) {
-                CK(cudaMemcpy(tlg.data(), s.logits, tlg.size() * 4, cudaMemcpyDeviceToHost));
-                const int id = (int) (std::max_element(tlg.begin(), tlg.end()) - tlg.begin());
-                const auto blk = verify.step(m, s, id, 24 - g, tune_rng);
-                got += (int) blk.size();
-                g += (int) blk.size() - 1;
-            }
-            const double ms = ms_since(t0);
-            const double tps = 1000.0 * (double) got / std::max(1.0, ms);
-            std::fprintf(stderr, "draft-tune: n=%d %.2f t/s\n", n, tps);
-            if (tps > best_tps) { best_tps = tps; best_n = n; }
-        }
-        verify.init(m, best_n);
-        draft_tokens = best_n;
-        s.pos = 0;
-        g_dflash->span.end = 0;
-        std::fprintf(stderr, "draft-tune: chose n=%d (%.2f t/s)\n", best_n, best_tps);
-    }
     std::vector<int> ids = parse_ids(tokens_s);
     if (ids.empty()) {
         std::fprintf(stderr, "strata-muse: --tokens or --ids-file needs at least one id\n");
@@ -1244,6 +1243,13 @@ int run(int argc, char** argv) {
                          (int) m.n_embd);
             return 1;
         }
+        const int64_t image_need = (int64_t) res.n_tokens + 2 + (int64_t) ids.size() + n_gen;
+        if (image_need > s.ctx) {
+            std::fprintf(stderr,
+                         "strata-muse: the image rows, boundary tokens, prompt and its %d new tokens need %lld of %d context positions\n",
+                         n_gen, (long long) image_need, s.ctx);
+            return 2;
+        }
         const int width = (int) m.n_embd;
         const int32_t b0 = image_boundary("MUSE_IMAGE_START", 200080), b1 = image_boundary("MUSE_IMAGE_END", 200081);
         forward_batch(m, s, &b0, 1, false);
@@ -1275,7 +1281,7 @@ int run(int argc, char** argv) {
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
         if (best == eos_stop || best == eot_stop) break;
         if (g_dflash) {
-            const auto block = verify.step(m, s, best, n_gen - g, greedy_rng);
+            const auto block = verify.step(m, s, best, n_gen - g, greedy_rng, Sampling{}, {}, eos_stop, eot_stop);
             gen.insert(gen.end(), block.begin(), block.end());
             g += (int) block.size() - 1;
             continue;

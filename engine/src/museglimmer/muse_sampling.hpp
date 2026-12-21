@@ -47,6 +47,11 @@ inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<i
     return idx[keep - 1];
 }
 
+/// A verifier call may forward the anchor plus drafts, never past the context.
+inline int draft_budget(int limit, int remaining, int context_room) {
+    return std::max(1, std::min(limit, std::min(remaining, context_room)));
+}
+
 // ids[0] is an already emitted anchor and is included in history.
 // scores[j] predicts ids[j+1]. Each visited row samples from the target,
 // regardless of the draft distribution. A miss is the next anchor, not a
@@ -58,7 +63,7 @@ struct VerifiedPrefix {
 
 inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* scores, int vocab,
                                     const Sampling& sampling, const std::vector<int32_t>& history,
-                                    std::mt19937_64& rng, int eos) {
+                                    std::mt19937_64& rng, int eos, int eot = -1) {
     VerifiedPrefix result;
     std::vector<int32_t> hist;
     if (sampling.last_n != 0) {
@@ -78,7 +83,7 @@ inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* sc
             break;
         }
         ++result.keep;
-        if (id == eos) break;
+        if ((eos >= 0 && id == eos) || (eot >= 0 && id == eot)) break;
         if (sampling.last_n != 0) hist.push_back(id);
     }
     return result;

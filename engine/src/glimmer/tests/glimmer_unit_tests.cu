@@ -20,6 +20,7 @@
 #include <vector>
 #include "../glimmer_vision.hpp"
 #include "../glimmer_model.hpp"
+#include "../glimmer_protocol.hpp"
 #define private public
 #include "../glimmer_engine.hpp"
 #undef private
@@ -4578,6 +4579,16 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
 
 } // namespace
 
+static void test_image_placeholder_policy() {
+    if (image_placeholder_error(0, 0) != nullptr || image_placeholder_error(0, 1) != nullptr ||
+        image_placeholder_error(1, 1) != nullptr || image_placeholder_error(2, 2) != nullptr ||
+        image_placeholder_error(0, 2) == nullptr || image_placeholder_error(1, 2) == nullptr ||
+        image_placeholder_error(2, 1) == nullptr) {
+        throw std::runtime_error("image placeholder policy mismatch");
+    }
+    std::printf("[glimmer_unit_tests] image placeholder policy passes\n");
+}
+
 int main() {
     try {
         int dev_count = 0;
@@ -4596,6 +4607,7 @@ int main() {
         std::printf("[glimmer_unit_tests] GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
 
         TempDir tmp("run");
+        test_image_placeholder_policy();
         test_swa_causal_leak_and_wraparound(tmp);
         test_prefix_eviction_and_loader(tmp);
         test_selector_and_topk16_edges();

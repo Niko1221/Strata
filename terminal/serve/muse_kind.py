@@ -62,6 +62,14 @@ def uses_muse_reader(exe) -> bool:
     return exe == REFERENCE or (base.startswith(EXE_PREFIX) and not base.removesuffix(".exe").endswith("-ref"))
 
 
+def uses_muse_reader_cfg(exe, args=()) -> bool:
+    """The image protocol the unified `strata` will dispatch to, not just the executable's name."""
+    if uses_muse_reader(exe):
+        return True
+    name = _base(exe).split("component:", 1)[-1].removesuffix(".exe")
+    return (name == "strata" or name.startswith("strata-engine")) and "--glimmer" not in (args or ())
+
+
 _MUSE_MODEL_RE = re.compile(r"muse[-_]glimmer(?:[-_.].*)?\.gguf$")
 
 

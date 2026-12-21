@@ -45,6 +45,11 @@ inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<i
     return idx[keep - 1];
 }
 
+/// A verifier call may forward the anchor plus drafts, never past the context.
+inline int draft_budget(int limit, int remaining, int context_room) {
+    return std::max(1, std::min(limit, std::min(remaining, context_room)));
+}
+
 // ids[0] is an already emitted anchor and is included in history.
 // scores[j] predicts ids[j+1]. Each visited row samples from the target,
 // regardless of the draft distribution. A miss is the next anchor, not a

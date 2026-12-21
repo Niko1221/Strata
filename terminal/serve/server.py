@@ -993,7 +993,7 @@ class StrataEngine:
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
-        self.muse_file_img = muse_kind.uses_muse_reader(exe)     # strata-muse takes a picture file on its GEN line (img=); strata-glimmer takes image= keys instead
+        self.muse_file_img = muse_kind.uses_muse_reader_cfg(exe, args)  # normal Muse takes img=; Glimmer takes image= keys
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -11461,7 +11461,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
-                reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
+                reader_class = MuseVision if muse_kind.uses_muse_reader_cfg(cfg.get("exe"), cfg.get("args", ())) else Vision
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                       env=vision_env(cfg, env), lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line

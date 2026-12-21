@@ -3385,8 +3385,9 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         if (pos0 > impl_->kv_valid_end) {
             throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("prefill_tokens pos0 precedes oldest live SWA KV position");
+        if (impl_->target_swa_ring_cap > 0 && pos0 > 0 &&
+            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("prefill_tokens pos0 needs SWA keys older than the live ring");
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3453,8 +3454,9 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         if (pos0 > impl_->kv_valid_end) {
             throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("ingest_embeddings pos0 precedes oldest live SWA KV position");
+        if (impl_->target_swa_ring_cap > 0 && pos0 > 0 &&
+            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("ingest_embeddings pos0 needs SWA keys older than the live ring");
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3556,8 +3558,9 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (pos0_override > impl_->kv_valid_end) {
             throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 && pos0_override < impl_->target_swa_oldest) {
-            throw std::runtime_error("Explicit pos0 precedes oldest live SWA KV position");
+        if (impl_->target_swa_ring_cap > 0 && pos0_override > 0 &&
+            static_cast<int64_t>(pos0_override) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("Explicit pos0 needs SWA keys older than the live ring");
         }
     }
     impl_->ensure_kv_mapped(static_cast<int>(std::min<int64_t>(impl_->max_ctx, inv_end_pos)));

@@ -81,6 +81,12 @@ class RefuseTest(unittest.TestCase):
 
 
 class UnifiedBinaryTest(unittest.TestCase):
+    def test_image_protocol_follows_actual_dispatch(self):
+        self.assertTrue(K.uses_muse_reader_cfg("/opt/strata", ["--model", "Muse.gguf"]))
+        self.assertFalse(K.uses_muse_reader_cfg("/opt/strata", ["--glimmer", "--model", "Muse.gguf"]))
+        self.assertTrue(K.uses_muse_reader_cfg("/opt/strata-muse.exe", []))
+        self.assertFalse(K.uses_muse_reader_cfg("C:/bin/strata-glimmer.exe", []))
+
     def test_generic_strata_exe_is_kept_for_muse_models(self):
         # the unified strata binary runs Muse Glimmer in-process: arch is filled in, exe is not rewritten to a component
         from serve import server

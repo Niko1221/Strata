@@ -148,7 +148,15 @@ static void top_k_disabled_full_vocab() {
     std::printf("top_k=0 full-vocab test: %d/%d draws >= 64 (vocab=%d)\n", above_64, trials, vocab);
 }
 
+static void draft_budget_never_passes_context() {
+    assert(draft_budget(16, 24, 1) == 1);
+    assert(draft_budget(16, 3, 4096) == 3);
+    assert(draft_budget(4, 24, 4096) == 4);
+    assert(draft_budget(16, 24, 0) == 1);
+}
+
 int main() {
+    draft_budget_never_passes_context();
     for (int window : {-1, 0, 1, 3, 64}) {
         Sampling s;
         s.last_n = window;

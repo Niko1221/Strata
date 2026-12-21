@@ -1,7 +1,7 @@
 #!/bin/sh
 # muse_parity.sh - greedy parity of the Muse-Glimmer engines.
 #
-# Two suites, picked with MUSE_CASES (default: all four groups, the gate a release runs).
+# Two suites, picked with MUSE_CASES (default: all five groups, the gate a release runs).
 #
 # strict chunk tiers - the src/museglimmer serve engine (strata-muse) against the exactness path
 # (strata-muse-ref):
@@ -38,8 +38,9 @@ MUSE_BIN=${MUSE_BIN:-$(dirname "$0")/../../build-muse-cuda}
 MUSE_KV=${MUSE_KV:-}
 MUSE_CHUNK=${MUSE_CHUNK:-256}
 # MUSE_CASES picks groups for iteration: "strict" (reference 1000/2048, the slow ones), "chunk" (2049/2100),
-# "tiers" (--tier-hot 44 and --kv q8), "kvs" (strata-glimmer KV-split and cross-KV). Default: all four.
-MUSE_CASES=${MUSE_CASES:-strict chunk tiers kvs}
+# "tiers" (--tier-hot 44 and --kv q8), "draft" (primary plain vs DFlash), and "kvs"
+# (strata-glimmer KV-split and cross-KV). Default: all five.
+MUSE_CASES=${MUSE_CASES:-strict chunk tiers draft kvs}
 wants() { case " $MUSE_CASES " in *" $1 "*) return 0 ;; esac; return 1; }
 IDS=${1:-}
 TMP=$(mktemp -d)
@@ -55,46 +56,32 @@ PY
 fi
 
 # ---- strict chunk tiers: strata-muse against the strata-muse-ref exactness path ----
-# every engine run keeps its stderr, so a dead engine is a named failure rather than an empty gen line
-eng() {
-    if "$MUSE_BIN/strata-muse" --model "$MUSE_MODEL" "$@" $MUSE_KV >"$TMP/eng.out" 2>"$TMP/eng.err"; then
-        rc=0
+# every run keeps its stderr and exit status. A present but empty `gen:` line is valid (EOS as the first draw).
+run_gen() {
+    bin=$1 label=$2
+    shift 2
+    if "$bin" --model "$MUSE_MODEL" "$@" >"$TMP/$label.out" 2>"$TMP/$label.err"; then
+        :
     else
         rc=$?
-        echo "the engine exited $rc; its stderr:" >&2
-        sed 's/^/  /' "$TMP/eng.err" | tail -20 >&2
+        echo "$label exited $rc; its stderr:" >&2
+        sed 's/^/  /' "$TMP/$label.err" | tail -n 20 >&2
         return "$rc"
     fi
-    out=$(sed -n 's/^gen://p' "$TMP/eng.out")
-    if [ -z "$out" ]; then
-        echo "the engine wrote no gen line; its stderr:" >&2
-        sed 's/^/  /' "$TMP/eng.err" | tail -20 >&2
+    if ! grep -q '^gen:' "$TMP/$label.out"; then
+        echo "$label wrote no gen line; its stderr:" >&2
+        sed 's/^/  /' "$TMP/$label.err" | tail -n 20 >&2
         return 1
     fi
-    printf '%s' "$out"
+    sed -n 's/^gen://p' "$TMP/$label.out"
 }
-refgen() {
-    if "$MUSE_BIN/strata-muse-ref" --model "$MUSE_MODEL" "$@" >"$TMP/ref.out" 2>"$TMP/ref.err"; then
-        rc=0
-    else
-        rc=$?
-        echo "the reference engine exited $rc; its stderr:" >&2
-        sed 's/^/  /' "$TMP/ref.err" | tail -20 >&2
-        return "$rc"
-    fi
-    out=$(sed -n 's/^gen://p' "$TMP/ref.out")
-    if [ -z "$out" ]; then
-        echo "the reference engine wrote no gen line; its stderr:" >&2
-        sed 's/^/  /' "$TMP/ref.err" | tail -20 >&2
-        return 1
-    fi
-    printf '%s' "$out"
-}
+eng() { label=$1; shift; run_gen "$MUSE_BIN/strata-muse" "$label" "$@" $MUSE_KV; }
+refgen() { label=$1; shift; run_gen "$MUSE_BIN/strata-muse-ref" "$label" "$@"; }
 if wants strict; then
 for n in 1000 2048; do
     cut -d, -f1-$n "$IDS" > "$TMP/p"
-    ref=$(refgen --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
-    eng=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
+    ref=$(refgen "strict-ref-$n" --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
+    eng=$(eng "strict-$n" --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
     [ "$ref" = "$eng" ] || { echo "MISMATCH at $n tokens: ref [$ref] engine [$eng]"; exit 1; }
     echo "ok $n:$ref"
 done
@@ -102,20 +89,31 @@ fi
 if wants chunk; then
 for n in 2049 2100; do
     cut -d, -f1-$n "$IDS" > "$TMP/p"
-    eng=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
-    eng1=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 1)
+    eng=$(eng "chunk256-$n" --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
+    eng1=$(eng "chunk1-$n" --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 1)
     [ "$eng" = "$eng1" ] || { echo "MISMATCH at $n tokens: chunk 256 [$eng] chunk 1 [$eng1]"; exit 1; }
     echo "ok $n chunk parity:$eng"
 done
 fi
 if wants tiers; then
 cut -d, -f1-1000 "$IDS" > "$TMP/p"
-for extra in "--tier-hot 44" "--kv q8"; do
-    ref=$(refgen --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
-    eng=$(eng --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256 $extra)
-    [ "$ref" = "$eng" ] || { echo "MISMATCH $extra: ref [$ref] engine [$eng]"; exit 1; }
-    echo "ok $extra:$eng"
-done
+ref=$(refgen tier-ref --tokens "$(cat "$TMP/p")" --n 4 --ctx 4096)
+eng=$(eng tier-hot44 --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256 --tier-hot 44)
+[ "$ref" = "$eng" ] || { echo "MISMATCH --tier-hot 44: ref [$ref] engine [$eng]"; exit 1; }
+echo "ok --tier-hot 44:$eng"
+eng=$(eng tier-q8 --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256 --kv q8)
+[ "$ref" = "$eng" ] || { echo "MISMATCH --kv q8: ref [$ref] engine [$eng]"; exit 1; }
+echo "ok --kv q8:$eng"
+fi
+if wants draft; then
+: "${MUSE_DRAFT:?set MUSE_DRAFT for the primary DFlash parity case}"
+cut -d, -f1-1000 "$IDS" > "$TMP/p"
+plain=$(eng draft-plain --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256)
+drafted=$(eng draft-on --ids-file "$TMP/p" --n 4 --ctx 4096 --chunk 256 --dflash "$MUSE_DRAFT" --draft-tokens 4)
+accepted=$(sed -n 's/^dflash proposed=[0-9][0-9]* accepted=\([0-9][0-9]*\)$/\1/p' "$TMP/draft-on.out")
+[ "$plain" = "$drafted" ] || { echo "MISMATCH DFlash: plain [$plain] drafted [$drafted]"; exit 1; }
+[ -n "$accepted" ] && [ "$accepted" -gt 0 ] || { echo "DFlash made no accepted proposal: [${accepted:-missing}]"; exit 1; }
+echo "ok draft:$drafted accepted=$accepted"
 fi
 
 # ---- kvs: unified strata-glimmer KV-split and cross-KV parity ----
