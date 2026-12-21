@@ -22,47 +22,182 @@ endif()
 set(_glimmer_standalone OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_glimmer_standalone ON)
-  project(strata-glimmer LANGUAGES CXX)
+  if(APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target for Apple Silicon Metal")
+    project(strata-glimmer LANGUAGES CXX OBJCXX)
+  else()
+    project(strata-glimmer LANGUAGES CXX)
+  endif()
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
+  if(APPLE)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  endif()
   if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
   endif()
 
-  # #585: Link shared CUDA runtime consistently on MSVC to avoid duplicate cudart symbols.
-  if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-  endif()
-
-  # #4023: Snapshot whether the caller supplied CMAKE_CUDA_ARCHITECTURES or CUDAARCHS
-  # BEFORE enable_language(CUDA), because CMake populates CMAKE_CUDA_ARCHITECTURES inside it.
-  set(_glimmer_cuda_arch_defaulted OFF)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-    set(_glimmer_cuda_arch_defaulted ON)
-  endif()
-
-  enable_language(CUDA)
-  set(CMAKE_CUDA_STANDARD 20)
-  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
-  if(_glimmer_cuda_arch_defaulted)
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-      set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120a;121a" CACHE STRING "CUDA architectures" FORCE)
-    else()
-      set(CMAKE_CUDA_ARCHITECTURES "70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
+  if(APPLE)
+    find_package(Threads REQUIRED)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    option(STRATA_ENABLE_METAL "Enable Apple Silicon Metal backend" ON)
+    option(STRATA_BUILD_TESTS "Build strata-glimmer unit tests" OFF)
+  else()
+    # #585: Link shared CUDA runtime consistently on MSVC to avoid duplicate cudart symbols.
+    if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+      set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
     endif()
-    message(STATUS "strata-glimmer: auto-selected CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} (CUDA ${CMAKE_CUDA_COMPILER_VERSION})")
-  endif()
 
-  find_package(CUDAToolkit REQUIRED)
-  find_package(Threads REQUIRED)
-  option(STRATA_ENABLE_CUDA "Enable CUDA backend" ON)
-  option(STRATA_BUILD_TESTS "Build strata-glimmer unit tests" OFF)
+    # #4023: Snapshot whether the caller supplied CMAKE_CUDA_ARCHITECTURES or CUDAARCHS
+    # BEFORE enable_language(CUDA), because CMake populates CMAKE_CUDA_ARCHITECTURES inside it.
+    set(_glimmer_cuda_arch_defaulted OFF)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+      set(_glimmer_cuda_arch_defaulted ON)
+    endif()
+
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+    if(_glimmer_cuda_arch_defaulted)
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+        set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120a;121a" CACHE STRING "CUDA architectures" FORCE)
+      else()
+        set(CMAKE_CUDA_ARCHITECTURES "70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
+      endif()
+      message(STATUS "strata-glimmer: auto-selected CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} (CUDA ${CMAKE_CUDA_COMPILER_VERSION})")
+    endif()
+
+    find_package(CUDAToolkit REQUIRED)
+    find_package(Threads REQUIRED)
+    option(STRATA_ENABLE_CUDA "Enable CUDA backend" ON)
+    option(STRATA_BUILD_TESTS "Build strata-glimmer unit tests" OFF)
+  endif()
 else()
-  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+  if(APPLE)
+    enable_language(OBJCXX)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  elseif(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
     return()
   endif()
+endif()
+
+# ---- Apple Silicon Metal 3/4 Build Branch (M1..M5, ZERO +i8mm flags for M1 safety!) ----
+if(APPLE)
+  set(_glimmer_metal_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
+  file(MAKE_DIRECTORY "${_glimmer_metal_gen_dir}")
+
+  set(_glimmer_metal_quant_air "${_glimmer_metal_gen_dir}/glimmer_quant.air")
+  set(_glimmer_metal_ops_air   "${_glimmer_metal_gen_dir}/glimmer_ops.air")
+  set(_glimmer_metallib        "${_glimmer_metal_gen_dir}/glimmer_kernels.metallib")
+  set(_glimmer_metallib_hdr    "${_glimmer_metal_gen_dir}/glimmer_metallib_embedded.h")
+
+  add_custom_command(
+    OUTPUT "${_glimmer_metal_quant_air}"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+            -I "${_glimmer_engine_root}/include"
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+            -o "${_glimmer_metal_quant_air}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+      "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
+    COMMENT "Compiling Metal shader glimmer_quant.metal"
+    VERBATIM
+  )
+
+  add_custom_command(
+    OUTPUT "${_glimmer_metal_ops_air}"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+            -o "${_glimmer_metal_ops_air}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+    COMMENT "Compiling Metal shader glimmer_ops.metal"
+    VERBATIM
+  )
+
+  add_custom_command(
+    OUTPUT "${_glimmer_metallib}"
+    COMMAND xcrun -sdk macosx metallib "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}" -o "${_glimmer_metallib}"
+    DEPENDS "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}"
+    COMMENT "Linking glimmer_kernels.metallib"
+    VERBATIM
+  )
+
+  add_custom_command(
+    OUTPUT "${_glimmer_metallib_hdr}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+            "${_glimmer_metallib}" "${_glimmer_metallib_hdr}"
+    DEPENDS "${_glimmer_metallib}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+    COMMENT "Embedding glimmer_kernels.metallib into C++ header"
+    VERBATIM
+  )
+
+  set(_glimmer_metal_includes
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal/shim"
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal"
+    "${_glimmer_metal_gen_dir}"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_glimmer_engine_root}/third_party/stb"
+    "${_glimmer_engine_root}/include"
+  )
+
+  add_executable(strata-glimmer
+    glimmer_main.cpp
+    glimmer_vision.cpp
+    metal/glimmer_metal_ctx.mm
+    metal/glimmer_metal_engine.mm
+    "${_glimmer_metallib_hdr}"
+  )
+  target_include_directories(strata-glimmer PRIVATE ${_glimmer_metal_includes})
+  target_compile_definitions(strata-glimmer PRIVATE
+    GLIMMER_VERSION="${GLIMMER_VERSION}"
+    STRATA_GLIMMER_METAL=1
+  )
+  # Baseline arm64 ONLY (no +i8mm / -mcpu=apple-m2+) so M1 never hits SIGILL!
+  target_compile_options(strata-glimmer PRIVATE
+    -O2
+    -ffp-contract=off
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+  )
+  target_link_libraries(strata-glimmer PRIVATE
+    "-framework Metal"
+    "-framework MetalPerformanceShaders"
+    "-framework Foundation"
+    Threads::Threads
+  )
+  set_target_properties(strata-glimmer PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+
+  if(STRATA_BUILD_TESTS)
+    add_executable(glimmer_metal_tests
+      metal/tests/glimmer_metal_tests.mm
+      metal/glimmer_metal_ctx.mm
+      "${_glimmer_metallib_hdr}"
+    )
+    target_include_directories(glimmer_metal_tests PRIVATE ${_glimmer_metal_includes})
+    target_compile_definitions(glimmer_metal_tests PRIVATE STRATA_GLIMMER_METAL=1)
+    target_compile_options(glimmer_metal_tests PRIVATE
+      -O2
+      -ffp-contract=off
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+    )
+    target_link_libraries(glimmer_metal_tests PRIVATE
+      "-framework Metal"
+      "-framework MetalPerformanceShaders"
+      "-framework Foundation"
+      Threads::Threads
+    )
+    set_target_properties(glimmer_metal_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    enable_testing()
+    add_test(NAME glimmer_metal_tests COMMAND glimmer_metal_tests)
+  endif()
+
+  return()
 endif()
 
 option(STRATA_GLIMMER_AVX2 "Enable AVX2/FMA compile flag for glimmer_vision.cpp on MSVC x86-64" OFF)
