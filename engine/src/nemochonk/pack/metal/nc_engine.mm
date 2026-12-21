@@ -297,9 +297,17 @@ struct Engine {
         return true;
     }
 
+    std::vector<id<MTLBuffer>> on_boundary;  // see nb()
     id<MTLBuffer> nb(size_t bytes) {
         if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
         id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        // On M1, MPSMatrixMultiplication writes wrong rows where its result buffer crosses a 2 GiB boundary of the GPU address space.
+        // Take another buffer then, and keep the rejected (never touched) one, so that nothing else is placed on the boundary.
+        const bool m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
+        for (int i = 0; m1 && b && i < 8 && bytes <= (size_t(1) << 30) && ([b gpuAddress] >> 31) != (([b gpuAddress] + bytes - 1) >> 31); ++i) {
+            on_boundary.push_back(b);
+            b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
         // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
         // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
         if (b && bytes <= (4u << 20)) memset([b contents], 0, bytes);
