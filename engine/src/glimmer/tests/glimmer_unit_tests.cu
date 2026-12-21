@@ -2153,8 +2153,13 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
 
             impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16,
-                       "Expected ActBufFormat::Fp8 or Bf16 after Q4_K T=32");
+            if (impl.allow_sm61_dp4a(w)) {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid && w.q8_1_valid,
+                           "Expected ActBufFormat::Invalid and q8_1_valid after Q4_K T=32 (SM61 DP4A)");
+            } else {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16,
+                           "Expected ActBufFormat::Fp8 or Bf16 after Q4_K T=32");
+            }
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
@@ -2895,6 +2900,37 @@ static void test_dp4a_t16_parity(const cudaDeviceProp& prop) {
         }
     }
     std::printf("[PASS] test_dp4a_t16_parity\n");
+}
+
+static void test_dp4a_pp_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 6 || (prop.major == 6 && prop.minor < 1)) {
+        std::printf("[SKIP] test_dp4a_pp_parity (requires sm_61+)\n");
+        return;
+    }
+    constexpr int K = 512;
+    SplitMix64 rng(0x24681357ULL);
+    for (int N : {64, 256, 512, 640}) {
+        const auto w_bytes = make_matrix_bytes(12, K, N, rng, 0.15f);
+        const auto w_ref = cpu_dequant_q4k_mat(w_bytes, N, K);
+        DeviceBuf<uint8_t> d_w(w_bytes.size());
+        d_w.upload(w_bytes);
+        for (int T : {17, 32, 33, 64, 128}) {
+            std::vector<float> h_x(static_cast<size_t>(T) * K);
+            for (float& v : h_x) v = rng.uniform(-0.6f, 0.6f);
+            DeviceBuf<float> d_x(h_x.size()), d_y(static_cast<size_t>(T) * N);
+            DeviceBuf<uint8_t> d_q8(static_cast<size_t>(T) * (K / 32) * sizeof(kern::Q81BlockRaw));
+            d_x.upload(h_x);
+            d_y.poison_nan();
+            kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(
+                d_x.ptr, reinterpret_cast<kern::Q81BlockRaw*>(d_q8.ptr), T * K);
+            const bool ok = dp4a_sm61::launch_dp4a_prefill_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nullptr);
+            CHECK_TRUE(ok, "launch_dp4a_prefill_q4k returned false");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_matmul_parity(w_ref, h_x, d_y.download(), T, N, K, 0.35, 0.05,
+                                ("dp4a_pp N=" + std::to_string(N) + " T=" + std::to_string(T)).c_str());
+        }
+    }
+    std::printf("[PASS] test_dp4a_pp_parity\n");
 }
 
 static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
@@ -4379,6 +4415,7 @@ int main() {
         test_shift_kv_slot_isolation_with_graph(tmp);
         test_kv_flash_fp32_prefill_parity();
         test_dp4a_t16_parity(prop);
+        test_dp4a_pp_parity(prop);
         test_prefill_q8t_async_kernels_parity(prop);
         test_vision_multidim_bounds_check(tmp);
         test_round3_perf_kernels(prop);
