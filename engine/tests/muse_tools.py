@@ -1,9 +1,9 @@
-"""GPU regression for Muse-Glimmer-1.5-30B-Uncensored IQ4_XS via strata-glimmer --serve.
+"""Normal-engine GPU regression for Muse-Glimmer IQ4_XS via strata-muse --serve.
 
 Run with MUSE_MODEL and MUSE_BIN as for muse_parity.sh, using the terminal Python.
-No HTTP server or tool execution. Uses GLIMMER_PREFILL_CHUNK=256 and --capacity 8192
-so the sliding-window ring capacity (4096 cells at sw_win=2048, chunk=256) genuinely
-wraps and tests both safe and evicted prefix rewinds.
+No HTTP server or tool execution. --max-context 8192 --chunk 256 makes the normal
+engine's direct sliding-window ring hold sw_win + chunk - 1 = 2303 cells, exercising
+safe and evicted prefix rewinds at the adjacent 4097/4096 cached-prefix boundary.
 """
 import os
 from pathlib import Path
@@ -83,8 +83,8 @@ def main():
     tok = Tokenizer.from_gguf(model)
     prompt = tool_prompt(model, tok)
     assert len(prompt) == 639 and prompt[0] == 200000, f"unexpected template/pack ({len(prompt)} tokens)"
-    cmd = [str(exe), "--serve", "--model", str(model), "--capacity", "8192", "--kv", "q8_0"]
-    env = dict(os.environ, GLIMMER_PREFILL_CHUNK="256")
+    cmd = [str(exe), "--serve", "--model", str(model), "--max-context", "8192", "--kv", "q8_0", "--chunk", "256"]
+    env = dict(os.environ)
     with subprocess.Popen(cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
         ready = proc.stdout.readline()
         while ready.startswith("INFO "):
@@ -101,18 +101,17 @@ def main():
         )
         print(f"ok: llama.cpp tool name, argument and channel (finish={finish})", flush=True)
 
-        # With capacity=8192, sw_win=2048, and GLIMMER_PREFILL_CHUNK=256,
-        # compute_swa_ring_caps allocates a 4096-cell ring (wrapping active).
-        # Populate 4352 prompt tokens so oldest surviving row is 256.
+        # Normal muse keeps sw_win + chunk - 1 = 2048 + 256 - 1 = 2303 cells.
+        # After 4352 prompt tokens and one output, oldest surviving row is 2050.
         # Earliest required row is max(0, cached + 1 - 2048):
-        #   cached=2303 -> row 256 (surviving, reuse)
-        #   cached=2302 -> row 255 (evicted, rebuild)
+        #   cached=4097 -> row 2050 (surviving, reuse)
+        #   cached=4096 -> row 2049 (evicted, rebuild)
         prefix = (prompt * 7)[:4352]
         generate(proc, prefix, 1)
-        alt_safe = prefix[:2303] + [prefix[2303] ^ 1]
+        alt_safe = prefix[:4097] + [prefix[4097] ^ 1]
         _, safe_rew, safe_cached, _ = generate(proc, alt_safe, 1)
-        assert safe_cached == 2303, f"expected exact reuse of 2303 tokens, got cached={safe_cached}"
-        alt_evicted = prefix[:2302] + [prefix[2302] ^ 1]
+        assert safe_cached == 4097, f"expected exact reuse of 4097 tokens, got cached={safe_cached}"
+        alt_evicted = prefix[:4096] + [prefix[4096] ^ 1]
         _, ev_rew, ev_cached, _ = generate(proc, alt_evicted, 1)
         assert ev_cached == 0, f"expected evicted rewind rebuild (cached=0), got cached={ev_cached}"
         # Fresh uncached reference for alt_safe using cache_prompt=0 directly.
@@ -120,7 +119,7 @@ def main():
         assert fresh_cached == 0, f"expected fresh uncached run (cached=0), got cached={fresh_cached}"
         assert safe_rew == safe_fresh, f"safe rewind tokens diverged: {safe_rew} != {safe_fresh}"
         assert len(ev_rew) >= 1
-        print("ok: adjacent boundary 2303 reused and matched fresh; 2302 rebuilt", flush=True)
+        print("ok: normal-ring boundary 4097 reused and matched fresh; 4096 rebuilt", flush=True)
         proc.stdin.write("QUIT\n")
         proc.stdin.flush()
         proc.stdin.close()
