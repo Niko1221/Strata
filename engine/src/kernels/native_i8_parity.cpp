@@ -460,7 +460,6 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     };
     reject(layout(10, 11));
     reject(layout(11, 10));
-    reject(layout(11, 23));
     reject(k::native_expert_layout(11, 42, 2560, 512));
     auto partial = layout(42, 11);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -484,7 +483,7 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
         ++g_fail;
     }
 #endif
-    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {23, 11}, {42, 11}}) {
+    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {11, 23}, {23, 11}, {42, 11}}) {
         const auto l = layout(pair.first, pair.second);
         const bool want = enabled && (pair.second != 12 || q4_down);
         const bool supported = k::native_expert_i8_supported(l);
@@ -506,8 +505,6 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
             ++g_fail;
         }
     };
-    reject(layout(10, 23));
-    reject(layout(11, 23));
     reject(k::native_expert_layout(10, 42, 2560, 512));
     auto partial = layout(42, 10);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -525,7 +522,7 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     special.bytes = size_t(1) << 32;
     reject(special);
     const bool q4_down = k::native_expert_i8_supported(layout(42, 12));
-    for (const auto& pair : std::vector<std::pair<int, int>>{{10, 10}, {10, 11}, {11, 10}, {13, 10}, {42, 10}, {10, 12}, {11, 11}}) {
+    for (const auto& pair : std::vector<std::pair<int, int>>{{10, 10}, {10, 11}, {11, 10}, {13, 10}, {42, 10}, {10, 12}, {10, 23}, {11, 23}, {11, 11}}) {
         const auto l = layout(pair.first, pair.second);
         const bool want = enabled && (pair.second != 12 || q4_down);
         const bool supported = k::native_expert_i8_supported(l);
