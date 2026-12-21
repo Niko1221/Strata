@@ -753,7 +753,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int pp_plan_n = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? std::min(pp_main_end - o, 4096) : (pp_main_end - o);
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_plan_n, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
         // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
         const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof && (!e.peer || serve_super_ok);
@@ -761,11 +762,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int super_cap = std::max(e.pp_T, e.pp_super_T);
         bool used_super = false;
         while (o < n) {
+            const int to4k = 4096 - (o % 4096);
             const int super_lim = (pre_tail > o) ? pre_tail : n;
             if (use_super && (super_lim - o) > mtp_tail && (super_lim - o) > e.pp_T) {
                 int step = std::min(super_cap, (super_lim - o) - mtp_tail);
+                if (prefix_cache && to4k < step && step > e.pp_T) step = to4k;
                 const int rem = (o + step) % 4096;
                 if (rem != 0 && (o + step) < super_lim && step > e.pp_T + rem) step -= rem;
+                const int tail = step % e.pp_T;
+                if (step > e.pp_T && tail > 0 && tail <= 8) step -= tail;
                 if (step > e.pp_T) {
                     const bool is_last = (o + step == n);
                     e.prefill_super(ids.data() + o, step, /*want_last_logits=*/is_last);
@@ -789,7 +794,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             int T = std::min(ppc, n - o);
             if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
-            const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);

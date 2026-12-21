@@ -2788,7 +2788,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
     const char* peer_pp = std::getenv("NCX_PEER_PP");
     const bool peer_pp_on = peer && peer_pool && allow_super && peer_pp && std::strcmp(peer_pp, "1") == 0;
-    if (peer && (!peer_pp_on || prof || n_tokens <= tmax)) return tmax;
+    if (peer && (!peer_pp_on || prof || n_tokens < tmax + 9)) return tmax;
     if (tmax <= 8 || (!peer_pp_on && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
@@ -3283,9 +3283,18 @@ void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_la
     const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/!prof);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
-        for (int o = 0; o < n_tokens; o += step_cap) {
-            const int step = std::min(step_cap, n_tokens - o);
-            prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+        int o = 0;
+        while (o < n_tokens) {
+            int step = std::min(step_cap, n_tokens - o);
+            const int tail = step % pp_T;
+            if (step > pp_T && tail > 0 && tail <= 8) step -= tail;
+            if (step <= 8) {
+                forward(ids + o, step);
+                if (want_last_logits && o + step == n_tokens) logits(step - 1, 1);
+            } else {
+                prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+            }
+            o += step;
         }
         return;
     }
