@@ -4105,7 +4105,7 @@ __global__ void k_verify_exp_race(
         }
     }
 
-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(tree_pos_off ? tree_pos_off[row] : row);
     const double inv_td = static_cast<double>(inv_temp);
     int bval = 0;
     double best_sc = -INFINITY;
