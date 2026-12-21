@@ -127,7 +127,39 @@ _OPENS = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>|<function=([^>\s]+)
                     r'<function\s+name="?([^"\s>]+)"?\s*>', re.S)
 
 
-def _params(inner: str) -> dict:
+def tool_types(tools) -> dict:
+    """The declared JSON type of each property, per tool: a string stays a string even when it reads true or {json}."""
+    out: dict[str, dict[str, str]] = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) and "function" in t else t
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            continue
+        props = ((fn.get("parameters") or {}).get("properties") or {})
+        out[fn["name"].strip()] = {k: str(v.get("type")) for k, v in props.items() if isinstance(v, dict) and v.get("type")}
+    return out
+
+
+def _coerced(value: str, want: str | None):
+    """A parameter's value where the tool declares its type; text otherwise (`_typed`)."""
+    text = value.strip()
+    if want == "string":
+        return value
+    if want in ("boolean", "bool"):
+        return text == "true" if text in ("true", "false") else value
+    if want in ("object", "array"):
+        try:
+            return json.loads(text)
+        except ValueError:
+            return value
+    if want in ("number", "integer"):
+        try:
+            return int(text) if want == "integer" else float(text)
+        except ValueError:
+            return value
+    return _typed(value)
+
+
+def _params(inner: str, types: dict | None = None) -> dict:
     m = _ARGS.search(inner)
     if m:
         try:
@@ -135,19 +167,24 @@ def _params(inner: str) -> dict:
         except ValueError:
             params = {"input": m.group(1).strip()}
         return params if isinstance(params, dict) else {"input": params}
-    return {k: _typed(v) for k, v in (_XPARAM.findall(inner) or _PARAM.findall(inner))}
+    return {k: _coerced(v, (types or {}).get(k)) for k, v in (_XPARAM.findall(inner) or _PARAM.findall(inner))}
 
 
-def calls_in(block: str) -> list[str]:
+_PARAM_SPAN = re.compile(r'<atem:parameter\b[^>]*>.*?</atem:parameter>|<parameter\b[^>]*>.*?</parameter>|<arguments>.*?</arguments>', re.S)
+
+
+def calls_in(block: str, types: dict | None = None) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke name="F">`,
     `<function=F>`, `<function name=F>`) takes the text up to the next opener, so whichever spelling of parameters follows is
     read by `_params` (JSON in `<arguments>`, or `<parameter=K>`, or `<atem:parameter name=K>`)."""
     out: list[str] = []
-    ms = list(_OPENS.finditer(block))
+    spans = [(sp.start(), sp.end()) for sp in _PARAM_SPAN.finditer(block)]     # an opener inside a value is the value's text
+    inside = lambda i: any(a <= i < b for a, b in spans)
+    ms = [m for m in _OPENS.finditer(block) if not inside(m.start())]
     for i, m in enumerate(ms):
         name = next(g for g in m.groups() if g)
         inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
-        out.append(call_text(name, json.dumps(_params(inner), ensure_ascii=False)))
+        out.append(call_text(name, json.dumps(_params(inner, (types or {}).get(name.strip())), ensure_ascii=False)))
     return out
 
 
@@ -184,10 +221,11 @@ def _header_ok(b: str) -> bool:
 class MuseDialect:
     """Stateful: one per reply."""
 
-    def __init__(self):
+    def __init__(self, tools=None):
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
+        self.types = tool_types(tools)
 
     @property
     def in_reasoning(self) -> bool:
@@ -288,7 +326,7 @@ class MuseDialect:
                 return False
             body = self.buf[:j + len(CALLS_CLOSE)]
             self.buf = self.buf[j + len(CALLS_CLOSE):]
-            calls = calls_of(body)
+            calls = calls_of(body, self.types)
             for c in calls:
                 out.append(("content", c))
             if not calls:
@@ -315,7 +353,7 @@ class MuseDialect:
             end = j + len(close)
             block = self.buf[:end]
             self.buf = self.buf[end:]
-        calls = calls_in(block)
+        calls = calls_in(block, self.types)
         for c in calls:
             out.append(("content", c))
         if not calls:
@@ -359,7 +397,7 @@ class MuseDialect:
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]
         self.buf = self.buf[j + len(close):]
-        calls = calls_in(block)
+        calls = calls_in(block, self.types)
         for c in calls:
             out.append(("content", c))
         if not calls:
