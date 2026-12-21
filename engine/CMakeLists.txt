@@ -1124,7 +1124,7 @@ if(STRATA_BUILD_MUSE_GLIMMER)
     # host-only and depends on nothing but stb and its own dequantizers.
     target_sources(strata_museglimmer PRIVATE src/glimmer/glimmer_vision.cpp)
     if(STRATA_ENABLE_CUDA)
-      target_link_libraries(strata_museglimmer PUBLIC CUDA::cublas)
+      target_link_libraries(strata_museglimmer PUBLIC CUDA::cublas CUDA::cublasLt)
     endif()
   endif()
   target_include_directories(strata_museglimmer PUBLIC include)

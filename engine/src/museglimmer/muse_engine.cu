@@ -441,6 +441,26 @@ struct Verify {
     }
 } verify;
 
+// The encoder's matrix products ride the engine's own BF16 GEMM: weights upload once, and no second BLAS
+// enters the process.
+void vision_gemm_bridge(const void* w_bf16, int n_in, int n_out, const float* x, int T, float* y) {
+    static std::unordered_map<const void*, const uint8_t*> uploaded;
+    auto it = uploaded.find(w_bf16);
+    if (it == uploaded.end()) {
+        uint8_t* d = nullptr;
+        if (cudaMalloc(&d, (size_t) n_in * n_out * 2) != cudaSuccess) muse_abort(__FILE__, __LINE__, "vision weight upload");
+        cudaMemcpy(d, w_bf16, (size_t) n_in * n_out * 2, cudaMemcpyHostToDevice);
+        it = uploaded.emplace(w_bf16, d).first;
+    }
+    Tensor tw;
+    tw.d = it->second;
+    tw.type = T_BF16;
+    tw.shape = {(int64_t) n_in, (int64_t) n_out};
+    tw.row_bytes = (size_t) n_in * 2;
+    if (T >= 1024) { for (int t = 0; t < T; ++t) gemv_rows(tw, x + (size_t) t * n_in, y + (size_t) t * n_out); }
+    else gemm_rows(tw, x, y, T);
+}
+
 // The mmproj encoder loads once when --mmproj is named, for the CLI image path and for serve's img= key alike.
 std::unique_ptr<strata::glimmer::GlimmerVision> g_vision;
 
@@ -863,6 +883,7 @@ int run(int argc, char** argv) {
                 std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
                 return 1;
             }
+            g_vision->set_gemm(&vision_gemm_bridge);
             std::fprintf(stderr, "strata-muse: mmproj loaded on CPU/RAM: %s\n", mmproj_path.c_str());
         }
         return serve(m, s, chunk);
@@ -968,6 +989,7 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
             return 1;
         }
+        g_vision->set_gemm(&vision_gemm_bridge);
         std::fprintf(stderr, "strata-muse: mmproj loaded on CPU/RAM: %s\n", mmproj_path.c_str());
     }
     if (!image_path.empty()) {
@@ -1009,11 +1031,14 @@ int run(int argc, char** argv) {
         }
     }
     std::vector<int> gen;
+    const int eos_stop = [] { const char* e = std::getenv("MUSE_EOS"); return e && *e ? std::atoi(e) : 200001; }();
+    const int eot_stop = [] { const char* e = std::getenv("MUSE_EOT"); return e && *e ? std::atoi(e) : 200008; }();
     std::mt19937_64 greedy_rng;
     const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
         CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+        if (best == eos_stop || best == eot_stop) break;
         if (g_dflash) {
             const auto block = verify.step(m, s, best, n_gen - g, greedy_rng);
             gen.insert(gen.end(), block.begin(), block.end());
