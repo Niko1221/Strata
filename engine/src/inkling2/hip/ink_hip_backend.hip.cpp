@@ -56,6 +56,25 @@ using namespace strata::inkling2::hip;
 using namespace strata::hip_uma;
 using namespace strata::quant::sk;
 
+// Opt-in PLACE-inspired (Nguyen & Tran, arXiv:2612.28503) sparse prefill attention on Wave32 HIP.
+inline bool ink_place_hip_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("STRATA_INK_PLACE");
+        if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) {
+            return false;
+        }
+        if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) {
+            std::fprintf(stderr,
+                         "[InkPlace] STRATA_INK_PLACE=1 is ON (experimental lossy PLACE sparse prefill on Wave32 HIP; "
+                         "answers may differ)\n");
+            return true;
+        }
+        std::fprintf(stderr, "[InkPlace] STRATA_INK_PLACE=%s ignored (expected 0/1/off/on): keeping exact default\n", e);
+        return false;
+    }();
+    return on;
+}
+
 struct DeviceMemoryInfo {
     char device_name[256]{};
     char arch_name[128]{};
@@ -7782,6 +7801,7 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
+            (ink_place_hip_enabled() && B >= 64 && !re(sc_place_slab_, PlaceHipV::bytes())) ||
             !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
@@ -8461,6 +8481,8 @@ private:
         const float*  pass_msc_ip = nullptr;
 
         int visit = 0;
+        bool place_swa_ready = false, place_glob_ready = false;
+        int place_swa_cmin = -1, place_glob_cmin = -1;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
             const bool lgpu = layer_all_gpu_[ip] || elastic_stageable(ip, B) || (!exact_rows_ && elastic_multipass_ok(ip, B));   // "all experts readable by the fast path in this visit" (cold ones staged)
             pmark(0);
@@ -9760,21 +9782,55 @@ private:
 
             pmark(3);
             if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
-                const dim3 fgrid(c_.n_head, (B + 63) / 64);
-                if (is_fp8) {
-                    k3_flash_swa_gqa_prefill_wmma<true><<<fgrid, 128, 0, stream_>>>(
-                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
-                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                const int tk = batch.pos[0] + B, nqb = (B + kPBQ - 1) / kPBQ;
+                const int k_min_v = (swa_w > 0 && batch.pos[0] >= swa_w) ? (batch.pos[0] - swa_w + 1) : 0;
+                const int cm = k_min_v / kPBK, na = ((tk - 1) / kPBK) - cm + 1;
+                const auto* ptp = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
+                const auto* ksp = is_fp8 ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr;
+                const auto* vsp = is_fp8 ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr;
+                const dim3 fgrid(c_.n_head, nqb);
+                auto run_pf = [&](int c_min_arg, const int32_t* pl, const int32_t* pc, const int32_t* pnm, const int32_t* pnk, const int32_t* pnc, float pa, int pbm) {
+                    if (is_fp8) k3_flash_swa_gqa_prefill_wmma<true><<<fgrid, 128, 0, stream_>>>(q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0], ptp, kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksp, vsp, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, c_min_arg, pl, pc, pnm, pnk, pnc, pa, pbm);
+                    else k3_flash_swa_gqa_prefill_wmma<false><<<fgrid, 128, 0, stream_>>>(q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0], ptp, kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, c_min_arg, pl, pc, pnm, pnk, pnc, pa, pbm);
+                };
+                const bool use_place_hip =
+                    ink_place_hip_enabled() && !exact_rows_ && !use_graph && !need_taps && rec_slot < 0 && !multi_rec &&
+                    max_img_row < 0 && !r9700_ && !halo_ && !ep2_active_ &&
+                    batch.sinkloop_mode != 1 &&
+                    !(strata::ink::ink_sinkloop_cfg().on && batch.sinkloop_mode == 0 && batch.pos[0] > 0) &&
+                    c_.n_head == kPHeads && c_.n_kv == kPKVHeads && c_.head_dim == kPHD &&
+                    na >= 12 && na <= kPMaxC && nqb <= kPMaxQB && sc_place_slab_.dev_ptr;
+                if (use_place_hip) {
+                    const PlaceHipV pv = PlaceHipV::slice(sc_place_slab_.dev_ptr);
+                    float alpha_l = 0.25f; int bmin_l = 4;
+                    place_layer_params_hip(visit, is_swa, alpha_l, bmin_l);
+                    const bool is_early = (visit < kPMidSwa);
+                    const bool is_mid = is_swa ? (visit == kPMidSwa) : (visit == kPMidGlob);
+                    const bool can_reuse = is_swa ? (visit > kPMidSwa && place_swa_ready && place_swa_cmin == cm)
+                                                  : (visit > kPMidGlob && place_glob_ready && place_glob_cmin == cm);
+                    if (can_reuse) {
+                        run_pf(cm, is_swa ? pv.late_list_swa : pv.late_list_glob, nullptr,
+                               is_swa ? pv.late_nmand_swa : pv.late_nmand_glob,
+                               is_swa ? pv.late_nk_swa : pv.late_nk_glob,
+                               is_swa ? pv.late_ncand_swa : pv.late_ncand_glob, alpha_l, bmin_l);
+                    } else {
+                        if (is_fp8) k_place_hip_k_mean<true><<<dim3(na, kPKVHeads), 128, 0, stream_>>>(batch.slot_ids[0], ptp, kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, ksp, cm, na, k_min_v, tk, c_.n_kv, swa_w, swa_r, pv);
+                        else k_place_hip_k_mean<false><<<dim3(na, kPKVHeads), 128, 0, stream_>>>(batch.slot_ids[0], ptp, kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, nullptr, cm, na, k_min_v, tk, c_.n_kv, swa_w, swa_r, pv);
+                        k_place_hip_q_reps<<<dim3(nqb, kPKVHeads), 128, 0, stream_>>>(q, nqb, B, is_early, pv);
+                        k_place_hip_score_select<<<nqb, 128, 0, stream_>>>(rbias, batch.pos[0], nqb, B, cm, na, swa_w, c_.rel_extent, is_early, is_mid, is_swa, alpha_l, bmin_l, pv);
+                        if (is_mid) {
+                            if (is_swa) { place_swa_ready = true; place_swa_cmin = cm; }
+                            else        { place_glob_ready = true; place_glob_cmin = cm; }
+                            run_pf(cm, is_swa ? pv.late_list_swa : pv.late_list_glob, nullptr,
+                                   is_swa ? pv.late_nmand_swa : pv.late_nmand_glob,
+                                   is_swa ? pv.late_nk_swa : pv.late_nk_glob,
+                                   is_swa ? pv.late_ncand_swa : pv.late_ncand_glob, alpha_l, bmin_l);
+                        } else {
+                            run_pf(cm, pv.route_list, pv.route_cnt, nullptr, nullptr, nullptr, 0.0f, 0);
+                        }
+                    }
                 } else {
-                    k3_flash_swa_gqa_prefill_wmma<false><<<fgrid, 128, 0, stream_>>>(
-                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    run_pf(0, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, 0);
                 }
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
@@ -15396,7 +15452,7 @@ private:
         free_gpu_buffer(sc_q_); free_gpu_buffer(sc_k_raw_); free_gpu_buffer(sc_v_raw_); free_gpu_buffer(sc_k_conv_);
         free_gpu_buffer(sc_v_conv_); free_gpu_buffer(sc_r_raw_); free_gpu_buffer(sc_rel_bias_);
         free_gpu_buffer(sc_sinks_); free_gpu_buffer(sc_gate_a_); free_gpu_buffer(sc_k_dyn_); free_gpu_buffer(sc_v_dyn_);
-        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
+        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_place_slab_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
         free_gpu_buffer(sc_mlp_in_); free_gpu_buffer(sc_mlp_f16_); free_gpu_buffer(sc_r_logits_);
         free_gpu_buffer(sc_topk_ids_); free_gpu_buffer(sc_topk_w_); free_gpu_buffer(sc_moe_act_);
         free_gpu_buffer(sc_moe_gu_); free_gpu_buffer(sc_moe_ye_); free_gpu_buffer(sc_moe_out_); free_gpu_buffer(sc_m_sconv_);
@@ -15693,7 +15749,7 @@ private:
     GpuBuffer sc_x_bf16_, sc_qkvrg_out_;
     GpuBuffer sc_cur_, sc_res_, sc_in0_, sc_in1_, sc_in2_, sc_mx3_, sc_msgs_, sc_ctrl_tmp_, sc_ctrl_in_, sc_ctrl_gain_, sc_ctrl_forget_;
     GpuBuffer sc_q_, sc_k_raw_, sc_v_raw_, sc_k_conv_, sc_v_conv_, sc_r_raw_, sc_rel_bias_;
-    GpuBuffer sc_sinks_, sc_gate_a_, sc_k_dyn_, sc_v_dyn_, sc_attn_out_, sc_splitkv_part_, sc_o_proj_, sc_a_sconv_;
+    GpuBuffer sc_sinks_, sc_gate_a_, sc_k_dyn_, sc_v_dyn_, sc_attn_out_, sc_place_slab_, sc_splitkv_part_, sc_o_proj_, sc_a_sconv_;
     GpuBuffer sc_mlp_in_, sc_mlp_f16_, sc_r_logits_, sc_topk_ids_, sc_topk_w_;
     GpuBuffer sc_moe_act_, sc_moe_gu_, sc_moe_ye_, sc_moe_out_, sc_m_sconv_;
     GpuBuffer sc_exp_off_, sc_exp_cur_, sc_x_q8_, sc_x_d_, sc_act_q8_, sc_act_d_;

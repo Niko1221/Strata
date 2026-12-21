@@ -462,6 +462,12 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   retrieval can degrade (for example, spelling corruption on a single 32K mid-context needle); it stays inactive when drafting
   (`--draft dspark` / DFlash 2), R9700/Strix Halo specialized paths, EP2, or multimodal inputs are active, and exact/ineligible
   requests never reuse approximate prefixes or checkpoints. Unset or `0` adds zero allocations and preserves bit-exact baseline output.
+- **Inkling-2-Mini experimental sparse prefill (`STRATA_INK_PLACE`, off by default, lossy):** `STRATA_INK_PLACE=1`
+  enables prior-free layer-adaptive sparse attention prefill inspired by PLACE (Nguyen & Tran, arXiv:2612.28503) on
+  single-slot Wave32 HIP batches (`B >= 64`, `>= 12` active 64-token KV tiles). Early visits rank KV tiles with clustered
+  query representatives and key-tile means; visits `24` (SWA) and `29` (Global) cache rankings for late visits so it stacks
+  orthogonally with `STRATA_INK_SINKLOOP=1` while staying off during SinkLoop calibration, SinkLoop's trailing suffix,
+  drafting, R9700/Strix Halo paths, EP2, and multimodal batches. Unset or `0` adds zero allocations and preserves exact output.
 - **Build and tests:** `-DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSTRATA_BUILD_TESTS=ON`. On an R9700,
   `ple_parity` (needs the Q2_0 fixture) and `expert_multi_test` (needs AVX-512) fail for reasons outside the GPU.
 - **Architecture check:** a gfx1100-only build stops on a gfx1201 card at startup with a plain message.

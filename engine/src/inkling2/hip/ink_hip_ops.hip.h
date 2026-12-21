@@ -2074,6 +2074,298 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
     }
     *reinterpret_cast<float4*>(O_out + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0) = make_float4(r0, r1, r2, r3);
 }
+// PLACE (arXiv:2612.28503): experimental sparse prefill inspired by Nguyen and Tran (HIP)
+constexpr int kPBQ = 64, kPBK = 64, kPHD = 128, kPMaxC = 128, kPMaxQB = 128;
+constexpr int kPHeads = 24, kPKVHeads = 8, kPGqa = 3, kPMaxReps = 16;
+constexpr int kPMidSwa = 24, kPMidGlob = 29;
+
+struct PlaceMask128 {
+    uint64_t w0, w1;
+    __device__ __forceinline__ static PlaceMask128 zero() { return {0ull, 0ull}; }
+    __device__ __forceinline__ bool get(int i) const { return i < 64 ? (((w0 >> i) & 1ull) != 0) : (((w1 >> (i - 64)) & 1ull) != 0); }
+    __device__ __forceinline__ void set(int i) { if (i < 64) w0 |= (1ull << i); else w1 |= (1ull << (i - 64)); }
+    __device__ __forceinline__ int popcnt() const { return __popcll(w0) + __popcll(w1); }
+};
+
+struct PlaceHipV {
+    float *k_mu, *q_rep, *q_rep_w;
+    int32_t *q_rep_mask, *route_list, *route_cnt;
+    int32_t *late_list_swa, *late_nmand_swa, *late_nk_swa, *late_ncand_swa;
+    int32_t *late_list_glob, *late_nmand_glob, *late_nk_glob, *late_ncand_glob;
+    static constexpr size_t al(size_t b) { return (b + 255ull) & ~255ull; }
+    static constexpr size_t bytes() {
+        return al(size_t(kPKVHeads) * kPHD * kPMaxC * 4)
+             + al(size_t(kPMaxQB) * kPMaxReps * kPHD * 4)
+             + al(size_t(kPMaxQB) * kPMaxReps * 4)
+             + al(size_t(kPMaxQB) * kPMaxReps * 4)
+             + al(size_t(kPMaxQB) * kPMaxC * 4) + al(size_t(kPMaxQB) * 4)
+             + 2ull * (al(size_t(kPMaxQB) * kPMaxC * 4) + 3ull * al(size_t(kPMaxQB) * 4));
+    }
+    static PlaceHipV slice(void* base) {
+        uint8_t* p = reinterpret_cast<uint8_t*>(base);
+        auto tk = [&](size_t b) -> void* { void* r = p; p += al(b); return r; };
+        return {
+            (float*)tk(size_t(kPKVHeads) * kPHD * kPMaxC * 4),
+            (float*)tk(size_t(kPMaxQB) * kPMaxReps * kPHD * 4),
+            (float*)tk(size_t(kPMaxQB) * kPMaxReps * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * kPMaxReps * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * kPMaxC * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * kPMaxC * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * kPMaxC * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4),
+            (int32_t*)tk(size_t(kPMaxQB) * 4)
+        };
+    }
+};
+
+__host__ __device__ __forceinline__ void place_layer_params_hip(int visit, bool is_swa, float& alpha, int& b_min) {
+    if (is_swa) {
+        if (visit < 12)      { alpha = 0.35f; b_min = 4; }
+        else if (visit < 24) { alpha = 0.30f; b_min = 4; }
+        else if (visit < 30) { alpha = 0.25f; b_min = 4; }
+        else                 { alpha = 0.16f; b_min = 2; }
+    } else {
+        if (visit < 12)      { alpha = 0.35f; b_min = 4; }
+        else if (visit < 24) { alpha = 0.25f; b_min = 4; }
+        else if (visit < 36) { alpha = 0.20f; b_min = 4; }
+        else                 { alpha = 0.12f; b_min = 2; }
+    }
+}
+
+__host__ __device__ __forceinline__ int place_budget_hip(int n_cand, float alpha, int b_min) {
+    if (n_cand <= 0) return 0;
+    const int raw_i = static_cast<int>(alpha * static_cast<float>(n_cand));
+    int p2 = 1;
+    while ((p2 << 1) <= raw_i) p2 <<= 1;
+    const int b = (b_min > p2) ? b_min : p2;
+    return (b < n_cand) ? b : n_cand;
+}
+
+__device__ __forceinline__ float place_sumf128_hip(float v, int tid, float* sh) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    if ((tid & 31) == 0) sh[tid >> 5] = v;
+    __syncthreads();
+    const float r = sh[0] + sh[1] + sh[2] + sh[3];
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ float place_maxf128_hip(float v, int tid, float* sh) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    if ((tid & 31) == 0) sh[tid >> 5] = v;
+    __syncthreads();
+    const float r = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ void place_argmax128_hip(float val, int tid, float* shv, int* shi, float& bv, int& bi) {
+    bv = val; bi = tid;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(bv, o, 32);
+        const int oi = __shfl_xor(bi, o, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((tid & 31) == 0) { shv[tid >> 5] = bv; shi[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = shv[0]; int fi = shi[0];
+        for (int w = 1; w < 4; ++w) {
+            if (shv[w] > fv || (shv[w] == fv && shi[w] < fi)) { fv = shv[w]; fi = shi[w]; }
+        }
+        shv[0] = fv; shi[0] = fi;
+    }
+    __syncthreads();
+    bv = shv[0]; bi = shi[0];
+    __syncthreads();
+}
+
+template <bool FP8_KV>
+__global__ void __launch_bounds__(128) k_place_hip_k_mean(
+    int slot, const int32_t* __restrict__ pt, int max_pps, const void* __restrict__ k_pool, const float* __restrict__ k_sc,
+    int c_min, int na, int k_min_v, int tk, int nkv, int swa_w, int swa_r, PlaceHipV pv) {
+    const int ci = blockIdx.x, kvh = blockIdx.y, d = threadIdx.x;
+    if (ci >= na || kvh >= nkv) return;
+    const int kb = (c_min + ci) * kPBK, lo = max(kb, k_min_v), hi = min(kb + kPBK, tk), cnt = max(0, hi - lo);
+    const int32_t* ptr = pt + slot * max_pps;
+    const int elems = nkv * kPHD, kv_off = kvh * kPHD;
+    float sum = 0.0f;
+    for (int kp = lo; kp < hi; ++kp) {
+        const int rp = swa_w > 0 ? (kp % swa_r) : kp, ph = ptr[rp >> 6];
+        const size_t tb = size_t(ph) * 64 + (rp & 63), base = tb * elems + kv_off + d;
+        if constexpr (FP8_KV) sum += e4m3fn_to_f32(static_cast<const uint8_t*>(k_pool)[base]) * (k_sc ? k_sc[tb] : 1.0f);
+        else sum += static_cast<float>(static_cast<const half_t*>(k_pool)[base]);
+    }
+    pv.k_mu[(size_t(kvh) * kPHD + d) * kPMaxC + ci] = cnt > 0 ? (sum / float(cnt)) : 0.0f;
+}
+
+__global__ void __launch_bounds__(128) k_place_hip_q_reps(
+    const float* __restrict__ Q, int nqb, int M, bool is_early, PlaceHipV pv) {
+    const int qb = blockIdx.x, g = blockIdx.y, d = threadIdx.x;
+    if (qb >= nqb || g >= kPKVHeads) return;
+    const int gm0 = qb * kPBQ, gm1 = min(gm0 + kPBQ, M), cnt = max(1, gm1 - gm0);
+    const float inv_cnt = 1.0f / float(cnt);
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+    for (int m = gm0; m < gm1; ++m) {
+        const size_t base = (size_t(m) * kPHeads + g * kPGqa) * kPHD + d;
+        f0 += Q[base];
+        f1 += Q[base + kPHD];
+        f2 += Q[base + 2 * kPHD];
+    }
+    f0 *= inv_cnt; f1 *= inv_cnt; f2 *= inv_cnt;
+    if (!is_early) {
+        const int r_idx = qb * kPMaxReps + g;
+        pv.q_rep[size_t(r_idx) * kPHD + d] = (f0 + f1 + f2) * (1.0f / 3.0f);
+        if (d == 0) { pv.q_rep_w[r_idx] = 3.0f; pv.q_rep_mask[r_idx] = 7; }
+        return;
+    }
+    float dots[6] = {f0 * f0, f1 * f1, f2 * f2, f0 * f1, f0 * f2, f1 * f2};
+    __shared__ float sw[6][4];
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        float v = dots[k];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+        if ((d & 31) == 0) sw[k][d >> 5] = v;
+    }
+    __syncthreads();
+    const float n0 = sw[0][0] + sw[0][1] + sw[0][2] + sw[0][3];
+    const float n1 = sw[1][0] + sw[1][1] + sw[1][2] + sw[1][3];
+    const float n2 = sw[2][0] + sw[2][1] + sw[2][2] + sw[2][3];
+    const float d01 = sw[3][0] + sw[3][1] + sw[3][2] + sw[3][3];
+    const float d02 = sw[4][0] + sw[4][1] + sw[4][2] + sw[4][3];
+    const float d12 = sw[5][0] + sw[5][1] + sw[5][2] + sw[5][3];
+    const float r0 = rsqrtf(fmaxf(n0, 1e-12f)), r1 = rsqrtf(fmaxf(n1, 1e-12f)), r2 = rsqrtf(fmaxf(n2, 1e-12f));
+    const float c01 = d01 * r0 * r1, c02 = d02 * r0 * r2, c12 = d12 * r1 * r2;
+    float rep0, rep1; int m0, m1;
+    if (c01 >= c02 && c01 >= c12) { rep0 = 0.5f * (f0 + f1); rep1 = f2; m0 = 3; m1 = 4; }
+    else if (c02 >= c12)          { rep0 = 0.5f * (f0 + f2); rep1 = f1; m0 = 5; m1 = 2; }
+    else                          { rep0 = 0.5f * (f1 + f2); rep1 = f0; m0 = 6; m1 = 1; }
+    const int r_base = qb * kPMaxReps + g * 2;
+    pv.q_rep[size_t(r_base + 0) * kPHD + d] = rep0;
+    pv.q_rep[size_t(r_base + 1) * kPHD + d] = rep1;
+    if (d == 0) {
+        pv.q_rep_w[r_base + 0] = 2.0f; pv.q_rep_mask[r_base + 0] = m0;
+        pv.q_rep_w[r_base + 1] = 1.0f; pv.q_rep_mask[r_base + 1] = m1;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_place_hip_score_select(
+    const float* __restrict__ rel_bias, int p0, int nqb, int M,
+    int c_min, int na, int swa_w, int max_rel,
+    bool is_early, bool is_mid, bool is_swa, float alpha, int b_min, PlaceHipV pv) {
+    const int qb = blockIdx.x, tid = threadIdx.x;
+    if (qb >= nqb) return;
+
+    const int gm0 = qb * kPBQ, gm1 = min(gm0 + kPBQ, M);
+    const int q_min = p0 + gm0, q_max = p0 + gm1 - 1;
+    const int q_mid_gm = (gm0 + gm1 - 1) >> 1, q_mid_pos = p0 + q_mid_gm;
+    const int clo = (swa_w > 0 && q_min >= swa_w) ? ((q_min - swa_w + 1) / kPBK) : 0;
+    const int ilo = max(0, clo - c_min), ihi = min(na - 1, (q_max / kPBK) - c_min), nc = ihi - ilo + 1;
+
+    int32_t* dst_list = (is_mid ? (is_swa ? pv.late_list_swa : pv.late_list_glob) : pv.route_list) + size_t(qb) * kPMaxC;
+    if (nc <= 10) {
+        if (tid == 0) {
+            int cnt = 0;
+            for (int ci = ilo; ci <= ihi; ++ci) dst_list[cnt++] = ci;
+            if (is_mid) {
+                (is_swa ? pv.late_nmand_swa : pv.late_nmand_glob)[qb] = cnt;
+                (is_swa ? pv.late_nk_swa : pv.late_nk_glob)[qb] = 0;
+                (is_swa ? pv.late_ncand_swa : pv.late_ncand_glob)[qb] = 0;
+            } else {
+                pv.route_cnt[qb] = cnt;
+            }
+        }
+        return;
+    }
+
+    PlaceMask128 mand = PlaceMask128::zero();
+    if (!is_swa && c_min == 0) {
+        if (0 >= ilo && 0 <= ihi) mand.set(0);
+        if (1 >= ilo && 1 <= ihi) mand.set(1);
+    }
+    const int dlo = max(ilo, (q_min / kPBK) - c_min - 1);
+    for (int ci = dlo; ci <= ihi; ++ci) mand.set(ci);
+    const int n_mand = mand.popcnt(), n_cand = nc - n_mand;
+    const int k_sel = place_budget_hip(n_cand, alpha, b_min);
+    const bool is_cand = (tid >= ilo && tid <= ihi && !mand.get(tid));
+    const int dist = max(0, q_mid_pos - ((c_min + tid) * kPBK + 32));
+    const float inv_sd = 0.08838834764831845f;
+
+    __shared__ float sf[128], shv[4];
+    __shared__ int shi[4];
+    const int n_reps = is_early ? (kPKVHeads * 2) : kPKVHeads;
+    float a_hat = 0.0f;
+
+    for (int r_idx = 0; r_idx < n_reps; ++r_idx) {
+        const int g = is_early ? (r_idx >> 1) : r_idx;
+        const int slot_r = qb * kPMaxReps + r_idx;
+        sf[tid] = pv.q_rep[size_t(slot_r) * kPHD + tid];
+        const float w_m = pv.q_rep_w[slot_r];
+        const int hmask = pv.q_rep_mask[slot_r];
+        __syncthreads();
+
+        float sc = -1e30f;
+        if (is_cand) {
+            float dot = 0.0f;
+            const size_t kb = size_t(g) * kPHD * kPMaxC + tid;
+#pragma unroll 4
+            for (int d = 0; d < kPHD; ++d) dot = fmaf(sf[d], pv.k_mu[kb + size_t(d) * kPMaxC], dot);
+            float rb = 0.0f;
+            if (rel_bias && dist < max_rel) {
+                int hc = 0;
+                for (int b = 0; b < kPGqa; ++b) {
+                    if (hmask & (1 << b)) {
+                        rb += rel_bias[(size_t(q_mid_gm) * kPHeads + g * kPGqa + b) * max_rel + dist];
+                        ++hc;
+                    }
+                }
+                if (hc > 1) rb /= float(hc);
+            }
+            sc = dot * inv_sd + rb;
+        }
+        const bool in_sub = is_cand && (((tid - ilo) & 3) == 0);
+        const float sub_max = place_maxf128_hip(in_sub ? sc : -1e30f, tid, shv);
+        const float z_sub = place_sumf128_hip((in_sub && sub_max > -1e29f) ? __expf(sc - sub_max) : 0.0f, tid, shv);
+        const float z_hat = 4.0f * z_sub;
+        if (is_cand && sub_max > -1e29f && z_hat > 1e-20f) {
+            a_hat += w_m * fminf(1.0f, __expf(fminf(sc - sub_max, 20.0f)) / z_hat);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int idx = 0;
+        for (int ci = ilo; ci <= ihi; ++ci) if (mand.get(ci)) dst_list[idx++] = ci;
+    }
+    float score = is_cand ? a_hat : -1e30f;
+    int picked = 0;
+    for (int pk = 0; pk < k_sel; ++pk) {
+        float bv; int bi;
+        place_argmax128_hip(score, tid, shv, shi, bv, bi);
+        if (bv <= -1e29f) break;
+        if (tid == 0) dst_list[n_mand + pk] = bi;
+        if (tid == bi) score = -1e30f;
+        picked = pk + 1;
+    }
+    if (tid == 0) {
+        if (is_mid) {
+            (is_swa ? pv.late_nmand_swa : pv.late_nmand_glob)[qb] = n_mand;
+            (is_swa ? pv.late_nk_swa : pv.late_nk_glob)[qb] = picked;
+            (is_swa ? pv.late_ncand_swa : pv.late_ncand_glob)[qb] = n_cand;
+        } else {
+            pv.route_cnt[qb] = n_mand + picked;
+        }
+    }
+}
 
 // =================================================================================================
 // Wave32 WMMA FlashAttention-2 Prefill Kernel (BQ=64, BK=64, head_dim=128) for Single-Slot Prefill!
@@ -2097,7 +2389,10 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel,
+    int place_c_min = 0, const int32_t* __restrict__ place_list = nullptr, const int32_t* __restrict__ place_cnt = nullptr,
+    const int32_t* __restrict__ place_nmand = nullptr, const int32_t* __restrict__ place_nk = nullptr,
+    const int32_t* __restrict__ place_ncand = nullptr, float place_alpha = 0.0f, int place_bmin = 0) {
 #if INK_HAS_WMMA
     constexpr int BQ = 64, BK = 64, HD = 128;
     constexpr int LDK = HD + 8;   // 136 -> 64 * 136 * 2 = 17,408 B
@@ -2182,8 +2477,17 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
     const int k_begin = (swa_window > 0 && q_min_pos >= swa_window) ? (q_min_pos - swa_window + 1) : 0;
     const int k_blk_start = (k_begin / BK) * BK;
 
-    // 3. Main FlashAttention-2 loop over KV blocks [kb .. kb + 63]
-    for (int kb = k_blk_start; kb <= q_max_pos; kb += BK) {
+    const int p_qb = blockIdx.y;
+    int p_nsteps;
+    if (place_list) {
+        if (place_cnt) p_nsteps = place_cnt[p_qb];
+        else p_nsteps = place_nmand[p_qb] + min(place_nk[p_qb], place_budget_hip(place_ncand[p_qb], place_alpha, place_bmin));
+    } else {
+        p_nsteps = ((q_max_pos - k_blk_start) / BK) + 1;
+    }
+    for (int p_step = 0; p_step < p_nsteps; ++p_step) {
+        const int kb = place_list ? ((place_c_min + place_list[static_cast<size_t>(p_qb) * kPMaxC + p_step]) * BK)
+                                  : (k_blk_start + p_step * BK);
         // 3A. Load K[64, 128] FP16 into kv.sK[64 * LDK]
         for (int idx = tid; idx < BK * (HD / 4); idx += 128) {
             const int r = idx >> 5;
@@ -2367,6 +2671,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
     (void)Q; (void)gate_attn; (void)rel_bias; (void)sink_logit; (void)slot; (void)base_pos;
     (void)page_table; (void)max_pages_per_slot; (void)k_pool; (void)v_pool; (void)k_scales; (void)v_scales;
     (void)O_out; (void)M; (void)n_q_heads; (void)n_kv_heads; (void)swa_window; (void)swa_ring; (void)max_rel;
+    (void)place_c_min; (void)place_list; (void)place_cnt; (void)place_nmand; (void)place_nk; (void)place_ncand; (void)place_alpha; (void)place_bmin;
 #endif
 }
 

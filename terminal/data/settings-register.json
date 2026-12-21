@@ -34669,6 +34669,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PLACE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 62,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:465"
+   ],
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "Opt-in experimental PLACE-inspired prior-free sparse prefill attention for Inkling-2-Mini on Wave32 single-GPU HIP (Nguyen & Tran, arXiv:2612.28503; unset or =0 keeps exact dense attention with zero allocations): ranks 64-token KV tiles using clustered query representatives and key-tile means on B>=64 batches with >=12 active tiles, and reuses midpoint rankings from visits 24 (SWA) and 29 (Global) on late visits. Stacks orthogonally with STRATA_INK_SINKLOOP=1 while staying off during SinkLoop calibration, SinkLoop trailing suffix, drafting, R9700/Strix Halo paths, EP2, and multimodal batches; answers may differ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PREFILL_CAP",
    "backends": [
     "cuda-hip"
