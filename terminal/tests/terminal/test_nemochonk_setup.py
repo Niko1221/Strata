@@ -69,6 +69,18 @@ class Table(unittest.TestCase):
         self.assertEqual((len(cards), unified, mac), (1, False, False))
         self.assertEqual(strata_setup.nemochonk_cards({"unified_gb": 64.0, "uma": True}, [])[1:], (True, True))
         self.assertEqual(strata_setup.nemochonk_cards({"uma": True, "vram_gb": 64.0}, [])[1:], (True, False))
+        # #10329: integer GPU indices in `multi` resolve to card dicts (via gpu_info on CUDA or amd list on HIP)
+        g0 = {"index": 0, "name": "RTX 3060", "vram_gb": 12.0, "arch": "86"}
+        g1 = {"index": 1, "name": "RTX 3060", "vram_gb": 12.0, "arch": "86"}
+        with mock.patch.object(strata_setup, "gpu_info", side_effect=lambda i: g0 if i == 0 else g1):
+            cards2, u2, m2 = strata_setup.nemochonk_cards(g0, [0, 1])
+        self.assertEqual((len(cards2), u2, m2), (2, False, False))
+        self.assertEqual([c["index"] for c in cards2], [0, 1])
+        # HIP resolves from amd list
+        a0 = {"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"}
+        a1 = {"index": 1, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"}
+        cards_hip, _, _ = strata_setup.nemochonk_cards(a0, [0, 1], hip=True, amd=[a0, a1])
+        self.assertEqual([c["index"] for c in cards_hip], [0, 1])
 
     def test_kv_words(self):
         self.assertEqual(strata_setup.nemochonk_kv(ns(kv="q8_0")), "q8_0")
@@ -99,7 +111,7 @@ class ChoicesFromConfig(unittest.TestCase):
 class Install(unittest.TestCase):
     """install_nemochonk with the engine and the network stubbed: what it writes."""
 
-    def run_install(self, a, gpu, ram, home_dir, cuda=13):
+    def run_install(self, a, gpu, ram, home_dir, cuda=13, multi=None):
         engine_dir = home_dir / "engine-nemochonk"
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
@@ -112,24 +124,21 @@ class Install(unittest.TestCase):
                 mock.patch.object(strata_setup, "free_gb", return_value=900.0), \
                 mock.patch.object(strata_setup, "hy4_pc", return_value=(gpu.get("vram_gb"), ram, False)), \
                 mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
-            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, [], 8080, ram, None)
+            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, multi if multi is not None else [], 8080, ram, None)
 
-    def test_a_community_gguf_with_yes_writes_the_tagged_config(self):
+    def test_a_community_gguf_is_refused_early(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
             home_dir = Path(td)
             gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
             gguf.write_bytes(b"GGUF")
             a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"))
-            self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0)
-            written = home_dir / "strata-nemochonk-q4_k_m.json"
-            self.assertTrue(written.is_file())
-            cfg = json.loads(written.read_text(encoding="utf-8"))
-            self.assertEqual((cfg["arch"], cfg["exe"].endswith("strata-nemochonk") or cfg["exe"].endswith("strata-nemochonk.exe")), ("nemochonk", True))
-            self.assertEqual(cfg["args"][:2], ["--model", str(gguf)])
-            self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
-            ch = strata_setup.choices_from_config(written)
-            self.assertEqual((ch["family"], ch["model"]), (F.FAMILY, "Q4_K_M"))
+            with mock.patch.object(strata_setup, "fail", side_effect=SystemExit(1)) as m_fail:
+                with self.assertRaises(SystemExit):
+                    self.run_install(a, nv, 64.0, home_dir)
+            self.assertTrue(m_fail.called)
+            self.assertIn(".strata", m_fail.call_args[0][0])
+            self.assertFalse((home_dir / "strata-nemochonk-q4_k_m.json").exists())
 
     def test_nothing_to_install_without_a_source_stops_plainly(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
@@ -163,22 +172,28 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                self.assertNotIn("--dmtp5", args)                                   # drafting is opt-in: no shard flag (F.DEFAULT_DMTP5 is False)
+                want_dmtp5 = vram >= 23.0                                            # Ampere >= 24 GB drafts by default with Fast Partial-MTP; 8 GB stays off
+                self.assertEqual("--dmtp5" in args, want_dmtp5, vram)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want_dmtp5, vram)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
-                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
+                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 40.0 else "cpu", vram)
                 self.assertNotIn("--mmproj", args)
-                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 24.0 else "cpu", vram)          # the owner rule: under 24 GB pictures are read on the processor
-                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 24.0 else 1.62, vram)
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 40.0 else "cpu", vram)          # 0.2.36 policy: discrete cards <40 GB default Vision to CPU
+                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 40.0 else 1.62, vram)
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
                 self.assertTrue(cfg["tokenizer"].endswith(F.SERVE_TOKENIZER_DIR))          # serve converts into its own folder, not into the download folder tokenizer/
                 for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--max-context", "--promote", "--elastic", "--gpus", "--kv"):
                     self.assertNotIn(bad, args)
 
 
-    def test_drafting_is_fetched_and_written_only_when_asked_for(self):
-        nv = {"index": 0, "name": "24 GB card", "vram_gb": 24.0, "arch": "86"}
-        for mtp, want in ((None, False), ("off", False), ("on", True)):
+    def test_drafting_is_fetched_and_written_only_when_on(self):
+        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}       # BW_BIG: drafts by default
+        amp24 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vram_gb": 23.6, "arch": "86"}     # Ampere 24 GB: drafts by default (Fast Partial-MTP)
+        other = {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "vram_gb": 11.0, "arch": "75"}  # Turing: does not draft
+        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True),
+                              (amp24, None, True), (amp24, "off", False), (amp24, "on", True),
+                              (other, None, False), (other, "off", False), (other, "on", False)):
             with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
@@ -192,9 +207,175 @@ class Install(unittest.TestCase):
                 with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True),                         mock.patch.object(strata_setup, "download", side_effect=AssertionError("the DMTP5 shard must not be downloaded unless drafting is on")):
                     self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, mtp)
                 cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
-                self.assertEqual("--dmtp5" in cfg["args"], want, mtp)
+                self.assertEqual("--dmtp5" in cfg["args"], want, (nv["name"], mtp))
                 self.assertNotIn("--mtp", cfg["args"])
-                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, (nv["name"], mtp))
+
+    def test_off_after_on_turns_drafting_off(self):
+        # live-qa-winmac 12-19: the Draft layer Off after On (install op `mtp: off`) kept nemochonk_dmtp5 through carry_over, so the engine still started with the shard
+        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            written = home_dir / "strata-nemochonk-compact.json"
+            for mtp, want in ((None, True), ("off", False), (None, False), ("on", True), ("off", False)):
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, big, 64.0, home_dir), 0, mtp)
+                cfg = json.loads(written.read_text(encoding="utf-8"))
+                if mtp is None and cfg.get("mtp") is False:
+                    want = False                                                   # the Off saved before stays until `--mtp on` (the app's switch reads it)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg and cfg.get("mtp") is not False, want, mtp)
+                if mtp == "off":
+                    self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+                    self.assertNotIn("--dmtp5", cfg["args"])
+                    self.assertIs(cfg.get("mtp"), False)
+                if mtp == "on":
+                    self.assertNotIn("mtp", cfg)                                   # `--mtp on` clears the Off
+                    self.assertIn(F.DMTP5_CONFIG_KEY, cfg)
+
+    def test_the_default_downloads_the_shard_on_a_big_card(self):
+        nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):                  # a 0.2.35 install: the model and pictures, no DMTP5 shard
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            fetched = []
+
+            def fetch(a, name, where, own, words):
+                fetched.append(name)
+                p = where / name
+                if not p.is_file():
+                    with open(p, "wb") as f:
+                        sparse_sized(f, F.FILES[name][0])
+                return p
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
+            with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "nemochonk_fetch_optional", side_effect=fetch):
+                self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0)
+            self.assertIn(F.DMTP5_FILE, fetched)
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
+
+    def test_multi_gpu_writes_single_lead_when_not_peer_and_pair_when_peer(self):
+        # #10329: 2x3060 (2x12 GB) falls back to single lead GPU (no --peer-device, cfg["gpu"] == 0); 2x3090 (2x24 GB) Compact uses peer mode (--peer-device 1, cfg["gpu"] == [0, 1])
+        for vram, want_peer, want_gpu in ((12.0, False, 0), (24.0, True, [0, 1])):
+            g0 = {"index": 0, "name": f"Card0 {vram:g}G", "vram_gb": vram, "arch": "86", "count": 2}
+            g1 = {"index": 1, "name": f"Card1 {vram:g}G", "vram_gb": vram, "arch": "86", "count": 2}
+            with tempfile.TemporaryDirectory(prefix="strata-nemo-multi-") as td:
+                home_dir = Path(td)
+                folder = home_dir / "models" / F.FAMILY
+                (folder / "tokenizer").mkdir(parents=True)
+                for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                    with open(folder / n, "wb") as f:
+                        sparse_sized(f, F.FILES[n][0])
+                for n in F.TOKENIZER_NEEDED:
+                    (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                        mock.patch.object(strata_setup, "gpu_info", side_effect=lambda i: g0 if i == 0 else g1):
+                    self.assertEqual(self.run_install(a, g0, 64.0, home_dir, multi=[0, 1]), 0, vram)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual("--peer-device" in cfg["args"], want_peer, vram)
+                self.assertEqual(cfg.get("gpu"), want_gpu, vram)
+
+    def test_live_available_ram_selects_compact_on_48gb_desktop(self):
+        nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-ram-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            a = ns(models_dir=str(home_dir / "models"), model=None, context=65536)
+            with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "ram_gb", return_value=48.0), \
+                    mock.patch.object(strata_setup, "ram_free_gb", return_value=32.0):
+                self.assertEqual(self.run_install(a, nv, 48.0, home_dir), 0)
+            self.assertTrue((home_dir / "strata-nemochonk-compact.json").is_file())
+            self.assertFalse((home_dir / "strata-nemochonk-ultra.json").exists())
+
+
+class OwnPackFolder(unittest.TestCase):
+    """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").
+    Setup now fetches what the folder lacks into Strata's own folder (<models>/nemochonk), pinned; the person's files are used where they are and never downloaded again."""
+
+    def run_own(self, beside=(), vram=8.0, name=None, arch="86"):
+        nv = {"index": 0, "name": name or f"{vram:g} GB card", "vram_gb": vram, "arch": arch}
+        td = tempfile.TemporaryDirectory(prefix="strata-nemo-own-")
+        self.addCleanup(td.cleanup)
+        home_dir = Path(td.name)
+        own = home_dir / "predl"
+        own.mkdir()
+        with open(own / F.MODEL_FILES["Compact"], "wb") as f:
+            sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
+        for n in beside:
+            if n == F.TOKENIZER_DIR:
+                (own / F.TOKENIZER_DIR).mkdir()
+                for t in F.TOKENIZER_NEEDED:
+                    (own / F.TOKENIZER_DIR / t).write_text("{}", encoding="utf-8")
+            else:
+                with open(own / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+        store = home_dir / "models" / F.FAMILY
+        fetched = []
+
+        def fetch(a, name, folder, own_flag):
+            fetched.append((name, Path(folder), own_flag))
+            dst = Path(folder) / (f"{F.TOKENIZER_DIR}/{name}" if name in F.TOKENIZER_FILES else name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if name in F.TOKENIZER_FILES:
+                dst.write_text("{}", encoding="utf-8")
+            else:
+                with open(dst, "wb") as f:
+                    sparse_sized(f, F.FILES[name][0])
+            return dst
+        a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(own), model="Compact", context=65536)
+        with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                mock.patch.object(strata_setup, "nemochonk_fetch", side_effect=fetch), mock.patch.object(strata_setup, "own_strata_check"):
+            self.assertEqual(Install.run_install(self, a, nv, 64.0, home_dir), 0)
+        cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+        return cfg, own, store, fetched
+
+    def test_the_tokenizer_and_vision_come_to_stratas_folder(self):
+        cfg, own, store, fetched = self.run_own()
+        names = [n for n, _f, _o in fetched]
+        self.assertNotIn(F.MODEL_FILES["Compact"], names)                         # the person's pack is used where it is
+        for t in F.TOKENIZER_NEEDED:
+            self.assertIn((t, store, False), fetched)                             # checked against the pin (own=False), into Strata's folder
+        self.assertIn((F.VISION_FILE, store, False), fetched)
+        self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(own / F.MODEL_FILES["Compact"]))
+        self.assertEqual(Path(cfg["tokenizer"]), store / F.SERVE_TOKENIZER_DIR)     # serve converts store/tokenizer into store/tokenizer-serve
+        self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(store / F.VISION_FILE))
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision") + 1], str(store / F.VISION_FILE))
+
+    def test_files_beside_the_pack_are_used_and_nothing_is_fetched(self):
+        cfg, own, store, fetched = self.run_own(beside=(F.TOKENIZER_DIR, F.VISION_FILE))
+        self.assertEqual(fetched, [])
+        self.assertEqual(Path(cfg["tokenizer"]), own / F.SERVE_TOKENIZER_DIR)
+        self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(own / F.VISION_FILE))
+
+    def test_a_planned_drafter_is_fetched_too_and_one_beside_is_used(self):
+        cfg, own, store, fetched = self.run_own(vram=31.4, name="NVIDIA GeForce RTX 5090", arch="120", beside=(F.TOKENIZER_DIR,))
+        self.assertIn((F.DMTP5_FILE, store, False), fetched)                      # drafting on by default on an RTX 5090 (BW_BIG): planned, so fetched
+        self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(store / F.DMTP5_FILE))
+        cfg2, own2, _s2, fetched2 = self.run_own(vram=31.4, name="NVIDIA GeForce RTX 5090", arch="120", beside=(F.TOKENIZER_DIR, F.VISION_FILE, F.DMTP5_FILE))
+        self.assertEqual(fetched2, [])
+        self.assertEqual(cfg2[F.DMTP5_CONFIG_KEY], str(own2 / F.DMTP5_FILE))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,14 @@ struct SampleOptions {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 0;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    int penalty_last_n = 0;
+    bool penalties_active() const {
+        return penalty_last_n != 0 &&
+               (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+    }
 };
 
 struct RunStats {
@@ -22,6 +30,8 @@ struct RunStats {
     int cached_tokens = 0;
     int generated_tokens = 0;
     int rounds = 0;
+    int drafts_accepted = 0;
+    int drafts_offered = 0;
     double setup_s = 0.0;
     double pp_s = 0.0;
     double decode_s = 0.0;
@@ -30,6 +40,20 @@ struct RunStats {
 };
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
+
+struct BatchReq {
+    int slot = 0;
+    std::vector<int32_t> prompt_ids;
+    int max_tokens = 128;
+    SampleOptions opts;
+    bool reuse_prefix = true;
+};
+
+struct BatchResult {
+    int slot = 0;
+    std::vector<int32_t> ids;
+    RunStats stats;
+};
 
 class GlimmerEngine {
 public:
@@ -41,32 +65,50 @@ public:
                   const std::string& image_cache_dir = "",
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
-                  int split_layer = 0);
+                  int split_layer = 0,
+                  int max_batch = 1);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
+    int max_batch() const;
     size_t device_bytes(int dev) const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
 
     // Prefill token IDs into the target KV cache starting at pos0 (no generation).
-    void prefill_tokens(const int32_t* token_ids, int T, int pos0);
+    // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.
+    void prefill_tokens(const int32_t* token_ids, int T, int pos0,
+                        const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
     // directly into the target KV cache starting at pos0.
-    void ingest_embeddings(const float* emb_f32, int T, int pos0);
+    // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.
+    void ingest_embeddings(const float* emb_f32, int T, int pos0,
+                           const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.
-    bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
+    bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
+                                 const std::function<bool(int done, int total)>& on_chunk = nullptr);
+
+    // Invalidate cached prompt prefix and mark explicit-position continuation invalid until a fresh pos0=0 write.
+    void invalidate_cache();
 
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
-    // returning false from on_delta stops generation early.
+    // returning false from on_delta stops generation early. If on_prefill is provided, called after each
+    // prefill chunk with (done, total, elapsed_ms); returning false cancels prefill cleanly.
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
-                                  int pos0_override = -1);
+                                  int pos0_override = -1,
+                                  const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
+                                  const std::vector<int32_t>* penalty_prompt_override = nullptr);
+
+    // Multi-request batch entry point (opt-in --batch N).
+    // Currently executes requests sequentially with exact B=1 parity while
+    // slot-partitioned KV batched decode is built on top of this interface.
+    std::vector<BatchResult> generate_batch(const std::vector<BatchReq>& reqs);
 
 private:
     struct Impl;

@@ -97,10 +97,14 @@ struct HostEmbedding {
     size_t row_bytes = 0;
 };
 
+struct CudaError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 inline void cuda_check(cudaError_t err, const char* what, int line) {
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + " (line " + std::to_string(line) + "): " +
-                                 cudaGetErrorString(err));
+        throw CudaError(std::string(what) + " (line " + std::to_string(line) + "): " +
+                        cudaGetErrorString(err));
     }
 }
 #define GLIMMER_CUDA_CHECK(expr) ::strata::glimmer::cuda_check((expr), #expr, __LINE__)
@@ -155,6 +159,16 @@ inline float fp16_bits_to_f32(uint16_t h) {
     return f;
 }
 
+inline uint16_t f32_to_bf16_rne(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+    }
+    const uint32_t round_bias = 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + round_bias) >> 16);
+}
+
 inline void convert_to_f32(uint32_t ggml_type, const uint8_t* src, float* dst, int64_t count) {
     if (ggml_type == 0) { // F32
         std::memcpy(dst, src, static_cast<size_t>(count) * 4);
@@ -187,8 +201,9 @@ public:
     std::vector<GlimmerLayerWeights> layers;
     GpuVec output_norm;
     GpuMatrix output_weight;
+    GpuMatrix output_weight_draft; // alias of output_weight when draft_device == tail_dev
 
-    // Optional DFlash-2 drafter weights (resident on last device)
+    // Optional DFlash-2 drafter weights (resident on draft_device)
     int draft_device = 0;
     GpuMatrix df_fc;
     GpuVec df_hidden_norm;
@@ -210,12 +225,14 @@ public:
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
+        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
         GLIMMER_CUDA_CHECK(cudaMalloc(&d, bytes));
-        GLIMMER_CUDA_CHECK(cudaMemcpy(d, host_ptr, bytes, cudaMemcpyHostToDevice));
-        (dev == 0 ? allocs_dev0_ : allocs_dev1_).push_back(d);
+        vec.push_back(d);
         vram_bytes[dev] += bytes;
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d, host_ptr, bytes, cudaMemcpyHostToDevice));
         return d;
     }
 
@@ -265,42 +282,74 @@ public:
         return m;
     }
 
-    // Selector codebooks are consumed as raw BF16 by the selector-chain kernel, so the
-    // type is materialized at load. A pack that stores them Q8_0 (or any other supported
-    // type) is dequantized here instead of being reinterpreted as BF16 on the device.
-    GpuMatrix load_mat_bf16(const strata::GgufModel& gm, const std::string& name, int dev,
-                            int expected_in = 0, int expected_out = 0) {
-        std::vector<uint8_t> raw;
-        const strata::TensorInfo* ti = nullptr;
-        read_gguf_tensor_bytes(gm, name, raw, &ti);
+    GpuMatrix load_selector_bf16(const strata::GgufModel& gm, const std::string& name, int dev,
+                                 int expected_in, int expected_out) {
+        size_t shard_idx = 0;
+        const strata::TensorInfo* ti = gm.find(name, &shard_idx);
+        if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
         if (ti->shape.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
-        int n_in = static_cast<int>(ti->shape[0]);
-        int n_out = static_cast<int>(ti->shape[1]);
-        if ((expected_in && n_in != expected_in) || (expected_out && n_out != expected_out)) {
+        for (size_t d = 2; d < ti->shape.size(); ++d) {
+            if (ti->shape[d] != 1) throw std::runtime_error("Expected 2D matrix (trailing dim != 1): " + name);
+        }
+        if (expected_in <= 0 || expected_out <= 0) {
+            throw std::runtime_error("Invalid expected selector dimensions for " + name);
+        }
+        if (ti->shape[0] != static_cast<uint64_t>(expected_in) ||
+            ti->shape[1] != static_cast<uint64_t>(expected_out)) {
             throw std::runtime_error("Unexpected shape for " + name + ": [" +
-                                     std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+                                     std::to_string(ti->shape[0]) + ", " +
+                                     std::to_string(ti->shape[1]) + "]");
         }
-        int64_t count = static_cast<int64_t>(n_in) * n_out;
-        std::vector<uint16_t> bf16(static_cast<size_t>(count));
-        if (ti->type == 30) {
-            std::memcpy(bf16.data(), raw.data(), static_cast<size_t>(count) * sizeof(uint16_t));
-        } else {
-            std::vector<float> f32(static_cast<size_t>(count));
-            convert_to_f32(ti->type, raw.data(), f32.data(), count);
-            for (int64_t i = 0; i < count; ++i) {
-                uint32_t u = 0;
-                std::memcpy(&u, &f32[static_cast<size_t>(i)], 4);
-                const uint32_t lsb = (u >> 16) & 1u;
-                bf16[static_cast<size_t>(i)] = static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
-            }
+        const int n_in = expected_in;
+        const int n_out = expected_out;
+        const uint32_t gt = ti->type;
+        const size_t row_bytes = row_byte_size(gt, n_in);
+        if (!gm.in_bounds(*ti, shard_idx)) {
+            throw std::runtime_error("Out-of-bounds GGUF tensor: " + name);
         }
+        const size_t expected_raw_bytes = row_bytes * static_cast<size_t>(n_out);
+        const size_t min_sel_bytes = static_cast<size_t>(expected_in) *
+                                     static_cast<size_t>(expected_out) * sizeof(uint16_t);
+        if (strata::tensor_payload_bytes(*ti) != expected_raw_bytes) {
+            throw std::runtime_error("Malformed payload size for " + name);
+        }
+
+        std::vector<uint8_t> raw;
+        read_gguf_tensor_bytes(gm, name, raw, &ti);
+        if (raw.size() != expected_raw_bytes) {
+            throw std::runtime_error("Truncated payload for " + name);
+        }
+
         GpuMatrix m;
         m.ggml_type = 30;
         m.n_in = n_in;
         m.n_out = n_out;
-        m.bytes = bf16.size() * sizeof(uint16_t);
+        m.bytes = min_sel_bytes;
         m.device = dev;
-        m.d_ptr = gpu_alloc_upload(dev, bf16.data(), m.bytes);
+
+        if (gt == 30) {
+            if (raw.size() < min_sel_bytes) {
+                throw std::runtime_error("Truncated BF16 selector table: " + name);
+            }
+            m.d_ptr = gpu_alloc_upload(dev, raw.data(), min_sel_bytes);
+            return m;
+        }
+
+        std::vector<uint16_t> bf16(static_cast<size_t>(n_in) * static_cast<size_t>(n_out));
+        std::vector<float> row_f32(static_cast<size_t>(n_in));
+        try {
+            for (int r = 0; r < n_out; ++r) {
+                convert_to_f32(gt, raw.data() + static_cast<size_t>(r) * row_bytes, row_f32.data(), n_in);
+                uint16_t* dst = bf16.data() + static_cast<size_t>(r) * static_cast<size_t>(n_in);
+                for (int c = 0; c < n_in; ++c) dst[c] = f32_to_bf16_rne(row_f32[c]);
+            }
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Unsupported or malformed tensor type " + std::to_string(gt) +
+                                     " for " + name + ": " + e.what());
+        }
+        m.d_ptr = gpu_alloc_upload(dev, bf16.data(), min_sel_bytes);
+        std::fprintf(stderr, "[glimmer] converted %s from quant_type=%u to BF16 (%dx%d)\n",
+                     name.c_str(), gt, n_in, n_out);
         return m;
     }
 
@@ -351,10 +400,34 @@ public:
         {
             const strata::TensorInfo* ti = nullptr;
             read_gguf_tensor_bytes(gm, "token_embd.weight", tok_embd.data, &ti);
+            if (ti->shape.size() < 2) {
+                throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+            }
+            for (size_t d = 2; d < ti->shape.size(); ++d) {
+                if (ti->shape[d] != 1) {
+                    throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+                }
+            }
+            if (ti->shape[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                ti->shape[1] == 0 || ti->shape[1] > static_cast<uint64_t>(INT32_MAX)) {
+                throw std::runtime_error("Unexpected shape for token_embd.weight: [" +
+                                         std::to_string(ti->shape[0]) + ", " +
+                                         std::to_string(ti->shape[1]) +
+                                         "] expected n_embd=" + std::to_string(cfg.n_embd));
+            }
             tok_embd.ggml_type = static_cast<int>(ti->type);
             tok_embd.n_embd = static_cast<int>(ti->shape[0]);
             tok_embd.vocab_size = static_cast<int>(ti->shape[1]);
             tok_embd.row_bytes = row_byte_size(ti->type, tok_embd.n_embd);
+            if (tok_embd.row_bytes == 0 ||
+                tok_embd.data.size() % tok_embd.row_bytes != 0 ||
+                tok_embd.data.size() / tok_embd.row_bytes != static_cast<size_t>(tok_embd.vocab_size)) {
+                throw std::runtime_error("Unexpected token_embd.weight payload size");
+            }
+            // Validate embedding quant type is supported by convert_to_f32 up front.
+            std::vector<float> probe_row(static_cast<size_t>(tok_embd.n_embd));
+            convert_to_f32(static_cast<uint32_t>(tok_embd.ggml_type), tok_embd.data.data(),
+                           probe_row.data(), tok_embd.n_embd);
             cfg.vocab_size = tok_embd.vocab_size;
         }
 
@@ -363,18 +436,41 @@ public:
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
         } else {
-            // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
-            double bw0 = 1.0, bw1 = 1.0;
-            cudaDeviceProp p0{}, p1{};
-            if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
-                cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
-                bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
-                bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+            const char* env_sl = std::getenv("GLIMMER_SPLIT_LAYER");
+            const int env_s = env_sl ? std::atoi(env_sl) : 0;
+            if (env_s > 0 && env_s < cfg.n_layers) {
+                split_layer = env_s;
+                std::fprintf(stderr, "[glimmer] env GLIMMER_SPLIT_LAYER=%d/%d\n", split_layer, cfg.n_layers);
+            } else {
+                // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
+                double bw0 = 1.0, bw1 = 1.0;
+                cudaDeviceProp p0{}, p1{};
+                if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
+                    cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
+                    bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
+                    bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+                }
+                const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
+                int target_s = std::max(1, std::min(cfg.n_layers - 1, auto_s));
+                // Optional VRAM-aware bump: GLIMMER_SPLIT_TARGET_FREE_MIB=2560 (default 0 keeps BW split)
+                if (const char* env_res = std::getenv("GLIMMER_SPLIT_TARGET_FREE_MIB")) {
+                    const int res_mib = std::atoi(env_res);
+                    if (res_mib > 0) {
+                        const size_t reserve = static_cast<size_t>(res_mib) * 1024ull * 1024ull;
+                        size_t free0 = 0, total0 = 0;
+                        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess) {
+                            constexpr size_t kLayerBytesEst = 365ull * 1024ull * 1024ull;
+                            constexpr size_t kDraftAndLmEst = 2048ull * 1024ull * 1024ull;
+                            const size_t budget = (free0 > reserve + kDraftAndLmEst) ? (free0 - reserve - kDraftAndLmEst) : 0;
+                            const int fit_s = static_cast<int>(budget / kLayerBytesEst);
+                            if (fit_s > target_s) target_s = std::min(cfg.n_layers - 1, fit_s);
+                        }
+                    }
+                }
+                split_layer = target_s;
+                std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
+                             split_layer, cfg.n_layers, bw0, bw1);
             }
-            const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
-            split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
-            std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
-                         split_layer, cfg.n_layers, bw0, bw1);
         }
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
@@ -407,8 +503,45 @@ public:
                                  tail_dev, cfg.n_embd, cfg.vocab_size);
 
         if (!draft_gguf.empty()) {
-            load_draft(draft_gguf, tail_dev);
+            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev);
+            if (chosen_draft_dev != tail_dev) {
+                output_weight_draft = load_mat(
+                    gm, gm.find("output.weight") ? "output.weight" : "token_embd.weight",
+                    chosen_draft_dev, cfg.n_embd, cfg.vocab_size);
+            } else {
+                output_weight_draft = output_weight;
+            }
+            load_draft(draft_gguf, chosen_draft_dev);
         }
+    }
+
+    int pick_draft_device(const std::string& draft_gguf, const strata::GgufModel& gm, int tail_dev) const {
+        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+        const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
+        if (env && std::strcmp(env, "tail") == 0) return tail_dev;
+        if (env && std::strcmp(env, "0") == 0) return 0;
+        // auto: prefer GPU 0 only when strictly faster than tail GPU and VRAM fits with 512 MiB headroom.
+        int sm0 = 0, sm1 = 0, clk0 = 0, clk1 = 0;
+        cudaDeviceGetAttribute(&sm0, cudaDevAttrMultiProcessorCount, 0);
+        cudaDeviceGetAttribute(&sm1, cudaDevAttrMultiProcessorCount, tail_dev);
+        cudaDeviceGetAttribute(&clk0, cudaDevAttrClockRate, 0);
+        cudaDeviceGetAttribute(&clk1, cudaDevAttrClockRate, tail_dev);
+        if (static_cast<double>(sm0) * clk0 <= static_cast<double>(sm1) * clk1) return tail_dev;
+        auto dm = strata::GgufModel::open(draft_gguf);
+        size_t draft_bytes = 0;
+        for (size_t s = 0; s < dm.size(); ++s) {
+            for (const auto& t : dm.shard(s).tensors()) draft_bytes += strata::tensor_payload_bytes(t);
+        }
+        const char* out_name = gm.find("output.weight") ? "output.weight" : "token_embd.weight";
+        const auto* out_ti = gm.find(out_name);
+        const size_t lm_bytes = out_ti ? strata::tensor_payload_bytes(*out_ti) : 0;
+        constexpr size_t kWsBytes = 128ull * 1024ull * 1024ull;
+        constexpr size_t kSafety  = 512ull * 1024ull * 1024ull;
+        size_t free0 = 0, total0 = 0;
+        if (cudaSetDevice(0) != cudaSuccess || cudaMemGetInfo(&free0, &total0) != cudaSuccess) {
+            return tail_dev;
+        }
+        return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
     void load_draft(const std::string& path, int dev) {
@@ -459,8 +592,8 @@ public:
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
-        df_sel_pred    = load_mat_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
-        df_sel_succ    = load_mat_bf16(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
+        df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
+        df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
 
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;

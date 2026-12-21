@@ -792,7 +792,10 @@ def layer_split_value(cfg: dict) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
+    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+    NemoChonk (ncx) never uses --layer-split (#10329)."""
+    if str(cfg.get("arch") or "").lower() == "nemochonk":
+        return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
