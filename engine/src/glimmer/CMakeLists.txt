@@ -74,4 +74,5 @@ if(STRATA_BUILD_TESTS)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
+  set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
 endif()
