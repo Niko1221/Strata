@@ -414,6 +414,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
             break;
+        case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
