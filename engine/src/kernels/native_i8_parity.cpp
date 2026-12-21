@@ -443,7 +443,6 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     };
     reject(layout(10, 11));
     reject(layout(11, 10));
-    reject(layout(11, 23));
     reject(k::native_expert_layout(11, 42, 2560, 512));
     auto partial = layout(42, 11);
     partial.n_ff = 640;   // do not ask the layout builder to form a partial block
@@ -467,7 +466,7 @@ int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
         ++g_fail;
     }
 #endif
-    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {23, 11}, {42, 11}}) {
+    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {11, 23}, {23, 11}, {42, 11}}) {
         const auto l = layout(pair.first, pair.second);
         const bool want = enabled && (pair.second != 12 || q4_down);
         const bool supported = k::native_expert_i8_supported(l);
