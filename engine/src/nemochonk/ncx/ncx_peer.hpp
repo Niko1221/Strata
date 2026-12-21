@@ -17,8 +17,12 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <deque>
+#include <mutex>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ncx_kernels.hpp"
@@ -27,8 +31,10 @@
 namespace ncx {
 
 struct PeerPlan {
-    std::vector<uint8_t> owner;  // [n_moe * n_experts] -> 0 primary, 1 peer
+    std::vector<uint8_t> owner;  // [n_moe * n_experts] -> 0 primary, 1 peer, 2 host RAM (computed by the CPU)
     uint64_t bytes[2] = {0, 0};
+    uint64_t cpu_bytes = 0;      // bytes of the experts left in host RAM (the coldest ones, when the two cards cannot hold all)
+    size_t n_cpu = 0;
     double heat[2] = {0, 0};     // summed prior heat of each card (mean over layers of the per-layer share)
     double share0 = 0;           // achieved heat share of the primary, mean over layers
     double worst_layer_share0_err = 0;
@@ -64,6 +70,10 @@ public:
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
+    // 2b) hybrid plan only: pairs of the experts left in host RAM are computed by the CPU and written into this card's rows
+    bool has_cpu() const { return has_cpu_; }
+    void run_cpu(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, ExpertScratch& xs0, cudaStream_t st0,
+                 float clamp = 0.f, const uint8_t* d_e8p0 = nullptr);
     // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
@@ -77,7 +87,7 @@ public:
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
     bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
-    void begin_token(int T, float clamp);
+    void begin_token(int T, float clamp, cudaStream_t st0 = nullptr, int upto = 0);
     static constexpr int kDirectMaxT = 8;
 
 private:
@@ -112,6 +122,73 @@ private:
     bool merge_recorded_ = false;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    // hybrid plan: experts in host RAM
+    bool has_cpu_ = false;
+    const Pack* pack_ = nullptr;
+    std::vector<uint8_t> h_owner_;
+    void* cpool_ = nullptr;       // NcxCpuExpertPool
+    int32_t* h_ids_ = nullptr;    // pinned [T*10]
+    uint16_t* h_lat_ = nullptr;   // pinned [T*768] bf16
+    float* h_ycpu_ = nullptr;     // pinned [T*10, 768]
+    int32_t* h_cpidx_ = nullptr;  // pinned [T*10]
+    float* d_ycpu_ = nullptr;
+    int32_t* d_cpidx_ = nullptr;
+    std::vector<float> h_zf_;
+    uint64_t cpu_calls_ = 0, cpu_steps_ = 0;
+    uint8_t* d_own2_ = nullptr;   // [n_moe * n_exp] 0 primary, 1 peer, 2 host RAM (direct-mode combine)
+    std::thread cpu_thread_;
+    std::atomic<bool> cpu_stop_{false};
+    void cpu_loop();
+    std::vector<uint32_t> h_use_;  // [n_moe * n_exp] picks seen in direct mode
+    // prefill of the hybrid plan: the RAM experts a chunk uses are copied to this card in rounds and computed there
+    uint8_t* d_stage_ = nullptr;   // device staging, stage_cap_ bytes
+    uint8_t* h_stage_ = nullptr;   // pinned host staging, same size
+    size_t stage_cap_ = 0;
+    ExpDesc* d_tabh_ = nullptr;    // [n_exp] descriptors of the staged experts of one layer (nullptr = not staged)
+    std::vector<ExpDesc> h_tabh_;
+    int stage_min_t_ = 16;         // chunks of at least this many rows use the staging path
+    bool run_staged(int slot, int T, const int32_t* d_ids0, ExpertScratch& xs0, cudaStream_t st0, float clamp, const uint8_t* d_e8p0);
+    void save_use();
+    // DualGPU, hybrid plan: promotion cache. A RAM expert in use is copied to a slot on this card (the CPU answers its first use in a decode
+    // step; a prefill chunk copies the ones it routes to), the least recently used slot gives way. Slots: a small dedicated block
+    // (NCX_PEER_PROMOTE_MIB, default 128; 0 = cache off) and the tails of the KV buffers the context has not reached yet
+    // (pc_add_region; NCX_PEER_PROMOTE_KV=0 turns those off): a slot is given back before the context grows into it.
+    uint8_t* d_pc_ = nullptr;        // dedicated block on dev0
+    uint8_t* h_pcs_ = nullptr;       // pinned staging of the decode path, kPcStage slabs
+    uint8_t* h_pcsmall_ = nullptr;   // pinned: descriptors + owner bytes of the pending table updates
+    size_t pc_slot_bytes_ = 0;
+    int pc_slots_ = 0;
+    bool pc_on_ = false;
+    static constexpr int kPcStage = 8;
+    static constexpr int kPcDesc = 8192;
+    std::atomic<int> pc_stage_state_[kPcStage];  // 0 free, 1 filling, 2 ready, 3 uploading (freed at the next apply)
+    int32_t pc_stage_g_[kPcStage] = {};
+    struct PcRegion { uint8_t* base; size_t bytes, row_bytes; };
+    std::vector<PcRegion> pc_regions_;
+    std::vector<uint8_t*> pc_base_;    // slot -> device address
+    std::vector<int32_t> pc_minrow_;   // slot -> first context row it overlaps (INT32_MAX: dedicated)
+    std::vector<int32_t> pc_slot_g_;   // slot -> expert (-1 free)
+    std::vector<int32_t> pc_g_slot_;   // expert -> slot, -1 none, -2 requested
+    std::vector<uint32_t> pc_last_;    // slot -> tick of its last use
+    std::atomic<uint32_t> pc_tick_{0};
+    int32_t pc_frontier_ = 0;          // rows of context the running forward writes up to
+    int pc_nd_ = 0;
+    std::mutex pc_mu_;
+    std::deque<int32_t> pc_req_;
+    std::thread pc_thread_;
+    uint64_t pc_promoted_ = 0, pc_dropped_ = 0, pc_evicted_ = 0, pc_bulk_ = 0;
+    int pc_min_age_ = 32, pc_per_token_ = 2, pc_guard_rows_ = 1024;
+    void pc_init(const Pack& pack, const PeerPlan& plan);
+    void pc_loop();
+    void pc_apply(cudaStream_t st0, int upto);
+    int pc_pick_slot(uint32_t tick);
+    void pc_install(int slot, int32_t g, const uint8_t* h_src, cudaStream_t st0);
+    void pc_demote(int slot, cudaStream_t st0);
+public:
+    size_t pc_reserve_ = 0;  // bytes of this card other parts allocate after the experts (draft layer, vision, engine reserve)
+    void pc_set_reserve(size_t b) { pc_reserve_ = b; }
+    void pc_add_region(void* base, size_t bytes, size_t row_bytes) { pc_regions_.push_back({(uint8_t*)base, bytes, row_bytes}); }
+    int pc_used() const { int n = 0; for (int32_t g : pc_slot_g_) n += g >= 0; return n; }
 };
 
 }  // namespace ncx
