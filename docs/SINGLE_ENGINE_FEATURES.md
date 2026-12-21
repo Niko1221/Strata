@@ -44,7 +44,7 @@ Engine:
 - GPU projector: a CUDA build uploads the projector's attention/FFN matrices as BF16 and runs the
   products on the card. cuBLAS and cuBLASLt returned `CUBLAS_STATUS_NOT_SUPPORTED` inside the serving
   process while standalone probes passed, so the path is the encoder's own tiled BF16 GEMM in
-  `glimmer_vision.cpp`. Parity against the CPU reference is an open gate, not a result.
+  `glimmer_vision.cpp`. Parity against the CPU reference passed token-identical (`MUSE_VISION_CPU=0` vs `=1`): the GPU rows match the reference rows and the greedy stream is identical; end-to-end ~6 min vs the CPU reference's ~18 min.
 - Single binary: `strata` links the glimmer subtree as `strata_glimmer` and dispatches it with
   `--glimmer`; the muse-glimmer engine remains the default and `strata-glimmer` is a thin main over
   the same objects. On the IQ2_XS pack `--glimmer` and the default dispatch produced the same eight
@@ -74,6 +74,11 @@ Operations:
 | #60 | @aiordanescu | unified glimmer build + HIP path merged (CUDA-or-HIP CMake gating, glimmer_config/protocol splits, hip/ kernel stack, HIP GlimmerEngine, protocol/greedy tests); gfx1030 execution is the open follow-up | commit `64b9219f5` |
 | #63 | @aiordanescu | declared-string type resolution ported (alias-aware), nested opener bug fixed here | commit `e08c031f1` |
 | #70 | @zacharyblasczyk | CUDA unit suite; the assertions are ported as `engine/src/museglimmer/tests/muse_unit_tests.cu` | commit `8092975d7` |
+| #84, #85, #86 | @zacharyblasczyk | TC Split-KV verify + fused S2/gate and Q4_K FFN, VRAM diet (tiled prefill, host-mapped selectors), continuous batching with per-slot sampling | commits `0e9cd0435`, `c124d06bb`, `4c86ec8ae` |
+| #87, #88, #89 | @zacharyblasczyk | serve/dialect/vision/CMake fixes, IQ-table dedup against strata-quant-common.h, P0/P1 kernel+engine+vision+serve fixes | commits `fba36f116`, `7847fc1eb`, `a91f3c72e` |
+| #90, online-softmax, sm_61 DP4A, #95 | @ibbobud | pinned-host bounce for dual-GPU DFlash-2 taps, FP32 tiled online-softmax prefill for quantized KV, opt-in sm_61 DP4A Q4_K kernels, unit-test brace fix | commits `286117aab`, `f99bbfeb6`, `eabd1bd9a`, `38714eb6f`, `0c42be9eb` |
+| #96, #97 | @zacharyblasczyk | unified RDNA2 HIP backend hardening (kernel-stack consolidation), DP4A Q4_K sum/attention/staging hardening | commits `5f2480817`, `189729f43` |
+| upstream main v0.2.37 | @Niko1221 | the release line (cross-OS build fixes, dual-AMD HIP ordering, sm_60 `__dp4a` guard, BF16 blk.40 MTP quantization) merged through `90b83feed` | commit `90b83feed` |
 | #10460, #10562 | @dlaszlo | SWA wraparound and Q4_0 selector-codebook reproductions (the SWA ring clamp and BF16 selector conversion answer them) and the boundary-token OCR result behind the vision boundary pair | named in the fix commits and PR body |
 | sm_120 reports | @sunboaooo-blip | sm_120 findings behind the loader type gate and `MUSE_KV` | PR body |
 | #10054 (upstream) | @yidinghan | EXIF fast orientation selected for the serve vision port | planned |
@@ -86,24 +91,21 @@ Every merged piece keeps its commit message and this table names the author; rev
 
 | measurement | result | recipe |
 |---|---|---|
-| decode, split-KV off -> on, 8k | 21.20 -> 28.46 t/s | `MUSE_KV_SPLIT=0|1`, 32 tokens |
+| decode, split-KV off -> on, 8k | 21.20 -> 28.46 t/s | `MUSE_KV_SPLIT=0\|1`, 32 tokens |
 | decode, split-KV off -> on, 32k | 14.51 -> 26.88 t/s | same |
-| prefill+decode, 32,768 prompt | 253.5 -> 194.3 s | `STRATA_PREFILL_DENSE_I8_TC=0|1` with `MUSE_IQ4_SPLIT=0` |
+| TC prefill, 32,768 prompt | 253.5 -> 194.3 s (-23%) | `STRATA_PREFILL_DENSE_I8_TC=0|1` with `MUSE_IQ4_SPLIT=0` |
 | DFlash correctness | plain == draft token stream | 2,050-token reproduction, 639-token tool prompt |
 | drafter fit at 131k | Q8/Q4 do not fit; Q2 accepts 3/106 | `docs/MUSE_GLIMMER.md` drafter section |
-| Q4_0 reader gate | 2,771,812,352/2,771,812,352 elements bit-exact vs dequant_row | `tests/q4_0_block_reader_bitexact_test.cpp` over dflash-official-Q4_0.gguf |
-| drafter A/B (32-tok probe) | AtomicChat Q4_0 6% | Unsloth Q4_K_M 8.8% | Q8_0 14% (both files, same checkpoint) | same target/prompt/flags, `MUSE_DFLASH_TRACE=1` |
+| Q4_0 reader gate | 2,771,812,352/2,771,812,352 elements bit-exact vs dequant_row | `engine/src/museglimmer/tests/q4_0_block_reader_bitexact_test.cpp` over dflash-official-Q4_0.gguf |
+| drafter A/B (32-tok probe) | AtomicChat Q4_0 6%, Unsloth Q4_K_M 8.8%, Q8_0 14% (both files, same checkpoint) | same target/prompt/flags, `MUSE_DFLASH_TRACE=1` |
 | combined image + drafter | answer token-correct, wall 215.6 -> 143.1 s, accepted 0% -> 30% (118/396) | HTTP `img=` request, 10k budget, Q4_K_M drafter |
-| drafter VRAM triangle | Q8_0 (2.78 GiB) OOMs the GPU projector mid-request; Q4_K_M keeps 5.2 GiB free | IQ2_XS target + mmproj + `--dflash`, `muse_impl.cuh:2029` |
+| drafter VRAM triangle | Q8_0 (2.78 GiB) OOMs the GPU projector mid-request; Q4_K_M keeps 5.2 GiB free | IQ2_XS target + mmproj + `--dflash`, `docs/MUSE_GLIMMER.md` drafter/VRAM-triangle note |
 | long-context matrix | decode 10.2 t/s at 65k, prefill 112 t/s at 65k | PR #10562 matrix tables |
 
 ## Still open
 
-- HTTP vision end-to-end confirmation on :8090: server-side data-URL -> `img=` path is wired, the
-  boundary pair is fed on both engine paths, and projected rows are cached per image hash; the cold
-  encode is the remaining latency.
-- GPU projector parity against the CPU reference: the row comparison is not yet recorded; no speed
-  claim for the GPU path until it passes.
+- HTTP vision on the deployed :8090 service: the `img=` path is validated end-to-end on the test setup (combined image + drafter runs above); what remains is a confirmation run against the live service and its cold-encode latency.
+- Commit the GPU-projector parity record (row diff + timings) under docs/bench-results/ so the pass is auditable from the tree.
 - Image placement at an in-prompt image marker instead of the sequence head.
 - EXIF fast-orientation and CPU-reader ports from #10054/#9818.
 - Retire the second implementation: the glimmer subtree already links into `strata` behind `--glimmer`

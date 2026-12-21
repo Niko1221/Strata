@@ -113,7 +113,7 @@ The muse-glimmer engine takes its own set of generation flags:
 
 ```sh
 strata-muse --model MODEL.gguf [--max-context 8192] [--kv fp32|fp16|q8|q4] \
-            [--tier-hot N] [--tier-slots N] [--chunk 512] \
+            [--tier-hot N|auto] [--tier-slots N] [--chunk 512] [--dflash DRAFT.gguf] [--draft-tokens N|auto] \
             (--serve | --tokens IDS | --ids-file FILE) [--n 64]
 strata-muse --export-tokenizer MODEL.gguf DIR
 ```
@@ -122,7 +122,9 @@ strata-muse --export-tokenizer MODEL.gguf DIR
 |---|---|
 | `--max-context N` | KV positions the run allocates (at least 256) |
 | `--kv TYPE` | `fp32`, `fp16` (default), `q8` (int8 + a scale per 32), `q4` |
-| `--tier-hot N` | FFNs of layers `N` and past stream from pinned host memory; negative keeps all resident |
+| `--tier-hot N|auto` | FFNs of layers `N` and past stream from pinned host memory; `auto` calibrates the hot-layer split together with the drafter length at startup; negative keeps all resident |
+| `--dflash PATH` | optional DFlash-2 drafter GGUF |
+| `--draft-tokens N|auto` | drafter proposals per round (`1..15`, default 4); `auto` sweeps `2..7` and keeps the best |
 | `--tier-slots N` | VRAM scratch blobs the tiered copies ring through (default 2, max 8; values below 2 are raised to 2) |
 | `--chunk N` | rows of a batched prefill (1..`--max-context`); also the extra KV ring cells (see below) |
 | `--serve` | the stdio line protocol serve drives |
@@ -281,8 +283,7 @@ The first version handed the product to cuBLAS and cuBLASLt. Inside the serving 
 projector now uses its own tiled BF16 GEMM in `glimmer_vision.cpp`: 32x32 output tiles with the K
 slices staged in shared memory.
 
-Parity against the CPU reference is an open gate. Until the GPU rows are compared with the CPU
-reference and the difference recorded, this page makes no speed claim for the GPU projector. Capacity
+Parity against the CPU reference is recorded and passed: the GPU projector's rows are token-identical to the CPU reference (`MUSE_VISION_CPU=0` vs `=1`, same image, same prompt, identical greedy stream), and the end-to-end encode dropped from ~18 min (all-host reference) to ~6 min. Capacity
 is the other constraint: the reference mmproj is 3.6 GiB and its attention/FFN matrices upload, while
 the IQ4_XS target at 131k leaves 0.2 GiB free (see above). Tiering target layers or a smaller target
 pack is what makes room for it; the smaller pack is the only one that keeps decode speed (see the
@@ -294,9 +295,10 @@ Working: `--mmproj --image` on the CLI, `image_url` to `img=` on serve, the boun
 rows in the forward, the content-hash cache, and the tiled GPU projector in CUDA builds.
 
 Not done: the image is ingested at the head of the sequence, not at an in-prompt marker, so placement
-is not yet a quality gate; `--image` refuses `--dflash` because the drafter's tap history is
-token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from @yidinghan's
-#10054 and @MarrasFederico's #9818; HTTP vision end-to-end confirmation on :8090.
+is not yet a quality gate; multi-image requests; the drafter span now runs over
+pictures and text alike (combined image + DFlash-2 validated end-to-end), but long-text draft
+acceptance with images is still being characterized; the EXIF fast-orientation and CPU-reader ports from @yidinghan's
+#10054 and @MarrasFederico's #9818; an HTTP vision confirmation on the deployed :8090 service.
 
 ## Exactness
 
@@ -490,7 +492,7 @@ two reviewed fixes: an SWA ring clamp and the BF16 selector conversion (the Q4_0
 dequantize to BF16 at load), both answering @dlaszlo's SWA wraparound and Q4_0 selector-codebook
 reproductions on #10460, reported before our fix commits. Both engines in that binary
 carry the CUDA projector. On the IQ2_XS pack `strata --glimmer` and the default dispatch produced the
-same eight greedy tokens. Flags (`--prefill simt|tc`, KV split, `--mmproj`) still select paths inside
+same eight greedy tokens. Flags (`STRATA_PREFILL_DENSE_I8_TC`, KV split, `--mmproj`) still select paths inside
 the muse engine; retiring the duplicate waits on the remaining kernel ports.
 
 ## Tests

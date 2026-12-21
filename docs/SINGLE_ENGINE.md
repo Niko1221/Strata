@@ -14,31 +14,26 @@ engines:
 
 | switch | path |
 |---|---|
-| `--kv q8|q5|q4` | quantized KV cache |
+| `--kv fp32|fp16|q8|q4` | quantized KV cache (q5_0 exists only on the glimmer subtree) |
 | `--tier-hot N` | host-resident cold FFN layers |
-| `--dflash`, `--draft`, `--draft-tokens N` | DFlash speculative decoding |
-| `--prefill simt|tc` | prefill math (SIMT dp4a vs tensor-core) |
+| `--dflash`, `--draft-tokens N|auto` | DFlash-2 speculative decoding (drafter proposals per round) |
+| `STRATA_PREFILL_DENSE_I8_TC=0|1` | prefill math (SIMT dp4a vs tensor-core `dense_i8_tc`); `--prefill` is an alias of `--chunk N` |
 | `--chunk N` | prefill chunk rows |
 | `--max-context N` | context and KV size |
 
 The community engine (`engine/src/glimmer`, `strata-glimmer`, opt-in with `STRATA_BUILD_GLIMMER=ON`) is
 in the tree as a second implementation of the same family and a reference for kernels we have not ported.
 
-## What blocks one binary carrying both implementations
+## What ships in one binary
 
-The two implementations declare internal globals with common names (device pointers, scratch, tuning
-state) at namespace scope. Linked into one translation set they collide at link time; they are safe today
-only because each is a separate executable. Making both reachable from `strata` therefore needs the
-globals namespaced or moved into the per-engine structs - mechanical, but it touches every kernel file
-in the subtree, so it is a follow-up, not a side effect of the merge.
+The earlier link collision is resolved: the glimmer subtree internals are namespaced (`strata::glimmer::`),
+`strata` links both implementations, and `--glimmer` dispatches the subtree's CLI while the muse-glimmer
+engine stays the default (see One binary, two engines in `docs/MUSE_GLIMMER.md`). `strata-glimmer` is a
+thin main over the same library objects. On the IQ2_XS pack `--glimmer` and the default dispatch produced
+the same eight greedy tokens.
 
 ## The plan
 
-1. Namespace the glimmer subtree internals (`strata::glimmer::`) behind its existing CMake target.
-2. Dispatch the same family to either implementation with a flag (`--engine ref|tc` or the existing
-   `--prefill` spelling), so comparisons run against one binary.
-3. Port the remaining kernels (TC/FP8 prefill, Split-KV/GQA-16, q5_0/q4_0 KV, vision) into the muse
-   implementation as flags, and retire the duplicate implementation once parity holds.
-4. Vision lands as `--mmproj` on the same binary; see the vision section in `docs/MUSE_GLIMMER.md`.
-
-Until step 3 completes, the two targets stay separate and the default stays `strata-muse`.
+1. Port the remaining kernels (TC/FP8 prefill, q5_0 KV, the rest of the glimmer kernel stack) into the
+   muse implementation as flags - Split-KV/GQA-16, q4 KV and vision are already ported.
+2. Retire the duplicate implementation once parity holds; the default stays the muse-glimmer engine.
