@@ -1,15 +1,13 @@
 #pragma once
-// engine/src/glimmer/glimmer_config.hpp - engine configuration types shared by the CUDA and HIP
-// implementations of GlimmerEngine, the CLI and the protocol helpers.  Deliberately free of CUDA
-// headers so the shared translation units (glimmer_main.cpp, glimmer_protocol.hpp) build in a HIP
-// or CPU-only tree without the CUDA include path.  Ported from cobra91/Strata-DualGPU PR #60
-// (@aiordanescu); CudaError lives here for the same reason (the CLI rethrows it around ERR paths).
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 #include <vector>
+#include <stdexcept>
 
 namespace strata::glimmer {
+struct CudaError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct GlimmerConfig {
     int n_layers = 52;
     int n_embd = 6656;
@@ -49,10 +47,6 @@ struct DFlashConfig {
     float logit_scale = 1.0f;
     float logit_softcap = 0.0f;
     std::vector<int> target_layers; // 1-based layer indices in GGUF (e.g. {2,14,26,38,50})
-};
-
-struct CudaError : std::runtime_error {
-    using std::runtime_error::runtime_error;
 };
 
 } // namespace strata::glimmer

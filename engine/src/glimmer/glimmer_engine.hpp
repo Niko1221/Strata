@@ -2,9 +2,9 @@
 // engine/src/glimmer/glimmer_engine.hpp - Inference engine interface for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_config.hpp"
+#include <memory>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -17,6 +17,9 @@ struct SampleOptions {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 0;
+#ifdef STRATA_GLIMMER_HIP
+    bool ignore_eos = false;
+#endif
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
@@ -25,11 +28,6 @@ struct SampleOptions {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
     }
-#ifdef STRATA_GLIMMER_HIP
-    // The HIP engine can keep generating past EOS when the request says ignore_eos=1
-    // (PR #60); the CUDA engine stops at EOS and only the DONE finish label honours it.
-    bool ignore_eos = false;
-#endif
 };
 
 struct RunStats {
@@ -48,17 +46,6 @@ struct RunStats {
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 
-#ifdef STRATA_GLIMMER_HIP
-// Machine-class tuning knobs of the single-GPU HIP engine (PR #60), exposed as
-// --tier-hot / --tier-slots / --chunk / --draft-tokens instead of hard-coded constants.
-struct HipOptions {
-    int hot_layers = -1;
-    int slots = 4;
-    int chunk = 128;
-    int draft_tokens = 4;
-};
-#endif
-
 struct BatchReq {
     int slot = 0;
     std::vector<int32_t> prompt_ids;
@@ -72,6 +59,15 @@ struct BatchResult {
     std::vector<int32_t> ids;
     RunStats stats;
 };
+
+#ifdef STRATA_GLIMMER_HIP
+struct HipOptions {
+    int hot_layers = -1;
+    int slots = 4;
+    int chunk = 128;
+    int draft_tokens = 4;
+};
+#endif
 
 class GlimmerEngine {
 public:

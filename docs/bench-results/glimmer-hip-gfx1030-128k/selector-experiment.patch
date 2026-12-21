@@ -1,0 +1,20 @@
+diff --git a/engine/src/glimmer/hip/muse_dflash.cuh b/engine/src/glimmer/hip/muse_dflash.cuh
+index aec1c76e1..b91bce891 100644
+--- a/engine/src/glimmer/hip/muse_dflash.cuh
++++ b/engine/src/glimmer/hip/muse_dflash.cuh
+@@ -346,8 +346,13 @@ struct DFlash {
+         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
+         project("selector_hidden.weight", h, condition);
+         gemm_rows(target.W("output.weight"), h + N, logits, count);
+-        // On gfx1030, applying the target scale and softcap here slowed all four
+-        // code and prose cases in docs/bench-results/glimmer-hip-gfx1030-128k.
++        // The selector adds a learned transition score to each candidate.
++        // Keep the base scores on the same scale as the target logits.
++        const int size = count * Vocab;
++        if (target.logit_scale != 1.f)
++            k_scale<<<(size + 255) / 256, 256>>>(logits, size, target.logit_scale);
++        if (target.softcap > 0.f)
++            k_softcap<<<(size + 255) / 256, 256>>>(logits, size, target.softcap);
+         top16<true><<<dim3(Chunks, count), 256>>>(logits, nullptr, parts);
+         top16<false><<<dim3(1, count), 256>>>(nullptr, parts, top);
+         CK(cudaGetLastError());

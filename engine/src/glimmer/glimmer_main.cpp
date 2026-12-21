@@ -1,6 +1,5 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
-#include "glimmer_engine.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -16,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1040,9 +1040,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 emitted_resume = true;
             }
             const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-            // Fold the image preparation time into the prompt leg before the shared DONE printer.
-            if (!r.images.empty()) stats.pp_s += prep_ms / 1000.0;
-            print_done(produced, static_cast<int>(r.ids.size()), finish, stats);
+            const double prompt_ms = !r.images.empty()
+                                         ? (prep_ms + stats.pp_s * 1000.0)
+                                         : (stats.pp_s * 1000.0);
+            print_done(produced, static_cast<int>(r.ids.size()), finish, stats, prompt_ms);
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {
@@ -1303,11 +1304,11 @@ int run_cli(int argc, char** argv) {
         std::string image_cache_dir;
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
-        int split_layer = 0;
-        int max_batch = 1;
 #ifdef STRATA_GLIMMER_HIP
         HipOptions hip;
 #endif
+        int split_layer = 0;
+        int max_batch = 1;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 

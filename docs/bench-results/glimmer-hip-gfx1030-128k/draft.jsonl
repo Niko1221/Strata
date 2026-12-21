@@ -1,0 +1,12 @@
+{"variant":"original","case":"code","prompt":20,"output":64,"match":true,"proposed":61,"accepted":47}
+{"variant":"original","case":"prose","prompt":20,"output":64,"match":true,"proposed":72,"accepted":45}
+{"variant":"original","case":"tool","prompt":689,"output":72,"match":true,"proposed":57,"accepted":57}
+{"variant":"guarded","case":"code","prompt":20,"output":64,"match":true,"proposed":61,"accepted":47}
+{"variant":"guarded","case":"prose","prompt":20,"output":64,"match":true,"proposed":72,"accepted":45}
+{"variant":"guarded","case":"tool","prompt":689,"output":72,"match":true,"proposed":57,"accepted":57}
+{"variant":"scaled","case":"code","prompt":20,"output":64,"match":true,"proposed":74,"accepted":44}
+{"variant":"scaled","case":"prose","prompt":20,"output":64,"match":true,"proposed":79,"accepted":44}
+{"variant":"scaled","case":"tool","prompt":689,"output":72,"match":true,"proposed":57,"accepted":57}
+{"variant":"plain","case":"code","prompt":20,"output":64,"match":true,"proposed":0,"accepted":0}
+{"variant":"plain","case":"prose","prompt":20,"output":64,"match":true,"proposed":0,"accepted":0}
+{"variant":"plain","case":"tool","prompt":689,"output":72,"match":true,"proposed":0,"accepted":0}
