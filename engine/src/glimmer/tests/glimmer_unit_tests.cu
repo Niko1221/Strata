@@ -1,0 +1,2193 @@
+// engine/src/glimmer/tests/glimmer_unit_tests.cu
+// CUDA unit and regression tests for strata-glimmer.
+//
+// Coverage:
+//   1. SWA future-row causal isolation and multi-KV ring wraparound
+//      (direct Split-KV kernels for FP16/Q8_0/Q5_0/Q4_0 + DFlash-2 GQA-4,
+//      plus full 4-layer synthetic GlimmerEngine across all 4 KV modes and sw_win <= 0).
+//   2. Prefix-reuse SWA target ring eviction and DFlash-2 draft KV eviction.
+//   3. End-to-end GlimmerEngine loader with synthetic target+draft GGUF using
+//      unaligned selector_rank=65, negative loader rejection cases, and wide-q geometry.
+//   4. TopK-16 (1-stage and 2-stage) and k_dflash_selector_chain15 edge cases.
+//   5. Leviathan and ZE verify parity with and without live drafts (Top-64 vs fallback).
+//   6. Kernel-vs-CPU FP64/FP32 reference parity (RMSNorm, Q8_1, Q4_K multi/split-K,
+//      Q8_0 exact 4,352-byte bounds, GLIMMER_NO_TC16=1, ActBufFormat transitions).
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include "../glimmer_model.hpp"
+#define private public
+#include "../glimmer_engine.hpp"
+#undef private
+#include "../glimmer_engine.cu"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace strata::glimmer;
+namespace kern = strata::glimmer::kernels;
+
+struct TestFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+#define CHECK_TRUE(cond, msg)                                                                  \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::ostringstream oss_;                                                           \
+            oss_ << "FAIL [" << __FILE__ << ":" << __LINE__ << "] " << (msg);                  \
+            throw TestFailure(oss_.str());                                                     \
+        }                                                                                      \
+    } while (0)
+
+#define CHECK_EQ(a, b, msg)                                                                    \
+    do {                                                                                       \
+        const auto va_ = (a);                                                                  \
+        const auto vb_ = (b);                                                                  \
+        if (!(va_ == vb_)) {                                                                   \
+            std::ostringstream oss_;                                                           \
+            oss_ << "FAIL [" << __FILE__ << ":" << __LINE__ << "] " << (msg)                   \
+                 << " (got " << va_ << ", expected " << vb_ << ")";                            \
+            throw TestFailure(oss_.str());                                                     \
+        }                                                                                      \
+    } while (0)
+
+static long long current_pid() {
+#ifdef _WIN32
+    return static_cast<long long>(_getpid());
+#else
+    return static_cast<long long>(::getpid());
+#endif
+}
+
+static void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    const errno_t rc = _putenv_s(name, value ? value : "");
+    CHECK_EQ(rc, 0, std::string("_putenv_s failed for ") + name);
+#else
+    const int rc = ::setenv(name, value ? value : "", 1);
+    CHECK_EQ(rc, 0, std::string("setenv failed for ") + name);
+#endif
+}
+
+static void unset_env_var(const char* name) {
+#ifdef _WIN32
+    const errno_t rc = _putenv_s(name, "");
+    CHECK_EQ(rc, 0, std::string("_putenv_s unset failed for ") + name);
+#else
+    const int rc = ::unsetenv(name);
+    CHECK_EQ(rc, 0, std::string("unsetenv failed for ") + name);
+#endif
+}
+
+static bool unset_env_var_nothrow(const char* name) {
+#ifdef _WIN32
+    return _putenv_s(name, "") == 0;
+#else
+    return ::unsetenv(name) == 0;
+#endif
+}
+
+static void check_all_finite(const std::vector<float>& v, const char* label) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        CHECK_TRUE(std::isfinite(v[i]),
+                   std::string(label) + " produced non-finite value at index " + std::to_string(i));
+    }
+}
+
+template <typename T>
+struct DeviceBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+
+    DeviceBuf() = default;
+    explicit DeviceBuf(size_t n) : count(n) {
+        if (n > 0) GLIMMER_CUDA_CHECK(cudaMalloc(&ptr, n * sizeof(T)));
+    }
+    DeviceBuf(const DeviceBuf&) = delete;
+    DeviceBuf& operator=(const DeviceBuf&) = delete;
+    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), count(o.count) {
+        o.ptr = nullptr;
+        o.count = 0;
+    }
+    DeviceBuf& operator=(DeviceBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr = o.ptr;
+            count = o.count;
+            o.ptr = nullptr;
+            o.count = 0;
+        }
+        return *this;
+    }
+    ~DeviceBuf() { reset(); }
+
+    void reset() {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+            count = 0;
+        }
+    }
+    void zero() {
+        if (ptr && count) GLIMMER_CUDA_CHECK(cudaMemset(ptr, 0, count * sizeof(T)));
+    }
+    void poison_nan() {
+        static_assert(std::is_same_v<T, float>, "poison_nan requires DeviceBuf<float>");
+        if (ptr && count) {
+            std::vector<float> nans(count, std::numeric_limits<float>::quiet_NaN());
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ptr, nans.data(), count * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+    void upload(const T* src, size_t n) {
+        CHECK_TRUE(n <= count, "DeviceBuf::upload out of range");
+        if (n > 0) GLIMMER_CUDA_CHECK(cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    void upload(const std::vector<T>& v) { upload(v.data(), v.size()); }
+    std::vector<T> download() const {
+        std::vector<T> out(count);
+        if (count > 0) GLIMMER_CUDA_CHECK(cudaMemcpy(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) : state(seed) {}
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float uniform(float lo, float hi) {
+        const double u = static_cast<double>(next_u64() >> 11) * (1.0 / static_cast<double>(1ULL << 53));
+        return static_cast<float>(lo + (hi - lo) * u);
+    }
+};
+
+static uint16_t f32_to_fp16_bits(float f) {
+    __half h = __float2half_rn(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+static uint16_t f32_to_bf16_bits(float f) {
+    __nv_bfloat16 b = __float2bfloat16_rn(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &b, 2);
+    return u;
+}
+
+static float bf16_bits_to_f32(uint16_t u) {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static void encode_q8_0_row(const float* src, uint8_t* dst, int cols) {
+    CHECK_TRUE((cols % 32) == 0, "Q8_0 cols must be divisible by 32");
+    const int nb = cols / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float* x = src + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
+        const float d = amax / 127.0f;
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        uint8_t* blk = dst + static_cast<size_t>(b) * 34;
+        const uint16_t dh = f32_to_fp16_bits(d);
+        std::memcpy(blk, &dh, 2);
+        for (int j = 0; j < 32; ++j) {
+            int q = static_cast<int>(std::lrint(x[j] * id));
+            q = std::max(-127, std::min(127, q));
+            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
+    }
+}
+
+static void encode_q4_k_chunk(const float* src, uint8_t* dst) {
+    // 256 elements -> 144 bytes: f16 d, f16 dmin, 12B packed 6-bit scales/mins, 128B nibbles.
+    float sub_max[8]{};
+    float sub_min[8]{};
+    for (int g = 0; g < 8; ++g) {
+        float mn = 0.0f, mx = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = src[g * 32 + j];
+            if (v > mx) mx = v;
+            if (v < mn) mn = v;
+        }
+        sub_max[g] = mx;
+        sub_min[g] = -mn;
+    }
+    float max_scale = 0.0f, max_min = 0.0f;
+    for (int g = 0; g < 8; ++g) {
+        const float s = (sub_max[g] + sub_min[g]) / 15.0f;
+        max_scale = std::max(max_scale, s);
+        max_min = std::max(max_min, sub_min[g]);
+    }
+    const float d = max_scale / 63.0f;
+    const float dmin = max_min / 63.0f;
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const float inv_dm = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+
+    uint8_t sc[8]{}, mn[8]{};
+    for (int g = 0; g < 8; ++g) {
+        const float s = (sub_max[g] + sub_min[g]) / 15.0f;
+        sc[g] = static_cast<uint8_t>(std::max(0, std::min(63, static_cast<int>(std::lrint(s * inv_d)))));
+        mn[g] = static_cast<uint8_t>(std::max(0, std::min(63, static_cast<int>(std::lrint(sub_min[g] * inv_dm)))));
+    }
+
+    const uint16_t dh = f32_to_fp16_bits(d);
+    const uint16_t dmh = f32_to_fp16_bits(dmin);
+    std::memcpy(dst + 0, &dh, 2);
+    std::memcpy(dst + 2, &dmh, 2);
+    const float d_q = fp16_bits_to_f32(dh);
+    const float dm_q = fp16_bits_to_f32(dmh);
+
+    std::memset(dst + 4, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        dst[4 + j] = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+        dst[8 + j] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+        dst[12 + j] = static_cast<uint8_t>((sc[j + 4] & 15u) | ((mn[j + 4] & 15u) << 4));
+    }
+
+    uint8_t* qs = dst + 16;
+    std::memset(qs, 0, 128);
+    for (int pair = 0; pair < 4; ++pair) {
+        const int g0 = pair * 2;
+        const int g1 = g0 + 1;
+        const float eff_d0 = d_q * sc[g0];
+        const float eff_m0 = dm_q * mn[g0];
+        const float eff_d1 = d_q * sc[g1];
+        const float eff_m1 = dm_q * mn[g1];
+        for (int j = 0; j < 32; ++j) {
+            int q0 = (eff_d0 > 0.0f) ? static_cast<int>(std::lrint((src[g0 * 32 + j] + eff_m0) / eff_d0)) : 0;
+            int q1 = (eff_d1 > 0.0f) ? static_cast<int>(std::lrint((src[g1 * 32 + j] + eff_m1) / eff_d1)) : 0;
+            q0 = std::max(0, std::min(15, q0));
+            q1 = std::max(0, std::min(15, q1));
+            qs[pair * 32 + j] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4));
+        }
+    }
+}
+
+static void encode_q4_k_matrix(const float* src, uint8_t* dst, int rows, int cols) {
+    CHECK_TRUE((cols % 256) == 0, "Q4_K cols must be divisible by 256");
+    const int chunks = cols / 256;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < chunks; ++c) {
+            encode_q4_k_chunk(src + (static_cast<size_t>(r) * cols + c * 256),
+                              dst + (static_cast<size_t>(r) * chunks + c) * 144);
+        }
+    }
+}
+
+static std::vector<uint8_t> make_matrix_bytes(uint32_t type, int n_in, int n_out, SplitMix64& rng,
+                                              float scale = 0.05f) {
+    const size_t total = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
+    std::vector<float> vals(total);
+    for (size_t i = 0; i < total; ++i) vals[i] = rng.uniform(-scale, scale);
+    if (type == 0) {
+        std::vector<uint8_t> out(total * 4);
+        std::memcpy(out.data(), vals.data(), out.size());
+        return out;
+    }
+    if (type == 1) {
+        std::vector<uint8_t> out(total * 2);
+        auto* h = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < total; ++i) h[i] = f32_to_fp16_bits(vals[i]);
+        return out;
+    }
+    if (type == 30) {
+        std::vector<uint8_t> out(total * 2);
+        auto* b = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < total; ++i) b[i] = f32_to_bf16_bits(vals[i]);
+        return out;
+    }
+    if (type == 8) {
+        CHECK_TRUE((n_in % 32) == 0, "Q8_0 matrix requires n_in % 32 == 0");
+        const size_t row_b = static_cast<size_t>(n_in / 32) * 34;
+        std::vector<uint8_t> out(static_cast<size_t>(n_out) * row_b);
+        for (int r = 0; r < n_out; ++r) {
+            encode_q8_0_row(vals.data() + static_cast<size_t>(r) * n_in, out.data() + r * row_b, n_in);
+        }
+        return out;
+    }
+    if (type == 12) {
+        CHECK_TRUE((n_in % 256) == 0, "Q4_K matrix requires n_in % 256 == 0");
+        std::vector<uint8_t> out(static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 144);
+        encode_q4_k_matrix(vals.data(), out.data(), n_out, n_in);
+        return out;
+    }
+    throw TestFailure("Unsupported synthetic tensor type: " + std::to_string(type));
+}
+
+static std::vector<uint8_t> make_vec_bytes_f32(int len, float val) {
+    std::vector<float> v(static_cast<size_t>(len), val);
+    std::vector<uint8_t> out(v.size() * 4);
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+class GgufWriter {
+public:
+    void add_str(const std::string& key, const std::string& val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 8);
+        append_str(kv_buf_, val);
+        ++n_kv_;
+    }
+    void add_u32(const std::string& key, uint32_t val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 4);
+        append_u32(kv_buf_, val);
+        ++n_kv_;
+    }
+    void add_i32(const std::string& key, int32_t val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 5);
+        append_bytes(kv_buf_, &val, 4);
+        ++n_kv_;
+    }
+    void add_f32(const std::string& key, float val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 6);
+        append_bytes(kv_buf_, &val, 4);
+        ++n_kv_;
+    }
+    void add_u32_array(const std::string& key, const std::vector<uint32_t>& vals) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 9);
+        append_u32(kv_buf_, 4);
+        append_u64(kv_buf_, vals.size());
+        for (uint32_t v : vals) append_u32(kv_buf_, v);
+        ++n_kv_;
+    }
+    void add_tensor(const std::string& name, const std::vector<uint64_t>& shape,
+                    uint32_t type, const std::vector<uint8_t>& data) {
+        pad_to_32(data_buf_);
+        const uint64_t off = data_buf_.size();
+        append_bytes(data_buf_, data.data(), data.size());
+
+        append_str(ti_buf_, name);
+        append_u32(ti_buf_, static_cast<uint32_t>(shape.size()));
+        for (uint64_t d : shape) append_u64(ti_buf_, d);
+        append_u32(ti_buf_, type);
+        append_u64(ti_buf_, off);
+        ++n_tensors_;
+    }
+    void write_to(const std::filesystem::path& path) const {
+        std::vector<uint8_t> hdr;
+        append_bytes(hdr, "GGUF", 4);
+        append_u32(hdr, 3);
+        append_u64(hdr, n_tensors_);
+        append_u64(hdr, n_kv_);
+        append_bytes(hdr, kv_buf_.data(), kv_buf_.size());
+        append_bytes(hdr, ti_buf_.data(), ti_buf_.size());
+        pad_to_32(hdr);
+
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        CHECK_TRUE(static_cast<bool>(f), "Failed to open GGUF output: " + path.string());
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        f.write(reinterpret_cast<const char*>(data_buf_.data()), static_cast<std::streamsize>(data_buf_.size()));
+        CHECK_TRUE(static_cast<bool>(f), "Failed to write GGUF output: " + path.string());
+    }
+
+private:
+    static void append_bytes(std::vector<uint8_t>& buf, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+    static void append_u32(std::vector<uint8_t>& buf, uint32_t v) { append_bytes(buf, &v, 4); }
+    static void append_u64(std::vector<uint8_t>& buf, uint64_t v) { append_bytes(buf, &v, 8); }
+    static void append_str(std::vector<uint8_t>& buf, const std::string& s) {
+        append_u64(buf, s.size());
+        append_bytes(buf, s.data(), s.size());
+    }
+    static void pad_to_32(std::vector<uint8_t>& buf) {
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+    }
+
+    uint64_t n_tensors_ = 0;
+    uint64_t n_kv_ = 0;
+    std::vector<uint8_t> kv_buf_;
+    std::vector<uint8_t> ti_buf_;
+    std::vector<uint8_t> data_buf_;
+};
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& tag) {
+        path = std::filesystem::temp_directory_path() /
+               ("strata_glimmer_ut_" + tag + "_" + std::to_string(current_pid()));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct SynthTargetSpec {
+    int n_layers = 4;
+    int n_embd = 256;
+    int n_ff = 512;
+    int n_head = 2;
+    int n_kv = 2;
+    int head_dim = 128;
+    int vocab = 256;
+    int sw_win = 16;
+    uint32_t mat_type = 1; // 1=F16, 8=Q8_0, 12=Q4_K
+    uint32_t embd_type = 0;
+    int embd_w_override = 0;
+    bool rank3_embd = false;
+    bool rank4_unit_embd = false;
+    bool include_pattern = true;
+    uint64_t seed = 0x12345678ULL;
+};
+
+static void write_synthetic_target_gguf(const std::filesystem::path& path, const SynthTargetSpec& s) {
+    SplitMix64 rng(s.seed);
+    GgufWriter gw;
+    gw.add_str("general.architecture", "muse-glimmer");
+    gw.add_u32("muse-glimmer.block_count", static_cast<uint32_t>(s.n_layers));
+    gw.add_u32("muse-glimmer.embedding_length", static_cast<uint32_t>(s.n_embd));
+    gw.add_u32("muse-glimmer.feed_forward_length", static_cast<uint32_t>(s.n_ff));
+    gw.add_u32("muse-glimmer.attention.head_count", static_cast<uint32_t>(s.n_head));
+    gw.add_u32("muse-glimmer.attention.head_count_kv", static_cast<uint32_t>(s.n_kv));
+    gw.add_u32("muse-glimmer.attention.key_length", static_cast<uint32_t>(s.head_dim));
+    if (s.sw_win >= 0) {
+        gw.add_u32("muse-glimmer.attention.sliding_window", static_cast<uint32_t>(s.sw_win));
+    } else {
+        gw.add_i32("muse-glimmer.attention.sliding_window", static_cast<int32_t>(s.sw_win));
+    }
+    gw.add_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw.add_f32("muse-glimmer.rope.freq_base", 500000.0f);
+    gw.add_f32("muse-glimmer.final_logit_softcapping", 20.0f);
+    gw.add_f32("muse-glimmer.logit_scale", 1.0f);
+    gw.add_u32("tokenizer.ggml.bos_token_id", 0u);
+    gw.add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(s.vocab - 1));
+    gw.add_u32("tokenizer.ggml.eot_token_id", static_cast<uint32_t>(s.vocab - 2));
+    if (s.include_pattern) {
+        std::vector<uint32_t> pat(static_cast<size_t>(s.n_layers), 1u);
+        if (s.n_layers >= 4) pat[s.n_layers - 1] = 0u; // mix sliding and full layers
+        gw.add_u32_array("muse-glimmer.attention.sliding_window_pattern", pat);
+    }
+
+    const int ew = (s.embd_w_override > 0) ? s.embd_w_override : s.n_embd;
+    if (s.rank3_embd) {
+        const auto data = make_matrix_bytes(0, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), 16u, static_cast<uint64_t>(s.vocab / 16)}, 0, data);
+    } else if (s.rank4_unit_embd) {
+        const auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab), 1u, 1u},
+                      s.embd_type, data);
+    } else {
+        const auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab)}, s.embd_type, data);
+    }
+
+    const auto one_h = make_vec_bytes_f32(s.n_embd, 1.0f);
+    const auto one_d = make_vec_bytes_f32(s.head_dim, 1.0f);
+    const int q_dim = s.n_head * s.head_dim;
+    const int kv_dim = s.n_kv * s.head_dim;
+
+    for (int l = 0; l < s.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        gw.add_tensor(p + "attn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "post_attention_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "ffn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "post_ffw_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "attn_q_norm.weight", {static_cast<uint64_t>(s.head_dim)}, 0, one_d);
+        gw.add_tensor(p + "attn_k_norm.weight", {static_cast<uint64_t>(s.head_dim)}, 0, one_d);
+
+        gw.add_tensor(p + "attn_q.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_k.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_v.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_output.weight", {static_cast<uint64_t>(q_dim), static_cast<uint64_t>(s.n_embd)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, q_dim, s.n_embd, rng, 0.06f));
+        gw.add_tensor(p + "ffn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+        gw.add_tensor(p + "ffn_up.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+        gw.add_tensor(p + "ffn_down.weight", {static_cast<uint64_t>(s.n_ff), static_cast<uint64_t>(s.n_embd)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_ff, s.n_embd, rng, 0.06f));
+    }
+    gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+    gw.add_tensor("output.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.vocab)},
+                  1, make_matrix_bytes(1, s.n_embd, s.vocab, rng, 0.15f));
+    gw.write_to(path);
+}
+
+struct SynthDraftSpec {
+    int n_embd = 6656;
+    int n_ff = 64;
+    int n_head = 2;
+    int n_kv = 2;
+    int head_dim = 128;
+    int vocab = 64;
+    int sw_win = 16;
+    int selector_rank = 65; // unaligned mod 32
+    uint32_t sel_pred_type = 30;
+    uint32_t sel_succ_type = 30;
+    uint64_t seed = 0xCAFEBABEULL;
+};
+
+static void write_synthetic_draft_gguf(const std::filesystem::path& path, const SynthDraftSpec& d) {
+    SplitMix64 rng(d.seed);
+    GgufWriter gw;
+    gw.add_str("general.architecture", "dflash");
+    gw.add_u32("dflash.block_count", 1u);
+    gw.add_u32("dflash.embedding_length", static_cast<uint32_t>(d.n_embd));
+    gw.add_u32("dflash.feed_forward_length", static_cast<uint32_t>(d.n_ff));
+    gw.add_u32("dflash.attention.head_count", static_cast<uint32_t>(d.n_head));
+    gw.add_u32("dflash.attention.head_count_kv", static_cast<uint32_t>(d.n_kv));
+    gw.add_u32("dflash.attention.key_length", static_cast<uint32_t>(d.head_dim));
+    gw.add_u32("dflash.attention.sliding_window", static_cast<uint32_t>(d.sw_win));
+    gw.add_u32("dflash.block_size", 16u);
+    gw.add_u32("dflash.conv_kernel_size", 2u);
+    gw.add_u32("dflash.conv_group_size", 16u);
+    gw.add_u32("dflash.selector_rank", static_cast<uint32_t>(d.selector_rank));
+    gw.add_u32("dflash.selector_top_k", 16u);
+    gw.add_u32("tokenizer.ggml.mask_token_id", 1u);
+    gw.add_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw.add_f32("dflash.rope.freq_base", 500000.0f);
+    gw.add_f32("dflash.logit_scale", 1.0f);
+    gw.add_f32("dflash.final_logit_softcapping", 0.0f);
+    gw.add_u32_array("dflash.target_layers", {1u, 2u, 3u, 4u, 5u});
+
+    const auto one_h = make_vec_bytes_f32(d.n_embd, 1.0f);
+    const auto one_d = make_vec_bytes_f32(d.head_dim, 1.0f);
+    const auto conv_base = make_vec_bytes_f32(4 * d.n_embd, 0.05f);
+
+    gw.add_tensor("fc.weight", {static_cast<uint64_t>(5 * d.n_embd), static_cast<uint64_t>(d.n_embd)},
+                  12, make_matrix_bytes(12, 5 * d.n_embd, d.n_embd, rng, 0.01f));
+    gw.add_tensor("enc.output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("selector_hidden.weight",
+                  {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.selector_rank)},
+                  0, make_matrix_bytes(0, d.n_embd, d.selector_rank, rng, 0.02f));
+    gw.add_tensor("selector_predecessor.weight",
+                  {static_cast<uint64_t>(d.selector_rank), static_cast<uint64_t>(d.vocab)},
+                  d.sel_pred_type, make_matrix_bytes(d.sel_pred_type, d.selector_rank, d.vocab, rng, 0.05f));
+    gw.add_tensor("selector_successor.weight",
+                  {static_cast<uint64_t>(d.selector_rank), static_cast<uint64_t>(d.vocab)},
+                  d.sel_succ_type, make_matrix_bytes(d.sel_succ_type, d.selector_rank, d.vocab, rng, 0.05f));
+
+    const int dq_dim = d.n_head * d.head_dim;
+    const int dkv_dim = d.n_kv * d.head_dim;
+    gw.add_tensor("blk.0.attn_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("blk.0.ffn_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("blk.0.attn_q_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
+    gw.add_tensor("blk.0.attn_k_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
+    gw.add_tensor("blk.0.attn_q.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dq_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dq_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_k.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_v.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_output.weight", {static_cast<uint64_t>(dq_dim), static_cast<uint64_t>(d.n_embd)},
+                  12, make_matrix_bytes(12, dq_dim, d.n_embd, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_gate.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
+                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_up.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
+                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_down.weight", {static_cast<uint64_t>(d.n_ff), static_cast<uint64_t>(d.n_embd)},
+                  1, make_matrix_bytes(1, d.n_ff, d.n_embd, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
+    gw.add_tensor("blk.0.attn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
+                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+    gw.add_tensor("blk.0.ffn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
+    gw.add_tensor("blk.0.ffn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
+                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+    gw.write_to(path);
+}
+
+static int count_diffs_bits(const float* a, const float* b, int n) {
+    int diffs = 0;
+    for (int i = 0; i < n; ++i) {
+        uint32_t ua = 0, ub = 0;
+        std::memcpy(&ua, &a[i], 4);
+        std::memcpy(&ub, &b[i], 4);
+        if (ua != ub) ++diffs;
+    }
+    return diffs;
+}
+
+// ============================================================================
+// Test 1: SWA future-row causal leak + multi-KV wraparound
+// ============================================================================
+static void run_causal_leak_kernel_case(KvMode mode, int pos0, int sw_win, int kv_cap, int num_splits) {
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int head_dim = 128;
+    constexpr int T = 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int n_out = T * n_head * head_dim;
+
+    SplitMix64 rng(0x51A00001ULL ^ (static_cast<uint64_t>(pos0) << 16) ^
+                   (static_cast<uint64_t>(static_cast<int>(mode)) << 8));
+
+    std::vector<float> h_q(n_out), h_k(T * n_kv * head_dim), h_v0(T * n_kv * head_dim), h_v1(T * n_kv * head_dim);
+    std::vector<float> h_qn(head_dim, 1.0f), h_kn(head_dim, 1.0f);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        const float v = rng.uniform(-0.8f, 0.8f);
+        h_v0[i] = v;
+        h_v1[i] = v;
+    }
+    // Vary ONLY V[pos0 + 1] (row 1): 0 in run 0, non-zero in run 1.
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v0[n_kv * head_dim + i] = 0.0f;
+        h_v1[n_kv * head_dim + i] = rng.uniform(0.5f, 1.5f);
+    }
+
+    DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v0.size()), d_qn(head_dim), d_kn(head_dim);
+    DeviceBuf<float> d_out0(n_out), d_out1(n_out);
+    DeviceBuf<float> d_po(static_cast<size_t>(T) * n_head * num_splits * head_dim);
+    DeviceBuf<float> d_pm(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<float> d_pl(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<int> d_pos(1);
+    d_qn.upload(h_qn);
+    d_kn.upload(h_kn);
+
+    // Pre-fill ring slots [0..pos0) using the real write kernels.
+    std::vector<float> h_pf_k(static_cast<size_t>(pos0) * n_kv * head_dim);
+    std::vector<float> h_pf_v(static_cast<size_t>(pos0) * n_kv * head_dim);
+    for (float& x : h_pf_k) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_pf_v) x = rng.uniform(-0.5f, 0.5f);
+    // Also build a variant mutating the oldest required live slot for row 0 (abs_pos = pos0 - sw_win + 1).
+    std::vector<float> h_pf_v_oldest = h_pf_v;
+    const int oldest_live_pos = pos0 - sw_win + 1;
+    CHECK_TRUE(oldest_live_pos >= 0 && oldest_live_pos < pos0, "Invalid oldest_live_pos");
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_pf_v_oldest[static_cast<size_t>(oldest_live_pos) * n_kv * head_dim + i] = 8.0f;
+    }
+    DeviceBuf<float> d_pf_k(h_pf_k.size()), d_pf_v(h_pf_v.size());
+    d_pf_k.upload(h_pf_k);
+
+    const int zero_pos = 0;
+    const dim3 g1(n_kv, (T + 1) / 2, num_splits);
+    const dim3 g2(n_head, T);
+    std::vector<float> out0, out1, out_oldest;
+    DeviceBuf<float> d_out_oldest(n_out);
+
+    if (mode == KvMode::Fp16) {
+        const size_t kv_elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+        DeviceBuf<__half> ck(kv_elems), cv(kv_elems);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_kv, pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, kv_cap,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, kv_cap,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            kern::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    } else if (mode == KvMode::Q8_0) {
+        const size_t kv_bytes = static_cast<size_t>(kv_cap) * kern::kv8_stride(n_kv, head_dim);
+        DeviceBuf<int8_t> ck(kv_bytes), cv(kv_bytes);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_kv, pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            kern::k_gqa_attention_q8_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    } else {
+        const bool is_q5 = (mode == KvMode::Q5_0);
+        const size_t kv_bytes = static_cast<size_t>(kv_cap) * kern::kvq_stride(n_kv, head_dim, is_q5);
+        DeviceBuf<uint8_t> ck(kv_bytes), cv(kv_bytes);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, pos0), head_dim / 2>>>(
+                    nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, pos0), head_dim / 2>>>(
+                    nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256>>>(
+                    d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256>>>(
+                    d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    }
+
+    check_all_finite(out0, "SWA causal leak out0");
+    check_all_finite(out1, "SWA causal leak out1");
+    check_all_finite(out_oldest, "SWA causal leak out_oldest");
+    const int row_elems = n_head * head_dim;
+    const int row0_diffs = count_diffs_bits(out0.data(), out1.data(), row_elems);
+    const int row1_diffs = count_diffs_bits(out0.data() + row_elems, out1.data() + row_elems, row_elems);
+    const int oldest_diffs = count_diffs_bits(out0.data(), out_oldest.data(), row_elems);
+    CHECK_EQ(row0_diffs, 0, "SWA causal leak detected on row 0");
+    CHECK_TRUE(row1_diffs > 0, "Non-tautology check failed: varying V[pos0+1] did not affect row 1");
+    CHECK_TRUE(oldest_diffs > 0, "Oldest required live slot mutation did not affect row 0");
+}
+
+static void run_gqa4_swa_isolation_case(int kv_len, int sw_win, int kv_cap, int num_splits) {
+    constexpr int n_head = 32;
+    constexpr int n_kv = 8;
+    constexpr int head_dim = 128;
+    constexpr int T = 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int n_out = T * n_head * head_dim;
+    const size_t kv_elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+
+    SplitMix64 rng(0xD5A00001ULL ^ static_cast<uint64_t>(kv_len));
+    std::vector<float> h_q(n_out);
+    std::vector<__half> h_k(kv_elems), h_v(kv_elems);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+    for (size_t i = 0; i < kv_elems; ++i) {
+        h_k[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+        h_v[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+    }
+
+    DeviceBuf<float> d_q(n_out), d_out_base(n_out), d_out_mut(n_out);
+    DeviceBuf<__half> d_k(kv_elems), d_v(kv_elems);
+    DeviceBuf<float> d_po(static_cast<size_t>(T) * n_head * num_splits * head_dim);
+    DeviceBuf<float> d_pm(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<float> d_pl(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<int> d_kv_len(1);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_kv_len.upload(&kv_len, 1);
+
+    auto run_once = [&](const std::vector<__half>& hv, DeviceBuf<float>& d_out) {
+        d_v.upload(hv);
+        d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+        kern::k_gqa4_attention_fp16_split_s1<false><<<dim3(n_kv, (T + 1) / 2, num_splits), 256>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+            d_kv_len.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, num_splits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+            d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    run_once(h_v, d_out_base);
+    const auto base = d_out_base.download();
+    check_all_finite(base, "DFlash-2 GQA-4 base");
+
+    // Mutate an evicted slot (abs_pos = kv_len - sw_win - 1) and verify 0 components change.
+    const int evicted_slot = ((kv_len - sw_win - 1) % kv_cap + kv_cap) % kv_cap;
+    auto h_v_ev = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_ev[static_cast<size_t>(evicted_slot) * n_kv * head_dim + i] = __float2half_rn(12.0f);
+    }
+    run_once(h_v_ev, d_out_mut);
+    CHECK_EQ(count_diffs_bits(base.data(), d_out_mut.download().data(), n_out), 0,
+             "DFlash-2 GQA-4 read evicted past ring slot");
+
+    // Mutate an out-of-window future slot (abs_pos = kv_len) and verify 0 components change.
+    const int future_slot = kv_len % kv_cap;
+    auto h_v_fut = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_fut[static_cast<size_t>(future_slot) * n_kv * head_dim + i] = __float2half_rn(-12.0f);
+    }
+    run_once(h_v_fut, d_out_mut);
+    CHECK_EQ(count_diffs_bits(base.data(), d_out_mut.download().data(), n_out), 0,
+             "DFlash-2 GQA-4 read future out-of-window ring slot");
+
+    // Mutate the oldest required live slot (abs_pos = kv_len - sw_win) and verify finite change.
+    const int oldest_live_slot = ((kv_len - sw_win) % kv_cap + kv_cap) % kv_cap;
+    auto h_v_old = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_old[static_cast<size_t>(oldest_live_slot) * n_kv * head_dim + i] = __float2half_rn(7.5f);
+    }
+    run_once(h_v_old, d_out_mut);
+    const auto out_old = d_out_mut.download();
+    check_all_finite(out_old, "DFlash-2 GQA-4 oldest live slot mutation");
+    CHECK_TRUE(count_diffs_bits(base.data(), out_old.data(), n_out) > 0,
+               "DFlash-2 GQA-4 oldest required live slot mutation did not affect output");
+
+    // Non-tautology: mutate an active in-window slot (abs_pos = kv_len - 1).
+    const int live_slot = (kv_len - 1) % kv_cap;
+    auto h_v_live = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_live[static_cast<size_t>(live_slot) * n_kv * head_dim + i] = __float2half_rn(9.0f);
+    }
+    run_once(h_v_live, d_out_mut);
+    const auto out_live = d_out_mut.download();
+    check_all_finite(out_live, "DFlash-2 GQA-4 live slot mutation");
+    CHECK_TRUE(count_diffs_bits(base.data(), out_live.data(), n_out) > 0,
+               "DFlash-2 GQA-4 non-tautology check failed");
+}
+
+static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
+    constexpr int W = 16;
+    constexpr int kv_cap = 32;
+    for (KvMode mode : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0}) {
+        run_causal_leak_kernel_case(mode, W, W, kv_cap, 8);
+        run_causal_leak_kernel_case(mode, kv_cap, W, kv_cap, 8);
+    }
+    // DFlash-2 GQA-4 non-causal SWA isolation pre-wrap and post-wrap.
+    run_gqa4_swa_isolation_case(W + 2, W, kv_cap, 8);
+    run_gqa4_swa_isolation_case(kv_cap + 2, W, kv_cap, 8);
+
+    // Full synthetic 4-layer GGUF across all 4 KV modes past pos=16 and pos=32.
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 2;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 256;
+    spec.sw_win = 16;
+    spec.mat_type = 1;
+    const auto gguf_path = tmp.path / "target_4l_swa16.gguf";
+    write_synthetic_target_gguf(gguf_path, spec);
+
+    std::vector<int32_t> prompt(36);
+    for (int i = 0; i < 36; ++i) prompt[i] = (i * 7 + 3) % (spec.vocab - 4);
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    for (KvMode mode : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0}) {
+        GlimmerEngine eng_batch(gguf_path.string(), "", 1, 256, mode);
+        GlimmerEngine eng_step(gguf_path.string(), "", 1, 256, mode);
+        RunStats st_batch{}, st_step{};
+        const auto out_batch = eng_batch.generate(prompt, 8, greedy, false, st_batch);
+
+        // Step-by-step 1-token prefill across pos=16 and pos=32, then generate 8 tokens.
+        for (int i = 0; i < static_cast<int>(prompt.size()) - 1; ++i) {
+            eng_step.prefill_tokens(&prompt[i], 1, i);
+        }
+        const auto out_step = eng_step.generate(
+            {prompt.back()}, 8, greedy, false, st_step, nullptr,
+            static_cast<int>(prompt.size()) - 1);
+        CHECK_EQ(out_batch.size(), out_step.size(), "KV mode output length mismatch");
+        for (size_t i = 0; i < out_batch.size(); ++i) {
+            CHECK_EQ(out_batch[i], out_step[i],
+                     "Multi-token prefill diverged from 1-tok step-by-step past pos=16/32");
+        }
+    }
+
+    // Verify sw_win == 0 normalizes to full context (matches explicit full-context reference)
+    // and sw_win < 0 is rejected cleanly.
+    {
+        SynthTargetSpec sw0_spec = spec;
+        sw0_spec.sw_win = 0;
+        SynthTargetSpec full_spec = spec;
+        full_spec.sw_win = 256; // >= max_ctx=256 -> full context
+        const auto p0 = tmp.path / "target_sw_0.gguf";
+        const auto pf = tmp.path / "target_sw_full.gguf";
+        write_synthetic_target_gguf(p0, sw0_spec);
+        write_synthetic_target_gguf(pf, full_spec);
+        GlimmerEngine eng0(p0.string(), "", 1, 256, KvMode::Fp16);
+        GlimmerEngine engf(pf.string(), "", 1, 256, KvMode::Fp16);
+        CHECK_EQ(eng0.impl_->target_sw_win, 0, "sw_win == 0 must normalize target_sw_win to 0");
+        CHECK_EQ(eng0.impl_->target_swa_ring_cap, 0, "sw_win == 0 must disable ring wraparound");
+        RunStats st0{}, stf{};
+        const auto out0 = eng0.generate(prompt, 4, greedy, false, st0);
+        const auto outf = engf.generate(prompt, 4, greedy, false, stf);
+        CHECK_EQ(static_cast<int>(out0.size()), 4, "sw_win == 0 normalization failed");
+        CHECK_TRUE(out0 == outf, "sw_win == 0 greedy output must match full-context reference");
+    }
+    {
+        SynthTargetSpec sw_spec = spec;
+        sw_spec.sw_win = -1;
+        const auto p = tmp.path / "target_sw_neg1.gguf";
+        write_synthetic_target_gguf(p, sw_spec);
+        bool threw = false;
+        try {
+            GlimmerEngine eng(p.string(), "", 1, 256, KvMode::Fp16);
+        } catch (const std::exception& e) {
+            threw = (std::string(e.what()).find("non-negative target sliding_window") != std::string::npos);
+        }
+        CHECK_TRUE(threw, "sw_win < 0 must throw descriptive error");
+    }
+
+    std::printf("[PASS] test_swa_causal_leak_and_wraparound\n");
+}
+
+// ============================================================================
+// Test 2 & 3: Prefix-reuse eviction + real target+draft loader (selector_rank=65)
+// ============================================================================
+static void test_prefix_eviction_and_loader(const TempDir& tmp) {
+    // Part A: Target SWA ring eviction (max_ctx=2560, sw_win=16 -> ring_cap=2048).
+    {
+        SynthTargetSpec spec;
+        spec.n_layers = 4;
+        spec.n_embd = 256;
+        spec.n_ff = 512;
+        spec.n_head = 2;
+        spec.n_kv = 2;
+        spec.head_dim = 128;
+        spec.vocab = 256;
+        spec.sw_win = 16;
+        spec.mat_type = 1;
+        const auto p = tmp.path / "target_evict.gguf";
+        write_synthetic_target_gguf(p, spec);
+
+        GlimmerEngine eng(p.string(), "", 1, 2560, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+
+        std::vector<int32_t> prefix(24);
+        for (int i = 0; i < 24; ++i) prefix[i] = (i * 5 + 1) % 200;
+        std::vector<int32_t> turn2 = prefix;
+        turn2.push_back(42);
+        turn2.push_back(43);
+
+        RunStats st1{}, st2{}, st_fresh{};
+        (void)eng.generate(prefix, 4, greedy, true, st1);
+        CHECK_EQ(st1.cached_tokens, 0, "First turn should have 0 cached tokens");
+        const auto out_reuse = eng.generate(turn2, 4, greedy, true, st2);
+        CHECK_TRUE(st2.cached_tokens > 0, "Prefix reuse within window must have cached_tokens > 0");
+
+        // Fresh reference for turn2.
+        GlimmerEngine eng_ref(p.string(), "", 1, 2560, KvMode::Fp16);
+        const auto out_fresh = eng_ref.generate(turn2, 4, greedy, false, st_fresh);
+        CHECK_TRUE(out_reuse == out_fresh, "Prefix reuse tokens must match fresh prefill");
+
+        // Advance past physical SWA ring capacity (2048) to trigger eviction.
+        std::vector<int32_t> long_prompt = prefix;
+        long_prompt.resize(2080);
+        for (int i = 24; i < 2080; ++i) long_prompt[i] = (i * 11 + 7) % 200;
+        RunStats st_long{}, st_evicted{};
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+        const auto out_after_evict = eng.generate(turn2, 4, greedy, true, st_evicted);
+        CHECK_EQ(st_evicted.cached_tokens, 0, "Evicted target SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(out_after_evict == out_fresh, "Post-eviction output must match fresh prefill");
+    }
+
+    // Part B: Real end-to-end target + draft GGUF with unaligned selector_rank=65 + draft eviction.
+    const auto tgt_path = tmp.path / "target_5l_6656.gguf";
+    const auto dft_path = tmp.path / "draft_1l_rank65.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 12; // Q4_K
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    ds.selector_rank = 65; // unaligned mod 32
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    {
+        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 2560, KvMode::Fp16);
+        CHECK_TRUE(eng.draft_config().enabled, "Draft engine must be enabled");
+        CHECK_EQ(eng.draft_config().selector_rank, 65, "Draft selector_rank must be 65");
+
+        std::vector<int32_t> short_p(24);
+        for (int i = 0; i < 24; ++i) short_p[i] = (i * 3 + 2) % 50;
+        std::vector<int32_t> short_p2 = short_p;
+        short_p2.push_back(7);
+        short_p2.push_back(9);
+
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st1{}, st2{}, st_long{}, st_evict{}, st_fresh{};
+        const auto gen1 = eng.generate(short_p, 8, greedy, true, st1);
+        CHECK_TRUE(!gen1.empty(), "Target+draft generate() must emit tokens");
+        for (int32_t t : gen1) CHECK_TRUE(t >= 0 && t < ts.vocab, "Drafted/verified token out of vocab");
+
+        const auto gen2 = eng.generate(short_p2, 6, greedy, true, st2);
+        CHECK_TRUE(st2.cached_tokens > 0, "Draft prefix reuse within window must have cached_tokens > 0");
+        const auto gen_fresh = eng.generate(short_p2, 6, greedy, false, st_fresh);
+        CHECK_TRUE(gen2 == gen_fresh, "Draft prefix reuse tokens must match fresh prefill");
+
+        // Trigger skipped-tap draft KV floor (cached=24, chunk [24..1048) <= tap_start_pos=1084).
+        std::vector<int32_t> long_p = short_p;
+        long_p.resize(1100);
+        for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
+        (void)eng.generate(long_p, 2, greedy, true, st_long);
+        const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
+        CHECK_EQ(st_evict.cached_tokens, 0, "Draft KV floor eviction must reset cached_tokens to 0");
+        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post draft-eviction output must match fresh prefill");
+
+        // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
+        SampleOptions sampled;
+        sampled.temperature = 0.8f;
+        sampled.top_k = 16;
+        sampled.top_p = 0.9f;
+        sampled.seed = 14275320ULL;
+        RunStats st_samp{};
+        const auto gen_s = eng.generate(short_p, 8, sampled, false, st_samp);
+        CHECK_TRUE(!gen_s.empty(), "Sampled DFlash-2 generate() must emit tokens");
+        for (int32_t t : gen_s) CHECK_TRUE(t >= 0 && t < ts.vocab, "Sampled token out of vocab");
+    }
+
+    // Part C: Negative loader rejection tests.
+    auto expect_throw = [](const auto& fn, const std::string& substr, const std::string& label) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            threw = true;
+            const std::string msg = e.what();
+            CHECK_TRUE(msg.find(substr) != std::string::npos,
+                       label + " unexpected error message: " + msg);
+        }
+        CHECK_TRUE(threw, label + " should have thrown");
+    };
+
+    // C1: mismatched token_embd width [32, 64] when n_embd=64.
+    {
+        SynthTargetSpec bad;
+        bad.n_layers = 1;
+        bad.n_embd = 64;
+        bad.n_ff = 64;
+        bad.n_head = 1;
+        bad.n_kv = 1;
+        bad.head_dim = 64;
+        bad.vocab = 64;
+        bad.embd_w_override = 32;
+        const auto p = tmp.path / "bad_embd_w.gguf";
+        write_synthetic_target_gguf(p, bad);
+        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+                     "token_embd.weight", "mismatched token_embd width");
+    }
+    // C2: rank-3 token_embd rejected; rank-4 with trailing unit dims {64,64,1,1} accepted.
+    {
+        SynthTargetSpec bad;
+        bad.n_layers = 1;
+        bad.n_embd = 64;
+        bad.n_ff = 64;
+        bad.n_head = 1;
+        bad.n_kv = 1;
+        bad.head_dim = 64;
+        bad.vocab = 64;
+        bad.rank3_embd = true;
+        const auto p = tmp.path / "bad_embd_rank3.gguf";
+        write_synthetic_target_gguf(p, bad);
+        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+                     "2D matrix", "rank-3 token_embd");
+    }
+    {
+        SynthTargetSpec good4;
+        good4.n_layers = 1;
+        good4.n_embd = 256;
+        good4.n_ff = 256;
+        good4.n_head = 2;
+        good4.n_kv = 2;
+        good4.head_dim = 128;
+        good4.vocab = 64;
+        good4.sw_win = 16;
+        good4.mat_type = 1;
+        good4.rank4_unit_embd = true;
+        const auto p = tmp.path / "good_embd_rank4_unit.gguf";
+        write_synthetic_target_gguf(p, good4);
+        GlimmerEngine eng(p.string(), "", 1, 64, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng.generate({1, 2, 3, 4}, 4, greedy, false, st);
+        CHECK_EQ(static_cast<int>(out.size()), 4, "rank-4 unit-dim token_embd generate length mismatch");
+        for (int32_t t : out) CHECK_TRUE(t >= 0 && t < good4.vocab, "rank-4 unit-dim token out of vocab");
+    }
+    // C3: non-BF16 selector table.
+    {
+        SynthDraftSpec bad_d = ds;
+        bad_d.sel_pred_type = 1; // F16 instead of BF16
+        const auto p = tmp.path / "bad_draft_pred_f16.gguf";
+        write_synthetic_draft_gguf(p, bad_d);
+        expect_throw([&]() { GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16); },
+                     "BF16", "non-BF16 selector_predecessor");
+    }
+    {
+        SynthDraftSpec bad_d = ds;
+        bad_d.sel_succ_type = 1; // F16 instead of BF16
+        const auto p = tmp.path / "bad_draft_succ_f16.gguf";
+        write_synthetic_draft_gguf(p, bad_d);
+        expect_throw([&]() { GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16); },
+                     "BF16", "non-BF16 selector_successor");
+    }
+
+    // Part D: Wide-q execution (H=256, FF=512, q_dim=2048).
+    {
+        SynthTargetSpec wq;
+        wq.n_layers = 2;
+        wq.n_embd = 256;
+        wq.n_ff = 512;
+        wq.n_head = 16; // 16 * 128 = 2048
+        wq.n_kv = 2;
+        wq.head_dim = 128;
+        wq.vocab = 256;
+        wq.sw_win = 16;
+        wq.mat_type = 1;
+        const auto p = tmp.path / "target_wide_q.gguf";
+        write_synthetic_target_gguf(p, wq);
+        GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng.generate({1, 2, 3, 4, 5, 6, 7, 8}, 6, greedy, false, st);
+        CHECK_EQ(static_cast<int>(out.size()), 6, "Wide-q generate length mismatch");
+        for (int32_t t : out) CHECK_TRUE(t >= 0 && t < wq.vocab, "Wide-q token out of vocab");
+    }
+
+    std::printf("[PASS] test_prefix_eviction_and_loader\n");
+}
+
+// ============================================================================
+// Test 4: Selector & TopK-16 edge cases (1-stage and 2-stage)
+// ============================================================================
+static void run_topk_and_selector_case(
+    const std::vector<float>& row_logits,
+    const std::vector<uint16_t>& pred_bf16,
+    const std::vector<uint16_t>& succ_bf16,
+    const std::vector<float>& gate_f32,
+    int vocab, int rank, bool use_two_stage,
+    std::vector<kern::DraftCand>& out_cands_row0,
+    uint8_t& out_cnt_row0,
+    std::vector<int32_t>& out_ids,
+    std::vector<float>& out_q_row0) {
+    constexpr int kRows = 15;
+    constexpr int kSplits = 16;
+    std::vector<float> logits(static_cast<size_t>(kRows) * vocab);
+    for (int r = 0; r < kRows; ++r) {
+        std::memcpy(logits.data() + static_cast<size_t>(r) * vocab,
+                    row_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
+    }
+
+    DeviceBuf<float> d_logits(logits.size());
+    DeviceBuf<kern::DraftCand> d_part(kRows * kSplits * 16), d_cands(kRows * 16);
+    DeviceBuf<uint8_t> d_part_cnt(kRows * kSplits), d_cnt(kRows);
+    DeviceBuf<__nv_bfloat16> d_pred(pred_bf16.size()), d_succ(succ_bf16.size());
+    DeviceBuf<float> d_gate(gate_f32.size()), d_q(kRows * 16);
+    DeviceBuf<int32_t> d_ids(16), d_anchor(1);
+
+    d_logits.upload(logits);
+    d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(pred_bf16.data()), pred_bf16.size());
+    d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(succ_bf16.data()), succ_bf16.size());
+    d_gate.upload(gate_f32);
+    const int32_t anchor = 0;
+    d_anchor.upload(&anchor, 1);
+
+    if (use_two_stage) {
+        kern::k_topk16_s1<<<dim3(kSplits, kRows), 256>>>(d_logits.ptr, d_part.ptr, d_part_cnt.ptr, vocab, kSplits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::k_topk16_s2<<<kRows, 32>>>(d_part.ptr, d_part_cnt.ptr, d_cands.ptr, kSplits, vocab, d_cnt.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    } else {
+        kern::k_topk16<<<kRows, 256>>>(d_logits.ptr, d_cands.ptr, vocab, d_cnt.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    }
+    kern::k_dflash_selector_chain15<<<1, 512>>>(
+        d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+        d_ids.ptr, d_q.ptr, d_anchor.ptr, rank, vocab, d_cnt.ptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto cands = d_cands.download();
+    const auto cnts = d_cnt.download();
+    const auto ids = d_ids.download();
+    const auto qs = d_q.download();
+    out_cands_row0.assign(cands.begin(), cands.begin() + 16);
+    out_cnt_row0 = cnts[0];
+    out_ids = ids;
+    out_q_row0.assign(qs.begin(), qs.begin() + 16);
+}
+
+static void test_selector_and_topk16_edges() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    constexpr int kRank = 32;
+
+    for (bool two_stage : {false, true}) {
+        // 4a. All-NaN logits -> {-inf, 0}, cnt=0, q=0.0 across all 16 lanes.
+        {
+            const int vocab = 64;
+            std::vector<float> logits(vocab, qnan);
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 255;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 0, "All-NaN topk16 cnt must be 0");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_TRUE(c[k].score == ninf && c[k].id == 0, "All-NaN slot must be {-inf, 0}");
+                CHECK_EQ(q[k], 0.0f, "All-NaN selector q must be 0.0 across all 16 lanes");
+            }
+            CHECK_EQ(ids[1], 0, "All-NaN selector output ID must be 0");
+        }
+
+        // 4b. 15 finite + NaN / -inf -> exact candidate set, uniqueness, winner, per-lane q.
+        {
+            const int vocab = 64;
+            std::vector<float> logits(vocab, qnan);
+            std::vector<int> expected_ids(15);
+            for (int i = 0; i < 15; ++i) {
+                expected_ids[i] = i * 3 + 1;
+                logits[expected_ids[i]] = 10.0f - static_cast<float>(i);
+            }
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 15, "15-finite topk16 cnt must be 15");
+            for (int k = 0; k < 15; ++k) {
+                CHECK_TRUE(std::isfinite(c[k].score), "Expected finite score in slots 0..14");
+                CHECK_TRUE(c[k].id != INT32_MAX && c[k].id >= 0 && c[k].id < vocab, "No sentinel ID allowed");
+                CHECK_EQ(c[k].id, expected_ids[k], "15-finite exact candidate ID order mismatch");
+                CHECK_EQ(c[k].score, 10.0f - static_cast<float>(k), "15-finite exact candidate score mismatch");
+                for (int j = k + 1; j < 15; ++j) {
+                    CHECK_TRUE(c[k].id != c[j].id, "Duplicate candidate ID in TopK-16");
+                }
+            }
+            CHECK_TRUE(c[15].score == ninf && c[15].id == 0, "Empty slot 15 must be {-inf, 0}");
+            CHECK_EQ(ids[1], expected_ids[0], "15-finite zero-gate winning ID mismatch");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_EQ(q[k], (k == 0) ? 1.0f : 0.0f, "15-finite per-lane q mismatch");
+            }
+        }
+
+        // 4e. Distinct subsequent chain rows (rows 0, 1, and 14) with non-zero bilinear rerank.
+        {
+            constexpr int kRows = 15;
+            constexpr int kSplits = 16;
+            const int vocab = 32;
+            std::vector<float> logits(static_cast<size_t>(kRows) * vocab, ninf);
+            for (int r = 0; r < kRows; ++r) {
+                // Base logits favor token 2 on every row; bilinear rerank flips row 1 -> 5, row 14 -> 9.
+                logits[static_cast<size_t>(r) * vocab + 2] = 1.0f;
+                logits[static_cast<size_t>(r) * vocab + 5] = 0.5f;
+                logits[static_cast<size_t>(r) * vocab + 9] = 0.5f;
+            }
+            // Row 0 chooses token 2 (zero gate); anchor = 0.
+            // Row 1 has pred=2, gate[1,0]=1 -> prefers token 5 (succ[5,0]=4).
+            // Row 14 has pred=2 (from row 13 zero gate), gate[14,1]=1 -> prefers token 9 (succ[9,1]=4).
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            const uint16_t one_bf16 = f32_to_bf16_bits(1.0f);
+            const uint16_t four_bf16 = f32_to_bf16_bits(4.0f);
+            pred[2 * kRank + 0] = one_bf16;
+            pred[2 * kRank + 1] = one_bf16;
+            succ[5 * kRank + 0] = four_bf16;
+            succ[9 * kRank + 1] = four_bf16;
+            std::vector<float> gate(kRows * kRank, 0.0f);
+            gate[1 * kRank + 0] = 1.0f;
+            gate[14 * kRank + 1] = 1.0f;
+
+            DeviceBuf<float> d_logits(logits.size()), d_gate(gate.size()), d_q(kRows * 16);
+            DeviceBuf<kern::DraftCand> d_part(kRows * kSplits * 16), d_cands(kRows * 16);
+            DeviceBuf<uint8_t> d_part_cnt(kRows * kSplits), d_cnt(kRows);
+            DeviceBuf<__nv_bfloat16> d_pred(pred.size()), d_succ(succ.size());
+            DeviceBuf<int32_t> d_ids(16), d_anchor(1);
+            d_logits.upload(logits);
+            d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(pred.data()), pred.size());
+            d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(succ.data()), succ.size());
+            d_gate.upload(gate);
+            const int32_t anchor = 0;
+            d_anchor.upload(&anchor, 1);
+
+            if (two_stage) {
+                kern::k_topk16_s1<<<dim3(kSplits, kRows), 256>>>(d_logits.ptr, d_part.ptr, d_part_cnt.ptr, vocab, kSplits);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_topk16_s2<<<kRows, 32>>>(d_part.ptr, d_part_cnt.ptr, d_cands.ptr, kSplits, vocab, d_cnt.ptr);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+            } else {
+                kern::k_topk16<<<kRows, 256>>>(d_logits.ptr, d_cands.ptr, vocab, d_cnt.ptr);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+            }
+            kern::k_dflash_selector_chain15<<<1, 512>>>(
+                d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+                d_ids.ptr, d_q.ptr, d_anchor.ptr, kRank, vocab, d_cnt.ptr);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            const auto cands = d_cands.download();
+            const auto ids = d_ids.download();
+            const auto qs = d_q.download();
+            CHECK_EQ(ids[1], 2, "Chain row 0 expected ID 2");
+            CHECK_EQ(ids[2], 5, "Chain row 1 expected reranked ID 5");
+            CHECK_EQ(ids[15], 9, "Chain row 14 expected reranked ID 9");
+            auto check_row_onehot = [&](int r, int expected_id, const char* label) {
+                int win_lane = -1;
+                for (int k = 0; k < 16; ++k) {
+                    if (cands[r * 16 + k].id == expected_id) { win_lane = k; break; }
+                }
+                CHECK_TRUE(win_lane >= 0, std::string(label) + " missing expected winner lane");
+                for (int k = 0; k < 16; ++k) {
+                    CHECK_EQ(qs[r * 16 + k], (k == win_lane) ? 1.0f : 0.0f,
+                             std::string(label) + " one-hot q mismatch");
+                }
+            };
+            check_row_onehot(0, 2, "Chain row 0");
+            check_row_onehot(1, 5, "Chain row 1");
+            check_row_onehot(14, 9, "Chain row 14");
+        }
+
+        // 4c. [NaN, -inf, NaN, NaN] zero-gate -> ID 1, q[0] == 1.0.
+        {
+            const int vocab = 4;
+            std::vector<float> logits = {qnan, ninf, qnan, qnan};
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 1, "[NaN,-inf,NaN,NaN] cnt must be 1");
+            CHECK_EQ(c[0].id, 1, "[NaN,-inf,NaN,NaN] top candidate must be ID 1");
+            CHECK_EQ(ids[1], 1, "[NaN,-inf,NaN,NaN] selector must pick ID 1");
+            CHECK_EQ(q[0], 1.0f, "[NaN,-inf,NaN,NaN] q[0] must be 1.0");
+            for (int k = 1; k < 16; ++k) CHECK_EQ(q[k], 0.0f, "Non-winning lanes must have q == 0.0");
+        }
+
+        // 4d. BF16 2^80 rerank-overflow -> ID 1 with matching one-hot q(1) == 1.0.
+        {
+            const int vocab = 4;
+            const uint16_t pos_2_80 = f32_to_bf16_bits(std::ldexp(1.0f, 80));
+            const uint16_t neg_2_80 = f32_to_bf16_bits(-std::ldexp(1.0f, 80));
+            std::vector<float> logits = {qnan, 0.0f, 0.0f, 0.0f};
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, pos_2_80);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            // Alternate +2^80 / -2^80 so dot product produces (+inf) + (-inf) = NaN for all candidates.
+            for (int tok = 0; tok < vocab; ++tok) {
+                for (int k = 0; k < kRank; ++k) {
+                    succ[tok * kRank + k] = (k & 1) ? neg_2_80 : pos_2_80;
+                }
+            }
+            std::vector<float> gate(15 * kRank, 1.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(ids[1], 1, "BF16 2^80 rerank-overflow must fall back to valid ID 1");
+            int lane_of_1 = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (c[k].id == 1 && std::isfinite(c[k].score)) { lane_of_1 = k; break; }
+            }
+            CHECK_TRUE(lane_of_1 >= 0, "Expected ID 1 in topk candidates");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_EQ(q[k], (k == lane_of_1) ? 1.0f : 0.0f, "One-hot q(1)=1.0 mismatch");
+            }
+        }
+    }
+
+    std::printf("[PASS] test_selector_and_topk16_edges\n");
+}
+
+// ============================================================================
+// Test 5: Leviathan & ZE verify parity WITH AND WITHOUT live drafts
+// ============================================================================
+static void run_leviathan_one(const std::vector<float>& logits,
+                              const int32_t* h_draft_ids,
+                              const kern::DraftCand* h_cands,
+                              const float* h_cand_q,
+                              int top_k, float top_p, float min_p,
+                              uint64_t seed, int32_t& out_id, int32_t& out_acc) {
+    const int vocab = static_cast<int>(logits.size());
+    const int rows = (h_draft_ids != nullptr) ? 2 : 1;
+    std::vector<float> full(static_cast<size_t>(rows) * vocab, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(full.data() + static_cast<size_t>(r) * vocab, logits.data(),
+                    static_cast<size_t>(vocab) * sizeof(float));
+    }
+    DeviceBuf<float> d_logits(full.size());
+    DeviceBuf<int32_t> d_out(rows), d_acc(rows);
+    DeviceBuf<int32_t> d_draft(h_draft_ids ? rows : 0);
+    DeviceBuf<kern::DraftCand> d_cands(h_cands ? 16 : 0);
+    DeviceBuf<float> d_cq(h_cand_q ? 16 : 0);
+    d_logits.upload(full);
+    if (h_draft_ids) d_draft.upload(h_draft_ids, rows);
+    if (h_cands) d_cands.upload(h_cands, 16);
+    if (h_cand_q) d_cq.upload(h_cand_q, 16);
+
+    kern::k_verify_leviathan<<<rows, 256>>>(
+        d_logits.ptr,
+        h_draft_ids ? d_draft.ptr : nullptr,
+        h_cands ? d_cands.ptr : nullptr,
+        h_cand_q ? d_cq.ptr : nullptr,
+        d_out.ptr, d_acc.ptr,
+        vocab, 1.0f, top_k, top_p, min_p, seed, 1u);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    out_id = d_out.download()[0];
+    out_acc = d_acc.download()[0];
+}
+
+static void run_ze_one(const std::vector<float>& logits, const int32_t* h_draft_ids,
+                       int top_k, float top_p, float min_p, uint64_t seed,
+                       int32_t& out_id, int32_t& out_acc) {
+    const int vocab = static_cast<int>(logits.size());
+    const int rows = (h_draft_ids != nullptr) ? 2 : 1;
+    std::vector<float> full(static_cast<size_t>(rows) * vocab, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(full.data() + static_cast<size_t>(r) * vocab, logits.data(),
+                    static_cast<size_t>(vocab) * sizeof(float));
+    }
+    DeviceBuf<float> d_logits(full.size());
+    DeviceBuf<int32_t> d_out(rows), d_acc(rows);
+    DeviceBuf<int32_t> d_draft(h_draft_ids ? rows : 0);
+    d_logits.upload(full);
+    if (h_draft_ids) d_draft.upload(h_draft_ids, rows);
+
+    kern::k_verify_exp_race<<<rows, 256>>>(
+        d_logits.ptr,
+        h_draft_ids ? d_draft.ptr : nullptr,
+        d_out.ptr, d_acc.ptr,
+        vocab, 1.0f, top_k, top_p, min_p, seed, 7ULL);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    out_id = d_out.download()[0];
+    out_acc = d_acc.download()[0];
+}
+
+static void test_verify_parity_with_and_without_drafts() {
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const std::vector<uint64_t> special_seeds = {14275320ULL, 16600942ULL, 1ULL, 42ULL, 99999ULL};
+
+    // 5a. Live-draft Leviathan strict acceptance & Top-64 vs fallback residual CDF parity.
+    {
+        const int vocab = 96;
+        std::vector<float> logits(vocab, ninf);
+        const float vals[8] = {2.0f, 1.7f, 1.5f, 1.2f, 0.9f, 0.5f, 0.2f, -0.3f};
+        const int ids8[8] = {3, 17, 29, 41, 55, 68, 79, 91};
+        for (int i = 0; i < 8; ++i) logits[ids8[i]] = vals[i];
+
+        std::vector<kern::DraftCand> cands(16, {ninf, -1});
+        std::vector<float> cq(16, 0.0f);
+        for (int i = 0; i < 8; ++i) {
+            cands[i] = {vals[i], ids8[i]};
+            cq[i] = 0.0f;
+        }
+
+        // Draft with p_x == 0 (token 0 has logit -inf) must NEVER be accepted.
+        {
+            int32_t draft[2] = {3, 0};
+            cq[8] = 1.0f;
+            cands[8] = {0.0f, 0};
+            for (uint64_t s = 0; s < 64; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (1000ULL + s);
+                int32_t id = -1, acc = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "p_x == 0 draft must never be accepted (Top-64)");
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "p_x == 0 draft must never be accepted (fallback)");
+            }
+            cq[8] = 0.0f;
+            cands[8] = {ninf, -1};
+        }
+
+        // Draft with q_x == 0 (token 17 has positive p_x, zero q_x) must NEVER be accepted.
+        {
+            int32_t draft[2] = {3, 17};
+            for (uint64_t s = 0; s < 64; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (2000ULL + s);
+                int32_t id = -1, acc = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "q_x == 0 draft must never be accepted (Top-64)");
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "q_x == 0 draft must never be accepted (fallback)");
+            }
+        }
+
+        // One-hot q(d)=1.0 on a valid draft token (ids8[1]=17): parity between Top-64 (K=8) and fallback (K=0).
+        {
+            int32_t draft[2] = {3, 17};
+            cq[1] = 1.0f;
+            int accepts = 0;
+            for (uint64_t s = 0; s < 256; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (3000ULL + s * 37ULL);
+                int32_t id_t = -1, acc_t = -1, id_f = -1, acc_f = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id_t, acc_t);
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id_f, acc_f);
+                CHECK_EQ(id_t, id_f, "Live-draft one-hot Leviathan Top-64 vs fallback ID mismatch");
+                CHECK_EQ(acc_t, acc_f, "Live-draft one-hot Leviathan Top-64 vs fallback accept mismatch");
+                if (acc_t) {
+                    CHECK_EQ(id_t, 17, "Accepted draft must emit drafted token");
+                    ++accepts;
+                }
+            }
+            CHECK_TRUE(accepts > 0 && accepts < 256, "Non-tautology: expected mix of accepts and rejects");
+        }
+
+        // Non-one-hot partial q with top_p=0.75: parity across 256 seeds including special seeds.
+        {
+            int32_t draft[2] = {3, 3};
+            const float qv[8] = {0.55f, 0.15f, 0.10f, 0.05f, 0.05f, 0.04f, 0.03f, 0.03f};
+            for (int i = 0; i < 8; ++i) cq[i] = qv[i];
+            int ze_accepts = 0;
+            for (uint64_t s = 0; s < 256; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (4000ULL + s * 17ULL);
+                int32_t id_t = -1, acc_t = -1, id_f = -1, acc_f = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 0.75f, 0.0f, seed, id_t, acc_t);
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 0.75f, 0.0f, seed, id_f, acc_f);
+                CHECK_EQ(id_t, id_f, "Live-draft partial-q Leviathan residual CDF ID mismatch");
+                CHECK_EQ(acc_t, acc_f, "Live-draft partial-q Leviathan residual CDF accept mismatch");
+
+                int32_t zid_t = -1, zacc_t = -1, zid_f = -1, zacc_f = -1;
+                run_ze_one(logits, draft, 8, 0.75f, 0.0f, seed, zid_t, zacc_t);
+                run_ze_one(logits, draft, 0, 0.75f, 0.0f, seed, zid_f, zacc_f);
+                CHECK_EQ(zacc_t, (zid_t == draft[1]) ? 1 : 0, "ZE Top-64 independent acceptance oracle mismatch");
+                CHECK_EQ(zacc_f, (zid_f == draft[1]) ? 1 : 0, "ZE fallback independent acceptance oracle mismatch");
+                CHECK_EQ(zid_t, zid_f, "Live-draft ZE Top-64 vs fallback ID mismatch");
+                CHECK_EQ(zacc_t, zacc_f, "Live-draft ZE Top-64 vs fallback accept mismatch");
+                ze_accepts += zacc_t;
+            }
+            CHECK_TRUE(ze_accepts > 0 && ze_accepts < 256,
+                       "Non-tautology: ZE live-draft sweep must observe both accepts and rejects");
+        }
+    }
+
+    // 5b. No-draft invariance cases (Top-64 vs fallback across special seeds).
+    auto check_nodraft_pair = [&](const std::vector<float>& logits, int k_a, int k_b,
+                                  float top_p, const char* label) {
+        for (uint64_t s = 0; s < 64; ++s) {
+            const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (9000ULL + s * 13ULL);
+            int32_t ia = -1, aa = -1, ib = -1, ab = -1;
+            run_leviathan_one(logits, nullptr, nullptr, nullptr, k_a, top_p, 0.0f, seed, ia, aa);
+            run_leviathan_one(logits, nullptr, nullptr, nullptr, k_b, top_p, 0.0f, seed, ib, ab);
+            CHECK_EQ(aa, 0, std::string("Leviathan no-draft must report accept=0: ") + label);
+            CHECK_EQ(ab, 0, std::string("Leviathan no-draft must report accept=0: ") + label);
+            CHECK_EQ(ia, ib, std::string("Leviathan no-draft parity failed: ") + label);
+
+            int32_t za = -1, zaa = -1, zb = -1, zab = -1;
+            run_ze_one(logits, nullptr, k_a, top_p, 0.0f, seed, za, zaa);
+            run_ze_one(logits, nullptr, k_b, top_p, 0.0f, seed, zb, zab);
+            CHECK_EQ(zaa, 0, std::string("ZE no-draft must report accept=0: ") + label);
+            CHECK_EQ(zab, 0, std::string("ZE no-draft must report accept=0: ") + label);
+            CHECK_EQ(za, zb, std::string("ZE no-draft parity failed: ") + label);
+        }
+    };
+
+    // [1] + [0]*65 + [-2] (vocab=67): verify K=65 strictly keeps [0..64], K=66 keeps [0..65],
+    // and K=67 == K=0 (exact fallback parity across seeds).
+    {
+        std::vector<float> v(67, 0.0f);
+        v[0] = 1.0f;
+        v[66] = -2.0f;
+        for (uint64_t s = 0; s < 64; ++s) {
+            const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (8000ULL + s * 11ULL);
+            int32_t id65 = -1, acc = 0, id66 = -1;
+            run_leviathan_one(v, nullptr, nullptr, nullptr, 65, 1.0f, 0.0f, seed, id65, acc);
+            CHECK_TRUE(id65 >= 0 && id65 < 65, "[1]+[0]*65+[-2] K=65 emitted excluded token");
+            run_leviathan_one(v, nullptr, nullptr, nullptr, 66, 1.0f, 0.0f, seed, id66, acc);
+            CHECK_TRUE(id66 >= 0 && id66 < 66, "[1]+[0]*65+[-2] K=66 emitted excluded token");
+        }
+        check_nodraft_pair(v, 67, 0, 1.0f, "[1]+[0]*65+[-2] K=67 vs 0");
+    }
+    // [0,0,0] (top_p=0.25) and [0,0,0,-100] (K=3 Top-64 vs K=0 fallback, top_p=0.25)
+    check_nodraft_pair({0.0f, 0.0f, 0.0f}, 3, 0, 0.25f, "[0,0,0] top_p=0.25");
+    check_nodraft_pair({0.0f, 0.0f, 0.0f, -100.0f}, 3, 0, 0.25f, "[0,0,0,-100] top_p=0.25");
+
+    // Extreme-tail exact 256-bit top_p=0.5 cases: K=4 (Top-64) == K=0 (fallback).
+    check_nodraft_pair({0.0f, 0.0f, -16.0f, -16.0f, ninf}, 4, 0, 0.5f, "[0,0,-16,-16,-inf] top_p=0.5");
+    check_nodraft_pair({0.0f, 0.0f, -36.5f, -36.5f, ninf}, 4, 0, 0.5f, "[0,0,-36.5,-36.5,-inf] top_p=0.5");
+    check_nodraft_pair({0.0f, 0.0f, -100.0f, -100.0f, ninf}, 4, 0, 0.5f, "[0,0,-100,-100,-inf] top_p=0.5");
+
+    // [-inf, +inf] -> always ID 1.
+    check_nodraft_pair({ninf, pinf}, 1, 0, 1.0f, "[-inf,+inf]");
+    for (uint64_t seed : special_seeds) {
+        int32_t id = -1, acc = 0;
+        run_leviathan_one({ninf, pinf}, nullptr, nullptr, nullptr, 1, 1.0f, 0.0f, seed, id, acc);
+        CHECK_EQ(id, 1, "[-inf,+inf] must always select token 1");
+    }
+
+    // [+inf, +inf, +inf] and [+inf, +inf, +inf, -inf] (K=3 Top-64 vs K=0 fallback).
+    check_nodraft_pair({pinf, pinf, pinf}, 3, 0, 1.0f, "[+inf,+inf,+inf]");
+    check_nodraft_pair({pinf, pinf, pinf, ninf}, 3, 0, 1.0f, "[+inf,+inf,+inf,-inf]");
+    for (uint64_t seed : special_seeds) {
+        int32_t id = -1, acc = 0;
+        run_leviathan_one({pinf, pinf, pinf, ninf}, nullptr, nullptr, nullptr, 3, 1.0f, 0.0f, seed, id, acc);
+        CHECK_TRUE(id >= 0 && id <= 2, "[+inf,+inf,+inf,-inf] must never emit -inf token 3");
+    }
+
+    std::printf("[PASS] test_verify_parity_with_and_without_drafts\n");
+}
+
+// ============================================================================
+// Test 6: Kernel-vs-CPU FP64/FP32 reference parity + GLIMMER_NO_TC16 + ActBufFormat
+// ============================================================================
+static std::vector<float> cpu_dequant_q4k_mat(const std::vector<uint8_t>& raw, int N, int K) {
+    std::vector<float> out(static_cast<size_t>(N) * K);
+    const size_t row_b = static_cast<size_t>(K / 256) * 144;
+    for (int r = 0; r < N; ++r) {
+        const bool ok = strata::quant::dequant_row(
+            strata::quant::Type::Q4_K, raw.data() + r * row_b, out.data() + static_cast<size_t>(r) * K, K);
+        CHECK_TRUE(ok, "cpu_dequant_q4k_mat failed");
+    }
+    return out;
+}
+
+static std::vector<float> cpu_dequant_q8_0_mat(const std::vector<uint8_t>& raw, int N, int K) {
+    std::vector<float> out(static_cast<size_t>(N) * K);
+    const size_t row_b = static_cast<size_t>(K / 32) * 34;
+    for (int r = 0; r < N; ++r) {
+        const bool ok = strata::quant::dequant_row(
+            strata::quant::Type::Q8_0, raw.data() + r * row_b, out.data() + static_cast<size_t>(r) * K, K);
+        CHECK_TRUE(ok, "cpu_dequant_q8_0_mat failed");
+    }
+    return out;
+}
+
+static void check_matmul_parity(const std::vector<float>& w_f32, const std::vector<float>& x_f32,
+                                const std::vector<float>& y_gpu, int T, int N, int K,
+                                double max_abs_tol, double rel_rms_tol, const char* label) {
+    double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) {
+                ref += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) *
+                       static_cast<double>(x_f32[static_cast<size_t>(t) * K + k]);
+            }
+            const double got = static_cast<double>(y_gpu[static_cast<size_t>(t) * N + n]);
+            const double err = std::fabs(got - ref);
+            max_abs = std::max(max_abs, err);
+            sum_err2 += err * err;
+            sum_ref2 += ref * ref;
+        }
+    }
+    const double rel_rms = (sum_ref2 > 0.0) ? std::sqrt(sum_err2 / sum_ref2) : std::sqrt(sum_err2);
+    CHECK_TRUE(max_abs <= max_abs_tol && rel_rms <= rel_rms_tol,
+               std::string(label) + " mismatch max_abs=" + std::to_string(max_abs) +
+                   " rel_rms=" + std::to_string(rel_rms));
+}
+
+static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
+    SplitMix64 rng(0xFEEDFACE1234ULL);
+    const bool has_tc16 = (prop.major >= 8);
+
+    // 6a. k_rmsnorm_vec (T<=32 and T>32) + k_residual_rmsnorm_vec vs FP64 CPU reference.
+    for (int T : {4, 40}) {
+        constexpr int H = 512;
+        constexpr float eps = 1e-5f;
+        std::vector<float> h_x(T * H), h_res(T * H), h_br(T * H), h_w(H), h_pw(H), h_nw(H);
+        for (float& v : h_x) v = rng.uniform(-2.0f, 2.0f);
+        for (float& v : h_res) v = rng.uniform(-1.0f, 1.0f);
+        for (float& v : h_br) v = rng.uniform(-1.0f, 1.0f);
+        for (float& v : h_w) v = rng.uniform(0.5f, 1.5f);
+        for (float& v : h_pw) v = rng.uniform(0.5f, 1.5f);
+        for (float& v : h_nw) v = rng.uniform(0.5f, 1.5f);
+
+        DeviceBuf<float> d_x(h_x.size()), d_w(H), d_y(h_x.size());
+        DeviceBuf<float> d_res(h_res.size()), d_br(h_br.size()), d_pw(H), d_nw(H), d_on(h_res.size());
+        d_x.upload(h_x); d_w.upload(h_w);
+        d_res.upload(h_res); d_br.upload(h_br); d_pw.upload(h_pw); d_nw.upload(h_nw);
+
+        d_y.poison_nan();
+        d_on.poison_nan();
+        kern::launch_rmsnorm(d_x.ptr, d_w.ptr, d_y.ptr, T, H, eps, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::launch_residual_rmsnorm(d_res.ptr, d_br.ptr, d_pw.ptr, d_nw.ptr, d_on.ptr, T, H, eps, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto y_gpu = d_y.download();
+        const auto res_gpu = d_res.download();
+        const auto on_gpu = d_on.download();
+        check_all_finite(y_gpu, "k_rmsnorm_vec output");
+        check_all_finite(res_gpu, "k_residual_rmsnorm_vec residual");
+        check_all_finite(on_gpu, "k_residual_rmsnorm_vec norm output");
+        double max_rms_err = 0.0, max_res_err = 0.0, max_on_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            double sx = 0.0, sb = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const double xv = h_x[t * H + i];
+                const double bv = h_br[t * H + i];
+                sx += xv * xv;
+                sb += bv * bv;
+            }
+            const double xinv = 1.0 / std::sqrt(sx / H + eps);
+            const double binv = 1.0 / std::sqrt(sb / H + eps);
+            double sr = 0.0;
+            std::vector<double> u(H);
+            for (int i = 0; i < H; ++i) {
+                const double yref = h_x[t * H + i] * xinv * h_w[i];
+                max_rms_err = std::max(max_rms_err, std::fabs(y_gpu[t * H + i] - yref));
+                u[i] = h_res[t * H + i] + h_br[t * H + i] * binv * h_pw[i];
+                max_res_err = std::max(max_res_err, std::fabs(res_gpu[t * H + i] - u[i]));
+                sr += u[i] * u[i];
+            }
+            const double rinv = 1.0 / std::sqrt(sr / H + eps);
+            for (int i = 0; i < H; ++i) {
+                const double oref = u[i] * rinv * h_nw[i];
+                max_on_err = std::max(max_on_err, std::fabs(on_gpu[t * H + i] - oref));
+            }
+        }
+        CHECK_TRUE(max_rms_err < 1e-5, "k_rmsnorm_vec error too large");
+        CHECK_TRUE(max_res_err < 1e-5 && max_on_err < 1e-5, "k_residual_rmsnorm_vec error too large");
+    }
+
+    // 6b. k_quantize_q8_1 exact check (including zero block and clamped > 65504 block).
+    {
+        constexpr int n_blocks = 8;
+        constexpr int n_total = n_blocks * 32;
+        std::vector<float> h_x(n_total, 0.0f);
+        for (int i = 0; i < 6 * 32; ++i) h_x[i] = rng.uniform(-3.0f, 3.0f);
+        // Block 6 stays all zero; block 7 tests finite clamp > 65504.
+        for (int j = 0; j < 32; ++j) h_x[7 * 32 + j] = (j & 1) ? 100000.0f : -100000.0f;
+
+        DeviceBuf<float> d_x(n_total);
+        DeviceBuf<kern::Q81BlockRaw> d_q(n_blocks);
+        d_x.upload(h_x);
+        kern::k_quantize_q8_1<<<(n_total + 255) / 256, 256>>>(d_x.ptr, d_q.ptr, n_total);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto q_gpu = d_q.download();
+        for (int b = 0; b < n_blocks; ++b) {
+            float amax = 0.0f, sum = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const float v = h_x[b * 32 + j];
+                amax = std::max(amax, std::fabs(v));
+                sum += v;
+            }
+            const float d_ref = std::fabs(amax / 127.0f) > 65504.0f ? 65504.0f : (amax / 127.0f);
+            const float s_ref = std::fabs(sum) > 65504.0f ? std::copysign(65504.0f, sum) : sum;
+            const __half2 ds_got = q_gpu[b].ds;
+            CHECK_EQ(__half2float(__low2half(ds_got)), __half2float(__float2half(d_ref)), "Q8_1 d mismatch");
+            CHECK_EQ(__half2float(__high2half(ds_got)), __half2float(__float2half(s_ref)), "Q8_1 s mismatch");
+            for (int j = 0; j < 32; ++j) {
+                int8_t q_ref = 0;
+                if (amax != 0.0f) {
+                    const float qf = std::round(h_x[b * 32 + j] / d_ref);
+                    q_ref = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, qf)));
+                }
+                CHECK_EQ(static_cast<int>(q_gpu[b].qs[j]), static_cast<int>(q_ref), "Q8_1 qs mismatch");
+            }
+        }
+    }
+
+    // 6c-6e. TC16 kernels require sm_80+; skip explicitly on sm_75 while running supported suites.
+    if (!has_tc16) {
+        std::printf("[SKIP] tc16 kernel subtests require sm_80+ (got sm_%d%d)\n", prop.major, prop.minor);
+    } else {
+        // 6c. k_tc16_q4k_multi_cpasync (T=8 and T=16) vs CPU FP64 dequantized reference.
+        {
+            constexpr int K = 256;
+            constexpr int n0 = 256, n1 = 128, n2 = 64, n3 = 64;
+            auto w0_raw = make_matrix_bytes(12, K, n0, rng, 0.2f);
+            auto w1_raw = make_matrix_bytes(12, K, n1, rng, 0.2f);
+            auto w2_raw = make_matrix_bytes(12, K, n2, rng, 0.2f);
+            auto w3_raw = make_matrix_bytes(12, K, n3, rng, 0.2f);
+            auto w0_f = cpu_dequant_q4k_mat(w0_raw, n0, K);
+            auto w1_f = cpu_dequant_q4k_mat(w1_raw, n1, K);
+            auto w2_f = cpu_dequant_q4k_mat(w2_raw, n2, K);
+            auto w3_f = cpu_dequant_q4k_mat(w3_raw, n3, K);
+
+            DeviceBuf<uint8_t> d_w0(w0_raw.size()), d_w1(w1_raw.size()), d_w2(w2_raw.size()), d_w3(w3_raw.size());
+            d_w0.upload(w0_raw); d_w1.upload(w1_raw); d_w2.upload(w2_raw); d_w3.upload(w3_raw);
+
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                DeviceBuf<float> d_y0(T * n0), d_y1(T * n1), d_y2(T * n2), d_y3(T * n3);
+                d_x.upload(h_x);
+                d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan(); d_y3.poison_nan();
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                const bool ok = tc16::launch_tc16_q4k_multi(
+                    d_w0.ptr, d_y0.ptr, n0, d_w1.ptr, d_y1.ptr, n1,
+                    d_w2.ptr, d_y2.ptr, n2, d_w3.ptr, d_y3.ptr, n3,
+                    d_q8.ptr, K, T, nullptr);
+                CHECK_TRUE(ok, "launch_tc16_q4k_multi failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y0 = d_y0.download(), y1 = d_y1.download(), y2 = d_y2.download(), y3 = d_y3.download();
+                check_all_finite(y0, "tc16_q4k_multi y0");
+                check_all_finite(y1, "tc16_q4k_multi y1");
+                check_all_finite(y2, "tc16_q4k_multi y2");
+                check_all_finite(y3, "tc16_q4k_multi y3");
+                check_matmul_parity(w0_f, h_x, y0, T, n0, K, 0.2, 0.03, "tc16_q4k_multi y0");
+                check_matmul_parity(w1_f, h_x, y1, T, n1, K, 0.2, 0.03, "tc16_q4k_multi y1");
+                check_matmul_parity(w2_f, h_x, y2, T, n2, K, 0.2, 0.03, "tc16_q4k_multi y2");
+                check_matmul_parity(w3_f, h_x, y3, T, n3, K, 0.2, 0.03, "tc16_q4k_multi y3");
+            }
+        }
+
+        // 6d. k_tc16_q4k_wide_splitk_s1 (BM=16, 32, 64; T=8, 16; K=1024, sk=4) vs CPU FP64 reference.
+        {
+            constexpr int K = 1024;
+            constexpr int N = 128;
+            constexpr int sk = 4;
+            auto w_raw = make_matrix_bytes(12, K, N, rng, 0.15f);
+            auto w_f = cpu_dequant_q4k_mat(w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K), d_y(T * N);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                const size_t sc_n = static_cast<size_t>(sk) * T * N;
+                DeviceBuf<float> d_sc(sc_n);
+                d_x.upload(h_x);
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                for (int bm : {16, 32, 64}) {
+                    d_y.poison_nan();
+                    d_sc.poison_nan();
+                    const bool ok = tc16::launch_tc16_q4k_splitk(
+                        d_w.ptr, d_q8.ptr, d_y.ptr, d_sc.ptr, sc_n, K, N, T, nullptr, bm, sk);
+                    CHECK_TRUE(ok, "launch_tc16_q4k_splitk failed");
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                    const auto y_gpu = d_y.download();
+                    check_all_finite(y_gpu, "tc16_q4k_wide_splitk");
+                    check_matmul_parity(w_f, h_x, y_gpu, T, N, K, 0.35, 0.03, "tc16_q4k_wide_splitk");
+                }
+            }
+        }
+
+        // 6e. Q8_0 exact 4,352-byte bounds test (K=256, N=16 -> 16 * 272 == 4,352 bytes exact allocation).
+        {
+            constexpr int K = 256;
+            constexpr int N = 16;
+            constexpr size_t exact_bytes = 4352;
+            auto w_raw = make_matrix_bytes(8, K, N, rng, 0.25f);
+            CHECK_EQ(w_raw.size(), exact_bytes, "Q8_0 K=256 N=16 must be exactly 4352 bytes");
+            auto w_f = cpu_dequant_q8_0_mat(w_raw, N, K);
+
+            // Exact 4,352-byte cudaMalloc so compute-sanitizer memcheck catches any 1-byte over-read.
+            DeviceBuf<uint8_t> d_w(exact_bytes);
+            d_w.upload(w_raw);
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K), d_y(T * N);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                d_x.upload(h_x);
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+                d_y.poison_nan();
+                const bool ok = tc16::launch_tc16_ext(8, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nullptr);
+                CHECK_TRUE(ok, "launch_tc16_ext(Q8_0) failed on 4352-byte buffer");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y2 = d_y.download();
+                check_all_finite(y2, "Q8_0 exact 4352B 2stage");
+                check_matmul_parity(w_f, h_x, y2, T, N, K, 0.15, 0.025, "Q8_0 exact 4352B 2stage");
+
+                // Also test splitk_s1/s2 directly on exact 4352-byte buffer (sk=2 exercises empty split path).
+                constexpr int sk = 2;
+                DeviceBuf<float> d_sc(static_cast<size_t>(sk) * T * N);
+                d_y.poison_nan();
+                d_sc.poison_nan();
+                const dim3 g1(1u, static_cast<unsigned>(sk));
+                if (T <= 8) {
+                    tc16::ext::k_tc16_q8_0_splitk_s1<1><<<g1, 256>>>(
+                        d_w.ptr, reinterpret_cast<const tc16::Q81Block*>(d_q8.ptr), d_sc.ptr, K, N, T, sk);
+                } else {
+                    tc16::ext::k_tc16_q8_0_splitk_s1<2><<<g1, 256>>>(
+                        d_w.ptr, reinterpret_cast<const tc16::Q81Block*>(d_q8.ptr), d_sc.ptr, K, N, T, sk);
+                }
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                tc16::ext::k_tc16_q8_0_splitk_s2<0><<<dim3(static_cast<unsigned>(T), 1u), 256>>>(
+                    d_sc.ptr, d_y.ptr, N, T, sk);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto ys = d_y.download();
+                check_all_finite(ys, "Q8_0 exact 4352B splitk");
+                check_matmul_parity(w_f, h_x, ys, T, N, K, 0.15, 0.025, "Q8_0 exact 4352B splitk");
+            }
+        }
+    }
+
+    // 6f. GLIMMER_NO_TC16=1 and ActBufFormat transitions via GlimmerEngine::Impl::project_inner.
+    {
+        SynthTargetSpec spec;
+        spec.n_layers = 2;
+        spec.n_embd = 256;
+        spec.n_ff = 512;
+        spec.n_head = 2;
+        spec.n_kv = 2;
+        spec.head_dim = 128;
+        spec.vocab = 256;
+        spec.sw_win = 16;
+        spec.mat_type = 12; // Q4_K
+        const auto p = tmp.path / "target_q4k_tc16.gguf";
+        write_synthetic_target_gguf(p, spec);
+
+        std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st0{}, st1{};
+        unset_env_var("GLIMMER_NO_TC16");
+        std::vector<int32_t> out_tc16_on;
+        {
+            GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+            if (has_tc16) {
+                CHECK_TRUE(!eng.impl_->disable_tc16, "disable_tc16 must be false when GLIMMER_NO_TC16 unset");
+                CHECK_TRUE(eng.impl_->allow_tc16(eng.impl_->ws[0]),
+                           "allow_tc16() must be true on sm_80+ when GLIMMER_NO_TC16 unset");
+            }
+            out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
+        }
+        set_env_var("GLIMMER_NO_TC16", "1");
+        try {
+            GlimmerEngine::Impl impl(p.string(), "", 1, 128, KvMode::Fp16,
+                                     false, 128, "", true, 0, "", 0, 0, 0);
+            CHECK_TRUE(impl.disable_tc16, "GLIMMER_NO_TC16=1 must set disable_tc16");
+            CHECK_TRUE(!impl.allow_tc16(impl.ws[0]), "GLIMMER_NO_TC16=1 must disable allow_tc16()");
+
+            // ActBufFormat transitions: F16 -> BF16 -> F32 -> Q4_K(T=32, FP8/BF16) -> F16 -> Q4_K(T=8, Invalid).
+            auto& w = impl.ws[0];
+            constexpr int K = 256, N = 64;
+            std::vector<float> h_x32(32 * K);
+            for (float& v : h_x32) v = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_x(32 * K), d_y(32 * N);
+            d_x.upload(h_x32);
+
+            auto make_gpu_mat = [&](uint32_t gt, const std::vector<uint8_t>& bytes, DeviceBuf<uint8_t>& db) {
+                db = DeviceBuf<uint8_t>(bytes.size());
+                db.upload(bytes);
+                return GpuMatrix{db.ptr, static_cast<int>(gt), K, N, bytes.size(), 0};
+            };
+
+            const auto b_f16 = make_matrix_bytes(1, K, N, rng, 0.1f);
+            const auto b_bf16 = make_matrix_bytes(30, K, N, rng, 0.1f);
+            const auto b_f32 = make_matrix_bytes(0, K, N, rng, 0.1f);
+            const auto b_q4k = make_matrix_bytes(12, K, N, rng, 0.15f);
+            std::vector<float> f_f16(K * N), f_bf16(K * N), f_f32(K * N);
+            for (int i = 0; i < K * N; ++i) {
+                uint16_t u16 = 0;
+                std::memcpy(&u16, b_f16.data() + i * 2, 2);
+                f_f16[i] = fp16_bits_to_f32(u16);
+                std::memcpy(&u16, b_bf16.data() + i * 2, 2);
+                f_bf16[i] = bf16_bits_to_f32(u16);
+            }
+            std::memcpy(f_f32.data(), b_f32.data(), b_f32.size());
+            const auto f_q4k = cpu_dequant_q4k_mat(b_q4k, N, K);
+
+            DeviceBuf<uint8_t> db_f16, db_bf16, db_f32, db_q4k;
+            const GpuMatrix m_f16 = make_gpu_mat(1, b_f16, db_f16);
+            const GpuMatrix m_bf16 = make_gpu_mat(30, b_bf16, db_bf16);
+            const GpuMatrix m_f32 = make_gpu_mat(0, b_f32, db_f32);
+            const GpuMatrix m_q4k = make_gpu_mat(12, b_q4k, db_q4k);
+
+            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16");
+            check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16");
+
+            impl.project_inner(w, m_bf16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Bf16, "Expected ActBufFormat::Bf16");
+            check_matmul_parity(f_bf16, h_x32, d_y.download(), 8, N, K, 5e-2, 2e-2, "ActBufFormat BF16");
+
+            impl.project_inner(w, m_f32, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected ActBufFormat::Invalid after F32");
+            check_matmul_parity(f_f32, h_x32, d_y.download(), 8, N, K, 1e-4, 1e-5, "ActBufFormat F32");
+
+            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16,
+                       "Expected ActBufFormat::Fp8 or Bf16 after Q4_K T=32");
+            check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
+
+            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16 transition back");
+            check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16 return");
+
+            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected Invalid after Q4_K T=8 (NO_TC16)");
+            CHECK_TRUE(w.q8_1_valid, "Expected q8_1_valid after Q4_K T=8 native fallback");
+            check_matmul_parity(f_q4k, h_x32, d_y.download(), 8, N, K, 0.25, 0.04, "NO_TC16 Q4_K T=8");
+
+            GlimmerEngine eng_off(p.string(), "", 1, 128, KvMode::Fp16);
+            const auto out_tc16_off = eng_off.generate(prompt, 4, greedy, false, st1);
+            CHECK_EQ(out_tc16_off.size(), out_tc16_on.size(), "GLIMMER_NO_TC16=1 output len mismatch");
+            CHECK_TRUE(out_tc16_off == out_tc16_on,
+                       "GLIMMER_NO_TC16=1 greedy output must match TC16-enabled path");
+        } catch (...) {
+            if (!unset_env_var_nothrow("GLIMMER_NO_TC16")) {
+                std::fprintf(stderr, "[glimmer_unit_tests] warning: failed to restore GLIMMER_NO_TC16\n");
+            }
+            throw;
+        }
+        unset_env_var("GLIMMER_NO_TC16");
+    }
+
+    std::printf("[PASS] test_kernel_cpu_reference_parity\n");
+}
+
+} // namespace
+
+int main() {
+    try {
+        int dev_count = 0;
+        const cudaError_t err = cudaGetDeviceCount(&dev_count);
+        if (err == cudaErrorNoDevice || (err == cudaSuccess && dev_count <= 0)) {
+            std::fprintf(stderr, "SKIP: glimmer_unit_tests requires a CUDA GPU\n");
+            return 77;
+        }
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[glimmer_unit_tests] cudaGetDeviceCount failed: %s\n",
+                         cudaGetErrorString(err));
+            return 1;
+        }
+        cudaDeviceProp prop{};
+        GLIMMER_CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        std::printf("[glimmer_unit_tests] GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
+
+        TempDir tmp("run");
+        test_swa_causal_leak_and_wraparound(tmp);
+        test_prefix_eviction_and_loader(tmp);
+        test_selector_and_topk16_edges();
+        test_verify_parity_with_and_without_drafts();
+        test_kernel_cpu_reference_parity(tmp, prop);
+
+        std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[glimmer_unit_tests] %s\n", e.what());
+        return 1;
+    }
+}
