@@ -314,8 +314,13 @@ public:
         {
             const strata::TensorInfo* ti = nullptr;
             read_gguf_tensor_bytes(gm, "token_embd.weight", tok_embd.data, &ti);
-            if (ti->shape.size() != 2) {
+            if (ti->shape.size() < 2) {
                 throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+            }
+            for (size_t d = 2; d < ti->shape.size(); ++d) {
+                if (ti->shape[d] != 1) {
+                    throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+                }
             }
             if (ti->shape[0] != static_cast<uint64_t>(cfg.n_embd) ||
                 ti->shape[1] == 0 || ti->shape[1] > static_cast<uint64_t>(INT32_MAX)) {
