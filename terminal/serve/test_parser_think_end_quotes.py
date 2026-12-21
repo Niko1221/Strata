@@ -1,6 +1,8 @@
 """#5605 / #6218: whether a `</think>` right after a quote ends the thinking or is the model quoting its own tag.
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
-  (the answer was kept as reasoning, so it came back empty).
+  (the answer was kept as reasoning, so it came back empty).  The same holds when the answer opens with that quote: Qwen4 ended
+  `KEY = "x"` and answered `"x"`, and closed a code fence right before the tag and opened one after it.  #8084: a backtick that
+  closes the line's inline code (`` `f();` ``) or a fence ends the thinking too.
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
@@ -31,6 +33,23 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check('The user said "Reply with the number only."' + END + "2", 'The user said "Reply with the number only."', "2")
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
+
+    def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
+        self.check('KEY = "_strata_keep_ckpt"' + END + '"_strata_keep_ckpt"', 'KEY = "_strata_keep_ckpt"', '"_strata_keep_ckpt"')
+        self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")
+        code = "```python\ndef f():\n    return 1\n```"
+        self.check(code + END + "```python\ndef f(): pass\n```", code, "```python\ndef f(): pass\n```")
+        self.check("use ``" + END + "`` here\n" + END + "\n\nok", "use ``" + END + "`` here\n", "ok")
+        # the value ends in `:` or `=`, which before a quote would mean an opening one: the line's second quote closes
+        self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"', "`x-billing-header:`")
+        self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
+
+    def test_a_backtick_that_closes_inline_code_or_a_fence_8084(self):
+        self.check("delete `this.sound.tearOff();`" + END + "now `GameEngine`", "delete `this.sound.tearOff();`", "now `GameEngine`")
+        code = "```js\nf();\n```"
+        self.check(code + END + "`onModalAction` gets a branch", code, "`onModalAction` gets a branch")
+        # a stray backtick earlier on the line does not turn the one that quotes the tag into a closing one
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
@@ -99,6 +118,73 @@ class ThinkEndQuotes(unittest.TestCase):
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+
+    # PR #10195 (AMV007): a call glued to the tag after a closing backtick
+    CALL = "<tool_call>\n<function=edit>\n<parameter=filePath>\nf.js\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "edit", "parameters": {"properties": {"filePath": {"type": "string"}}}}]
+
+    def run_calls(self, text, step, tools=None, recover=True):
+        p = OutputParser(thinking=True, tools=self.TOOLS if tools is None else tools, stream_tools=True, recover=recover)
+        ev = []
+        for k in range(0, len(text), step):
+            ev += p.feed(text[k:k + step])
+        ev += p.finish("stop")
+        return ev, p
+
+    def test_a_call_glued_to_the_tag_after_a_backtick_ends_the_thinking(self):
+        """The model ended its reasoning with an inline code span and put the call straight after the tag on the same
+        line: ``plan `var p = fract(uv) * TAU - 250.0;`</think><tool_call>...``; the heuristic took the tag for a quote
+        and both edits stayed in the reasoning, so the turn ended with no tool calls at all.  (The PR's own test, unchanged.)"""
+        call = self.CALL
+        tools = self.TOOLS
+        text = "plan `var p = fract(uv) * TAU - 250.0;`" + END + call + call
+        for step in (1, 2, 7, 100000):
+            p = OutputParser(thinking=True, tools=tools, stream_tools=True, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish("stop")
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit", "edit"], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"),
+                             "plan `var p = fract(uv) * TAU - 250.0;`", step)
+            self.assertEqual((p.rescued, p.refused), (0, 0), step)
+
+    def test_the_glued_call_after_other_quotes_and_without_recovery(self):
+        for before in ('She said "go."', "it is 'x'", "a `b`", "the `x = 1;`"):
+            text = "plan " + before + END + self.CALL
+            for step in (1, 2, 7, 100000):
+                for recover in (True, False):
+                    ev, _ = self.run_calls(text, step, recover=recover)
+                    self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], (before, step, recover))
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan " + before, (before, step))
+
+    def test_the_glued_call_after_a_code_fence(self):
+        text = "draft:\n```js\nvar p = 1;\n```" + END + self.CALL
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"], step)
+
+    def test_a_quoted_tag_before_a_tool_call_tag_that_is_text_stays_a_quote(self):
+        # the tag after an opening quote and a `<tool_call>` that no call follows: a quotation of the model's own format, as before the PR
+        text = 'the model writes "' + END + '<tool_call>" and then a block\n' + END + "\n\nanswer"
+        for step in (1, 2, 7, 100000):
+            ev, _ = self.run_calls(text, step)
+            self.assertEqual([e.kind for e in ev if e.kind == "tool_call"], [], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "answer", step)
+
+    def test_a_partial_opener_after_the_tag_is_held_until_it_is_known(self):
+        # the text ends inside `<tool_ca` after a quote: no event for it before the next characters; at the end it is the reasoning text it was
+        p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+        ev = p.feed("plan `x`" + END + "<tool_ca")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "plan `x`")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
+
+    def test_without_declared_tools_nothing_changes(self):
+        # An opening quote before `</think><tool_call>` without declared tools stays quoted (#10195 gate);
+        # a closed inline code span (`` `x;` ``) before `</think>` ends the thinking (#8249 / #8084).
+        text = "plan `" + END + "<tool_call>"
+        for step in (1, 7, 100000):
+            self.assertEqual(split(text, step), {"reasoning": "plan `" + END + "<tool_call>", "content": ""}, step)
 
 
 if __name__ == "__main__":

@@ -7,9 +7,11 @@
 #include "strata/core/geometry.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "../../qwen4_bmg.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -719,6 +721,7 @@ __dpct_inline__ QsaMergeGroupPartial qsa_merge_group_partial(
 }
 
 constexpr int QsaMergeGroupChunks = 32;
+constexpr int QsaMergeHeads = strata::core::kCompiledGeometry.n_head;
 class QsaMergeTwoStageOriginal;
 class QsaMergeTwoStagePartial;
 class QsaMergeTwoStageFinal;
@@ -728,7 +731,7 @@ void launch_qsa_merge_two_stage_original(const float* part_acc,
     sycl::queue* queue) {
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStageOriginal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(part_acc, part_m, part_l, n_chunks, out, 0);
@@ -739,12 +742,10 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    // Flash-Next's 24-head shape only (the caller's shape check `n_head == 24` keeps every other geometry off this path);
-    // the kernel itself indexes by G, so the assert no longer stops a q4_* build.
     static_assert(HD == 256 && THREADS == 256);
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * n_groups * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3> item) {
             const size_t index = item.get_group(2);
@@ -763,7 +764,7 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     // The caller's in-order queue/capture supplies the inter-kernel dependency.
     // No new wait/event/node API, SLM or global barrier is introduced here.
     queue->parallel_for<QsaMergeTwoStageFinal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(group_acc, group_m, group_l, n_groups, out, 0);
@@ -969,36 +970,41 @@ bool qsa_chunk_down_supported(int64_t cap, int64_t n_q, const QsaShapes& s, void
         const char* v = std::getenv("STRATA_SYCL_QSA_CHUNK_DOWN");
         return !v || v[0] == '1';
     }();
-    const bool batch = n_q >= 1 && n_q <= 6;
+    const bool wide = strata::qwen4_bmg::qsa();
+    const bool wide_bmg = wide && G == 8 && s.n_head == 16 && cap == 2051 &&
+                          (n_q == 7 || n_q == 8);
+    const bool batch = (n_q >= 1 && n_q <= 6) || wide_bmg;
     const bool shape = (cap == 2051 && (batch || n_q == 32)) || (cap == 32768 && batch);
-    return enabled && shape && s.n_head == 24 && s.n_head_kv == 2 && s.page_size == 4 &&
-        strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage;
+    if (!enabled || !shape || s.n_head_kv != 2 || s.page_size != 4) return false;
+    const auto device = strata::q_of(stream)->get_device();
+    if (s.n_head == 16 && G == 8) return wide && strata::qwen4_bmg::verify(device);
+    return s.n_head == 24 && strata::intel_gpu_gen(device) == strata::IntelGpuGen::Battlemage;
 }
 // BEGIN PRIVATE QSA TWO STAGE ENTRY
 uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
-    if (n_chunks <= 0 || n_chunks > INT_MAX / 24)
+    if (n_chunks <= 0 || n_chunks > INT_MAX / QsaMergeHeads)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
-    return n_groups * 24 * (HD + 2) + 64;
+    return n_groups * QsaMergeHeads * (HD + 2) + 64;
 }
 
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
                                float* group_scratch, float* out, void* stream) {
     if (mode < 0 || mode > 1 || !scratch || !out || !stream || n_chunks <= 0 ||
-        n_chunks > INT_MAX / 24 || (mode == 1 && !group_scratch))
+        n_chunks > INT_MAX / QsaMergeHeads || (mode == 1 && !group_scratch))
         throw std::invalid_argument("QSA two-stage diagnostic arguments");
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
         throw std::invalid_argument("QSA two-stage probe requires an in-order queue");
-    const float* part_m = scratch + size_t(n_chunks) * 24 * HD;
-    const float* part_l = part_m + size_t(n_chunks) * 24;
+    const float* part_m = scratch + size_t(n_chunks) * QsaMergeHeads * HD;
+    const float* part_l = part_m + size_t(n_chunks) * QsaMergeHeads;
     if (mode == 0) {
         launch_qsa_merge_two_stage_original(scratch, part_m, part_l, n_chunks, out, queue);
         return;
     }
     const int n_groups = (n_chunks + 31) / 32;
-    float* group_m = group_scratch + size_t(n_groups) * 24 * HD;
-    float* group_l = group_m + size_t(n_groups) * 24;
+    float* group_m = group_scratch + size_t(n_groups) * QsaMergeHeads * HD;
+    float* group_l = group_m + size_t(n_groups) * QsaMergeHeads;
     launch_qsa_merge_two_stage_partial(scratch, part_m, part_l, n_chunks,
                                       group_scratch, group_m, group_l, n_groups, out, queue);
 }
@@ -2700,7 +2706,12 @@ static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& po
         const char* v = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
         return !v || v[0] == '1';
     }();
-    const bool vector_shape=(cap==2051&&(nq==1||nq==2||nq==3||nq==4||nq==32))||(cap==32768&&nq==1);
+    const bool wide_vector = strata::qwen4_bmg::qsa();
+    const bool vector_shape =
+        (cap == 2051 &&
+         (nq == 1 || nq == 2 || nq == 3 || nq == 4 || nq == 32 ||
+          (wide_vector && G == 8 && s.n_head == 16 && nq >= 5 && nq <= 8))) ||
+        (cap == 32768 && nq == 1);
     if(vector_enabled&&vector_shape){launch_normal_qsa_vector(1,q,pools,ids,steps,cap,s,scratch,attn,nq,stream);return;}
     const int chunks=int((cap+CHUNK-1)/CHUNK);
     const long long stride=qsa_decode_attn_scratch_floats(cap,s);
@@ -2719,6 +2730,24 @@ static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& po
         sycl::nd_range<3>(sycl::range<3>(1,nq,size_t(s.n_head)*THREADS),sycl::range<3>(1,1,THREADS)),props,
         [=](sycl::nd_item<3>){attn_merge_kernel(scratch,part_m,part_l,chunks,attn,stride);});
 }
+
+#if defined(STRATA_Q4S_BMG_AOT)
+bool q4s_attention_int8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, const QsaShapes& s, float* scratch, float* out, int64_t nq, void* stream) {
+    static const bool enabled = [] {
+        const char* chunk = std::getenv("STRATA_SYCL_QSA_CHUNK_DOWN");
+        const char* vector = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
+        return (!chunk || *chunk == '1') && (!vector || *vector == '1');
+    }();
+    if (!enabled || !q || !ids || !steps || !out || G != 8 || cap != 2051 ||
+        s.head_dim != HD || s.n_head != 16 || s.n_head_kv != 2 ||
+        s.page_size != 4 || nq < 1 || nq > 8 || !pools.k_q || !pools.v_q || pools.k_q4 || pools.v_q4 ||
+        !pools.k_scale || !pools.v_scale || !pools.page_table || !scratch || b60_layout_requested()) return false;
+    strata::workload_trace::Scope trace("decode.qsa_attention", stream, nq, s.n_head, s.head_dim, cap, s.n_head_kv, 1);
+    launch_normal_qsa_vector(1, q, pools, ids, steps, cap, s, scratch, out, nq, stream);
+    return true;
+}
+#endif
 
 bool qsa_decode_attn_batch_try_two_stage(const float* q, const QsaAttnPools& pools,
     const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
@@ -2763,5 +2792,64 @@ void qsa_query_float4_probe(int mode,const float*q,const QsaAttnPools&p,const in
  struct Restore {bool previous;~Restore(){b60_qsa_float4_probe_mode=previous;}} restore{b60_qsa_float4_probe_mode};
  b60_qsa_float4_probe_mode=mode==1;
  launch_normal_qsa_vector(1,q,p,ids,steps,cap,sh,scratch,attn,T,stream,secondary);
+}
+
+void qsa_decode_attn_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots, int qi, int n_qsa,
+                                    const int32_t* brow, int n_rows, const float* q, const int32_t* ids,
+                                    const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                    float* scratch, float* attn, void* stream) {
+    if (n_rows <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_indirect: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dpct::dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_rows);
+    dpct::queue_ptr st = strata::q_of(stream);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    const int n_kv_heads = (int) s.n_head_kv;
+    const int page_size = (int) s.page_size;
+    const int cap_i = (int) cap;
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class qsa_attn_chunk_batch_ind_k>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                const int z = (int) item_ct1.get_group(0);
+                const int slot = brow[z];
+                if (slot < 0 || slot >= n_slots) return;
+                const SyclQsaSlotDesc& d = qsa_slots[(size_t) slot * (size_t) n_qsa + (size_t) qi];
+                if (d.kv_kind == 1)
+                    attn_chunk_kernel<1, false, 2>(q, d.pools, ids, steps, n_kv_heads, page_size, scale,
+                                                   part_acc, part_m, part_l, n_chunks, cap_i, stride);
+                else if (d.kv_kind == 2)
+                    attn_chunk_kernel<2, false, 2>(q, d.pools, ids, steps, n_kv_heads, page_size, scale,
+                                                   part_acc, part_m, part_l, n_chunks, cap_i, stride);
+                else if (d.kv_kind == 3)
+                    attn_chunk_kernel<3, false, 2>(q, d.pools, ids, steps, n_kv_heads, page_size, scale,
+                                                   part_acc, part_m, part_l, n_chunks, cap_i, stride);
+                else
+                    attn_chunk_kernel<0, false, 2>(q, d.pools, ids, steps, n_kv_heads, page_size, scale,
+                                                   part_acc, part_m, part_l, n_chunks, cap_i, stride);
+            });
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class qsa_attn_merge_batch_ind_k>>(
+            sycl::nd_range<3>(sycl::range(1, (unsigned) n_rows, (unsigned) s.n_head) * sycl::range(1, 1, HD),
+                              sycl::range(1, 1, HD)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                const int z = (int) item_ct1.get_group(1);
+                const int slot = brow[z];
+                if (slot < 0 || slot >= n_slots) {
+                    const int h = (int) item_ct1.get_group(2);
+                    const int d = (int) item_ct1.get_local_id(2);
+                    attn[((size_t) z * (size_t) item_ct1.get_group_range(2) + (size_t) h) * HD + d] = 0.0f;
+                    return;
+                }
+                attn_merge_kernel(part_acc, part_m, part_l, n_chunks, attn, stride);
+            });
 }
 }

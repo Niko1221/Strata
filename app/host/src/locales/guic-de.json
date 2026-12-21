@@ -120,5 +120,6 @@
   "guic119": "Schnappschuss speichern",
   "guic120": "Erstellen Sie einen neuen Skill oder fügen Sie einen Ordner mit SKILL.md hinzu.",
   "guic121": "Klicken Sie auf ein Kürzel und drücken Sie die gewünschte Tastenkombination. Änderungen werden auf diesem Gerät gespeichert. Escape bricht ab.",
-  "guic122": "Lokale Dateien"
+  "guic122": "Lokale Dateien",
+  "guic123": "Diese in den Prozessor eingebaute Intel-Grafik wird unter Windows noch nicht unterstützt. Strata-Engine für Intel unter Windows läuft auf Arc Pro B70 / B65."
 }

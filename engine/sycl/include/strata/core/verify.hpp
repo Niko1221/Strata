@@ -20,6 +20,8 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+
+#include "strata/core/tap_plan.hpp"
 #include <functional>
 
 #include <sycl/sycl.hpp>
@@ -29,7 +31,10 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/vhead_bitplane_sycl.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -38,6 +43,8 @@
 #include <chrono>
 #include <string>
 #include <vector>
+
+namespace strata::kernels { class SyclBitplaneHead; }
 
 namespace strata::core {
 
@@ -74,6 +81,10 @@ class Verifier {
 public:
     Verifier() = default;
     ~Verifier();
+#if defined(STRATA_HAVE_Q4S)
+    // Called once before graph capture, after all required allocations.
+    void prepare_q4s_hc(size_t spare_bytes);
+#endif
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
@@ -101,6 +112,11 @@ public:
     /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+
+    /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
+    void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
+    void pack_qwen4_decode_weights(size_t reserve_bytes);
+    bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -311,7 +327,7 @@ private:
     float* tap_dev_ = nullptr;             ///< [max_t][n_taps][n_embd]
     bool self_commit_off_ = false;         ///< set_self_commit_off: the pipelined windows commit through the graph
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
-    int brow_[8] = {};                     ///< ... and row t is slot brow_[t]
+    int brow_[strata::kernels::kWindowMaxT] = {}; ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, dpct::experimental::command_graph_exec_ptr>
         exec_bm_, commit_bm_; ///< full row layout avoids slot-ID collisions
@@ -319,7 +335,26 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int prof_S_ = 0;                        ///< rows of the batch window being profiled (0: a plain window)
-    int last_rows_[8] = {};                ///< the slots of the last batch window's rows
+    int last_rows_[strata::kernels::kWindowMaxT] = {}; ///< the slots of the last batch window's rows
+    // STRATA_KQP_B70=1: device-side slot descriptor table + bucketed indirect batch graphs
+    bool b70_indirect_batch_ = false;      ///< use device-side slot tables & bucketed graphs in batch_rec_
+    bool b70_batch_self_commit_ = false;   ///< current batch capture self-commits 1-row-per-slot state in place
+    bool last_batch_self_commit_ = false;  ///< last batch run self-committed state on GPU (commit_slots skips GPU graph)
+    int last_bucket_ = 0;                  ///< bucket size B used by last indirect batch run
+    float** slot_gdn_d_ = nullptr;         ///< device [n_slots] base gdn_state pointer per slot
+    float** slot_ple_d_ = nullptr;         ///< device [n_slots] ple_hist pointer per slot
+    strata::kernels::SyclQsaSlotDesc* slot_qsa_d_ = nullptr; ///< device [n_slots * n_qsa] QSA descriptors
+    int32_t* h_brow_ = nullptr; int32_t* m_brow_ = nullptr; int32_t* d_brow_ = nullptr;
+    int32_t* h_gslot_ = nullptr; int32_t* m_gslot_ = nullptr; int32_t* d_gslot_ = nullptr;
+    int32_t* h_gfirst_ = nullptr; int32_t* m_gfirst_ = nullptr; int32_t* d_gfirst_ = nullptr;
+    int32_t* h_gntok_ = nullptr; int32_t* m_gntok_ = nullptr; int32_t* d_gntok_ = nullptr;
+    int32_t* h_ngrp_ = nullptr; int32_t* m_ngrp_ = nullptr; int32_t* d_ngrp_ = nullptr;
+    std::map<int, dpct::experimental::command_graph_exec_ptr> exec_b70_plain_;   ///< bucket B -> self-commit plain graph
+    std::map<int, dpct::experimental::command_graph_exec_ptr> exec_b70_spec_;    ///< bucket B -> speculative verify graph
+    std::map<int, dpct::experimental::command_graph_exec_ptr> commit_b70_spec_;  ///< bucket B -> speculative commit graph
+    bool capture_batch_b70(int B, bool self_commit, std::string& err);
+    bool capture_commit_b70(int B, std::string& err);
+    static int b70_bucket_for(int S, int max_t);
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
@@ -336,17 +371,26 @@ private:
     bool b_running_ = false;
     int64_t b_k_ = 0, b_steps_ = 0;
     std::chrono::steady_clock::time_point b_last_;
-    int32_t b_out_[8] = {};
+    int32_t b_out_[strata::kernels::kWindowMaxT] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
+    int32_t* slot_hist_h_ = nullptr;                     ///< STRATA_KQP_B70: persistent pinned host staging for penalty history
+    size_t slot_hist_h_cap_ = 0;
+    enum class HeadDemand : uint8_t { GreedyOnly, AllSampled, Mixed };
+    HeadDemand classify_batch_head_demand(int S) const;
+    uint64_t head_demand_greedy_ = 0, head_demand_sampled_ = 0, head_demand_mixed_ = 0;
+    std::unique_ptr<strata::kernels::SyclBitplaneHead> vhead_bp_;
+    mutable bool vhead_logits_stale_ = false;
+    mutable int vhead_last_t_ = 0;
+    void materialize_vhead_logits() const;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
-    int64_t last_pos_b_[8] = {};
+    int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);   ///< one window's stamps (host copy) into prof_sum_
@@ -417,7 +461,7 @@ private:
     const bool ep_verify_ = [] { const char* v = std::getenv("STRATA_EP_VERIFY"); return v && v[0] == '1'; }();
     uint32_t ep_spin_ = 2000000u;                     ///< STRATA_EP_SPIN_MAX: reads before a wait gives up
     size_t ep_slot_bytes_ = 0, ep_xq_off_ = 0;        ///< inbox: bytes per group, offset of the q8_1 rows
-    dpct::experimental::command_graph_exec_ptr ep_exec_[9] = {};   ///< the peer's graph per window size
+    dpct::experimental::command_graph_exec_ptr ep_exec_[strata::kernels::kWindowMaxT + 1] = {};   ///< the peer's graph per window size
     std::map<std::vector<int>, dpct::experimental::command_graph_exec_ptr> ep_exec_bm_;   ///< ... per batch row layout
     bool ep_init(std::string& err);
     void ep_free();
@@ -460,9 +504,9 @@ private:
     // (a split point: the next segment is submitted as soon as the pool publishes its plan, while the CPU rows run).
     std::function<bool(int64_t, int)> step_hook_;
     std::function<bool(int64_t, int)> step_hook2_;
-    std::vector<dpct::experimental::command_graph_exec_ptr> seg_[9];
-    std::vector<std::pair<int64_t, int>> seg_at_[9];   ///< the (layer, group) after segment i; the last has none
-    std::vector<char> seg_kind_[9];                    ///< 1: a serve point, 0: a split point
+    std::vector<dpct::experimental::command_graph_exec_ptr> seg_[strata::kernels::kWindowMaxT + 1];
+    std::vector<std::pair<int64_t, int>> seg_at_[strata::kernels::kWindowMaxT + 1];   ///< the (layer, group) after segment i; the last has none
+    std::vector<char> seg_kind_[strata::kernels::kWindowMaxT + 1];                    ///< 1: a serve point, 0: a split point
     bool capture_segments(int T, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -478,6 +522,12 @@ private:
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
 
+    std::vector<std::pair<const void*, uint8_t*>> qwen4_decode_packed_;
+    bool qwen4_shared_packed_ = false;
+    uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
+    bool qwen4_hc_up_q6_ = false;
+    uint8_t* qwen4_hc_down_ = nullptr;         ///< adjacent down and inject images per layer and half
+    bool qwen4_hc_down_q8_ = false;
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -488,15 +538,15 @@ private:
     float* ple_val_ = nullptr;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[strata::kernels::kWindowMaxT] = {};
     int64_t n_vocab_ = 0;
     dpct::queue_ptr cs_ = &dpct::get_in_order_queue();
     float* dbgR_ = nullptr;   ///< SYCL port debug: R (token 0) after every layer, n_layers x n_embd
     float* dbgM_ = nullptr;   ///< SYCL port debug: mixed_ (token 0) after every layer
     dpct::queue_ptr sh_cs_ = &dpct::get_in_order_queue();
     dpct::event_ptr ev_fork_ = nullptr, ev_join_ = nullptr;
-    dpct::experimental::command_graph_exec_ptr exec_[9] = {};
-    dpct::experimental::command_graph_exec_ptr exec_nr_[9] =
+    dpct::experimental::command_graph_exec_ptr exec_[strata::kernels::kWindowMaxT + 1] = {};
+    dpct::experimental::command_graph_exec_ptr exec_nr_[strata::kernels::kWindowMaxT + 1] =
         {}; // #871: the doorbell variant of a stage that is all-resident
             // otherwise
     dpct::experimental::command_graph_exec_ptr commit_exec_ = nullptr;
@@ -533,7 +583,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[9] = {};
+    int groups_[strata::kernels::kWindowMaxT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device
@@ -560,6 +610,8 @@ private:
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
 #if defined(STRATA_HAVE_Q4S)
+    bool q4s_hc_mixed_ = false;
+    uint8_t* q4s_hc_ = nullptr; // Optional lossless verifier image. Prefill keeps using the BF16 projections.
     float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
     float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]
     float* q4s_act_ = nullptr;    // Q4S (.strata): SwiGLU/S_xd + FWHT-128 scratch [max_t * top_k, n_ff]

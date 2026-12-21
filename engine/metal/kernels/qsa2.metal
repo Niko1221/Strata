@@ -1,6 +1,6 @@
 // metal/kernels/qsa2.metal - QSA decode v2 (after qsa.metal): the same selection and attention math, more parallel.
 //
-//   qsa_attn2   chunks of 32 cells, the 12 query heads of a kv head in 2 groups of 6: 4x the threadgroups of
+//   qsa_attn2   chunks of 32 cells, the query heads of a kv head in 2 groups (12 -> 6, 8 -> 4): 4x the threadgroups of
 //               qsa_attn (at a 1K context 128 instead of 32); V loads 8 cells at a time.
 //   qsa_merge2  qsa_merge for that chunking.
 //   qsa_topk2   the digit of each radix pass found by a parallel suffix scan of the 256 bins (simdgroup prefix
@@ -16,7 +16,8 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV / QHG;   // 6
+    constexpr int HPG = QH / QKV / QHG;   // 6 (Flash-Next 24:2), 4 (q4_lite 16:2)
+    static_assert(QH % (QKV * QHG) == 0 && HPG <= 8, "qsa_attn2: the head groups must divide the heads, at most 8 (one simdgroup each)");
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH2];
     threadgroup float mh[HPG], lh[HPG];
@@ -81,7 +82,10 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
 
 kernel void qsa_merge2(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                        device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
-                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int MAXCHUNKS = (QBUDGET + QCH2 - 1) / QCH2;
+    threadgroup float2 ebuf[8][MAXCHUNKS];
     threadgroup float msum[256];
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH2 - 1) / QCH2;
@@ -89,13 +93,21 @@ kernel void qsa_merge2(device const float* part [[buffer(0)]], device const floa
     const int nc = int((width + QCH2 - 1) / QCH2);
     device const float* pp = part + (uint(t) * nchunks * QH + uint(h)) * (QD + 2);
     float M = -INFINITY;
-    for (int k = 0; k < nc; ++k) M = max(M, pp[k * QH * (QD + 2) + QD]);
-    float L = 0.0f, o = 0.0f;
+    for (int k = int(lane); k < nc; k += 32) M = max(M, pp[k * QH * (QD + 2) + QD]);
+    M = simd_max(M);
+    for (int k = int(lane); k < nc; k += 32) {
+        device const float* q = pp + k * QH * (QD + 2);
+        ebuf[sg][k] = float2(exp(q[QD] - M), q[QD + 1]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float L = 0.0f;
+    if (lane == 0)
+        for (int k = 0; k < nc; ++k) L = fma(ebuf[sg][k].y, ebuf[sg][k].x, L);
+    L = simd_shuffle(L, 0);
+    float o = 0.0f;
     for (int k = 0; k < nc; ++k) {
         device const float* q = pp + k * QH * (QD + 2);
-        const float e = exp(q[QD] - M);
-        L = fma(q[QD + 1], e, L);
-        o = fma(q[tid], e, o);
+        o = fma(q[tid], ebuf[sg][k].x, o);
     }
     o = (L > 0.0f) ? o / L : 0.0f;   // an empty row (M stays -INFINITY) makes exp(-inf - -inf) NaN; see qsa.metal
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
@@ -132,6 +144,32 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
     device const float* sc = scores + uint(t) * (a.max_cells / 4 + 2);
     if (n_kv <= QBUDGET) {
         for (uint c = tid; c < n_kv; c += 1024) out[c] = int(c);
+        return;
+    }
+    // At exactly one cell over budget, selection omits the highest-index cell belonging to
+    // the lowest-scoring block. Reduce that block directly instead of running four radix passes.
+    if (n_kv == QBUDGET + 1 && (n_kv & 3u) == 0u) {
+        uint key = tid < n_bid ? okey(sc[tid]) : 0xFFFFFFFFu;
+        key = simd_min(key);
+        if (lane == 0) sgs[sg] = key;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const uint m = simd_min(sgs[lane]);
+            if (lane == 0) sel[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint b = tid < n_bid && okey(sc[tid]) == sel[0] ? uint(tid) : 0u;
+        const uint bm = simd_max(b);
+        if (lane == 0) sgs2[sg] = bm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const uint last = simd_max(sgs2[lane]);
+            if (lane == 0) sel[1] = last;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint drop = 4u * sel[1] + 3u;
+        for (uint c = tid; c < n_kv; c += 1024)
+            if (c != drop) out[c - (c > drop)] = int(c);
         return;
     }
     uint prefix = 0, pmask = 0, need = QBUDGET;
@@ -200,7 +238,7 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
 }
 
 // qsa_attn3: qsa_attn's chunking and partial layout (qsa_merge reads it), without a reduction per (cell, head):
-// for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of 3 heads; q from threadgroup
+// for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of HPG / 4 heads (3 for 24:2, 2 for 16:2); q from threadgroup
 // memory, read by every lane alike), for p.v a thread owns a dimension.  grid (33, QKV, n_tok), 256 threads.
 kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
@@ -208,7 +246,9 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12
+    constexpr int HPG = QH / QKV;   // 12 (Flash-Next), 8 (q4_lite)
+    constexpr int HG = HPG / 4;     // heads per simdgroup pair: 3 / 2
+    static_assert(QH % QKV == 0 && HPG % 4 == 0 && HPG <= 16, "qsa_attn3: heads per kv head must be a multiple of 4, at most 16");
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH];
     threadgroup float mh[HPG], lh[HPG];
@@ -224,32 +264,27 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
     if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
-        const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads 3 * hgrp .. + 3
+        const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads HG * hgrp .. + HG
         const int c = 32 * half_ + lane;
         if (c < nc) {
             const uint rowi = uint(cid[c]) * QKV + uint(g);
             device const char4* kr = (device const char4*)(kq + rowi * QD);
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+            float dd[HG];
+            for (int j = 0; j < HG; ++j) dd[j] = 0.0f;
             for (int gq = 0; gq < 4; ++gq) {
                 const float scl = float(ksc[rowi * 4 + gq]);
-                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
+                float ee[HG];
+                for (int j = 0; j < HG; ++j) ee[j] = 0.0f;
                 for (int i = 0; i < 16; ++i) {
                     const char4 k4 = kr[gq * 16 + i];
                     const int base = gq * 64 + 4 * i;
                     const float kv[4] = {float(k4.x), float(k4.y), float(k4.z), float(k4.w)};
-                    for (int e = 0; e < 4; ++e) {
-                        e0 = fma(qs[3 * hgrp][base + e], kv[e], e0);
-                        e1 = fma(qs[3 * hgrp + 1][base + e], kv[e], e1);
-                        e2 = fma(qs[3 * hgrp + 2][base + e], kv[e], e2);
-                    }
+                    for (int e = 0; e < 4; ++e)
+                        for (int j = 0; j < HG; ++j) ee[j] = fma(qs[HG * hgrp + j][base + e], kv[e], ee[j]);
                 }
-                d0 = fma(e0, scl, d0);
-                d1 = fma(e1, scl, d1);
-                d2 = fma(e2, scl, d2);
+                for (int j = 0; j < HG; ++j) dd[j] = fma(ee[j], scl, dd[j]);
             }
-            s[3 * hgrp][c] = d0 * 0.0625f;
-            s[3 * hgrp + 1][c] = d1 * 0.0625f;
-            s[3 * hgrp + 2][c] = d2 * 0.0625f;
+            for (int j = 0; j < HG; ++j) s[HG * hgrp + j][c] = dd[j] * 0.0625f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -287,4 +322,155 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         o[tid] = acc[h];
         if (tid == 0) { o[QD] = mh[h]; o[QD + 1] = lh[h]; }
     }
+}
+
+// ---- the decode window's selection split over the context: qsa_topk2 ran one 1024-thread threadgroup a row, six
+// passes over every block's score (at 917K: 229K scores a row, a 64-core GPU with 1-3 threadgroups busy).  Two dispatches:
+//   qsa_topk_part  grid (TOPK_SPLIT, T): each threadgroup keeps its slice's best TOPK_SLOT blocks by (score desc, index asc)
+//                  (blocks of no cell - the empty tail - left out), ascending, in cand[t][s][..], cnt[t][s] of them
+//   qsa_topk_merge grid (T): qsa_topk2's selection (cells, ties to the lowest cell) over those candidates, emitted ascending
+// Every block the full selection takes is among its slice's best TOPK_SLOT (a block it takes has at most
+// ceil(QBUDGET / 4) + 1 taken blocks ahead of it in that order, all in the full selection), and the candidates keep the
+// blocks' order, so the ids are bitwise qsa_topk2's.  Not for the batch rows (rinfo).
+#define TOPK_SPLIT 32
+#define TOPK_SLOT ((QBUDGET + 3) / 4 + 8)
+// the slice's / candidates' radix select: the `need`-th largest key, weights w(i) (0 = left out); returns T, *need_eq
+template <typename WK>
+static inline uint topk_radix(uint n, WK wk, uint need, threadgroup atomic_uint* hist, threadgroup uint* sgs,
+                              threadgroup uint* sel, ushort tid, ushort sg, ushort lane, thread uint& need_eq) {
+    uint prefix = 0, pmask = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i0 = 0; i0 < n; i0 += 1024) {
+            const uint i = i0 + tid;
+            uint w = 0, bin = 0;
+            if (i < n) {
+                uint k;
+                const uint wi = wk(i, k);
+                if (wi && (k & pmask) == prefix) { w = wi; bin = (k >> shift) & 255u; }
+            }
+            if (w) atomic_fetch_add_explicit(&hist[bin], w, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint cnt = 0, ex = 0;
+        if (tid < 256) {
+            cnt = atomic_load_explicit(&hist[255 - tid], memory_order_relaxed);
+            ex = simd_prefix_exclusive_sum(cnt);
+            if (lane == 31) sgs[sg] = ex + cnt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 256) {
+            uint above = ex;
+            for (int i = 0; i < int(sg); ++i) above += sgs[i];
+            if (above < need && above + cnt >= need) { sel[0] = 255u - tid; sel[1] = need - above; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sel[0] << shift;
+        pmask |= 255u << shift;
+        need = sel[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    need_eq = need;
+    return prefix;
+}
+// emits, ascending, every i with key > T and the first need_eq (by i) weight units with key == T: emit(i, take) for each i
+// that takes something (take = w, or a part of it for key == T); returns nothing, out offsets via the prefix sums
+template <typename WK, typename EM>
+static inline void topk_emit(uint n, WK wk, uint T, uint need_eq, EM emit, threadgroup uint* sgs, threadgroup uint* sgs2,
+                             ushort tid, ushort sg, ushort lane) {
+    const uint per = (n + 1023) / 1024, i0 = min(n, uint(tid) * per), i1 = min(n, i0 + per);
+    uint gt = 0, eq = 0;
+    for (uint i = i0; i < i1; ++i) {
+        uint k;
+        const uint w = wk(i, k);
+        if (!w) continue;
+        if (k > T) gt += w;
+        else if (k == T) eq += w;
+    }
+    const uint eqb = simd_prefix_exclusive_sum(eq);
+    if (lane == 31) sgs2[sg] = eqb + eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint eq_before = eqb;
+    for (int i = 0; i < int(sg); ++i) eq_before += sgs2[i];
+    const uint eq_take = eq_before >= need_eq ? 0u : min(eq, need_eq - eq_before);
+    const uint mine = gt + eq_take;
+    const uint mb = simd_prefix_exclusive_sum(mine);
+    if (lane == 31) sgs[sg] = mb + mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = mb;
+    for (int i = 0; i < int(sg); ++i) off += sgs[i];
+    uint left = eq_take;
+    for (uint i = i0; i < i1; ++i) {
+        uint k;
+        const uint w = wk(i, k);
+        if (!w) continue;
+        uint take = 0;
+        if (k > T) take = w;
+        else if (k == T) { take = min(w, left); left -= take; }
+        if (take) { emit(i, off, take); off += take; }
+    }
+}
+kernel void qsa_topk_part(device const float* scores [[buffer(0)]], device int* cand [[buffer(1)]], device uint* ccnt [[buffer(2)]],
+                          constant QsaArgs& a [[buffer(3)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sgs[32], sgs2[32], sel[2];
+    const int s = int(tg.x), t = int(tg.y);
+    const uint n_kv = a.pos0 + uint(t) + 1, n_bid = n_kv >> 2, nb = n_bid + 1;
+    if (n_kv <= QBUDGET) return;   // the merge writes the identity
+    const uint span = (nb + TOPK_SPLIT - 1) / TOPK_SPLIT, lo = min(nb, uint(s) * span), hi = min(nb, lo + span), n = hi - lo;
+    device const float* sc = scores + uint(t) * (a.max_cells / 4 + 2);
+    device int* oc = cand + (uint(t) * TOPK_SPLIT + uint(s)) * TOPK_SLOT;
+    const uint tail_w = n_kv & 3u;
+    auto wk = [&](uint i, thread uint& k) -> uint {   // weight 1 a block of cells (the empty tail block: 0)
+        const uint b = lo + i;
+        k = okey(sc[b]);
+        return (b < n_bid || tail_w) ? 1u : 0u;
+    };
+    uint n_valid = n;
+    if (hi == nb && !tail_w && n) n_valid = n - 1;
+    if (n_valid <= TOPK_SLOT) {   // the whole slice
+        for (uint i = tid; i < n_valid; i += 1024) oc[i] = int(lo + i);
+        if (tid == 0) ccnt[uint(t) * TOPK_SPLIT + uint(s)] = n_valid;
+        return;
+    }
+    uint need_eq = 0;
+    const uint T = topk_radix(n, wk, TOPK_SLOT, hist, sgs, sel, tid, sg, lane, need_eq);
+    topk_emit(n, wk, T, need_eq, [&](uint i, uint off, uint) { oc[off] = int(lo + i); }, sgs, sgs2, tid, sg, lane);
+    if (tid == 0) ccnt[uint(t) * TOPK_SPLIT + uint(s)] = TOPK_SLOT;
+}
+kernel void qsa_topk_merge(device const float* scores [[buffer(0)]], device const int* cand [[buffer(1)]],
+                           device const uint* ccnt [[buffer(2)]], device int* ids [[buffer(3)]], constant QsaArgs& a [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sgs[32], sgs2[32], sel[2];
+    const int t = int(tg.x);
+    const uint n_kv = a.pos0 + uint(t) + 1, n_bid = n_kv >> 2;
+    device int* out = ids + t * QBUDGET;
+    if (n_kv <= QBUDGET) {
+        for (uint c = tid; c < n_kv; c += 1024) out[c] = int(c);
+        return;
+    }
+    device const float* sc = scores + uint(t) * (a.max_cells / 4 + 2);
+    device const int* cd = cand + uint(t) * TOPK_SPLIT * TOPK_SLOT;
+    device const uint* cn = ccnt + uint(t) * TOPK_SPLIT;
+    const uint tail_w = n_kv & 3u;
+    auto wk = [&](uint j, thread uint& k) -> uint {   // candidate j: slice j / TOPK_SLOT, its (j % TOPK_SLOT)-th block
+        const uint s = j / TOPK_SLOT, p = j - s * TOPK_SLOT;
+        if (p >= cn[s]) { k = 0; return 0u; }
+        const uint b = uint(cd[j]);
+        k = okey(sc[b]);
+        return b < n_bid ? 4u : tail_w;
+    };
+    const uint n = TOPK_SPLIT * TOPK_SLOT;
+    uint need_eq = 0;
+    const uint T = topk_radix(n, wk, uint(QBUDGET), hist, sgs, sel, tid, sg, lane, need_eq);
+    topk_emit(n, wk, T, need_eq, [&](uint j, uint off, uint take) {
+        const uint b = uint(cd[j]);
+        for (uint c = 0; c < take; ++c) out[off + c] = int(4 * b + c);
+    }, sgs, sgs2, tid, sg, lane);
 }

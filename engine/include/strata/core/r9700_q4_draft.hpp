@@ -15,11 +15,18 @@
 #include <cstring>
 
 #include "strata/core/halo_env.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include <cuda_runtime.h>
 #include "strata/kernels/gfx_arch.hpp"
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
+    (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
+#include <cuda_runtime.h>
+#include "strata/core/kqp_cuda.hpp"
+#define STRATA_R9700_DRAFT_CUDA_BUILT 1
 #endif
 
 namespace strata::core {
@@ -39,11 +46,14 @@ inline bool r9700_q4_draft_card(int dev) {
 }
 #endif
 
-/// True iff the R9700 path is requested (r9700_q4_request: unset = exact by default) AND every visible HIP device is a Radeon AI PRO R9700 (gfx1201, >=30 GiB, 64 CUs/32 WGPs, discrete).
+/// True iff the R9700 path is requested on a validated R9700 (HIP), STRATA_KQP_R9700 / STRATA_KQP_STRIX is active on
+/// its validated AMD HIP card, OR STRATA_KQP_CUDA=1 is active on a wide (kWindowMaxT >= 16) discrete NVIDIA
+/// sm_86 / sm_89 / sm_120 GPU (lossless C1 DFlash2 + GPU SAM + Tree16).
 inline bool r9700_q4_draft_active() {
     static const bool on = [] {
-        if (!r9700_q4_draft_requested()) return false;
+        if (kqp_amd_active()) return true;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (!r9700_q4_draft_requested()) return false;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
             (void)cudaGetLastError();
@@ -65,6 +75,11 @@ inline bool r9700_q4_draft_active() {
             }
         }
         return true;
+#elif defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+        if (r9700_q4_request().explicit_req) {
+            std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
+        }
+        return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active() && halo_env_truthy(std::getenv("STRATA_UBTREE"));
 #else
         if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
         return false;
@@ -74,8 +89,31 @@ inline bool r9700_q4_draft_active() {
 }
 
 inline bool r9700_q4_draft_exact() {
-    static const bool e = r9700_q4_draft_active() && r9700_q4_request().mode == 1;
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+    static const bool e = r9700_q4_draft_active() && kqp_cuda_exact();
+#else
+    static const bool e = kqp_amd_exact() || (r9700_q4_draft_active() && r9700_q4_request().mode == 1);
+#endif
     return e;
+}
+
+/// The KQP switches' share of the drafter gates above: false whenever every KQP switch is off, so a check written
+/// `<its 0.2.33 form> || kqp_draft_active()` is the 0.2.33 check by default.  CUDA builds: STRATA_KQP_CUDA (wide build,
+/// STRATA_UBTREE); HIP and the rest: STRATA_KQP_R9700 / STRATA_KQP_STRIX on their card.
+inline bool kqp_draft_active() {
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+    return r9700_q4_draft_active();
+#else
+    return kqp_amd_active();
+#endif
+}
+
+inline bool kqp_draft_exact() {
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+    return r9700_q4_draft_exact();
+#else
+    return kqp_amd_exact();
+#endif
 }
 
 inline bool r9700_q4_draft_part(const char* name, bool def_on = true) {
@@ -119,9 +157,40 @@ struct R9700LinearDinkelbach {
         38.35, 39.23, 40.10, 40.98, 41.85, 42.73, 43.60, 44.47
     };
 
+    // CUDA sm_86/sm_89/sm_120 0-ULP INT8 TC + sh9 T=1..16 calibrated prior (auto-shifts via observe() per card):
+    static constexpr double kPriorCudaExact[kMaxN + 1] = {
+        6.10, 6.20, 6.32, 6.45, 6.60, 6.78, 6.96, 7.15, 7.35,
+        7.58, 7.80, 8.02, 8.24, 8.46, 8.68, 8.90, 9.12,
+        9.48, 9.84, 10.20, 10.56, 10.90, 11.24, 11.58, 11.92,
+        12.26, 12.60, 12.94, 13.28, 13.62, 13.96, 14.30, 14.64
+    };
+
+    // Calibrated directly to measured R9700 Q4S (.strata Balanced/Compact/Ultra) scalar-FP32 verify curve
+    // + ~1.55 ms DFlash2 draft: flat 14..16 ms for T=1..8, then ~+1.0 ms/tok across T=9..32 (HBM expert bandwidth).
+    static constexpr double kPriorQ4s[kMaxN + 1] = {
+        14.00, 14.50, 14.80, 15.20, 15.60, 16.00, 16.50, 17.00, 17.60,
+        18.60, 19.60, 20.60, 21.60, 22.60, 23.60, 24.60, 25.60,
+        26.60, 27.60, 28.60, 29.60, 30.60, 31.60, 32.60, 33.60,
+        34.60, 35.60, 36.60, 37.60, 38.60, 39.60, 40.60, 41.60
+    };
+
+    static inline bool& q4s_prior_flag() {
+        static bool on = false;
+        return on;
+    }
+
+    static inline void set_q4s_prior(bool on) {
+        q4s_prior_flag() = on;
+    }
+
     static inline double prior_of(int t) {
         const int idx = std::clamp(t, 0, kMaxN);
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+        return kPriorCudaExact[idx];
+#else
+        if (q4s_prior_flag()) return kPriorQ4s[idx];
         return r9700_q4_draft_exact() ? kPriorExact[idx] : kPriorFast[idx];
+#endif
     }
 
     void reset() {
@@ -241,7 +310,7 @@ struct R9700LinearDinkelbach {
             const double r_raw = std::clamp((double) plan.reach[u], 0.0, 1.0);
             if (r_raw <= 1e-5) break;
             double r_cal = (beta < 0.999) ? std::pow(r_raw, beta) : r_raw;
-            // Optional empirical rank calibration blend (off by default: pure reach^beta verified optimal in P4A2)
+            // Optional empirical rank calibration blend (off by default: pure reach^beta verified optimal)
             static const bool use_rank_ema = [] {
                 const char* e = std::getenv("STRATA_R9700_Q4_RANK_EMA");
                 return e && e[0] == '1';

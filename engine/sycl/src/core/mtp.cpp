@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -418,6 +419,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    if (max_t > strata::kernels::kFusedGrMaxT) { err = "mtp: the draft layer keeps at most 8 rows (a wider window is caught up by draft_long)"; return false; }
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -620,7 +622,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             if (fmt == "native") {
 #endif
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
-                    err = "mtp: experts.txt geometry does not match the model";
+                    err = "mtp: experts.txt geometry does not match the model (sidecar " +
+                          mtp_geometry_text(f_ne, f_embd, f_ff) + "; model " +
+                          mtp_geometry_text(g.n_expert, g.n_embd, g.n_ff) + ")";
                     return false;
                 }
                 if (!strata::kernels::native_expert_supported(gu_type, d_type, g.n_embd, g.n_ff)) {
@@ -645,6 +649,17 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         if (!q4s_experts_) {
 #endif
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
+        {
+            if (FILE* pf = std::fopen((rt_dir + "/experts.bin").c_str(), "rb")) {
+                char hdr[16] = {};
+                const size_t got = std::fread(hdr, 1, 15, pf);
+                std::fclose(pf);
+                if (got >= 15 && std::memcmp(hdr, "strata-pack-map", 15) == 0) {
+                    err = "mtp: mapped pack files (qwen4_direct.py) are not supported on SYCL; prepare with tools/iq_pack.py";
+                    return false;
+                }
+            }
+        }
         uint64_t actual_bytes = 0;
         if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
         if (actual_bytes != bytes) {
@@ -686,7 +701,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
+    // #8914: not on integrated Xe2 (Lunar Lake): the cached Q8 copies halved MTP acceptance on an Arc 140V
     if(owns_weights_&&!q4_&&strata::kernels::b60_mtp_q8_cache_requested()&&
+       !dpct::get_in_order_queue().get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)&&
        (strata::core::kCompiledGeometry.n_embd==2560||
         strata::intel_gpu_gen(dpct::get_in_order_queue().get_device())==strata::IntelGpuGen::Battlemage)){
       size_t cache_bytes=0;int cache_count=0;
@@ -731,12 +748,14 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
+    // The MTP drafter has no QSA indexer (`with_indexer = false`), so skip allocating the full `idx_pooled` table
+    // even in non-ring (resident, ring = -1 fallback, or STRATA_KV_RING_OFF) layouts.
+    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
     if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                              sb, dpct::get_in_order_queue())) != 0) {
         err = "mtp: the K/V state does not fit"; return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring, nullptr, nullptr, -1, false) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         /*
@@ -746,12 +765,12 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         sycl::free(state_arena_, dpct::get_in_order_queue());
         st_ = QsaState{};
         ring = -1;   // fully resident
-        sb = qsa_state_bytes(g, max_cells, false, ring);
+        sb = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
         if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                                  sb, dpct::get_in_order_queue())) != 0) {
             err = "mtp: the K/V state does not fit"; return false;
         }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring, nullptr, nullptr, -1, false) == 0) { err = "mtp: state init failed"; return false; }
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
@@ -2155,6 +2174,31 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+// The CUDA engine's MtpDrafter::draft_long (src/core/mtp.cpp), for the wide lookup windows of STRATA_KQP_B70=1.  The
+// drafter keeps at most kVerifyNarrowT rows (its graphs and its hyper-connection argument arrays are built for 8); a
+// window with more rows is caught up in parts.  Up to max_t() rows nothing differs from draft().
+bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                            float* probs, float min_p, int* n_drafts) {
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
+        err = "mtp: draft arguments out of range";
+        return false;
+    }
+    if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts);
+    // the window's rows: the bound buffer, or the rows draft() would stage from
+    const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    // rows 0..a-1 at cells p..p+a-1 (what the round's catch-up writes); synchronous here, so the staged input records
+    // are consumed before this call returns
+    if (!prefill(rows, tokens, a, p, err, true)) return false;
+    // row a as a one-row round: stage_source_R copies its residual row into the bound buffer's row 0 (row a >= max_t
+    // of the same buffer: the two never overlap), after the catch-up above has read row 0 on the same stream
+    const float* saved = src_R_;
+    src_R_ = rows + (size_t) a * (size_t) (g_->hc * g_->n_embd);
+    const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts);
+    src_R_ = saved;
+    return ok;
+}
+
 bool MtpDrafter::stage_source_R(int T, std::string &err) try {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     /*
@@ -2417,6 +2461,7 @@ bool MtpDrafter::draft_first(int T, const float *R_row, int32_t token,
                              int64_t cell, int32_t *drafts, std::string &err,
                              float *probs, float min_p, int *n_drafts) try {
     const OnDevice on_device(device_);
+    T = std::min(T, max_t_);   // the drafter keeps at most max_t_ (<= kVerifyNarrowT) rows; a wider lookup window (KQP_B70) only needs row 0 here
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)

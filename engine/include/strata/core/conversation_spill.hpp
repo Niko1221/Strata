@@ -12,17 +12,25 @@
 //
 // Budget: min(32 GiB, 25% of the free space), never below the free-space floor; a write reserves its estimate first and
 // the reservation counts until the write ends (temporary files included).
+//
+// Sharing (--conversation-spill-peer): the replicas of one model on one host each keep their own folder and read the
+// others' as well.  A peer folder is opened without its lock, nothing in it is written, evicted or deleted, and its
+// entries are listed read-only beside this process's own, so a conversation one replica parked is restored by any of
+// them.  A peer's serial carries the folder's number in its high bits, so two folders never collide on a serial.
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -216,6 +224,23 @@ public:
         dir_ = dir;
         return true;
     }
+    /// Opens the stable folder of `persist_fp` under `root` for READING only: its owner keeps writing it, so no lock is taken,
+    /// no folder is made and nothing is cleaned.  This is how the other replicas' tiers are read (--conversation-spill-peer).
+    bool open_readonly(const std::filesystem::path& root, std::string& error, const uint64_t* persist_fp) {
+        close();
+        if (!persist_fp) { error = "a shared spill folder needs the model's fingerprint"; return false; }
+        std::error_code ec;
+        const std::filesystem::path pdir = root / spill_detail::persist_name(*persist_fp);
+        if (std::filesystem::is_symlink(pdir, ec) || !std::filesystem::is_directory(pdir, ec)) {
+            error = "spill folder " + pdir.string() + " is not there";
+            return false;
+        }
+        root_ = root;
+        dir_ = pdir;
+        persistent_ = true;
+        readonly_ = true;
+        return true;
+    }
     void close() {
         if (dir_.empty()) return;
         spill_detail::unlock(lock_);
@@ -225,9 +250,11 @@ public:
             std::filesystem::remove_all(dir_, ec);
         }
         persistent_ = false;
+        readonly_ = false;
         dir_.clear();
     }
     bool persistent() const { return persistent_; }
+    bool readonly() const { return readonly_; }
     bool is_open() const { return !dir_.empty(); }
     const std::filesystem::path& dir() const { return dir_; }
     /// the file of parked conversation `serial` (a session file; written to a temporary name first by session_file_write)
@@ -259,6 +286,7 @@ private:
     std::filesystem::path root_, dir_;
     spill_detail::LockHandle lock_ = spill_detail::no_lock();
     bool persistent_ = false;
+    bool readonly_ = false;   // a peer's folder: opened to be read, never locked, cleaned or removed
 };
 
 /// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
@@ -280,6 +308,7 @@ public:
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
@@ -289,23 +318,48 @@ public:
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
-              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr) {
+              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
+              const std::vector<std::filesystem::path>& peers = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
+        peers_.clear();
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist);
+            const size_t n = adopt_locked(*persist, ns_.dir());
             if (adopted) *adopted = n;
         }
+        if (ok && persist) {   // the other replicas' folders: read-only, listed beside our own entries
+            peer_id_ = *persist;
+            for (const auto& p : peers) peers_.push_back(Peer{p, nullptr});
+            for (size_t k = 0; k < peers_.size(); ++k) {
+                std::string why;
+                auto pn = std::make_unique<SpillNamespace>();
+                if (!pn->open_readonly(peers_[k].path, why, &persist->model)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: the shared spill folder %s is not read yet (%s)\n",
+                                 peers_[k].path.string().c_str(), why.c_str());
+                    continue;
+                }
+                peers_[k].ns = std::move(pn);
+                adopt_locked(*persist, peers_[k].ns->dir(), true, peer_prefix(k));
+            }
+        }
+        last_peer_scan_ = std::chrono::steady_clock::now();
         return ok;
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
+    /// how many other replicas' folders are being read
+    size_t peer_folders() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& p : peers_) if (p.ns) ++n;
+        return n;
+    }
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
@@ -329,11 +383,12 @@ public:
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
+                drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -369,7 +424,11 @@ public:
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
+            const size_t victim = lru_locked();
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim);
+        }
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -379,57 +438,75 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
+                                  bool cvec, uint64_t loop_key = 0) {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
-        ConversationCache::Match m;
-        for (size_t i = entries_.size(); i-- > 0;) {
-            const Entry& e = entries_[i];
+        ConversationCache::Match m = best_locked(prompt, images, cvec
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
-#else
-            if (e.cvec != cvec) continue;
+                                                 , loop_key
 #endif
-            auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > m.tokens) m = {i, n, live, e.serial};
-            };
-            consider(e.live, true);
-            for (const auto& c : e.checkpoints) consider(c, false);
+                                                 );
+        if (m.tokens == 0 && !peers_.empty() && peers_stale_locked()) {
+            refresh_peers_locked();   // (a replica may have parked a conversation since the last look)
+            m = best_locked(prompt, images, cvec
+#ifdef STRATA_WITH_LOOP
+                            , loop_key
+#endif
+                            );
         }
         return m;
     }
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
+    /// failed): the file is intact and reads back once RAM allows.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, bool* ram_short = nullptr) {
+        if (ram_short) *ram_short = false;
         std::filesystem::path f;
+        bool peer = false, keep = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
-            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
-                entries_[i].used = ++tick_;
+            peer = entries_[i].peer;
+            keep = peer || ns_.persistent();
+            entries_[i].used = ++tick_;
+            if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            } else {
+            }
+            if (!keep) {
                 budget_.drop(entries_[i].bytes);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
-        const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus st;
+        bool ok = false;
+        try {
+            ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+        } catch (const std::bad_alloc&) {
+            st.error = SessionError::memory;
+            error = "not enough RAM to read it";
+        }
+        const bool short_of_ram = !ok && st.error == SessionError::memory;
+        if (ram_short) *ram_short = short_of_ram;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && !short_of_ram) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i != SIZE_MAX) {
+                if (entries_[i].peer) entries_.erase(entries_.begin() + (std::ptrdiff_t) i);   // (another replica's file stays)
+                else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
+            }
         }
         if (ok) out = std::move(image);
         return ok;
@@ -458,21 +535,20 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-#endif
-        SavedConversation image_live;   // (tokens and pictures only)
-        image_live.live.ids = ids;
-        image_live.live.imgs = imgs;
-        image_live.cvec = cvec;
-#ifdef STRATA_WITH_LOOP
-        image_live.loop_key = loop_key;
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                                        const std::vector<ConversationCheckpoint>& checks = {}) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
+        if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#ifdef STRATA_WITH_LOOP
+            if (superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#else
+            if (superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#endif
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -486,6 +562,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
+        peers_.clear();
         ns_.close();
     }
 
@@ -497,30 +574,117 @@ private:
         return SIZE_MAX;
     }
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
+    /// `conv-<serial>.session` / `.meta`: the serial in a file name (false for anything else)
+    static bool serial_of(const std::filesystem::path& p, uint64_t& out) {
+        const std::string n = p.stem().string();
+        if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
+        out = 0;
+        for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
+        return true;
+    }
+    /// a peer folder's serials live above ours: folder k's serial s is `((k + 1) << 32) | s`
+    static uint64_t peer_prefix(size_t k) { return (uint64_t)(k + 1) << 32; }
+    bool peers_stale_locked() const {
+        return std::chrono::steady_clock::now() - last_peer_scan_ >= std::chrono::milliseconds(2000);
+    }
+    /// Re-reads the peer folders (mu_ held, at most every two seconds on a miss): a folder that appeared is opened, the entries
+    /// another replica parked since the last look are listed, and the ones whose file went are forgotten.  Nothing in a peer's
+    /// folder is written, evicted or deleted.
+    void refresh_peers_locked() {
+        last_peer_scan_ = std::chrono::steady_clock::now();
+        for (size_t k = 0; k < peers_.size(); ++k) {
+            if (!peers_[k].ns) {
+                std::string why;
+                auto pn = std::make_unique<SpillNamespace>();
+                if (!pn->open_readonly(peers_[k].path, why, &peer_id_.model)) continue;
+                peers_[k].ns = std::move(pn);
+            }
+            const std::filesystem::path dir = peers_[k].ns->dir();
+            const uint64_t prefix = peer_prefix(k);
+            std::error_code ec;
+            std::vector<uint64_t> there;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().extension() != ".meta") continue;
+                uint64_t serial = 0;
+                if (serial_of(it->path(), serial)) there.push_back(prefix | serial);
+            }
+            for (size_t i = entries_.size(); i-- > 0;) {   // (the other replica evicted them)
+                if (!entries_[i].peer || (entries_[i].serial >> 32) != (uint64_t)(k + 1)) continue;
+                if (std::find(there.begin(), there.end(), entries_[i].serial) == there.end())
+                    entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            }
+            adopt_locked(peer_id_, dir, true, prefix);   // (lists what is new; a listed serial is skipped)
+        }
+    }
+    template <class Token>
+#ifdef STRATA_WITH_LOOP
+    ConversationCache::Match best_locked(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                                         bool cvec, uint64_t loop_key = 0) const {
+#else
+    ConversationCache::Match best_locked(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                                         bool cvec) const {
+#endif
+        ConversationCache::Match m;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const Entry& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
+            if (e.cvec != cvec) continue;
+#endif
+            auto consider = [&](const ConversationCheckpoint& c, bool live) {
+                const int64_t n = conversation_prefix(c, prompt, images);
+                if (n > m.tokens) m = {i, n, live, e.serial};
+            };
+            consider(e.live, true);
+            for (const auto& c : e.checkpoints) consider(c, false);
+        }
+        return m;
+    }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
+    /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
     size_t lru_locked() const {
-        size_t b = 0;
-        for (size_t i = 1; i < entries_.size(); ++i)
-            if (entries_[i].used < entries_[b].used) b = i;
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].peer) continue;
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
         return b;
     }
-    /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
-    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+    /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
+    static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
+                              const std::vector<ConversationImageKey>& imgs, bool cvec,
+#ifdef STRATA_WITH_LOOP
+                              uint64_t loop_key,
+#endif
+                              const std::vector<ConversationCheckpoint>& checks) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
-        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
+        if (n != 0 && e.cvec == cvec && e.loop_key == loop_key &&
+            conversation_rewritten_tail_held(e, ids, imgs, checks))
+            return true;   // the same conversation, its tail re-rendered by the client
+        if (n == 0 || e.cvec != cvec || e.loop_key != loop_key || n > ids.size() ||
 #else
-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
+        if (n != 0 && e.cvec == cvec && conversation_rewritten_tail_held(e, ids, imgs, checks))
+            return true;   // the same conversation, its tail re-rendered by the client
+        if (n == 0 || e.cvec != cvec || n > ids.size() ||
 #endif
-            !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
+            !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
             bool found = false;
-            for (const auto& m : image.live.imgs) if (m == k) { found = true; break; }
+            for (const auto& m : imgs) if (m == k) { found = true; break; }
             if (!found) return false;
         }
         size_t within = 0;
-        for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
+        for (const auto& m : imgs) if (m.start < (int64_t) n) ++within;
         return within == e.live.imgs.size();
+    }
+    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+#ifdef STRATA_WITH_LOOP
+        return superseded_by(e, image.live.ids, image.live.imgs, image.cvec, image.loop_key, image.checkpoints);
+#else
+        return superseded_by(e, image.live.ids, image.live.imgs, image.cvec, image.checkpoints);
+#endif
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.
@@ -580,20 +744,16 @@ private:
     /// Lists the entries a previous run left in the stable folder (mu_ held): a session file whose index file reads back, whose size
     /// is the one written and whose identity is `id` is adopted, oldest use (the index file's time) first; everything else in the
     /// folder - another identity, a half-written or orphaned file - is deleted.
-    size_t adopt_locked(const SessionFileIdentity& id) {
+    /// Lists the entries `dir` holds (mu_ held): a session file whose index file reads back, whose size is the one written and
+    /// whose identity is `id` is adopted, oldest use (the index file's time) first.  `peer`: another replica's folder - nothing
+    /// is deleted there, and each serial is prefixed with the folder's number so two folders may hold the same serial.
+    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
         std::error_code ec;
         std::vector<fs::path> all;
-        for (fs::directory_iterator it(ns_.dir(), ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
-        auto serial_of = [](const fs::path& p, uint64_t& out) {
-            const std::string n = p.stem().string();   // conv-<serial>
-            if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
-            out = 0;
-            for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
-            return true;
-        };
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
         std::vector<uint64_t> seen;
         for (const auto& p : all) {
             if (p.extension() != ".meta") continue;
@@ -634,26 +794,41 @@ private:
                 if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
             if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
-            else { fs::remove(p, e2); fs::remove(sess, e2); }
+            else if (!peer) { fs::remove(p, e2); fs::remove(sess, e2); }
         }
-        for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
-            if (p.filename() == ".lock") continue;
-            uint64_t serial = 0;
-            const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
-                                std::find(seen.begin(), seen.end(), serial) != seen.end();
-            if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
+        if (!peer) {
+            for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
+                if (p.filename() == ".lock") continue;
+                uint64_t serial = 0;
+                const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
+                                    std::find(seen.begin(), seen.end(), serial) != seen.end();
+                if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
+            }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
+            f.e.serial = prefix | f.e.serial;
+            if (peer && index_locked(f.e.serial) != SIZE_MAX) continue;   // (listed by an earlier look)
+            f.e.peer = peer;
             f.e.used = ++tick_;
-            if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
-            budget_.used += f.e.bytes;
+            if (!peer) {
+                if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
+                budget_.used += f.e.bytes;
+            }
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
+        while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
+            const size_t victim = lru_locked();
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim);
+        }
         return entries_.size();
     }
     void drop_locked(size_t i) {
+        if (entries_.at(i).peer) {   // another replica's file: only forgotten here, never deleted
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            return;
+        }
         std::error_code ec;
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
         std::filesystem::remove(entries_.at(i).file, ec);
@@ -668,6 +843,11 @@ private:
     }
     mutable std::mutex mu_;
     SpillNamespace ns_;
+    /// another replica's SSD tier folder (read-only) and where it lives
+    struct Peer { std::filesystem::path path; std::unique_ptr<SpillNamespace> ns; };
+    std::vector<Peer> peers_;
+    SessionFileIdentity peer_id_{};                     // the identity peer folders are read with
+    std::chrono::steady_clock::time_point last_peer_scan_{};
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
@@ -736,7 +916,21 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
     }
+    /// Waits until the queue is drained and no write is in flight, or `deadline` passes.
+    /// Returns true only when idle before `deadline`.
+    bool wait_idle_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_until(lk, deadline, [&] { return (queue_.empty() && !busy_) || stop_; }) &&
+               queue_.empty() && !busy_;
+    }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
+    /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
+    bool wait_done() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        return !done_.empty();
+    }
     /// the written ones, to free or reuse on this thread
     std::vector<Done> take_done() {
         std::lock_guard<std::mutex> lk(mu_);

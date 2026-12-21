@@ -70,6 +70,10 @@ def _has_release_or_deferred(snippet: str) -> bool:
     )
 
 
+# The batch packing loop's "no draft rows" branch in its 0.2.34 if-chain form (the 0.2.33 form was `const int extra = skv_no_drafts ? 0`).
+EXTRA_NO_DRAFTS_0234 = "if (skv_no_drafts) {\n                    extra = 0;"
+
+
 def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool = False) -> list[str]:
     """Return a list of contract violation IDs (empty means PASS or feature absent)."""
     if "STRATA_SHARED_KV_POOL" not in generate_src:
@@ -197,7 +201,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         if trunc_in_loop and not waits_before_trunc:
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE")
         # Also verify deferred release is actually drained AFTER commit_slot_prefixes_wait!
-        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 12000])
+        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 24000])   # 0.2.34: the kquants-parallel window code (bucket graphs, DFlash2 leases) sits between BDONE and the wait
         if m_wait:
             after_wait = generate_src[end_pos + m_wait.end() : end_pos + m_wait.end() + 600]
             if not (
@@ -358,7 +362,8 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
 
     # 10. Both MTP copy paths must use the actual packed row count, even when fusion declines.
     if require_all_sites:
-        if not ("const int extra = skv_no_drafts ? 0" in generate_src
+        # 0.2.34: the batch packing loop decides a slot's draft rows in an if-chain (kquants-parallel); the first branch is still "no drafts"
+        if not (("const int extra = skv_no_drafts ? 0" in generate_src or EXTRA_NO_DRAFTS_0234 in generate_src)
                 and "batch_mtp && !skv_no_drafts &&" in before_pick
                 and "shared_kv_retry_without_drafts(S, A, deficit_before, force_victim)" in before_pick):
             errors.append("MTP_MISSING_BARE_RETRY")
@@ -459,7 +464,7 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ("drop_repack", "batch_repack_rows(", "no_repack(", "PIPE_ROW_MAPPING"),
             ("omit_mtp_fallback", "batch_mtp && !skv_no_drafts &&", "batch_df2 && !skv_no_drafts &&",
              "MTP_MISSING_BARE_RETRY"),
-            ("force_proposal", "const int extra = skv_no_drafts ? 0", "const int extra = false ? 0",
+            ("force_proposal", EXTRA_NO_DRAFTS_0234, EXTRA_NO_DRAFTS_0234.replace("if (skv_no_drafts)", "if (false)"),
              "MTP_MISSING_BARE_RETRY"),
             ("wide_copy", "nrow[t] * stride * sizeof(float)", "2 * stride * sizeof(float)", "MTP_WRONG_ROW_COUNT"),
             ("wide_draft", "->draft(nrow[t], outb", "->draft(2, outb", "MTP_WRONG_ROW_COUNT"),
@@ -508,8 +513,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_borrow_donor_guard",
-                "cache.guard(serial);",
-                "// removed donor guard",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            cache.guard(serial);",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            // removed donor guard",
                 "BORROW_DONOR_UNGUARDED",
             ),
             (
