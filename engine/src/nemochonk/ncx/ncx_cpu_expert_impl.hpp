@@ -119,6 +119,8 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
 // int8 kernel: codes it does not handle fall back to the float kernel with x
 using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                             const float* x, const QAct& q, float* out);
+using RowsDotQMFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                             const float* const* xs, const QAct* qs, int M, float* const* outs);
 
 #if defined(NCX_CPUX_HAVE_X86)
 void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
@@ -126,6 +128,8 @@ void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int r
 void quant_act_code_avx2(const float* x, int n, int code, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum);
 void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* x, const QAct& q, float* out);
+void rows_dot_qm_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                      const float* const* xs, const QAct* qs, int M, float* const* outs);
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
