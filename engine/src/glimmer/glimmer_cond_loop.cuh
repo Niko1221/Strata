@@ -28,6 +28,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace strata::glimmer::condloop {
 
@@ -37,7 +38,7 @@ inline constexpr int kMinDraftRingHeadroom = 32; // >= 2 * kBlockSize
 inline constexpr int32_t kDefaultOutputCapacity = 16384;
 
 inline constexpr bool available() noexcept {
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
     return true;
 #else
     return false;
@@ -69,6 +70,7 @@ struct alignas(64) CondLoopState {
     int32_t kv_mapped_limit = 0;     // elastic KV mapped ceiling (loop exits cleanly before exceeding)
     int32_t sw_win = 0;              // draft sliding window size (informational / diagnostics)
     int32_t min_remaining_round = 2; // stop loop when remaining < this (lets host run T=1 tail)
+    int32_t max_rounds = 0;          // optional per-run round cap (> 0 enables burst mode alongside SuffixDrafter)
     int32_t max_output_tokens = 0;   // capacity of out_tokens buffer
     int32_t* out_tokens = nullptr;   // device-mapped pointer to pinned token output array
 };
@@ -124,7 +126,7 @@ struct CondLoopCaptureBindings {
     int max_ctx = 0;
 };
 
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 
 namespace detail {
 
@@ -264,10 +266,12 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
                                       ? state->kv_mapped_limit
                                       : state->max_ctx;
         const int32_t min_rem = (state->min_remaining_round > 1) ? state->min_remaining_round : 1;
+        const bool rounds_ok = (state->max_rounds <= 0) || (state->rounds < state->max_rounds);
         const bool keep_going =
             (emitted > 0) &&
             (state->stopped == 0) &&
             (cancelled == 0u) &&
+            rounds_ok &&
             (next_rem >= min_rem) &&
             (next_prod < max_out) &&
             (next_pos + kBlockSize <= pos_limit);
@@ -403,7 +407,11 @@ public:
         outer.conditional.type = cudaGraphCondTypeWhile;
         outer.conditional.size = 1u;
         cudaGraphNode_t while_node = nullptr;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
         ce = cudaGraphAddNode(&while_node, graph_, nullptr, nullptr, 0u, &outer);
+#else
+        ce = cudaGraphAddNode(&while_node, graph_, nullptr, 0u, &outer);
+#endif
         if (ce != cudaSuccess || !outer.conditional.phGraph_out || !outer.conditional.phGraph_out[0]) {
             return fail("CondLoopRunner::build: cudaGraphAddNode(While) failed", ce);
         }
@@ -573,7 +581,11 @@ public:
         outer.conditional.type = cudaGraphCondTypeWhile;
         outer.conditional.size = 1u;
         cudaGraphNode_t while_node = nullptr;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
         ce = cudaGraphAddNode(&while_node, graph_, nullptr, nullptr, 0u, &outer);
+#else
+        ce = cudaGraphAddNode(&while_node, graph_, nullptr, 0u, &outer);
+#endif
         if (ce != cudaSuccess || !outer.conditional.phGraph_out || !outer.conditional.phGraph_out[0]) {
             return fail("CondLoopRunner::build_from_capture: cudaGraphAddNode(While) failed", ce);
         }
@@ -614,7 +626,31 @@ public:
 
         ce = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
         if (ce != cudaSuccess || !exec_) {
-            return fail("CondLoopRunner::build_from_capture: cudaGraphInstantiate failed", ce);
+            size_t n_body = 0;
+            std::string diag;
+            if (cudaGraphGetNodes(body, nullptr, &n_body) == cudaSuccess && n_body > 0) {
+                std::vector<cudaGraphNode_t> nodes(n_body);
+                if (cudaGraphGetNodes(body, nodes.data(), &n_body) == cudaSuccess) {
+                    int cnt_kern = 0, cnt_mcpy = 0, cnt_mset = 0, cnt_child = 0, cnt_other = 0;
+                    for (size_t i = 0; i < n_body; ++i) {
+                        cudaGraphNodeType nt = cudaGraphNodeTypeEmpty;
+                        if (cudaGraphNodeGetType(nodes[i], &nt) == cudaSuccess) {
+                            if (nt == cudaGraphNodeTypeKernel) ++cnt_kern;
+                            else if (nt == cudaGraphNodeTypeMemcpy) ++cnt_mcpy;
+                            else if (nt == cudaGraphNodeTypeMemset) ++cnt_mset;
+                            else if (nt == cudaGraphNodeTypeGraph) ++cnt_child;
+                            else ++cnt_other;
+                        }
+                    }
+                    diag = " [body_nodes=" + std::to_string(n_body) +
+                           " kern=" + std::to_string(cnt_kern) +
+                           " mcpy=" + std::to_string(cnt_mcpy) +
+                           " mset=" + std::to_string(cnt_mset) +
+                           " child=" + std::to_string(cnt_child) +
+                           " other=" + std::to_string(cnt_other) + "]";
+                }
+            }
+            return fail("CondLoopRunner::build_from_capture: cudaGraphInstantiate failed" + diag, ce);
         }
         ce = cudaGraphUpload(exec_, cap_stream);
         if (ce != cudaSuccess) {

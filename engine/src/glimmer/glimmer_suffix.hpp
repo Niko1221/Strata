@@ -51,17 +51,24 @@ inline int32_t exp_race_draw(const std::vector<std::pair<int32_t, float>>& dist,
 // Read-only proposal returned by SuffixDrafter::peek(max_width).
 struct SuffixProposal {
     std::vector<int32_t> ids;   // ids[0] = anchor, ids[1..width-1] = suffix continuation
-    int match_len = 0;          // backward match length in tokens (>= kMinMatch when valid)
+    int match_len = 0;          // backward match length in tokens (>= 3 for Table B 3-gram, >= 4 for 4-gram)
     int matched_ctx_len = 0;    // alias for match_len (for Wide-32/Wide-64 gating)
     int cont_len = 0;           // total continuation tokens available in history after match
     int draft_len = 0;          // proposed continuation length (width - 1 when valid)
     int tentative_cursor = -1;  // anchor index in history for this match (pass tentative_cursor + n_committed to commit)
     int width = 0;              // adaptive block width W in {0, 1, 2, 4, 8, 16, 32, 64}
     bool from_cursor = false;   // true when served from locked O(1) cursor
+    bool from_gen = false;      // true when matched in Table B (generated output)
 
     bool has_draft() const noexcept { return width >= 2 && static_cast<int>(ids.size()) == width; }
-    bool can_wide32() const noexcept { return matched_ctx_len >= 4 && cont_len >= 20; }
-    bool can_wide64() const noexcept { return matched_ctx_len >= 4 && cont_len >= 40; }
+    bool can_wide32() const noexcept {
+        return (matched_ctx_len >= 4 && cont_len >= 20) ||
+               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 14);
+    }
+    bool can_wide64() const noexcept {
+        return (matched_ctx_len >= 4 && cont_len >= 40) ||
+               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 28);
+    }
     explicit operator bool() const noexcept { return has_draft(); }
 };
 
@@ -69,40 +76,51 @@ struct SuffixProposal {
 struct SuffixPeekResult {
     std::vector<int32_t> draft_tokens; // continuation tokens [0..draft_len-1] (excluding anchor)
     int draft_len = 0;                 // number of continuation tokens (0..kMaxDraft)
-    int matched_ctx_len = 0;           // backward context match length (>= kMinMatch when valid)
+    int matched_ctx_len = 0;           // backward context match length
     int tentative_cursor = -1;         // anchor index in history for transactional commit()
     int width = 0;                     // recommended block width W in {0, 1, 2, 4, 8, 16, 32, 64}
     bool from_cursor = false;          // true when served from locked O(1) cursor
+    bool from_gen = false;             // true when matched in Table B (generated output)
 
     bool has_draft() const noexcept {
         return draft_len >= 1 && static_cast<int>(draft_tokens.size()) == draft_len;
     }
-    bool can_wide32() const noexcept { return matched_ctx_len >= 4 && draft_len >= 20; }
-    bool can_wide64() const noexcept { return matched_ctx_len >= 4 && draft_len >= 40; }
+    bool can_wide32() const noexcept {
+        return (matched_ctx_len >= 4 && draft_len >= 20) ||
+               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 14);
+    }
+    bool can_wide64() const noexcept {
+        return (matched_ctx_len >= 4 && draft_len >= 40) ||
+               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 28);
+    }
     explicit operator bool() const noexcept { return has_draft(); }
 };
 
 class SuffixDrafter {
 public:
     static constexpr int kMinMatch = 4;
-    static constexpr int kMaxOcc = 8;
+    static constexpr int kMaxOcc = 16;
     static constexpr int kMaxWidth = 64;
     static constexpr int kMaxDraft = kMaxWidth - 1; // 63 continuation tokens (Wide-64)
 
-    // Reset history from prompt tokens only (for standalone use before first generated token).
+    // Reset history from prompt tokens only (populates Table A prompt index).
     void reset(const std::vector<int32_t>& prompt) {
         hist_.clear();
         hist_.reserve(prompt.size() + 2048);
-        index_.clear();
+        prompt_index4_.clear();
+        gen_index4_.clear();
+        gen_index3_.clear();
+        gen_start_ = static_cast<int>(prompt.size());
         cursor_pos_ = -1;
         cursor_locked_ = false;
-        for (int32_t t : prompt) push_one(t);
+        miss_cooldown_ = 0;
+        for (int32_t t : prompt) push_one(t, /*is_gen=*/false);
     }
 
-    // Reset history from prompt tokens + first generated token.
+    // Reset history from prompt tokens (Table A) + first generated token (Table B).
     void reset(const std::vector<int32_t>& prompt, int32_t first_tok) {
         reset(prompt);
-        push_one(first_tok);
+        push_one(first_tok, /*is_gen=*/true);
     }
 
     // Clear the locked continuation cursor without erasing history.
@@ -111,9 +129,22 @@ public:
         cursor_locked_ = false;
     }
 
+    // Feedback hooks for adaptive miss-cooldown hysteresis (prevents noisy 3-gram false positives on prose).
+    void note_suffix_outcome(int accepted) noexcept {
+        if (accepted >= 1) {
+            miss_cooldown_ = 0;
+        } else {
+            miss_cooldown_ = 2;
+        }
+    }
+    void tick_dflash_round() noexcept {
+        if (miss_cooldown_ > 0) --miss_cooldown_;
+    }
+
     size_t history_size() const noexcept { return hist_.size(); }
     int cursor_pos() const noexcept { return cursor_pos_; }
     bool cursor_locked() const noexcept { return cursor_locked_; }
+    int miss_cooldown() const noexcept { return miss_cooldown_; }
 
     // Map an arbitrary positive capacity to the largest adaptive bucket W in {1, 2, 4, 8, 16, 32, 64}.
     static int adaptive_width(int avail_total, int max_width) noexcept {
@@ -146,7 +177,8 @@ public:
         int best_len = 0;
         int best_cont = 0;
         bool from_cur = false;
-        if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur)) return prop;
+        bool from_gen = false;
+        if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur, from_gen)) return prop;
 
         const int w = adaptive_width(1 + best_cont, max_width);
         if (w < 2) return prop;
@@ -158,6 +190,7 @@ public:
         prop.tentative_cursor = best_end;
         prop.width = w;
         prop.from_cursor = from_cur;
+        prop.from_gen = from_gen;
         prop.ids.resize(static_cast<size_t>(w));
         prop.ids[0] = anchor_tok;
         for (int i = 1; i < w; ++i) prop.ids[static_cast<size_t>(i)] = hist_[best_end + i];
@@ -171,7 +204,7 @@ public:
     }
 
     // Strictly read-only wide suffix lookup returning exact unpadded continuation tokens (up to 63)
-    // and matched_ctx_len for Wide-32 (ctx>=4, draft>=20) and Wide-64 (ctx>=4, draft>=40) fast paths.
+    // and matched_ctx_len for Wide-32 and Wide-64 fast paths.
     SuffixPeekResult peek_result(int max_width = kMaxWidth) const {
         SuffixPeekResult res;
         const int n = static_cast<int>(hist_.size());
@@ -181,7 +214,8 @@ public:
         int best_len = 0;
         int best_cont = 0;
         bool from_cur = false;
-        if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur)) return res;
+        bool from_gen = false;
+        if (!find_best_match(max_width, best_end, best_len, best_cont, from_cur, from_gen)) return res;
 
         const int max_draft = std::min(std::max(0, max_width - 1), kMaxDraft);
         const int dlen = std::min(best_cont, max_draft);
@@ -191,9 +225,10 @@ public:
         res.draft_len = dlen;
         res.tentative_cursor = best_end;
         res.from_cursor = from_cur;
-        if (best_len >= 4 && dlen >= 40 && max_width >= 64) {
+        res.from_gen = from_gen;
+        if (res.can_wide64() && max_width >= 64) {
             res.width = 64;
-        } else if (best_len >= 4 && dlen >= 20 && max_width >= 32) {
+        } else if (res.can_wide32() && max_width >= 32) {
             res.width = 32;
         } else {
             res.width = adaptive_width(1 + dlen, max_width);
@@ -211,12 +246,10 @@ public:
         return peek_result(max_width);
     }
 
-    // Commit n_committed newly verified tokens into history and update cursor state.
-    // Pass next_cursor = tentative_cursor + n_committed when continuing a high-confidence
-    // suffix streak, or next_cursor = -1 to unlock/clear the cursor.
+    // Commit n_committed newly verified tokens into Table B (generated output) and update cursor state.
     void commit(int n_committed, const int32_t* committed_ids, int next_cursor = -1) {
         if (committed_ids && n_committed > 0) {
-            for (int i = 0; i < n_committed; ++i) push_one(committed_ids[i]);
+            for (int i = 0; i < n_committed; ++i) push_one(committed_ids[i], /*is_gen=*/true);
         }
         const int n = static_cast<int>(hist_.size());
         if (next_cursor >= 0 && next_cursor < n - 1 && hist_[next_cursor] == hist_[n - 1]) {
@@ -238,55 +271,49 @@ public:
     }
 
     // Propose exact block_size tokens: out[0] = anchor_tok, out[1..block_size-1] = suffix copy.
-    // Returns true if high-confidence suffix match of full block_size found.
     bool try_draft(int32_t anchor_tok, int block_size, std::vector<int32_t>& out) {
-        const int need_cont = block_size - 1;
-        const int n = static_cast<int>(hist_.size());
-        if (block_size < 2 || n < kMinMatch + 1 || hist_[n - 1] != anchor_tok) return false;
-        if (cursor_locked_ && cursor_pos_ >= 0 && cursor_pos_ + need_cont < n &&
-            hist_[cursor_pos_] == anchor_tok) {
-            out.resize(static_cast<size_t>(block_size));
-            out[0] = anchor_tok;
-            for (int i = 1; i < block_size; ++i) out[static_cast<size_t>(i)] = hist_[cursor_pos_ + i];
-            return true;
-        }
-        const uint64_t key = gram4_key(hist_[n - 4], hist_[n - 3], hist_[n - 2], hist_[n - 1]);
-        const auto it = index_.find(key);
-        if (it == index_.end()) return false;
+        const SuffixProposal p = peek(anchor_tok, block_size);
+        if (!p.has_draft() || p.width < block_size) return false;
+        cursor_pos_ = p.tentative_cursor;
+        out = p.ids;
+        return true;
+    }
 
-        int best_end = -1;
-        int best_len = 0;
-        const auto& occs = it->second;
+private:
+    void scan_occs(const std::vector<int>& occs, int n, int min_m, int min_cont, int cap_draft,
+                   bool is_gen_table, int& best_end, int& best_len, int& best_cont,
+                   int& best_score, bool& best_from_gen) const {
         for (int idx = static_cast<int>(occs.size()) - 1; idx >= 0; --idx) {
             const int end_p = occs[idx];
             if (end_p >= n - 1) continue;
-            if (end_p + need_cont >= n) continue;
-            if (n - 1 - end_p < kMinMatch) continue;
+            const int avail_cont = (n - 1) - end_p;
+            if (avail_cont < min_cont) continue;
             int mlen = 0;
             while (mlen < 64 && end_p - mlen >= 0 && n - 1 - mlen >= 0 &&
                    hist_[end_p - mlen] == hist_[n - 1 - mlen]) {
                 ++mlen;
             }
-            if (mlen > best_len) {
+            if (mlen < min_m) continue;
+            const int eff_d = std::min(avail_cont, cap_draft);
+            // Dual-table priority: longer backward match first; ties favor Table B (generated) & longer continuation.
+            const int score = mlen * 256 + (is_gen_table ? 128 : 0) + eff_d;
+            if (score > best_score) {
+                best_score = score;
                 best_len = mlen;
                 best_end = end_p;
+                best_cont = avail_cont;
+                best_from_gen = is_gen_table;
             }
         }
-        if (best_end < 0 || best_len < kMinMatch) return false;
-        cursor_pos_ = best_end;
-        out.resize(static_cast<size_t>(block_size));
-        out[0] = anchor_tok;
-        for (int i = 1; i < block_size; ++i) out[static_cast<size_t>(i)] = hist_[best_end + i];
-        return true;
     }
 
-private:
-    bool find_best_match(int max_width, int& best_end, int& best_len, int& best_cont, bool& from_cur) const {
+    bool find_best_match(int max_width, int& best_end, int& best_len, int& best_cont,
+                         bool& from_cur, bool& from_gen) const {
         const int n = static_cast<int>(hist_.size());
-        if (n < kMinMatch + 1 || max_width < 2) return false;
+        if (n < 4 || max_width < 2) return false;
         const int32_t anchor_tok = hist_[n - 1];
 
-        // 1) Try locked O(1) cursor first for uninterrupted multi-block copies.
+        // 1) Try locked O(1) cursor first for uninterrupted multi-block copies (always bypasses cooldown).
         if (cursor_locked_ && cursor_pos_ >= 0 && cursor_pos_ < n - 1 &&
             hist_[cursor_pos_] == anchor_tok) {
             const int avail_cont = (n - 1) - cursor_pos_;
@@ -300,46 +327,61 @@ private:
                 best_len = std::max(mlen, kMinMatch);
                 best_cont = avail_cont;
                 from_cur = true;
+                from_gen = (cursor_pos_ >= gen_start_);
                 return true;
             }
         }
-
-        // 2) 4-gram hash lookup ending at hist_[n - 1] (anchor_tok).
-        const uint64_t key = gram4_key(hist_[n - 4], hist_[n - 3], hist_[n - 2], hist_[n - 1]);
-        const auto it = index_.find(key);
-        if (it == index_.end()) return false;
 
         const int cap_draft = std::min(std::max(0, max_width - 1), kMaxDraft);
         int local_end = -1;
         int local_len = 0;
         int local_cont = 0;
-        const auto& occs = it->second;
-        for (int idx = static_cast<int>(occs.size()) - 1; idx >= 0; --idx) {
-            const int end_p = occs[idx]; // index of hist_[n - 1] match
-            if (end_p >= n - 1) continue;
-            const int avail_cont = (n - 1) - end_p;
-            // Avoid trivial self-overlapping tail loops shorter than kMinMatch.
-            if (avail_cont < kMinMatch) continue;
-            int mlen = 0;
-            while (mlen < 64 && end_p - mlen >= 0 && n - 1 - mlen >= 0 &&
-                   hist_[end_p - mlen] == hist_[n - 1 - mlen]) {
-                ++mlen;
+        int local_score = -1;
+        bool local_gen = false;
+
+        // 2) Dual-Table 4-gram search: Table B (generated output, higher priority) + Table A (prompt).
+        if (n >= kMinMatch + 1) {
+            const uint64_t key4 = gram4_key(hist_[n - 4], hist_[n - 3], hist_[n - 2], hist_[n - 1]);
+            const auto it_g4 = gen_index4_.find(key4);
+            if (it_g4 != gen_index4_.end()) {
+                scan_occs(it_g4->second, n, kMinMatch, kMinMatch, cap_draft, true,
+                          local_end, local_len, local_cont, local_score, local_gen);
             }
-            if (mlen < kMinMatch) continue;
-            const int eff_d = std::min(avail_cont, cap_draft);
-            const int best_eff_d = (local_end >= 0) ? std::min(local_cont, cap_draft) : 0;
-            if (mlen > local_len || (mlen == local_len && eff_d > best_eff_d)) {
-                local_len = mlen;
-                local_end = end_p;
-                local_cont = avail_cont;
+            const auto it_p4 = prompt_index4_.find(key4);
+            if (it_p4 != prompt_index4_.end()) {
+                scan_occs(it_p4->second, n, kMinMatch, kMinMatch, cap_draft, false,
+                          local_end, local_len, local_cont, local_score, local_gen);
             }
         }
-        if (local_end < 0 || local_len < kMinMatch) return false;
+
+        // 3) Table B (generated output) 3-gram fast-lock when no 4-gram hit and not in miss cooldown.
+        //    Catches structured JSON/YAML/code/table patterns immediately after a 1-token variation!
+        if (local_end < 0 && miss_cooldown_ == 0 && (n - gen_start_) >= 8 && n >= 4) {
+            const uint64_t key3 = gram3_key(hist_[n - 3], hist_[n - 2], hist_[n - 1]);
+            const auto it_g3 = gen_index3_.find(key3);
+            if (it_g3 != gen_index3_.end()) {
+                scan_occs(it_g3->second, n, 3, 7, cap_draft, true,
+                          local_end, local_len, local_cont, local_score, local_gen);
+            }
+        }
+
+        if (local_end < 0) return false;
+        // During miss cooldown, only accept strong >=5-gram matches.
+        if (miss_cooldown_ > 0 && local_len < 5) return false;
+
         best_end = local_end;
         best_len = local_len;
         best_cont = local_cont;
         from_cur = false;
+        from_gen = local_gen;
         return true;
+    }
+
+    static uint64_t gram3_key(int32_t a, int32_t b, int32_t c) noexcept {
+        uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b97f4a7c15ULL) ^
+                     (static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ULL);
+        h = (h * 0x94d049bb133111ebULL) ^ static_cast<uint64_t>(static_cast<uint32_t>(c));
+        return h ^ (h >> 32);
     }
 
     static uint64_t gram4_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
@@ -350,21 +392,31 @@ private:
         return h ^ (h >> 32);
     }
 
-    void push_one(int32_t t) {
+    void push_one(int32_t t, bool is_gen) {
         const int pos = static_cast<int>(hist_.size());
         hist_.push_back(t);
         if (pos >= 3) {
-            const uint64_t key = gram4_key(hist_[pos - 3], hist_[pos - 2], hist_[pos - 1], hist_[pos]);
-            auto& v = index_[key];
+            const uint64_t key4 = gram4_key(hist_[pos - 3], hist_[pos - 2], hist_[pos - 1], hist_[pos]);
+            auto& v = is_gen ? gen_index4_[key4] : prompt_index4_[key4];
             if (static_cast<int>(v.size()) >= kMaxOcc) v.erase(v.begin());
             v.push_back(pos);
+        }
+        if (is_gen && pos >= 2 && pos >= gen_start_ + 2) {
+            const uint64_t key3 = gram3_key(hist_[pos - 2], hist_[pos - 1], hist_[pos]);
+            auto& v3 = gen_index3_[key3];
+            if (static_cast<int>(v3.size()) >= 12) v3.erase(v3.begin());
+            v3.push_back(pos);
         }
     }
 
     std::vector<int32_t> hist_;
-    std::unordered_map<uint64_t, std::vector<int>> index_;
+    std::unordered_map<uint64_t, std::vector<int>> prompt_index4_; // Table A: prompt 4-grams
+    std::unordered_map<uint64_t, std::vector<int>> gen_index4_;    // Table B: generated 4-grams
+    std::unordered_map<uint64_t, std::vector<int>> gen_index3_;    // Table B: generated 3-grams
+    int gen_start_ = 0;
     int cursor_pos_ = -1;
     bool cursor_locked_ = false;
+    int miss_cooldown_ = 0;
 };
 
 } // namespace strata::glimmer
