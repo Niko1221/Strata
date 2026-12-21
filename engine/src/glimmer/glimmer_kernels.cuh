@@ -4461,4 +4461,293 @@ __global__ void k_apply_penalties_sparse(float* __restrict__ logits, int vocab,
     v -= static_cast<float>(c) * freq + present;
 }
 
+// ---- Multi-slot Continuous-Batching KV & Attention Kernels (--batch N) ----
+// Each row r in [0..B-1] reads its own position d_slot_pos[r] and KV slab base d_slot_base[r].
+// Matches single-sequence k_qk_norm_rope_kv* and k_gqa_attention_*_w bit-for-bit.
+
+__global__ void k_qk_norm_rope_kv_batch(
+    float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    __half* __restrict__ cache_k, __half* __restrict__ cache_v,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, float eps, float rope_base,
+    bool use_rope, int kv_cap) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const bool is_q = (q != nullptr && h < n_head);
+    const int kv_h = (q != nullptr) ? (h - n_head) : h;
+    const int i0 = 2 * tid;
+    const int i1 = 2 * tid + 1;
+
+    float x0, x1;
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        x0 = qr[i0]; x1 = qr[i1];
+    } else {
+        const float* kr = k + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        x0 = kr[i0]; x1 = kr[i1];
+    }
+
+    float sq = x0 * x0 + x1 * x1;
+    __shared__ float warp_sq[2];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+    if (lane == 0) warp_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    const float inv = warp_sq[0];
+
+    const float* nw = is_q ? q_norm : k_norm;
+    x0 = x0 * inv * nw[i0];
+    x1 = x1 * inv * nw[i1];
+
+    if (use_rope) {
+        const float angle = static_cast<float>(d_slot_pos[row]) * rope_inv_freq(tid, head_dim, rope_base);
+        float sn, cs;
+        sincosf(angle, &sn, &cs);
+        const float rx0 = x0 * cs - x1 * sn;
+        const float rx1 = x0 * sn + x1 * cs;
+        x0 = rx0; x1 = rx1;
+    }
+
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        qr[i0] = x0; qr[i1] = x1;
+    } else {
+        const int abs_pos = d_slot_pos[row];
+        const size_t slot = d_slot_base[row] + static_cast<size_t>(sw_slot_fast(abs_pos, kv_cap, sw_pow2_mask(kv_cap)));
+        const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        const size_t off = (slot * n_kv + kv_h) * head_dim;
+        cache_k[off + i0] = __float2half_rn(x0);
+        cache_k[off + i1] = __float2half_rn(x1);
+        cache_v[off + i0] = __float2half_rn(vr[i0]);
+        cache_v[off + i1] = __float2half_rn(vr[i1]);
+    }
+}
+
+__global__ void k_qk_norm_rope_kv8_batch(
+    float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    int8_t* __restrict__ cache_k8, int8_t* __restrict__ cache_v8,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, float eps, float rope_base,
+    bool use_rope, int kv_cap) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const bool is_q = (q != nullptr && h < n_head);
+    const int kv_h = (q != nullptr) ? (h - n_head) : h;
+    const int i0 = 2 * tid;
+    const int i1 = 2 * tid + 1;
+
+    float x0, x1;
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        x0 = qr[i0]; x1 = qr[i1];
+    } else {
+        const float* kr = k + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        x0 = kr[i0]; x1 = kr[i1];
+    }
+
+    float sq = x0 * x0 + x1 * x1;
+    __shared__ float warp_sq[2];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+    if (lane == 0) warp_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    const float inv = warp_sq[0];
+
+    const float* nw = is_q ? q_norm : k_norm;
+    x0 = x0 * inv * nw[i0];
+    x1 = x1 * inv * nw[i1];
+
+    if (use_rope) {
+        const float angle = static_cast<float>(d_slot_pos[row]) * rope_inv_freq(tid, head_dim, rope_base);
+        float sn, cs;
+        sincosf(angle, &sn, &cs);
+        const float rx0 = x0 * cs - x1 * sn;
+        const float rx1 = x0 * sn + x1 * cs;
+        x0 = rx0; x1 = rx1;
+    }
+
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        qr[i0] = x0; qr[i1] = x1;
+    } else {
+        __shared__ float s_kbuf[128];
+        __shared__ float s_vbuf[128];
+        const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        s_kbuf[i0] = x0; s_kbuf[i1] = x1;
+        s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+        __syncthreads();
+
+        const int abs_pos = d_slot_pos[row];
+        const size_t slot = d_slot_base[row] + static_cast<size_t>(sw_slot_fast(abs_pos, kv_cap, sw_pow2_mask(kv_cap)));
+        const int nv = n_kv * head_dim;
+        const int stride = kv8_stride(n_kv, head_dim);
+        int8_t* kcell = cache_k8 + slot * stride;
+        int8_t* vcell = cache_v8 + slot * stride;
+        const int base = kv_h * head_dim;
+        const int grp = tid >> 4, gl = tid & 15;
+        const int k0 = grp * 32 + gl * 2, k1 = k0 + 1;
+        const float kx0 = s_kbuf[k0], kx1 = s_kbuf[k1];
+        const float vx0 = s_vbuf[k0], vx1 = s_vbuf[k1];
+        float ak = fmaxf(fabsf(kx0), fabsf(kx1));
+        float av = fmaxf(fabsf(vx0), fabsf(vx1));
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, o));
+            av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, o));
+        }
+        const float dk = fmaxf(ak, 1e-8f) / 127.0f;
+        const float dv = fmaxf(av, 1e-8f) / 127.0f;
+        const float idk = 1.0f / dk, idv = 1.0f / dv;
+        kcell[base + k0] = static_cast<int8_t>(lrintf(kx0 * idk));
+        kcell[base + k1] = static_cast<int8_t>(lrintf(kx1 * idk));
+        vcell[base + k0] = static_cast<int8_t>(lrintf(vx0 * idv));
+        vcell[base + k1] = static_cast<int8_t>(lrintf(vx1 * idv));
+        if (gl == 0) {
+            const int g_abs = (base >> 5) + grp;
+            reinterpret_cast<__half*>(kcell + nv)[g_abs] = __float2half_rn(dk);
+            reinterpret_cast<__half*>(vcell + nv)[g_abs] = __float2half_rn(dv);
+        }
+    }
+}
+
+__global__ void k_gqa_attention_fp16_batch_w(
+    const float* __restrict__ q,
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, int sw_win, int kv_cap, float scale) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int kvh = h / (n_head / n_kv);
+    const int end_p = d_slot_pos[row] + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const size_t base = d_slot_base[row];
+    const int kv_mask = sw_pow2_mask(kv_cap);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* qrow = q + (static_cast<size_t>(row) * n_head + h) * kWidth;
+    const float4 qv = *reinterpret_cast<const float4*>(qrow + 4 * lane);
+
+    float m = -INFINITY, ls = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int p = p0 + warp; p < end_p; p += kWarps) {
+        const size_t slot = base + static_cast<size_t>(sw_slot_fast(p, kv_cap, kv_mask));
+        const size_t off = (slot * n_kv + kvh) * kWidth + 4 * lane;
+        const __half2* kh2 = reinterpret_cast<const __half2*>(cache_k + off);
+        const __half2* vh2 = reinterpret_cast<const __half2*>(cache_v + off);
+        const float2 kf0 = __half22float2(kh2[0]), kf1 = __half22float2(kh2[1]);
+        const float2 vf0 = __half22float2(vh2[0]), vf1 = __half22float2(vh2[1]);
+        const float d = qv.x * kf0.x + qv.y * kf0.y + qv.z * kf1.x + qv.w * kf1.y;
+        const float s = lane_sum(d) * scale;
+        const float nm = fmaxf(m, s);
+        const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
+        const float e = expf(s - nm);
+        ls = ls * corr + e;
+        m = nm;
+        o0 = o0 * corr + e * vf0.x;
+        o1 = o1 * corr + e * vf0.y;
+        o2 = o2 * corr + e * vf1.x;
+        o3 = o3 * corr + e * vf1.y;
+    }
+
+    __shared__ float sm[kWarps], sl[kWarps], so[kWarps][kWidth];
+    if (lane == 0) { sm[warp] = m; sl[warp] = ls; }
+    *reinterpret_cast<float4*>(&so[warp][4 * lane]) = make_float4(o0, o1, o2, o3);
+    __syncthreads();
+
+    if (tid < kWidth) {
+        float mx = -INFINITY;
+        for (int w = 0; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+        float denom = 0.0f, acc = 0.0f;
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm[w] > -INFINITY) {
+                const float ws = expf(sm[w] - mx);
+                denom += sl[w] * ws;
+                acc += so[w][tid] * ws;
+            }
+        }
+        out[(static_cast<size_t>(row) * n_head + h) * kWidth + tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}
+
+__global__ void k_gqa_attention_q8_batch_w(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
+    float* __restrict__ out,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, int sw_win, int kv_cap, float scale) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int kvh = h / (n_head / n_kv);
+    const int nv = n_kv * head_dim;
+    const int stride = kv8_stride(n_kv, head_dim);
+    const int end_p = d_slot_pos[row] + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const size_t base = d_slot_base[row];
+    const int kv_mask = sw_pow2_mask(kv_cap);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_base = kvh * kWidth + 4 * lane;
+    const int grp = k_base >> 5;
+    const float* qrow = q + (static_cast<size_t>(row) * n_head + h) * kWidth;
+    const float4 qv = *reinterpret_cast<const float4*>(qrow + 4 * lane);
+
+    float m = -INFINITY, ls = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int p = p0 + warp; p < end_p; p += kWarps) {
+        const size_t slot = base + static_cast<size_t>(sw_slot_fast(p, kv_cap, kv_mask));
+        const int8_t* kcell = cache_k8 + slot * stride;
+        const int8_t* vcell = cache_v8 + slot * stride;
+        const char4 kq = *reinterpret_cast<const char4*>(kcell + k_base);
+        const char4 vq = *reinterpret_cast<const char4*>(vcell + k_base);
+        const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[grp]);
+        const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[grp]);
+        const float d = ks * (qv.x * static_cast<float>(kq.x) + qv.y * static_cast<float>(kq.y) +
+                              qv.z * static_cast<float>(kq.z) + qv.w * static_cast<float>(kq.w));
+        const float s = lane_sum(d) * scale;
+        const float nm = fmaxf(m, s);
+        const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
+        const float e = expf(s - nm);
+        ls = ls * corr + e;
+        m = nm;
+        o0 = o0 * corr + e * (vs * static_cast<float>(vq.x));
+        o1 = o1 * corr + e * (vs * static_cast<float>(vq.y));
+        o2 = o2 * corr + e * (vs * static_cast<float>(vq.z));
+        o3 = o3 * corr + e * (vs * static_cast<float>(vq.w));
+    }
+
+    __shared__ float sm[kWarps], sl[kWarps], so[kWarps][kWidth];
+    if (lane == 0) { sm[warp] = m; sl[warp] = ls; }
+    *reinterpret_cast<float4*>(&so[warp][4 * lane]) = make_float4(o0, o1, o2, o3);
+    __syncthreads();
+
+    if (tid < kWidth) {
+        float mx = -INFINITY;
+        for (int w = 0; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+        float denom = 0.0f, acc = 0.0f;
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm[w] > -INFINITY) {
+                const float ws = expf(sm[w] - mx);
+                denom += sl[w] * ws;
+                acc += so[w][tid] * ws;
+            }
+        }
+        out[(static_cast<size_t>(row) * n_head + h) * kWidth + tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}
+
 } // namespace strata::glimmer::kernels

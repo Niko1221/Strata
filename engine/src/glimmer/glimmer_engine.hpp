@@ -41,6 +41,20 @@ struct RunStats {
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 
+struct BatchReq {
+    int slot = 0;
+    std::vector<int32_t> prompt_ids;
+    int max_tokens = 128;
+    SampleOptions opts;
+    bool reuse_prefix = true;
+};
+
+struct BatchResult {
+    int slot = 0;
+    std::vector<int32_t> ids;
+    RunStats stats;
+};
+
 class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
@@ -51,11 +65,13 @@ public:
                   const std::string& image_cache_dir = "",
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
-                  int split_layer = 0);
+                  int split_layer = 0,
+                  int max_batch = 1);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
+    int max_batch() const;
     size_t device_bytes(int dev) const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
@@ -88,6 +104,11 @@ public:
                                   int pos0_override = -1,
                                   const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
                                   const std::vector<int32_t>* penalty_prompt_override = nullptr);
+
+    // Multi-request batch entry point (opt-in --batch N).
+    // Currently executes requests sequentially with exact B=1 parity while
+    // slot-partitioned KV batched decode is built on top of this interface.
+    std::vector<BatchResult> generate_batch(const std::vector<BatchReq>& reqs);
 
 private:
     struct Impl;

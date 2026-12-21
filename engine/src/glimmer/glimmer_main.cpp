@@ -988,8 +988,8 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
-              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N]\n"
-              << "                 [--mmproj PATH] [--mmproj-ram 0|1]\n"
+              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N]\n"
+              << "                 [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1]\n"
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
@@ -1019,6 +1019,7 @@ int main(int argc, char** argv) {
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
         int split_layer = 0;
+        int max_batch = 1;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
@@ -1043,6 +1044,7 @@ int main(int argc, char** argv) {
             else if (a == "--image-cache-disk-mib" && i + 1 < argc) image_cache_disk_mib = std::max(0, std::stoi(argv[++i]));
             else if (a == "--image-cache-disk-days" && i + 1 < argc) image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
             else if (a == "--split-layer" && i + 1 < argc) split_layer = std::max(0, std::stoi(argv[++i]));
+            else if (a == "--batch" && i + 1 < argc) max_batch = std::max(1, std::min(64, std::stoi(argv[++i])));
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
@@ -1086,7 +1088,8 @@ int main(int argc, char** argv) {
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
                              mmproj_path, mmproj_keep_ram,
                              image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
-                             split_layer);
+                             split_layer,
+                             max_batch);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
@@ -1097,10 +1100,78 @@ int main(int argc, char** argv) {
         }
 
         if (serve_stdio) {
-            std::cout << "{\"ready\":true,\"capacity\":" << capacity << "}" << std::endl;
+            std::cout << "{\"ready\":true,\"capacity\":" << capacity << ",\"batch\":" << max_batch << "}" << std::endl;
             std::string line;
             while (std::getline(std::cin, line)) {
                 if (line.empty()) continue;
+                // Continuous-batching JSON request: {"batch":[{"ids":[...],"max_tokens":128}, ...]}
+                const size_t bpos = line.find("\"batch\"");
+                if (bpos != std::string::npos) {
+                    const size_t arr = line.find('[', bpos);
+                    if (arr == std::string::npos) {
+                        std::cout << "{\"error\":\"invalid batch\"}" << std::endl;
+                        continue;
+                    }
+                    std::vector<BatchReq> reqs;
+                    size_t cur = arr + 1;
+                    int slot_idx = 0;
+                    bool ok_b = true;
+                    while (cur < line.size()) {
+                        const size_t ob = line.find('{', cur);
+                        if (ob == std::string::npos) break;
+                        const size_t cb = line.find('}', ob);
+                        if (cb == std::string::npos) { ok_b = false; break; }
+                        const std::string obj = line.substr(ob, cb - ob + 1);
+                        BatchReq br;
+                        br.slot = slot_idx++;
+                        if (!parse_int_array(obj, "ids", br.prompt_ids) || br.prompt_ids.empty()) {
+                            ok_b = false;
+                            break;
+                        }
+                        double bv = 0.0;
+                        br.max_tokens = get_json_num(obj, "max_tokens", bv) ? static_cast<int>(bv) : max_tokens;
+                        if (get_json_num(obj, "temperature", bv)) br.opts.temperature = static_cast<float>(bv);
+                        br.reuse_prefix = get_json_bool(obj, "reuse_prefix", false);
+                        reqs.push_back(std::move(br));
+                        cur = cb + 1;
+                    }
+                    if (!ok_b || reqs.empty()) {
+                        std::cout << "{\"error\":\"invalid batch items\"}" << std::endl;
+                        continue;
+                    }
+                    try {
+                        auto bres = engine.generate_batch(reqs);
+                        long long total_gen = 0;
+                        double wall_s = 0.0, dec_s = 0.0, pp_s = 0.0;
+                        for (const auto& br : bres) {
+                            total_gen += br.stats.generated_tokens;
+                            wall_s = std::max(wall_s, br.stats.wall_s);
+                            dec_s = std::max(dec_s, br.stats.decode_s);
+                            pp_s = std::max(pp_s, br.stats.pp_s);
+                        }
+                        const double agg_tok_s = (dec_s > 0.0) ? (total_gen / dec_s) : 0.0;
+                        std::cout << "{\"batch_results\":[";
+                        for (size_t i = 0; i < bres.size(); ++i) {
+                            if (i) std::cout << ",";
+                            std::cout << "{\"slot\":" << bres[i].slot
+                                      << ",\"ids\":[";
+                            for (size_t j = 0; j < bres[i].ids.size(); ++j) {
+                                if (j) std::cout << ",";
+                                std::cout << bres[i].ids[j];
+                            }
+                            std::cout << "],\"tok_s\":" << bres[i].stats.tok_s
+                                      << ",\"rounds\":" << bres[i].stats.rounds << "}";
+                        }
+                        std::cout << "],\"total_gen\":" << total_gen
+                                  << ",\"pp_s\":" << pp_s
+                                  << ",\"decode_s\":" << dec_s
+                                  << ",\"wall_s\":" << wall_s
+                                  << ",\"agg_tok_s\":" << agg_tok_s << "}" << std::endl;
+                    } catch (const std::exception& e) {
+                        std::cout << "{\"error\":\"" << e.what() << "\"}" << std::endl;
+                    }
+                    continue;
+                }
                 std::vector<int32_t> ids;
                 if (!parse_int_array(line, "ids", ids)) {
                     std::cout << "{\"error\":\"invalid ids\"}" << std::endl;
