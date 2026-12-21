@@ -1,0 +1,36 @@
+# evidence-claim allowlist - reviewed, per-file; no blanket globs.
+# Each entry names why the marker is not an unevidenced deferred decision.
+
+# Captured benchmark tool output (verbatim run logs/data) that contains the
+# engine's own "<FIXME: Placeholder>" diagnostic text; it is evidence, not code.
+docs/bench-results/*/data/*.txt
+
+# Vendored third-party SYCL headers (Intel dpct shipping TODO comments).
+engine/sycl/include/dpct/*
+
+# Python exception handling, test assertions, and runtime refusals for
+# unsupported inputs: NotImplementedError is implemented behavior here, not a
+# stub left in a claimed implementation.
+terminal/tests/data/qwen4/qwen4_detector.py
+terminal/tests/terminal/test_net_alt_reader.py
+terminal/tests/terminal/test_docker_files.py
+terminal/tests/terminal/test_own_files.py
+terminal/tests/terminal/test_oomd_room_ple.py
+terminal/tests/terminal/test_flow2_022.py
+terminal/strata_control/posix_owner.py
+terminal/serve/test_web_i18n.py
+terminal/tools/bench_eviction.py
+terminal/tools/strata_gguf.py
+terminal/tools/test_setup_qwen4_mac.py
+terminal/tools/strata_quants.py
+terminal/tools/test_strata_gguf.py
+engine/tests/qwen4/q4_exact.py
+
+# Declared stand-in shim (TODO(0.2.15) names the follow-up) and tracked
+# follow-up items in build tooling / a perf kernel note.
+terminal/tools/vision/own/cpu_caps.h
+engine/cmake/strata_gpu_engine.cmake
+engine/src/ling32/sycl/ling32_sy_k_kda.cpp
+
+# This allowlist file itself (its reasons quote the marker words).
+docs/evidence-claim-allowlist.txt

@@ -1,0 +1,14 @@
+{
+  "boundary_root": "fleet-manager",
+  "license": {
+    "spdx": "BSD-3-Clause",
+    "separate_grant": false,
+    "file": "LICENSE"
+  },
+  "paths": [
+    "fleet-manager/**"
+  ],
+  "forbidden_roots": [],
+  "exempt_paths": [],
+  "invocation_paths": []
+}

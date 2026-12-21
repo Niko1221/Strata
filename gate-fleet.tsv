@@ -1,0 +1,3 @@
+version-truth	NOT_RUN	1	no root VERSION/CHANGELOG contract; version identity is engine/CMakeLists.txt + v0.2.x tags, recorded in .guardrails/version-truth.json (owner: gate-wiring, expires: 2027-06-30)
+secret-scan	NOT_RUN	2	gitleaks is not on PATH, so the pinned scanner evaluated nothing (owner: ci-environment, expires: 2027-06-30)
+failure-registry	NOT_RUN	0	project overlay .guardrails/failure-registry.jsonl is empty; no project-owned entries to check (owner: gate-wiring, expires: 2027-06-30)
