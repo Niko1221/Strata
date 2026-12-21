@@ -31827,7 +31827,7 @@ int main(int argc, char** argv) {
                     size_t fb = 0, tb = 0;
                     const bool have_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
                     if (!have_mem) (void) cudaGetLastError();
-                    fb = strata::core::sizing_free_bytes(fb);
+                    else fb = strata::core::sizing_free_bytes(fb);
                     const uint64_t own_need =
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
                     if (have_mem && fb > own_need + (4ull << 30)) {
