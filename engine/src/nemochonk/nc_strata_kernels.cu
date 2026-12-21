@@ -1957,6 +1957,10 @@ __device__ __forceinline__ uint64_t strata_ld_acquire_sys_u64(const volatile uin
 __device__ __forceinline__ void strata_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#elif !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(ptr) = val;
+    __threadfence_system();
 #else
     __threadfence_system();
     atomicExch_system(ptr, val);

@@ -5637,23 +5637,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
     bool has_kquant_moe = false;
+    auto is_kq_moe_prefix = [](const NcGgufDir& src, const std::string& bp) {
+        const auto* tu = src.find(bp + ".ffn_up_exps.weight");
+        const auto* td = src.find(bp + ".ffn_down_exps.weight");
+        return (tu && nc_qtype_is_kquant(tu->qtype)) ||
+               (td && nc_qtype_is_kquant(td->qtype));
+    };
     if (impl_->is_gguf) {
-        auto is_kq_moe_prefix = [](const NcGgufDir& src, const std::string& bp) {
-            const auto* tu = src.find(bp + ".ffn_up_exps.weight");
-            const auto* td = src.find(bp + ".ffn_down_exps.weight");
-            return (tu && nc_qtype_is_kquant_expert(tu->qtype)) ||
-                   (td && nc_qtype_is_kquant_expert(td->qtype));
-        };
         for (int li = 0; li < (int)cfg_.blocks.size() && !has_kquant_moe; ++li) {
             has_kquant_moe = is_kq_moe_prefix(impl_->gguf, "blk." + std::to_string(li));
         }
-        if (!has_kquant_moe && opts.load_mtp) {
-            if (impl_->has_mtp_gguf) {
-                has_kquant_moe = is_kq_moe_prefix(impl_->mtp_gguf, impl_->mtp_gguf_bpref);
-            } else if (cfg_.gguf_mtp_block >= 0) {
-                has_kquant_moe = is_kq_moe_prefix(impl_->gguf, "blk." + std::to_string(cfg_.gguf_mtp_block));
-            }
+        if (!has_kquant_moe && opts.load_mtp && !impl_->has_mtp_gguf && cfg_.gguf_mtp_block >= 0) {
+            has_kquant_moe = is_kq_moe_prefix(impl_->gguf, "blk." + std::to_string(cfg_.gguf_mtp_block));
         }
+    }
+    if (!has_kquant_moe && opts.load_mtp && impl_->has_mtp_gguf) {
+        has_kquant_moe = is_kq_moe_prefix(impl_->mtp_gguf, impl_->mtp_gguf_bpref);
     }
 
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -5729,14 +5728,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_task_slot = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_task_wt   = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
-        if (impl_->is_gguf || need_strata_scratch || nc_env_on("STRATA_NC_DENSE_Q8")) {
+        if (impl_->is_gguf || has_kquant_moe || need_strata_scratch || nc_env_on("STRATA_NC_DENSE_Q8")) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             const size_t act_b = std::max(
                 (size_t)6 * nc_act_img_col_bytes(max_act_k),
                 (size_t)6 * (size_t)(max_act_k / 64) * sizeof(NcBlockQ8_1_G64));
             if (!(g.d_act_q8 = g.dev_alloc<uint8_t>(act_b, err))) return false;
         }
-        if (impl_->is_gguf && has_kquant_moe) {
+        if (has_kquant_moe) {
             if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
@@ -6308,7 +6307,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(p.d_group_pkt       = p.dev_alloc<GpuGroupPacket>(PeerCtx::GROUP_PKT_RING, err))) return false;
         if (!(p.d_blocks_finished = p.dev_alloc<int>(1, err))) return false;
         NC_CUDA_CHECK(cudaMemset(p.d_blocks_finished, 0, sizeof(int)));
-        if (impl_->is_gguf && has_kquant_moe) {
+        if (has_kquant_moe) {
             if (!(p.d_moe_lat_q8   = p.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
             if (!(p.d_moe_glat_q8  = p.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(p.d_moe_inter_q8 = p.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
