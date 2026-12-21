@@ -2,8 +2,6 @@
 
 #include "glimmer_vision.hpp"
 #if defined(STRATA_VISION_CUDA)
-#include <cublas_v2.h>
-#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #endif
@@ -236,15 +234,11 @@ struct LayerWeights {
 };
 
 #if defined(STRATA_VISION_CUDA)
-// The projector's matrix products run on the card when the build carries CUDA: the weights upload as
-// BF16 once (half the f32 footprint), activations convert per call, cuBLAS does the product and a small
-// kernel adds the bias.  Everything else in the encoder stays on the host; a GPU failure falls back to
-// the CPU path rather than failing the request.
+// The projector's matrix products run on the card when the build carries CUDA: the BF16 weights upload
+// once (half the f32 footprint) and a tiled kernel does the product against the float activations; the
+// host adds the bias.  F16 tensors are rare and always take the host path.  Everything else in the
+// encoder stays on the host; a GPU failure falls back to the CPU path rather than failing the request.
 namespace gpu {
-cublasHandle_t blas = nullptr;
-bool ready = false;
-__nv_bfloat16* xbuf = nullptr;
-size_t xcap = 0;
 // The encoder's device staging buffers live for the process lifetime and are shared by every call, so
 // one projector product or attention pass runs on the card at a time even if two encodes ever overlap.
 std::mutex proj_mu;
@@ -286,14 +280,6 @@ __global__ void bf16_gemm_tiled(const __nv_bfloat16* W, const float* x, float* y
         const int o = o0 + r + 8 * oi, t = t0 + (threadIdx.x & 31);
         if (o < N && t < T) y[(size_t) t * N + o] = acc[oi];
     }
-}
-__global__ void transpose_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int cols) {
-    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;   // dst [cols, rows]
-    if (i < (long) rows * cols) dst[i] = src[(i % cols) * rows + (i / cols)];
-}
-__global__ void to_bf16(const float* src, __nv_bfloat16* dst, long n) {
-    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2bfloat16(src[i]);
 }
 // One encoder layer's multi-head attention: an 8-lane group owns one (head, query) and the lanes split
 // the head slice, so a warp carries four queries.  K/V stream from global and stay in L1/L2 (a head's
@@ -343,14 +329,6 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(const float* __restrict
             if (lane + LQ * i < D) op[lane + LQ * i] = o[i];
     }
 }
-void ensure() {
-    if (!ready) {
-        cudaFree(nullptr);   // force the context before cuBLAS initializes against it
-        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { blas = nullptr; return; }
-        cudaSetDevice(0);
-        ready = true;
-    }
-}
 bool use_gpu() {   // MUSE_VISION_CPU=1 keeps every projector product and the attention loop on the host
     static const bool on = [] { const char* e = std::getenv("MUSE_VISION_CPU"); return !(e && *e && *e != '0'); }();
     return on;
@@ -392,7 +370,6 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
     (void) x_staged;
 #if defined(STRATA_VISION_CUDA)
     static const bool use_gpu = gpu::use_gpu();
-    static bool traced = false;
     if (use_gpu && w.type == 30 && w.row_bytes == (size_t) 2 * w.n_in && T > 0) {
         // Weights upload once and stay.  x/y staging buffers persist and grow to the largest product seen,
         // so no call pays cudaMalloc/cudaFree; consecutive products on the same host buffer keep the
@@ -444,104 +421,7 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
         }
         // A device failure drops to the CPU path with y still unwritten rather than half-answering.
     }
-    if (use_gpu && w.type == 1) {   // f16 source: upload once as bf16
-        gpu::ensure();
-        if (gpu::blas) {
-            static std::unordered_map<const void*, void*> cache;
-            auto it = cache.find(w.data);
-            if (it == cache.end()) {
-                const size_t n = (size_t) w.n_in * w.n_out;
-                void* d = nullptr;
-                if (cudaMalloc(&d, n * sizeof(__nv_bfloat16)) != cudaSuccess) return;   // fall through to CPU below
-                if (w.type == 30) {
-                    __nv_bfloat16* raw = nullptr;
-                    if (cudaMalloc(&raw, n * 2) == cudaSuccess) {
-                        cudaMemcpy(raw, w.data, n * 2, cudaMemcpyHostToDevice);   // BF16 rows, then transposed once
-                        gpu::transpose_bf16<<<(int) ((n + 255) / 256), 256>>>(raw, (__nv_bfloat16*) d, w.n_out, w.n_in);
-                        cudaFree(raw);
-                    } else return;
-                } else {
-                    std::vector<__nv_bfloat16> host(n);
-                    for (int o = 0; o < w.n_out; ++o) {
-                        const uint16_t* row = (const uint16_t*) (w.data + (size_t) o * w.row_bytes);
-                        for (int k = 0; k < w.n_in; ++k) host[(size_t) o * w.n_in + k] = __float2bfloat16(f16_to_f32(row[k]));
-                    }
-                    __nv_bfloat16* raw = nullptr;
-                    if (cudaMalloc(&raw, n * 2) == cudaSuccess) {
-                        cudaMemcpy(raw, host.data(), n * 2, cudaMemcpyHostToDevice);
-                        gpu::transpose_bf16<<<(int) ((n + 255) / 256), 256>>>(raw, (__nv_bfloat16*) d, w.n_out, w.n_in);
-                        cudaFree(raw);
-                    } else return;
-                }
-                it = cache.emplace(w.data, d).first;
-            }
-            const size_t xn = (size_t) T * w.n_in, need = xn * sizeof(__nv_bfloat16);
-            if (need > gpu::xcap) {
-                if (gpu::xbuf) { cudaFree(gpu::xbuf); gpu::xbuf = nullptr; }
-                if (cudaMalloc(&gpu::xbuf, need) != cudaSuccess) { gpu::xcap = 0; return; }
-                gpu::xcap = need;
-            }
-            gpu::to_bf16<<<(int) ((xn + 255) / 256), 256>>>(x, gpu::xbuf, (long) xn);
-            if (auto ke = cudaGetLastError(); ke) std::fprintf(stderr, "vision: to_bf16 launch error %d\n", (int) ke);
-            float alpha = 1.0f, beta = 0.0f;
-            const int m = T, n = w.n_out, k = w.n_in;
-            // Pick the first combination this cuBLAS accepts; a rejected call changes nothing (it returns before work).
-            struct Combo { cublasOperation_t a, b; cublasComputeType_t comp; cublasGemmAlgo_t algo; int lda_kind; };
-            static int chosen = -1;
-            static const Combo combos[] = {
-                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT, 0},
-                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT, 0},
-                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT_TENSOR_OP, 0},
-                {CUBLAS_OP_T, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT, 1},
-                {CUBLAS_OP_T, CUBLAS_OP_N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT, 1},
-            };
-            cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
-            {   // cuBLASLt first: the same API the tree's other kernels use successfully in this process
-                static cublasLtHandle_t lt = nullptr;
-                static cublasLtMatmulDesc_t desc = nullptr;
-                static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
-                if (!lt) {
-                    st = CUBLAS_STATUS_SUCCESS;
-                    cudaSetDevice(0);
-                    if (!lt) st = cublasLtCreate(&lt);
-                    if (st != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "vision: LtCreate %d %s\n", (int) st, cublasGetStatusString(st));
-                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F_FAST_16BF, CUDA_R_32F);
-                    if (st != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "vision: LtDesc %d %s\n", (int) st, cublasGetStatusString(st));
-                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, n, k, n);
-                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k);
-                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, n, m, n);
-                }
-                auto set_lda = [&] { cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_LD, &n, sizeof(n)); };
-                set_lda();
-                if (lt && desc && la && lb && lc) {
-                    st = cublasLtMatmul(lt, desc, &alpha, it->second, la, gpu::xbuf, lb, &beta, y, lc, y, lc, nullptr, nullptr, 0, 0);
-                    if (st != CUBLAS_STATUS_SUCCESS && !traced) std::fprintf(stderr, "vision: LtMatmul %d %s\n", (int) st, cublasGetStatusString(st));
-                    if (st == CUBLAS_STATUS_SUCCESS) {
-                        if (!traced) { traced = true; std::fprintf(stderr, "vision: cuBLASLt projector active (T=%d N=%d K=%d)\n", m, n, k); }
-                        if (bias)
-                            for (int t = 0; t < T; ++t)
-                                for (int o = 0; o < n; ++o) y[(size_t) t * n + o] += bias[o];
-                        return;
-                    }
-                }
-            }
-            for (int c0 = 0; c0 < (int) (sizeof(combos) / sizeof(combos[0])); ++c0) {
-                if (chosen >= 0 && c0 != chosen) continue;
-                const Combo& c = combos[c0];
-                const int lda = c.lda_kind ? k : n;   // transposed weights: lda=k and the shared x; else transposed staging
-                st = cublasGemmEx(gpu::blas, c.a, c.b, n, m, k, &alpha, (const void*) it->second, CUDA_R_16BF, lda,
-                                  (const void*) gpu::xbuf, CUDA_R_16BF, k, &beta, y, CUDA_R_32F, n, c.comp, c.algo);
-                if (st == CUBLAS_STATUS_SUCCESS) { chosen = c0; break; }
-            }
-            if (!traced) { traced = true; std::fprintf(stderr, "vision: cuBLAS first T=%d N=%d K=%d status=%d %s\n", m, n, k, (int) st, cublasGetStatusString(st)); }
-            if (st == CUBLAS_STATUS_SUCCESS) {
-                if (bias)
-                    for (int t = 0; t < T; ++t)
-                        for (int o = 0; o < n; ++o) y[(size_t) t * n + o] += bias[o];
-                return;
-            }
-        }
-    }
+    // f16 weights have no device path: they fall through to the CPU loop below.
 #endif
     const int N = w.n_out;
     const int K = w.n_in;

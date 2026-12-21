@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_vision.hpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
-// Supports F32, BF16, Q8_0, and Q4_1 tensor layouts directly (0 bytes GPU VRAM overhead).
+// Supports F32, F16, BF16, Q8_0, and Q4_1 tensor layouts directly (0 bytes GPU VRAM overhead).
+// F16 tensors always compute on the host path; the CUDA device GEMM takes BF16 weights only.
 
 #include <cstdint>
 #include <memory>
