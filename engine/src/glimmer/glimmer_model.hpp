@@ -433,18 +433,41 @@ public:
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
         } else {
-            // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
-            double bw0 = 1.0, bw1 = 1.0;
-            cudaDeviceProp p0{}, p1{};
-            if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
-                cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
-                bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
-                bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+            const char* env_sl = std::getenv("GLIMMER_SPLIT_LAYER");
+            const int env_s = env_sl ? std::atoi(env_sl) : 0;
+            if (env_s > 0 && env_s < cfg.n_layers) {
+                split_layer = env_s;
+                std::fprintf(stderr, "[glimmer] env GLIMMER_SPLIT_LAYER=%d/%d\n", split_layer, cfg.n_layers);
+            } else {
+                // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
+                double bw0 = 1.0, bw1 = 1.0;
+                cudaDeviceProp p0{}, p1{};
+                if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
+                    cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
+                    bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
+                    bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+                }
+                const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
+                int target_s = std::max(1, std::min(cfg.n_layers - 1, auto_s));
+                // Optional VRAM-aware bump: GLIMMER_SPLIT_TARGET_FREE_MIB=2560 (default 0 keeps BW split)
+                if (const char* env_res = std::getenv("GLIMMER_SPLIT_TARGET_FREE_MIB")) {
+                    const int res_mib = std::atoi(env_res);
+                    if (res_mib > 0) {
+                        const size_t reserve = static_cast<size_t>(res_mib) * 1024ull * 1024ull;
+                        size_t free0 = 0, total0 = 0;
+                        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess) {
+                            constexpr size_t kLayerBytesEst = 365ull * 1024ull * 1024ull;
+                            constexpr size_t kDraftAndLmEst = 2048ull * 1024ull * 1024ull;
+                            const size_t budget = (free0 > reserve + kDraftAndLmEst) ? (free0 - reserve - kDraftAndLmEst) : 0;
+                            const int fit_s = static_cast<int>(budget / kLayerBytesEst);
+                            if (fit_s > target_s) target_s = std::min(cfg.n_layers - 1, fit_s);
+                        }
+                    }
+                }
+                split_layer = target_s;
+                std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
+                             split_layer, cfg.n_layers, bw0, bw1);
             }
-            const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
-            split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
-            std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
-                         split_layer, cfg.n_layers, bw0, bw1);
         }
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
