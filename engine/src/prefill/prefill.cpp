@@ -11950,6 +11950,34 @@ bool Prefill::reserve_uploads(int64_t T) {
     return ok;
 }
 
+bool Prefill::lm_eligible(int64_t n) const {
+#if defined(STRATA_GPU_METAL)
+    (void) n;
+    return false;
+#else
+    if (hand_in_ != nullptr || embd_rows != nullptr || !impl_ || n <= 0 || kva_config().on || static_cast<bool>(stop_at_chunk)) return false;
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) return false;
+#endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    constexpr bool lm_hip = true;
+#else
+    constexpr bool lm_hip = false;
+#endif
+#ifdef STRATA_RTX30_CUDA
+    const bool lm_on =
+        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()) ||
+        (!lm_hip && !lm_env_explicit() && rtx30_lm_auto());
+#else
+    const bool lm_on =
+        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026());
+#endif
+    if (!lm_on) return false;
+    const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? impl_->T : 2 * impl_->T);
+    return n >= min_s;
+#endif
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used

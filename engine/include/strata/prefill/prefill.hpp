@@ -153,6 +153,8 @@ public:
     /// its first token; `single`: the segment is one chunk (the stage helper may bind); `planned`: the chunks came
     /// from a --prefill-pipe plan (such a read takes no CPU share: its chunks overlap on the stages by design).
     void force_chunk(int64_t chunk, bool single, bool planned);
+    /// True when this prompt of `n` tokens would pass run_layer_major() eligibility checks (ignoring force_chunk_).
+    bool lm_eligible(int64_t n) const;
     /// One log line for a planned segment (the same as a whole read logs when its plan differs from chunk()).
     static void log_plan(int64_t n, int64_t chunk, int stages);
     /// The expert blobs this stage and the later ones copied host -> device so far (PrefillStats::experts_streamed).

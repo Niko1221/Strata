@@ -147,6 +147,7 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
+#include "dynamic_prefill_chunk.hpp"   // STRATA_DYNAMIC_PREFILL_CHUNK (opt-in 4096/2048 planner)
 #include "strata/core/green_ctx.hpp"
 #include "strata/program/cuda_stack.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -15895,6 +15896,32 @@ int main(int argc, char** argv) {
                                      "prompt reads with its own ring\n", mtp.device());
             return 0;
         };
+        // Opt-in STRATA_DYNAMIC_PREFILL_CHUNK=1 (default off): on single-GPU serve+batch without expert loan,
+        // upgrade prefill scratch from <4096 to 4096 when >=4 GiB free VRAM remains above bytes_needed(4096).
+        // Decode-active chunks step back to dyn_prefill_base_chunk unless lm_eligible preserves run_layer_major().
+        const int64_t dyn_prefill_base_chunk = o.prefill_chunk;
+        bool dyn_prefill_on = false;
+#if !defined(STRATA_GPU_METAL)
+        if (strata::program::dynamic_prefill_chunk::enabled() && o.serve && o.batch > 0 && stages.empty() &&
+            borrow == nullptr && !o.prefill_auto && o.prefill_chunk > 0 && o.prefill_chunk < 4096) {
+            size_t fb_dyn = 0, tb_dyn = 0;
+            if (cudaMemGetInfo(&fb_dyn, &tb_dyn) == cudaSuccess) {
+                const int64_t need_base = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, srcp != nullptr);
+                const int64_t need_4096 = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 4096, srcp != nullptr);
+                if (need_4096 > 0 && need_4096 + (4ll << 30) <= (int64_t) fb_dyn) {
+                    const double delta_gib = (double) std::max<int64_t>(0, need_4096 - need_base) / 1073741824.0;
+                    std::fprintf(stderr, "strata serve: STRATA_DYNAMIC_PREFILL_CHUNK: upgrading prefill scratch %lld -> 4096 "
+                                         "(+%.2f GiB VRAM; free %.2f GiB; decode-active chunks step back to %lld)\n",
+                                 (long long) o.prefill_chunk, delta_gib, (double) fb_dyn / 1073741824.0,
+                                 (long long) dyn_prefill_base_chunk);
+                    o.prefill_chunk = 4096;
+                    dyn_prefill_on = true;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
         static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
         {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
@@ -15992,6 +16019,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
+        dyn_prefill_on = dyn_prefill_on && o.prefill_chunk > dyn_prefill_base_chunk;
         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
@@ -26664,6 +26692,12 @@ int main(int argc, char** argv) {
                         return ok;
                     };
                     auto run_lead = [&]() {
+                        if (!planned && dyn_prefill_on) {
+                            const int64_t dyn_c = strata::program::dynamic_prefill_chunk::resolve_chunk(
+                                dyn_prefill_on, dyn_prefill_base_chunk, o.prefill_chunk,
+                                batch_on(), sp.lm_eligible(lead.n), lead.n);
+                            if (dyn_c > 0) sp.force_chunk(dyn_c, lead.n <= dyn_c, false);
+                        }
 #ifdef STRATA_WITH_LOOP
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
@@ -26774,13 +26808,22 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
-                    if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                    const bool dec_active = conc_read || batch_on();
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
                         co_tried = true;
+                        if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                         run_ok = co_run(q, r, e);
                     } else {
+                        if (planned) {
+                            sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                        } else if (dyn_prefill_on) {
+                            const int64_t dyn_c = strata::program::dynamic_prefill_chunk::resolve_chunk(
+                                dyn_prefill_on, dyn_prefill_base_chunk, o.prefill_chunk,
+                                dec_active, sp.lm_eligible(r - q), r - q);
+                            if (dyn_c > 0) sp.force_chunk(dyn_c, (r - q) <= dyn_c, false);
+                        }
 #ifdef STRATA_WITH_LOOP
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
@@ -26882,8 +26925,9 @@ int main(int argc, char** argv) {
                 }();
                 // a piece's chunk: the buffers' chunk, or with a plan as many whole planned chunks as that holds (the
                 // stages still pipeline inside a piece, and every piece starts on the plan's grid)
+                const int64_t dyn_C = (!planned && dyn_prefill_on && batch_on()) ? dyn_prefill_base_chunk : sp.chunk();
                 const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
-                                          : std::max<int64_t>(sp.chunk(), 1);
+                                          : std::max<int64_t>(dyn_C, 1);
                 const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
@@ -27111,10 +27155,16 @@ int main(int argc, char** argv) {
                         in_conc_prompt_read = true;
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
+                        const int64_t piped_dyn_c = (!planned && dyn_prefill_on)
+                            ? strata::program::dynamic_prefill_chunk::resolve_chunk(
+                                  dyn_prefill_on, dyn_prefill_base_chunk, o.prefill_chunk,
+                                  true, sp.lm_eligible(b0 - q0), b0 - q0)
+                            : 0;
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
                                 if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                                else if (piped_dyn_c > 0) sp.force_chunk(piped_dyn_c, (b0 - q0) <= piped_dyn_c, false);
 #ifdef STRATA_WITH_LOOP
                                 if (req_la.loaded())
                                     sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
