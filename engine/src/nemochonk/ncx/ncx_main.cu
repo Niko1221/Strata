@@ -2669,10 +2669,8 @@ void Engine::restore_hot_pool_after_kv() {
 
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
-    const size_t target_kv = kv_arena.bytes_for((size_t)tokens);
-    const size_t cur_kv = kv_arena.mapped_bytes();
-    if (target_kv > cur_kv) {
-        const size_t need_kv = target_kv - cur_kv;
+    const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
+    if (need_kv > 0) {
         const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
