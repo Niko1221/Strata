@@ -111,6 +111,42 @@ class DialectTest(unittest.TestCase):
         got = chunks("[TOOL_CALLS]f[ARGS]{'a': 1}")
         self.assertEqual(got, [("content", "[TOOL_CALLS]f[ARGS]{'a': 1}")])
 
+    def test_a_missing_close_bracket_before_the_objects_closer_is_repaired(self):
+        # Mistral 5 Nano Preview, greedy, an agent's first turn (omp's todo tool): `"..."}]}` where `"..."]}]}` was meant; on Strata the whole reply used to become text
+        bad = '{"op": "init", "list": [{"phase": "Investigate", "items": ["Inspect", "Write a failing test", "Run focused and full verification"}]}'
+        good = '{"op": "init", "list": [{"phase": "Investigate", "items": ["Inspect", "Write a failing test", "Run focused and full verification"]}]}'
+        text = "[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path": "/work"}[TOOL_CALLS]glob[ARGS]{"path": "/work", "limit": 100}'
+        want = [("content", whole("todo", good)), ("content", whole("read", '{"path": "/work"}')), ("content", whole("glob", '{"path": "/work", "limit": 100}'))]
+        self.assertEqual(chunks(text), want)
+        for size in (1, 3, 7):
+            self.assertEqual(chunks(text, size), want, size)
+        d = D.NemochonkDialect()
+        d.feed_channels(text, final=True)
+        self.assertEqual(d.repairs, 1)
+        self.assertEqual(chunks('[TOOL_CALLS]f[ARGS]{"a": [{"b": 1]}'), [("content", whole("f", '{"a": [{"b": 1}]}'))])     # the other kind: `]` with an object open
+
+    def test_brackets_inside_strings_are_not_repaired(self):
+        raw = '{"code": "x = [1, 2}", "b": "]}"}'
+        self.assertEqual(chunks("[TOOL_CALLS]run[ARGS]" + raw), [("content", whole("run", raw))])
+
+    def test_a_call_still_open_at_the_next_call_is_text_and_the_next_call_runs(self):
+        bad = '{"list": [{"items": ["a"], {"phase": "b"}]}'                  # not repairable: a `{` where a key belongs, and one `}` short
+        got = chunks("[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path": "/work"}')
+        self.assertEqual([t for k, t in got if t.startswith("<tool_call>")], [whole("read", '{"path": "/work"}')])
+        self.assertEqual("".join(t for k, t in got if not t.startswith("<tool_call>")), "[TOOL_CALLS]todo[ARGS]" + bad)
+        for size in (1, 3, 7):
+            self.assertEqual(chunks("[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path": "/work"}', size), got, size)
+
+    def test_the_next_call_inside_unclosed_arguments_ends_the_broken_call(self):
+        text = '[TOOL_CALLS]f[ARGS]{"a": [1, 2[TOOL_CALLS]read[ARGS]{"path": "/w"}'
+        want = [("content", '[TOOL_CALLS]f[ARGS]{"a": [1, 2'), ("content", whole("read", '{"path": "/w"}'))]
+        self.assertEqual(chunks(text), want)
+        for size in (1, 3, 7):
+            self.assertEqual(chunks(text, size), want, size)
+
+    def test_a_closer_without_any_opener_of_its_kind_stays_text(self):
+        self.assertEqual(chunks('[TOOL_CALLS]f[ARGS]{"a": 1]]'), [("content", '[TOOL_CALLS]f[ARGS]{"a": 1]]')])
+
     def test_the_array_form_the_guide_documents_is_read_too(self):
         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'
         self.assertEqual(chunks(text), [("content", whole("a", '{"p": 1}')), ("content", whole("b", '{"q": 2}'))])

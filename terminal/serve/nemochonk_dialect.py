@@ -23,8 +23,10 @@ What it does NOT do (each is a bug of the community engine's dialect, PR #10138,
 from __future__ import annotations
 
 import json
+import logging
 import re
 
+LOGGER = logging.getLogger(__name__)
 _ARRAY_OPEN = re.compile(r"\[\s*\{")
 _ARRAY_WAIT = re.compile(r"\[\s+")
 THINK, THINK_END = "[THINK]", "[/THINK]"
@@ -90,6 +92,64 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
     return -1
 
 
+def _scan_object(s: str, tags=(CALLS, THINK, THINK_END)) -> tuple[int, str | None, int]:
+    """The arguments of a call: `s` starts (after whitespace) with `{`.  Like _scan_balanced, but with a stack of the open brackets instead of one depth for both kinds, so a closer of the
+    wrong kind is seen where it is written.  Returns (end, fixed, cut):
+      * (-2, None, -1)   `s` does not start with `{`, or a closer has no opener of its kind at all (not JSON: text);
+      * (-1, None, -1)   still open;
+      * (-3, None, k)    still open when one of `tags` starts outside a string, at index k (the model began the next call or block before it closed this one: only this call is text, what
+                         follows is read as usual; before, the whole rest of the reply became text);
+      * (end, None, -1)  closed as written, `end` just past the closing `}`;
+      * (end, fixed, -1) closed after a repair: the model wrote `}` where an array was still open (`["a", "b"}]}`) or `]` where an object was still open (`[{"a": 1]`).  Only the brackets of
+                    the other kind on top of the stack are closed, directly before the closer the model wrote: that is the one reading in which the closer it wrote is right.  `fixed` is the
+                    repaired text from the first `{` to `end` (the caller still checks it with json.loads).  Mistral 5 Nano Preview writes the first form now and then (missing `]` before
+                    `}]}` in a long list); a server that constrains the arguments to the tool's JSON schema never lets it through, this one does not."""
+    i = 0
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s):
+        return -1, None, -1
+    if s[i] != "{":
+        return -2, None, -1
+    stack: list[str] = []
+    inserts: list[tuple[int, str]] = []
+    in_str, esc = False, False
+    pair = {"}": "{", "]": "["}
+    close = {"{": "}", "[": "]"}
+    for k in range(i, len(s)):
+        c = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "{[":
+            if c == "[" and any(s.startswith(t, k) for t in tags):
+                return -3, None, k
+            stack.append(c)
+        elif c in "}]":
+            if pair[c] not in stack:
+                return -2, None, -1
+            while stack[-1] != pair[c]:                      # the other kind is open on top: close it here (the repair)
+                inserts.append((k, close[stack.pop()]))
+            stack.pop()
+            if not stack:
+                if not inserts:
+                    return k + 1, None, -1
+                fixed, last = [], i
+                for at, ch in inserts:
+                    fixed.append(s[last:at] + ch)
+                    last = at
+                fixed.append(s[last:k + 1])
+                return k + 1, "".join(fixed), -1
+    return -1, None, -1
+
+
 def call_text(name: str, args_json: str) -> str:
     """One whole call in the form OutputParser reads (the arguments as the model's own JSON object).
     Escape `</` as `\\u003c/` (valid RFC 8259 JSON string escape) so literal `</tool_call>` / `</arguments>` / `</function>` inside argument strings cannot prematurely close the wrapper (PR #10394)."""
@@ -105,6 +165,7 @@ class NemochonkDialect:
         self.buf = ""
         self.name = ""
         self.calls = 0
+        self.repairs = 0             # calls whose arguments were closed by _scan_object's repair (unbalanced brackets)
         self.max_args_chars = max_args_chars
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
 
@@ -240,7 +301,12 @@ class NemochonkDialect:
         return True
 
     def _step_args(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "{", "}")
+        end, fixed, cut = _scan_object(self.buf)
+        if end == -3:                                                # the next call (or a thinking block) began before this call's JSON closed: this call is text, the rest goes on
+            self._call_text += self.buf[:cut]
+            self.buf = self.buf[cut:]
+            self._abort(out)
+            return True
         if end == -2:                                                # not a JSON object
             stripped = self.buf.lstrip()
             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
@@ -274,15 +340,19 @@ class NemochonkDialect:
                 self._abort(out)
             return False
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
+        args = fixed.strip() if fixed is not None else raw
         try:
-            ok = isinstance(json.loads(raw), dict)
+            ok = isinstance(json.loads(args), dict)
         except ValueError:
             ok = False
         if not ok:
             self._call_text += raw
             self._abort(out)
             return True
-        self._emit(out, raw)
+        if fixed is not None:
+            self.repairs += 1
+            LOGGER.warning("NemoChonk: tool call %r had unbalanced brackets in its arguments; closed the open bracket before the model's closer (%d chars)", self.name.strip(), len(raw))
+        self._emit(out, args)
         return True
 
     def _emit(self, out: list, args_json: str) -> None:
