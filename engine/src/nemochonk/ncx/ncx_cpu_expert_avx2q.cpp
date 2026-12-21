@@ -153,6 +153,11 @@ void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, i
     plain::rows_dot_q_impl(T, code, base, rows, K, r0, nrows, x, q, out);
 }
 
+void rows_dot_qm_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                      const float* const* xs, const QAct* qs, int M, float* const* outs) {
+    plain::rows_dot_qm_impl(T, code, base, rows, K, r0, nrows, xs, qs, M, outs);
+}
+
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avxvnni")))
@@ -160,6 +165,14 @@ __attribute__((target("avxvnni")))
 void rows_dot_q_avxvnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                         const float* x, const QAct& q, float* out) {
     vnni::rows_dot_q_impl(T, code, base, rows, K, r0, nrows, x, q, out);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avxvnni")))
+#endif
+void rows_dot_qm_avxvnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                         const float* const* xs, const QAct* qs, int M, float* const* outs) {
+    vnni::rows_dot_qm_impl(T, code, base, rows, K, r0, nrows, xs, qs, M, outs);
 }
 #endif
 
