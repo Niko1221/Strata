@@ -30,8 +30,14 @@ MAX_HEADER = 256             # a "recipient" longer than this is not one: the he
 _INVOKE = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:invoke>', re.S)
 _PARAM = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:parameter>', re.S)
 _OPEN = re.compile(r'<function(?:=([^>\s]+)|\s+name="?([^"\s>]+)"?)\s*>', re.S)
-_ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
-_XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
+# A parameter's opening tag (ATEM's, or the `<parameter=K>` spelling), or a JSON `<arguments>` block.
+_P_OPEN = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?[^>]*>'
+                     r'|<parameter\s*=\s*([^>\s]+)\s*>'
+                     r'|<parameter\s+name="?([^"\s>]+)"?[^>]*>'
+                     r'|<arguments>')
+# What ends a value's region: the next parameter, a call's close tag.  A bare opener is not one: it may be the value's text.
+_P_LIMIT = re.compile(r'<atem:parameter\b|<parameter\b|<arguments>|</atem:invoke>|</function>|'
+                      r'</atem:function_calls>|</tool_call>')
 
 
 def flat_tool_template(source: str) -> str | None:
@@ -159,18 +165,36 @@ def _coerced(value: str, want: str | None):
     return _typed(value)
 
 
+def _scan(text: str):
+    """(start, end, name, value, closed) for every parameter or `<arguments>` block of `text`.
+
+    A value is text up to the last closing tag before the next parameter or the call's own close, so a literal
+    `</atem:parameter>`, `</arguments>` or `</tool_call>` the model writes inside a value stays part of the value.  A block
+    still arriving is part of the stream to the end of `text` (`closed` False): a close tag after its opener is its text, too."""
+    for m in _P_OPEN.finditer(text):
+        name = next((g for g in m.groups() if g), None)
+        close = ("</arguments>" if name is None else
+                 "</atem:parameter>" if m.group(1) is not None else "</parameter>")
+        limit = _P_LIMIT.search(text, m.end())
+        j = text.rfind(close, m.end(), limit.start() if limit else len(text))
+        if j < 0:
+            j = text.find(close, m.end())
+            if j < 0:
+                yield m.start(), len(text), name, text[m.end():], False
+                continue
+        yield m.start(), j + len(close), name, text[m.end():j], True
+
+
 def _params(inner: str, types: dict | None = None) -> dict:
-    m = _ARGS.search(inner)
-    if m:
-        try:
-            params = json.loads(m.group(1))
-        except ValueError:
-            params = {"input": m.group(1).strip()}
-        return params if isinstance(params, dict) else {"input": params}
-    return {k: _coerced(v, (types or {}).get(k)) for k, v in (_XPARAM.findall(inner) or _PARAM.findall(inner))}
-
-
-_PARAM_SPAN = re.compile(r'<atem:parameter\b[^>]*>.*?</atem:parameter>|<parameter\b[^>]*>.*?</parameter>|<arguments>.*?</arguments>', re.S)
+    scanned = [s for s in _scan(inner) if s[4]]
+    for _, _, name, value, _ in scanned:
+        if name is None:                                     # a JSON arguments block
+            try:
+                params = json.loads(value)
+            except ValueError:
+                params = {"input": value.strip()}
+            return params if isinstance(params, dict) else {"input": params}
+    return {k: _coerced(v, (types or {}).get(k)) for _, _, k, v, _ in scanned}
 
 
 def calls_in(block: str, types: dict | None = None) -> list[str]:
@@ -178,7 +202,7 @@ def calls_in(block: str, types: dict | None = None) -> list[str]:
     `<function=F>`, `<function name=F>`) takes the text up to the next opener, so whichever spelling of parameters follows is
     read by `_params` (JSON in `<arguments>`, or `<parameter=K>`, or `<atem:parameter name=K>`)."""
     out: list[str] = []
-    spans = [(sp.start(), sp.end()) for sp in _PARAM_SPAN.finditer(block)]     # an opener inside a value is the value's text
+    spans = [(a, b) for a, b, _, _, _ in _scan(block)]       # an opener inside a value is the value's text
     inside = lambda i: any(a <= i < b for a, b in spans)
     ms = [m for m in _OPENS.finditer(block) if not inside(m.start())]
     for i, m in enumerate(ms):
@@ -208,6 +232,18 @@ def _hold(buf: str, tags: tuple[str, ...]) -> int:
         if any(t.startswith(tail) and t != tail for t in tags):
             return i
     return -1
+
+
+# A call's bare opener (`<function=...`, `<atem:invoke ...>`) still arriving: its tail waits like a tag's does.
+def _hold_opener(buf: str) -> int:
+    """The index of a bare opener's `<` still arriving at the end of `buf` (-1: none): no call text leaks before its tag."""
+    i = buf.rfind("<")
+    if i < 0:
+        return -1
+    tail = buf[i:]
+    if ">" in tail:
+        return -1
+    return i if any(t.startswith(tail) or tail.startswith(t) for t in ("<function", "<atem:invoke")) else -1
 
 
 def _header_ok(b: str) -> bool:
@@ -269,6 +305,17 @@ class MuseDialect:
             self.buf = ""
             return False
         if self.state == "lead":
+            while True:                                      # a channel end with no channel after it is no text
+                if self.buf.startswith(EOM):
+                    self.buf = self.buf[len(EOM):]
+                elif self.buf.startswith(EOT):
+                    self.buf = self.buf[len(EOT):]
+                    self.state = "end"
+                    return True
+                elif _hold(self.buf, (EOM, EOT)) == 0:
+                    return False                             # a half tag waits
+                else:
+                    break
             if not self.buf:
                 return False
             i = self.buf.find(MSG)
@@ -276,9 +323,13 @@ class MuseDialect:
                 head = self.buf[:i]
                 self.buf = self.buf[i + len(MSG):]
                 k = head.rfind("to=")
-                self.recipient = head[k + 3:].strip() if k >= 0 else ""
+                self.recipient = head[k + 3:].strip().strip("\"'") if k >= 0 else ""
                 if k > 0:                                    # prose before the header stays text (only the reply's own opener goes)
-                    lead = head[:k][len(_START):] if head[:k].startswith(_START) else head[:k]
+                    lead = head[:k]
+                    if lead.startswith(_START):
+                        lead = lead[len(_START):]
+                    elif lead.lstrip().startswith("assistant"):
+                        lead = lead.lstrip()[len("assistant"):]
                     if lead.strip():
                         out.append(("content", lead))
                 self.state = ("reasoning" if self.recipient == "self" else
@@ -289,6 +340,21 @@ class MuseDialect:
             if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
                 self.state = "content"                           # no header but a call: the content pass reads it
                 return True
+            bare = _OPENS.search(self.buf)
+            if bare is not None:                                 # ... and so does a bare `<function=...>`
+                if bare.start():
+                    out.append(("content", self.buf[:bare.start()]))
+                    self.buf = self.buf[bare.start():]
+                    return True
+                self.state = "content"
+                return True
+            cut = _hold_opener(self.buf)
+            if cut >= 0:                                         # a bare opener still arriving waits with it
+                if cut:
+                    out.append(("content", self.buf[:cut]))
+                    self.buf = self.buf[cut:]
+                    return True
+                return False
             out.append(("content", self.buf))                    # no header: the reply is plain content
             self.buf = ""
             self.state = "content"
@@ -307,13 +373,24 @@ class MuseDialect:
             return self._pass_content(out)
         if self.state == "tool":
             i = self.buf.find(CALLS_OPEN)
+            t = self.buf.find(TOOL_OPEN)
             m = _OPENS.search(self.buf)
+            if t >= 0 and (i < 0 or t < i) and (m is None or t < m.start()):   # the answer's own wrapper: the content pass reads it
+                self.state = "content"
+                return True
             if m is not None and (i < 0 or m.start() < i):        # a bare call in the tool channel, no wrapper
                 if m.start():
                     out.append(("content", self.buf[:m.start()]))   # prose before the call is content
                     self.buf = self.buf[m.start():]
                     return True
                 return self._bare_call(out)
+            _, close = _earliest(self.buf, (CALLS_CLOSE, TOOL_CLOSE))
+            j = self.buf.find(close) if close else -1
+            if j >= 0 and (i < 0 or j < i):                      # a wrapper's close with no open: a stray, not text
+                if j:
+                    out.append(("content", self.buf[:j]))
+                self.buf = self.buf[j + len(close):]
+                return True
             _, tag = _earliest(self.buf, (EOM, EOT))
             if tag is not None and (i < 0 or self.buf.find(tag) < i):        # prose before any call block: it is content
                 return self._pass(out, "content", (EOM, EOT))
@@ -321,7 +398,7 @@ class MuseDialect:
                 return False
             if i:
                 self.buf = self.buf[i:]
-            j = self.buf.find(CALLS_CLOSE)
+            j = self._close_outside(CALLS_CLOSE)
             if j < 0:
                 return False
             body = self.buf[:j + len(CALLS_CLOSE)]
@@ -341,7 +418,7 @@ class MuseDialect:
         if m is None:
             return False
         close = "</atem:invoke>" if m.group(1) else "</function>"
-        j = self.buf.find(close, m.end())
+        j = self._close_outside(close, m.end())
         k, tag = _earliest(self.buf, (EOM, EOT))
         if j < 0 or (tag is not None and k < j):
             if tag is None:
@@ -360,6 +437,14 @@ class MuseDialect:
             out.append(("content", block))
         return True
 
+    def _close_outside(self, close: str, start: int = 0) -> int:
+        """`close`'s first index at or after `start` that is not inside a parameter or `<arguments>` value."""
+        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
+        j = self.buf.find(close, start)
+        while j >= 0 and any(a <= j < b for a, b in spans):
+            j = self.buf.find(close, j + 1)
+        return j
+
     def _pass_content(self, out: list) -> bool:
         """Content up to the next tag; a call block in either spelling becomes the XML call texts OutputParser reads."""
         tags = (EOM, EOT, TOOL_OPEN, CALLS_OPEN)
@@ -373,6 +458,8 @@ class MuseDialect:
             return self._bare_call(out)
         if tag is None:
             cut = _hold(self.buf, tags)
+            if cut < 0:
+                cut = _hold_opener(self.buf)                 # a bare opener still arriving is no text either
             if cut < 0:
                 if self.buf:
                     out.append(("content", self.buf))
@@ -392,7 +479,7 @@ class MuseDialect:
             self.state = "lead" if tag == EOM else "end"
             return True
         close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
-        j = self.buf.find(close)
+        j = self._close_outside(close)
         if j < 0:
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]
@@ -405,11 +492,11 @@ class MuseDialect:
         return True
 
     def _flush(self, out: list) -> None:
-        if not self.buf or self.state == "end":
-            self.buf = ""
+        text = self.buf.replace(EOT, "").replace(EOM, "")    # the turn's and the channel's end tokens are never text
+        state, self.buf, self.state = self.state, "", "end"
+        if not text:
             return
-        if self.state == "reasoning":
-            out.append(("reasoning", self.buf))
+        if state == "reasoning":
+            out.append(("reasoning", text))
         else:
-            out.append(("content", self.buf))
-        self.buf = ""
+            out.append(("content", text))

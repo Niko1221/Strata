@@ -2,6 +2,7 @@
 No engine, no server: the dialect is pure text in, typed chunks out."""
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -340,6 +341,75 @@ class DeclaredTypeAndNestedOpenerTest(unittest.TestCase):
             body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">' + value +
                     '</atem:parameter></atem:invoke></atem:function_calls>')
             self.assertEqual(self._parse(body), [{"text": value}], value)
+
+
+class AdversarialStreamTest(unittest.TestCase):
+    """The channel state machine and the call readers at every chunk edge: a held tag or opener never leaks as text,
+    a close tag inside a value is the value's text, and a stray protocol tag is no text at all."""
+
+    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}]
+
+    def every_split(self, text, want):
+        self.assertEqual(chunks(text), want, "whole")
+        for size in (1, 2, 3, 5, 7, 1000):
+            self.assertEqual(chunks(text, size), want, size)
+
+    def test_a_quoted_recipient_is_the_channel(self):
+        self.every_split(' to="self"' + MSG + "think<|eom|> to=\"user\"" + MSG + "hi<|eot|>",
+                         [("reasoning", "think"), ("content", "hi")])
+
+    def test_a_header_without_the_start_tag_is_the_header(self):
+        self.every_split("assistant to=user" + MSG + "hi<|eot|>", [("content", "hi")])
+
+    def test_a_stray_channel_end_is_no_text(self):
+        self.every_split(" to=user" + MSG + "hi<|eom|><|eot|>", [("content", "hi")])
+        self.every_split(" to=user" + MSG + "hi<|eom|><|eom|> to=user" + MSG + "again<|eot|>",
+                         [("content", "hiagain")])
+        self.every_split("<|eom|> to=user" + MSG + "hi<|eot|>", [("content", "hi")])
+
+    def test_a_bare_opener_split_across_chunks_is_one_call(self):
+        call = '<function=f><arguments>{}</arguments></function>'
+        self.every_split(" to=user" + MSG + "run " + call + "<|eot|>",
+                         [("content", "run "), ("content", whole("f", "{}"))])
+        self.every_split("run " + call + " tail", [("content", "run "), ("content", whole("f", "{}")),
+                                                   ("content", " tail")])
+
+    def test_a_close_tag_inside_a_value_is_text(self):
+        for closer, value in (("</atem:parameter>", "a </atem:parameter> b"),
+                              ("</arguments>", 'a </arguments> b'),
+                              ("</tool_call>", 'a </tool_call> b')):
+            body = ('<atem:function_calls><atem:invoke name="f">'
+                    f'<atem:parameter name="x">{value}</atem:parameter></atem:invoke></atem:function_calls>')
+            self.every_split(" to=f" + MSG + body + "<|eot|>",
+                             [("content", whole("f", '{"x": ' + json.dumps(value) + "}"))])
+            block = f'<tool_call><function=f><arguments>{{"x": {json.dumps(value)}}}</arguments></function></tool_call>'
+            self.every_split(" to=user" + MSG + block + "<|eot|>",
+                             [("content", whole("f", '{"x": ' + json.dumps(value) + "}"))])
+
+    def test_the_answer_wrapper_in_the_tool_channel_is_read(self):
+        block = '<tool_call><function=f><arguments>{}</arguments></function></tool_call>'
+        self.every_split(" to=f" + MSG + block + "<|eot|>", [("content", whole("f", "{}"))])
+
+    def test_a_stray_wrapper_close_after_a_bare_invoke_is_no_text(self):
+        invoke = '<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter></atem:invoke>'
+        self.every_split(" to=f" + MSG + invoke + "</atem:function_calls>" + "after<|eot|>",
+                         [("content", whole("f", '{"x": "1"}')), ("content", "after")])
+
+    def test_both_parameter_spellings_of_one_call_are_read(self):
+        body = ('<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter>'
+                "<parameter=y>2</parameter></atem:invoke>")
+        self.assertEqual(D.calls_in(body), [whole("f", '{"x": "1", "y": "2"}')])
+
+    def test_unterminated_call_at_the_end_holds_no_end_token_and_finishes(self):
+        d = D.MuseDialect()
+        self.assertEqual(d.feed_channels(" to=user" + MSG + "x<tool_call>junk<|eot|>"), [("content", "x")])
+        self.assertEqual(d.feed_channels("", final=True), [("content", "<tool_call>junk")])
+        self.assertEqual(d.state, "end")
+        self.assertEqual(d.feed_channels("more"), [])
+
+    def test_the_lead_state_reads_a_headerless_bare_call(self):
+        call = '<function=f><arguments>{"x": 1}</arguments></function>'
+        self.every_split(call + "<|eot|>", [("content", whole("f", '{"x": 1}'))])
 
 
 if __name__ == "__main__":
