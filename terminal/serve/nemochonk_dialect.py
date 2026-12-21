@@ -530,19 +530,68 @@ _TOOL_START_NEW = ('    {%- elif msg["role"] == "tool" -%}\n'
                     '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
                     '        {%- endif -%}\n'
                     '        {{- "[TOOL_RESULTS]" -}}')
+_ASSISTANT_PART_OLD = (
+    '                {%- if part["type"] == "thinking" -%}\n'
+    '                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}\n'
+    '                {%- elif part["type"] == "text" -%}\n'
+    '                    {{- part["text"] -}}\n'
+    '                {%- endif -%}'
+)
+_ASSISTANT_PART_NEW = (
+    '                {%- if part["type"] == "thinking" -%}\n'
+    '                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}\n'
+    '                {%- elif part["type"] == "text" -%}\n'
+    '                    {{- part["text"] -}}\n'
+    '                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}\n'
+    '                    {{- "[IMG]" -}}\n'
+    '                {%- endif -%}'
+)
+_TOOL_CONTENT_OLD = (
+    '    {%- elif msg["role"] == "tool" -%}\n'
+    '        {{- "[TOOL_RESULTS]" -}}\n'
+    '        {%- if msg["content"] is string -%}\n'
+    '            {{- msg["content"] -}}\n'
+    '        {%- else -%}\n'
+    '            {{- msg["content"] | tojson -}}\n'
+    '        {%- endif -%}\n'
+    '        {{- "[/TOOL_RESULTS]" -}}'
+)
+_TOOL_CONTENT_NEW = (
+    '    {%- elif msg["role"] == "tool" -%}\n'
+    '        {{- "[TOOL_RESULTS]" -}}\n'
+    '        {%- if msg["content"] is string -%}\n'
+    '            {{- msg["content"] -}}\n'
+    '        {%- elif msg.get("_tool_parts") is iterable -%}\n'
+    '            {%- for part in msg["_tool_parts"] -%}\n'
+    '                {%- if part["type"] == "text" -%}\n'
+    '                    {{- part["text"] -}}\n'
+    '                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}\n'
+    '                    {{- "[IMG]" -}}\n'
+    '                {%- endif -%}\n'
+    '            {%- endfor -%}\n'
+    '        {%- else -%}\n'
+    '            {{- msg["content"] | tojson -}}\n'
+    '        {%- endif -%}\n'
+    '        {{- "[/TOOL_RESULTS]" -}}'
+)
 #: what `response_format: {"type": "json_object"}` puts in the settings (mistral_common's own constant)
 JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def pinned_template(source: str) -> str | None:
-    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in),
-    and inline `[AVAILABLE_TOOLS]` emitted for mid-conversation `added_tools` (Option B lazy tool loading: zero prefix cache break), or None when
-    `source` is not the pinned template (then nothing is changed).  With no `model_settings` or `added_tools` the template renders exactly as before."""
+    """The pack's template extended for `[MODEL_SETTINGS]` response schemas, inline `[AVAILABLE_TOOLS]` for mid-conversation `added_tools`
+    (Option B lazy tool loading: zero prefix cache break), and multimodal `tool` / `assistant` image placeholders, or None when `source` is not
+    the pinned template (then nothing is changed).  With no `model_settings`, `added_tools`, or images the template renders exactly as before."""
     import hashlib
     text = str(source or "").replace("\r\n", "\n")
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
+    if (hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256
+            or text.count(_SETTINGS_OLD) != 1
+            or text.count(_ASSISTANT_PART_OLD) != 1
+            or text.count(_TOOL_CONTENT_OLD) != 1):
         return None
-    out = text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+    out = (text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+           .replace(_ASSISTANT_PART_OLD, _ASSISTANT_PART_NEW)
+           .replace(_TOOL_CONTENT_OLD, _TOOL_CONTENT_NEW))
     if out.count(_SYSTEM_BODY_OLD) == 1 and out.count(_USER_START_OLD) == 1 and out.count(_TOOL_START_OLD) == 1:
         out = out.replace(_SYSTEM_BODY_OLD, _SYSTEM_BODY_NEW).replace(_USER_START_OLD, _USER_START_NEW).replace(_TOOL_START_OLD, _TOOL_START_NEW)
     return out
@@ -567,6 +616,15 @@ def canonical_tools(tools) -> list | None:
 
 
 _TEXT_TYPES = (None, "text", "input_text")
+_IMAGE_TYPES = ("image", "image_url")
+
+
+def _is_image_part(part) -> bool:
+    return isinstance(part, dict) and part.get("type") in _IMAGE_TYPES
+
+
+def _has_image_part(content) -> bool:
+    return isinstance(content, list) and any(_is_image_part(p) for p in content)
 
 
 def _parts_of(content) -> list[dict]:
@@ -627,6 +685,9 @@ def _merge_assistants(run: list[dict]) -> dict:
                     text = "\n\n" + text
                 first_text, had_text = False, True
                 parts.append({"type": "text", "text": text})
+            elif p.get("type") in _IMAGE_TYPES:
+                parts.append(p)
+                had_text = False
         calls.extend(m.get("tool_calls") or [])
     merged = {k: v for k, v in run[0].items() if k not in ("reasoning_content", "thinking", "tool_calls")}
     merged["content"] = parts
@@ -739,10 +800,112 @@ def _rewrite_added_tools(messages):
     return out if changed else messages
 
 
+def _is_text_part(part) -> bool:
+    return isinstance(part, dict) and part.get("type") in _TEXT_TYPES and "text" in part
+
+
+def _is_standard_tool_parts(content) -> bool:
+    return _has_image_part(content) and all(_is_image_part(p) or _is_text_part(p) for p in content)
+
+
+def _prepare_tool_parts(content: list) -> list[dict]:
+    """Renderable parts for a multimodal `role == "tool"` content list.
+
+    Standard text/image part lists follow mistral_common Tekken v15's `_maybe_put_image_first` rule:
+    a single trailing image after text-only parts moves before the text while image-to-image order is
+    always preserved. Mixed lists carrying arbitrary JSON dicts/strings keep JSON structure and order
+    while replacing each image element with a real `[IMG]` control-token slot (never leaking base64/URL)."""
+    if all(_is_image_part(p) or _is_text_part(p) for p in content):
+        parts = []
+        for p in content:
+            if _is_image_part(p):
+                parts.append({"type": "image"})
+            else:
+                text = p.get("text") if isinstance(p.get("text"), str) else str(p.get("text") or "")
+                parts.append({"type": "text", "text": text})
+        if len(parts) >= 2 and parts[-1]["type"] == "image" and all(p["type"] == "text" for p in parts[:-1]):
+            parts = [parts[-1], *parts[:-1]]
+        return parts
+    parts = [{"type": "text", "text": "["}]
+    for i, item in enumerate(content):
+        if i:
+            parts.append({"type": "text", "text": ", "})
+        if _is_image_part(item):
+            parts.extend(({"type": "text", "text": '"'}, {"type": "image"}, {"type": "text", "text": '"'}))
+        else:
+            parts.append({"type": "text", "text": json.dumps(item, ensure_ascii=False)})
+    parts.append({"type": "text", "text": "]"})
+    return parts
+
+
+def prepare_tool_image_parts(messages):
+    """Attach rendering-only `_tool_parts` on `role == "tool"` messages containing images without mutating `messages`.
+    Non-image tool messages are untouched; the same list object comes back when nothing changes."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "tool" and _has_image_part(m.get("content")):
+            out.append({**m, "_tool_parts": _prepare_tool_parts(m["content"])})
+            changed = True
+        else:
+            out.append(m)
+    return out if changed else messages
+
+
+def _is_rendered_text_part(part) -> bool:
+    return isinstance(part, dict) and part.get("type") in _TEXT_TYPES and isinstance(part.get("text"), str)
+
+
+def coalesce_adjacent_text(messages):
+    """Merge consecutive rendered text parts within a message before literal control-token marking so a literal
+    like `"[IM"` + `"G]"` split across adjacent text parts cannot assemble into a control token on render.
+    Non-image and mixed JSON `role == "tool"` lists are untouched so their JSON array structure is preserved."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        role = m.get("role") if isinstance(m, dict) else None
+        if not isinstance(content, list) or len(content) < 2 or (role == "tool" and not _is_standard_tool_parts(content)):
+            out.append(m)
+            continue
+        merged, msg_changed = [], False
+        for p in content:
+            if _is_rendered_text_part(p) and merged and _is_rendered_text_part(merged[-1]):
+                merged[-1] = {"type": "text", "text": merged[-1]["text"] + p["text"]}
+                msg_changed = True
+            else:
+                merged.append(p)
+        if msg_changed:
+            out.append({**m, "content": merged})
+            changed = True
+        else:
+            out.append(m)
+    return out if changed else messages
+
+
+def mark_tool_json_keys(messages, tags: dict[str, str], mark_json):
+    """Mark literal control-token dict keys inside non-string `role == "tool"` content without mutating `messages`."""
+    if not isinstance(messages, list):
+        return messages, False
+    out, changed = [], False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), (list, dict)):
+            marked, m_changed = mark_json(m["content"], tags)
+            if m_changed:
+                out.append({**m, "content": marked})
+                changed = True
+                continue
+        out.append(m)
+    return (out, True) if changed else (messages, False)
+
+
 def prepare_messages(messages):
     """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls),
-    and mid-conversation lazy tools converted from Qwen `<tools>` text to wrapped `added_tools`."""
-    return _rewrite_added_tools(canonicalize_calls(merge_turns(messages)))
+    mid-conversation lazy tools converted from Qwen `<tools>` text to wrapped `added_tools`,
+    and multimodal tool results prepared for `[TOOL_RESULTS]...[IMG]...[/TOOL_RESULTS]` rendering."""
+    return prepare_tool_image_parts(_rewrite_added_tools(canonicalize_calls(merge_turns(messages))))
 
 
 def settings_json(effort: str | None, json_schema) -> str | None:

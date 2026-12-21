@@ -338,5 +338,103 @@ class TemplateTest(unittest.TestCase):
             self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
 
 
+class MultimodalToolTemplateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        frontend.use_family("nemochonk")
+        cls.t = ChatTemplate(TEMPLATE)
+
+    @classmethod
+    def tearDownClass(cls):
+        frontend.use_family(None)
+
+    def render_tool(self, content, *, extra_kw=None):
+        msgs = [{"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_image", "arguments": "{}"}}]},
+                {"role": "tool", "content": content}]
+        return self.t.render(msgs, **(extra_kw or {}))
+
+    def test_tool_image_layouts_and_v15_trailing_single_image_rule(self):
+        img_a = {"type": "image", "source": "data:image/png;base64,SECRET_A"}
+        img_u = {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_U"}}
+        cases = [
+            ([img_a], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
+            ([img_u], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a], "[TOOL_RESULTS][IMG]A[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, {"type": "text", "text": "B"}, img_a], "[TOOL_RESULTS][IMG]AB[/TOOL_RESULTS]"),
+            ([img_a, {"type": "text", "text": "A"}], "[TOOL_RESULTS][IMG]A[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a, {"type": "text", "text": "B"}], "[TOOL_RESULTS]A[IMG]B[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a, img_u], "[TOOL_RESULTS]A[IMG][IMG][/TOOL_RESULTS]"),
+        ]
+        for content, want in cases:
+            out = self.render_tool(content)
+            self.assertIn(want, out, content)
+            self.assertNotIn("SECRET_A", out)
+            self.assertNotIn("SECRET_U", out)
+
+    def test_non_image_tool_results_and_mixed_json_fallback(self):
+        self.assertIn("[TOOL_RESULTS]plain[/TOOL_RESULTS]", self.render_tool("plain"))
+        self.assertIn('[TOOL_RESULTS][{"type": "npc", "hp": 10}][/TOOL_RESULTS]', self.render_tool([{"type": "npc", "hp": 10}]))
+        self.assertIn('[TOOL_RESULTS]["a", 1, {"k": true}][/TOOL_RESULTS]', self.render_tool(["a", 1, {"k": True}]))
+        mixed = [{"type": "npc", "hp": 10}, {"type": "image", "source": "data:image/png;base64,LEAK"}, "metadata"]
+        out = self.render_tool(mixed)
+        self.assertIn('[TOOL_RESULTS][{"type": "npc", "hp": 10}, "[IMG]", "metadata"][/TOOL_RESULTS]', out)
+        self.assertNotIn("LEAK", out)
+
+    def test_schema_with_tool_image_immutability_and_custom_template_boundary(self):
+        img = {"type": "image", "source": "data:image/png;base64,ABC"}
+        msgs = [{"role": "user", "content": "q"}, {"role": "tool", "content": [{"type": "text", "text": "ok"}, img]}]
+        snap = json.dumps(msgs)
+        schema = {"type": "object", "properties": {"color": {"type": "string"}}}
+        r1 = self.t.render(msgs, reasoning_effort="high", json_schema=schema)
+        r2 = self.t.render(msgs, reasoning_effort="high", json_schema=schema)
+        self.assertEqual(r1, r2)
+        self.assertEqual(json.dumps(msgs), snap)
+        self.assertIn('"json_schema"', r1)
+        self.assertIn("[TOOL_RESULTS][IMG]ok[/TOOL_RESULTS]", r1)
+        self.assertNotIn("ABC", r1)
+        plain_msgs = [{"role": "user", "content": "a"}, {"role": "tool", "content": "b"}]
+        self.assertIs(D.prepare_messages(plain_msgs), plain_msgs)
+        self.assertIsNotNone(D.pinned_template(TEMPLATE.read_text(encoding="utf-8").replace("\n", "\r\n")))
+        self.assertIsNone(D.pinned_template(TEMPLATE.read_text(encoding="utf-8").replace("[TOOL_RESULTS]", "[TOOL_RESULTS] ")))
+        # Control-token dict keys inside tool JSON are marked while preserving real image parts
+        tags = frontend.literal_tags(["[IMG]", "[TOOL_RESULTS]"])
+        key_msgs = [{"role": "tool", "content": [{"[IMG]": 1}, {"type": "image", "source": "x"}]}]
+        marked, changed = D.mark_tool_json_keys(key_msgs, tags, frontend.mark_json_literals)
+        self.assertTrue(changed)
+        rendered = self.t.render(marked)
+        unmarked, spans = frontend.unmark_think_literals(rendered, tags)
+        self.assertEqual(len(spans), 1)
+        self.assertIn('{"[IMG]": 1}, "[IMG]"', unmarked)
+
+    def test_coalesce_adjacent_text_covers_all_roles_and_preserves_mixed_json_arrays(self):
+        tags = frontend.literal_tags(["[IMG]"])
+        img = {"type": "image", "source": "img.png"}
+        # P1-1: split literal with extra keys or type=None is coalesced and marked across user, assistant, and standard tool
+        for role in ("user", "assistant", "tool"):
+            msgs = [{"role": role, "content": [
+                {"type": "text", "text": "[IM", "cache_control": {"type": "ephemeral"}},
+                {"type": None, "text": "G]"},
+                img,
+            ]}]
+            pre = D.coalesce_adjacent_text(msgs)
+            marked, _, changed = frontend.mark_think_literals(pre, None, tags)
+            self.assertTrue(changed, role)
+            rendered = self.t.render(marked)
+            # Only the single real image placeholder stays unescaped before unmarking
+            self.assertEqual(rendered.count("[IMG]"), 1, (role, rendered))
+            _, spans = frontend.unmark_think_literals(rendered, tags)
+            self.assertEqual(len(spans), 1, role)
+        # P1-2: mixed JSON tool array keeps adjacent text dicts distinct and works with images_of()
+        mixed_msgs = [{"role": "tool", "content": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"},
+            {"type": "npc", "hp": 10}, img, "metadata",
+        ]}]
+        self.assertIs(D.coalesce_adjacent_text(mixed_msgs), mixed_msgs)
+        self.assertEqual(frontend.images_of(mixed_msgs), ["img.png"])
+        out = self.t.render(mixed_msgs)
+        self.assertIn('[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, {"type": "npc", "hp": 10}, "[IMG]", "metadata"]', out)
+
+
 if __name__ == "__main__":
     unittest.main()

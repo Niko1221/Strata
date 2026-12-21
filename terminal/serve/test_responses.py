@@ -902,6 +902,24 @@ class ToolRoundTrip(Server):
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
 
+    def test_function_call_output_images_preserve_sources_and_parallel_call_order(self):
+        from serve.frontend import images_of
+        img1, img2 = "data:image/png;base64,AAA", "data:image/png;base64,BBB"
+        msgs = input_messages({"input": [
+            {"role": "user", "content": "Describe both returned images."},
+            {"type": "function_call", "call_id": "call_1", "name": "read_image", "arguments": '{"path":"a.png"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "read_image", "arguments": '{"path":"b.png"}'},
+            {"type": "function_call_output", "call_id": "call_2", "output": [
+                {"type": "input_text", "text": "Second"}, {"type": "input_image", "image_url": img2}]},
+            {"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "First"}, {"type": "input_image", "image_url": img1}]},
+        ]})
+        tool_msgs = [m for m in msgs if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertEqual(tool_msgs[0]["content"], [{"type": "text", "text": "First"}, {"type": "image", "source": img1}])
+        self.assertEqual(tool_msgs[1]["content"], [{"type": "text", "text": "Second"}, {"type": "image", "source": img2}])
+        self.assertEqual(images_of(msgs), [img1, img2])
+
     def test_tool_search_then_a_found_tool(self):
         """#1917 end to end: the model searches, the client answers with what it found, the model calls a found tool.
         The second prompt continues the first one exactly (the cache holds), and the finds stay out of the tool list."""
