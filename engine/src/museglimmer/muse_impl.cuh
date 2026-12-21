@@ -1543,7 +1543,8 @@ void gemv(const Model& m, const Tensor& w, const float* x, float* y);
 struct Model {
     int64_t n_embd = 0, n_layers = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_ff = 0, n_vocab = 0;
     int64_t n_rot = 128, swa = 2048, mtp = 0, eos = -1;
-    float eps = 1e-5f, post_eps = 1e-8f, rope_base = 500000.f, logit_scale = 1.f, softcap = 0.f;
+    float eps = 1e-5f, post_eps = 1e-8f, rope_base = 500000.f, rope_base_swa = 500000.f, logit_scale = 1.f,
+          softcap = 0.f;
     std::vector<char> swa_layer;   // the pack's attention.sliding_window_pattern; empty => every 4th layer full
     std::map<std::string, Tensor> t;
     std::map<std::string, float*> f32;
@@ -1654,7 +1655,8 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     }
     if (const strata::MetaValue* v = f0.get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "rope.freq_base")) m.rope_base = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "rope.freq_base_swa")) m.rope_base = (float) v->num();
+    m.rope_base_swa = m.rope_base;   // a pack with no SWA theta of its own ropes the window at the plain base
+    if (const strata::MetaValue* v = f0.get(p + "rope.freq_base_swa")) m.rope_base_swa = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "logit_scale")) m.logit_scale = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "final_logit_softcapping")) m.softcap = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "nextn_predict_layers")) m.mtp = (int64_t) v->u;
@@ -2088,9 +2090,12 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         k_qk_norm<<<H, kThreads>>>(s.q, m.F(L(l, "attn_q_norm.weight")), D, m.eps);
         k_qk_norm<<<HKV, kThreads>>>(s.k, m.F(L(l, "attn_k_norm.weight")), D, m.eps);
         const bool windowed = m.is_swa(l);
+        // a windowed layer ropes at the SWA theta, a full-attention layer at the plain one; only the
+        // windowed layers rotate (the full ones are NoPE — docs/MUSE_GLIMMER.md)
+        const float rbase = windowed ? m.rope_base_swa : m.rope_base;
         if (windowed) {
-            k_rope<<<H, kThreads>>>(s.q, D, (int) m.n_rot, s.pos, m.rope_base);
-            k_rope<<<HKV, kThreads>>>(s.k, D, (int) m.n_rot, s.pos, m.rope_base);
+            k_rope<<<H, kThreads>>>(s.q, D, (int) m.n_rot, s.pos, rbase);
+            k_rope<<<HKV, kThreads>>>(s.k, D, (int) m.n_rot, s.pos, rbase);
         }
         dump3("Qcur_rope", (int) l, s.q);
         dump3("Kcur_rope", (int) l, s.k);
@@ -2272,9 +2277,11 @@ struct BTime {
         k_qk_norm_b<<<dim3(H, n), kThreads>>>(s.qb, m.F(L(l, "attn_q_norm.weight")), D, H, m.eps);
         k_qk_norm_b<<<dim3(HKV, n), kThreads>>>(s.kb, m.F(L(l, "attn_k_norm.weight")), D, HKV, m.eps);
         const bool windowed = m.is_swa(l);
+        // as in the decode path: SWA theta on windowed layers, plain theta on full ones (NoPE here)
+        const float rbase = windowed ? m.rope_base_swa : m.rope_base;
         if (windowed) {
-            k_rope_b<<<dim3(H, n), kThreads>>>(s.qb, D, (int) m.n_rot, H, pos0, m.rope_base);
-            k_rope_b<<<dim3(HKV, n), kThreads>>>(s.kb, D, (int) m.n_rot, HKV, pos0, m.rope_base);
+            k_rope_b<<<dim3(H, n), kThreads>>>(s.qb, D, (int) m.n_rot, H, pos0, rbase);
+            k_rope_b<<<dim3(HKV, n), kThreads>>>(s.kb, D, (int) m.n_rot, HKV, pos0, rbase);
         }
         const int ring = s.ring[(size_t) l];
         if (s.kv4)

@@ -4317,6 +4317,14 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_HAVE_MUSE_GLIMMER)
         if (family == strata::ModelFamily::MuseGlimmer) return strata::museglimmer::run(argc, argv);
+#else
+        if (family == strata::ModelFamily::MuseGlimmer) {
+            std::fprintf(stderr, "strata: this engine build has no Muse Glimmer (GGUF) support. Muse Glimmer GGUF runs "
+                                 "in the NVIDIA (CUDA) and AMD (HIP) builds of Strata; the Metal, Intel (SYCL) and "
+                                 "CPU-only builds do not include it. Use a CUDA or HIP engine (a build with "
+                                 "-DSTRATA_BUILD_MUSE_GLIMMER=ON), or a model this engine runs.\n");
+            return 2;
+        }
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
