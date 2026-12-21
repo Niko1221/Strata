@@ -50794,9 +50794,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "nemochonk",
+   "note": "Enable FP16 tensor cores for grouped MXFP4 prefill on Turing. Staging can slow short prompts.",
    "retire_after": "",
    "retired_in": ""
   },
