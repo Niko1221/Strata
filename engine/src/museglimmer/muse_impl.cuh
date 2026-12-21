@@ -80,7 +80,7 @@ struct DraftSpan {
 
 namespace {
 
-enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
 
 int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
 
@@ -125,6 +125,10 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
     } else if constexpr (T == T_BF16) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = __uint_as_float((uint32_t) ld16(r + 2 * l) << 16);
+    } else if constexpr (T == T_Q4_0) {
+        const uint8_t* b = row + 18 * c;   // d + 32 nibbles
+        const float d = h2f(ld16(b));
+        for (int l = 0; l < 32; ++l) out[l] = d * (float) ((b[2 + l / 2] >> (4 * (l & 1))) & 0xF) - 8.0f * d;
     } else if constexpr (T == T_Q8_0) {
         const uint8_t* b = row + 34 * c;
         const float d = h2f(ld16(b));
@@ -1305,6 +1309,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_F16: gemv_t<T_F16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_BF16: gemv_t<T_BF16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q8_0: gemv_t<T_Q8_0>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q4_0: gemv_t<T_Q4_0>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q2_K: gemv_t<T_Q2_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_IQ2_XS: gemv_t<T_IQ2_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q3_K: gemv_t<T_Q3_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -1521,6 +1526,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_F16: go(std::integral_constant<int, T_F16>{}); break;
     case T_BF16: go(std::integral_constant<int, T_BF16>{}); break;
     case T_Q8_0: go(std::integral_constant<int, T_Q8_0>{}); break;
+    case T_Q4_0: go(std::integral_constant<int, T_Q4_0>{}); break;
     case T_Q2_K: go(std::integral_constant<int, T_Q2_K>{}); break;
     case T_IQ2_XS: go(std::integral_constant<int, T_IQ2_XS>{}); break;
     case T_Q3_K: go(std::integral_constant<int, T_Q3_K>{}); break;
@@ -1742,7 +1748,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                 return false;
             }
             switch (w.type) {   // the projections' kernels (gemv and gemm) read exactly these types
-            case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
+            case T_F32: case T_F16: case T_BF16: case T_Q4_0: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
             case T_IQ4_XS: case T_Q2_K: case T_Q3_K: case T_IQ2_XS:
                 break;
             default:

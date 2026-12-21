@@ -204,7 +204,7 @@ struct DFlash {
         const auto* ti = file.find(name);
         if (!ti || !same_shape(ti->shape, shape)) fail("missing or incompatible tensor " + name);
         const int type = (int) ti->type;
-        if ((type != T_Q2_K && type != T_Q3_K) && type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
+        if ((type != T_Q2_K && type != T_Q3_K && type != T_Q4_0) && type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
             fail(name + ": unsupported draft type " + ti->type_name());
         return load(name, type, shape);
     }
