@@ -1,3 +1,6 @@
+#if defined(STRATA_HAVE_GLIMMER)
+namespace strata::glimmer { int run_cli(int, char**); }
+#endif
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
@@ -4075,6 +4078,18 @@ int main(int argc, char** argv) {
     // same way the family dispatch below hands the model flags over
     if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--export-tokenizer") == 0; }))
         return strata::museglimmer::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_GLIMMER)
+    // --glimmer runs this family on the second implementation inside the same binary: one program, two
+    // engines, chosen by a flag while the namespace and port work retires the duplicate.
+    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--glimmer") == 0; })) {
+        std::vector<char*> f;
+        f.push_back(argv[0]);
+        for (int i = 1; i < argc; ++i)
+            if (std::strcmp(argv[i], "--glimmer") != 0) f.push_back(argv[i]);
+        f.push_back(nullptr);
+        return strata::glimmer::run_cli((int) f.size() - 1, f.data());
+    }
 #endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.

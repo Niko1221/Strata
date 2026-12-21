@@ -591,7 +591,8 @@ void print_usage() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+namespace strata::glimmer {
+int run_cli(int argc, char** argv) {
     try {
         std::string model_path;
         std::string draft_path;
@@ -763,3 +764,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+}  // namespace strata::glimmer
+
+#ifndef STRATA_GLIMMER_LIB
+int main(int argc, char** argv) { return strata::glimmer::run_cli(argc, argv); }
+#endif
