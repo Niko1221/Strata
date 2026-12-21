@@ -132,6 +132,7 @@ namespace strata::kernels { void native_quantize_q8_1_il(float const* p0, void* 
 namespace strata::kernels { void qsa_block_scores_rows(strata::kernels::QsaScoreRows const& p0, float const* p1, int const* p2, long long p3, long long p4, strata::kernels::QsaShapes const& p5, float* p6, void* p7) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_rows"); } }
 namespace strata::kernels { void qsa_decode_attn_batch_rows(float const* p0, strata::kernels::QsaAttnPoolsRows const& p1, int const* p2, int const* p3, long long p4, strata::kernels::QsaShapes const& p5, float* p6, float* p7, long long p8, void* p9) { strata::metal_engine::missing("strata::kernels::qsa_decode_attn_batch_rows"); } }
 namespace strata::kernels { bool qsa_decode_attn_split(float const* p0, strata::kernels::QsaAttnPools const& p1, int const* p2, int const* p3, long long p4, strata::kernels::QsaShapes const& p5, float* p6, unsigned long long p7, float* p8, long long p9, void* p10) { strata::metal_engine::missing("strata::kernels::qsa_decode_attn_split"); return {}; } }
+namespace strata::kernels { bool qsa_decode_attn_split_gated_q8(float const* p0, strata::kernels::QsaAttnPools const& p1, int const* p2, int const* p3, long long p4, strata::kernels::QsaShapes const& p5, float* p6, unsigned long long p7, float const* p8, void* p9, long long p10, void* p11) { strata::metal_engine::missing("strata::kernels::qsa_decode_attn_split_gated_q8"); return {}; } }
 namespace strata::kernels { void res_patch(int* p0, int const* p1, int p2, void* p3) { strata::metal_engine::missing("strata::kernels::res_patch"); } }
 namespace strata::kernels { void wait_copy_i32_from_mapped(unsigned int const* p0, unsigned int p1, int* p2, int const* p3, long long p4, void* p5) { strata::metal_engine::missing("strata::kernels::wait_copy_i32_from_mapped"); } }
 namespace strata::kernels { void wait_flag_ge_stamped(unsigned int const* p0, unsigned int p1, unsigned long long* p2, unsigned long long* p3, void* p4) { strata::metal_engine::missing("strata::kernels::wait_flag_ge_stamped"); } }
@@ -163,9 +164,32 @@ namespace strata::kernels { void qsa_block_scores_long(float const* p0, float co
 namespace strata::prefill { void swiglu_split_f16(float const* p0, unsigned short* p1, long long p2, int p3, bool p4, void* p5) { } }
 // STRATA_PLE_COMPACT (opt-in, CUDA / HIP prompt path): prefill.cpp references it; the Metal prompt runs through its window and never reaches it.
 namespace strata::kernels { void ple_iq4nl_dequant(const uint8_t* p0, int64_t p1, float* p2, void* p3) { strata::metal_engine::missing("strata::kernels::ple_iq4nl_dequant"); } }
+namespace strata::kernels { void ple_q8_0_dequant(const uint8_t* p0, int64_t p1, float* p2, void* p3) { strata::metal_engine::missing("strata::kernels::ple_q8_0_dequant"); } }
+namespace strata::kernels { void ple_bf16_dequant(const uint8_t* p0, int64_t p1, float* p2, void* p3) { strata::metal_engine::missing("strata::kernels::ple_bf16_dequant"); } }
 // STRATA_DEQUANT_SIDE (opt-in, CUDA only): off on Metal; the prompt path takes no second scratch and set_dequant_side(nullptr) keeps the serial form.
 namespace strata::prefill { bool gemm_dequant_side() { return false; } }
 auto strata::prefill::Gemm::set_dequant_side(uint16_t* p0, std::string& p1) -> bool { if (p0 == nullptr) return true; strata::metal_engine::missing("strata::prefill::Gemm::set_dequant_side"); return false; }
 namespace strata::kernels { void argmax_rows_val_idx(const float* p0, int p1, int p2, int p3, void* p4, float* p5, int32_t* p6, void* p7) { strata::metal_engine::missing("strata::kernels::argmax_rows_val_idx"); } }
 namespace strata::kernels { void argmax_merge_halves(const float* p0, const int32_t* p1, const float* p2, const int32_t* p3, int p4, int32_t* p5, void* p6) { strata::metal_engine::missing("strata::kernels::argmax_merge_halves"); } }
 namespace strata::kernels { void or_u32_rows(uint32_t* p0, const uint32_t* p1, int p2, void* p3) { strata::metal_engine::missing("strata::kernels::or_u32_rows"); } }
+// STRATA_E12_DECODE (opt-in, CUDA only): off on Metal; no-op stubs keep Metal links clean if referenced directly.
+namespace strata::kernels { void e12_decode_register_pooled(const float*, int8_t*, uint32_t*, int64_t, bool) { } }
+namespace strata::kernels { void e12_decode_unregister_pooled(const float*) { } }
+namespace strata::kernels { bool e12_decode_lookup_pooled(const float*, strata::kernels::E12PooledShadow&) { return false; } }
+namespace strata::kernels { void e12_decode_quantize_pooled_rows(const float*, int8_t*, uint32_t*, int64_t, int64_t, void*) { } }
+namespace strata::kernels { void e12_decode_zero_pooled(float*, int8_t*, uint32_t*, int64_t, void*) { } }
+namespace strata::kernels { bool qsa_e12_decode_prepare_scratch(int, void*, int64_t, int64_t) { return true; } }
+namespace strata::kernels { void qsa_e12_decode_release_scratch(int, void*) { } }
+namespace strata::kernels { void* qsa_e12_decode_set_capture_key(void*) { return nullptr; } }
+namespace strata::kernels { bool qsa_decode_attn_slots_cascade(const float*, const strata::kernels::QsaAttnSlotPools&, const int32_t*, const int32_t*, int64_t, const strata::kernels::QsaShapes&, float*, int, float*, int64_t, const strata::kernels::QsaCascadeDesc*, void*) { return false; } }
+// STRATA_SHARED_IDX_POOL (B2, CUDA-only opt-in): off on Metal.
+namespace strata::kernels { void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*) { strata::metal_engine::missing("strata::kernels::qsa_idx_gather_paged"); } }
+namespace strata::kernels { void qsa_block_scores_paged(const float*, const float*, const int32_t*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*, int64_t) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_paged"); } }
+namespace strata::kernels { void qsa_block_scores_paged(const operations::SelectorOp&, const float*, const float*, const int32_t*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*, int64_t) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_paged"); } }
+namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&, const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { bool qsa_block_scores_slots_paged(const float* const*, const float* const*, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { void qsa_block_scores_rows_paged(const QsaScoreRows&, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_rows_paged"); } }
+namespace strata::kernels { bool native_q8_0_is_inplace(const void*) { return false; } }
+namespace strata::kernels { bool native_moe_combine_hits_supported(const float*, const float*, const float*, int64_t, int64_t, int) { return false; } }
+namespace strata::kernels { void native_moe_combine_multi_hits_added(const float*, const float*, const int32_t*, const int32_t*, const float*, const float*, float*, int64_t, int64_t, int, void*) { strata::metal_engine::missing("strata::kernels::native_moe_combine_multi_hits_added"); } }

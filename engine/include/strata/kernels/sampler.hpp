@@ -10,13 +10,28 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_SAMPLER_HD __host__ __device__
+#else
+#define STRATA_SAMPLER_HD
+#endif
+
 namespace strata::kernels {
+
+// Greedy: `greedy`, a temperature <= 0, NaN, or below this floor.  A NaN used to fall through `t <= 0` into a uniform draw over the
+// top-k list (`t > 0 ? 1 / t : 0` made inv_t = 0): measured by sampler_parity, 4 of 4 picks were wrong.  Tiny positive values
+// (1e-30, 1e-5) already gave the argmax in that test; the floor only keeps 1 / t away from overflow at denormal scale.
+constexpr float kSamplerMinTemperature = 1e-4f;
+
+/// Whether a temperature asks for the argmax (the rule above).  One function for the four sites in sampler.cu and the host test
+/// (sampler_greedy_rule_test); written as `!(t >= floor)` so that a NaN is greedy.
+STRATA_SAMPLER_HD inline bool sampler_temperature_greedy(float t) { return !(t >= kSamplerMinTemperature); }
 
 struct SamplerParams {
     int top_k = 20;              // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
     float top_p = 0.95f;         // 1.0 disables the filter
     float min_p = 0.0f;          // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
-    float temperature = 1.0f;    // <= 0 means greedy
+    float temperature = 1.0f;    // <= 0, NaN, or below kSamplerMinTemperature means greedy (sampler_temperature_greedy)
     int min_keep = 1;            // top_p keeps at least this many
     int penalty_last_n = 0;      // 0 disables; the window over `history` to count occurrences in
     float penalty_repeat = 1.0f;
@@ -86,6 +101,45 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+// Optional fused CUDA 12.4+ conditional graph tail for MTP step-end kernels (STRATA_MTP_COND_GRAPH=1).
+// When handle != 0, thread 0 evaluates running cumulative probability (or per-step min_p) against cum_dev[1..2]
+// (optionally loaded from mapped m_gate[0..1] when is_init != 0 && m_gate != nullptr), updates handle via
+// cudaGraphSetConditional, and writes early-stop sentinel -2 to m_out[j + 1] before the single __threadfence_system().
+struct MtpCondTail {
+    const float* m_gate = nullptr;
+    float* cum_dev = nullptr;
+    unsigned long long handle = 0;
+    int is_init = 0;
+};
+// Opt-in 2-kernel fast path (STRATA_MTP_FAST_PROB_SAMPLE=1, CUDA): reads top_k dynamically from *params, applies
+// penalties inline without modifying logits, and fuses R_src -> R_dst + tok_dst + mapped m_out/m_prob publish
+// (plus optional MtpCondTail conditional gate) with a single __threadfence_system().
+// Returns false where unavailable (HIP), so caller falls back to spec_draft_sample.
+bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                              int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
+                              const int32_t* step_rec, void* scratch, const float* R_src, int64_t R_stride,
+                              const int32_t* row_dev, float* R_dst, int32_t* tok_dst, int32_t* out_id,
+                              float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
+                              float tscale, void* stream, const MtpCondTail* cond = nullptr);
+// Greedy fused argmax + top-1 softmax probability + optional R_src -> R_dst copy + mapped publish + optional
+// MtpCondTail conditional gate in a single launch (sm_90+ 8-CTA cluster with 32-CTA fallback; bit-exact with
+// mtp_greedy_select_prob). Returns false where unavailable (HIP).
+bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
+                                 const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                                 float* R_dst, int32_t* out_ids, float* out_probs,
+                                 int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                                 void* scratch, const MtpCondTail* cond, void* stream);
+// CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
+// `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
+// `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]` (or pre-staged
+// `cum_dev[1..2]` when `m_gate == nullptr`), and writes early-stop sentinel -2 to `m_out[next_j]` if stopping.
+// Returns cudaError_t (0 == cudaSuccess; -1 if unsupported).
+int mtp_cond_add_gate_node(void* graph, void* dep_node, void** out_node, const float* probs_dev, float* cum_dev,
+                           const float* m_gate, int32_t* m_out, int next_j, int is_init,
+                           unsigned long long handle_bits);
+// Stream-capturable variant of mtp_cond_add_gate_node (for cudaStreamBeginCaptureToGraph fallback paths).
+void mtp_cond_launch_gate(const float* probs_dev, float* cum_dev, const float* m_gate, int32_t* m_out,
+                          int next_j, int is_init, unsigned long long handle_bits, void* stream);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
 // out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the

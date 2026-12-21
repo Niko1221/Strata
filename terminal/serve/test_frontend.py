@@ -1,10 +1,35 @@
 """Chat history normalization before rendering the model's prompt."""
 import copy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
+
+from jinja2.defaults import DEFAULT_FILTERS
 
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
+
+
+class LegacyTemplateFilters(unittest.TestCase):
+    def test_items_renders_tool_arguments_when_jinja_lacks_the_filter(self):
+        source = ("{% macro arguments(value) %}"
+                  "{% for key, arg in value | items %}{{ key }}={{ arg }};{% endfor %}"
+                  "{% endmacro %}"
+                  "{{ arguments(messages[0].tool_calls[0].function.arguments) }}")
+        with TemporaryDirectory() as tmp, mock.patch.dict(DEFAULT_FILTERS):
+            DEFAULT_FILTERS.pop("items", None)
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text(source, encoding="utf-8")
+            template = ChatTemplate(path)
+
+        def render(function):
+            return template.render([{"role": "assistant", "tool_calls": [{"function": function}]}])
+
+        self.assertEqual(render({"arguments": {"city": "Rome", "limit": 2}}), "city=Rome;limit=2;")
+        self.assertEqual(render({}), "")
+        with self.assertRaisesRegex(TypeError, "mapping"):
+            render({"arguments": ["Rome"]})
 
 
 class EmptyAssistantHistory(unittest.TestCase):
@@ -245,6 +270,18 @@ class QuotedToolCallCloser(unittest.TestCase):
         ids, _ = self.encode("assistant", text)
         self.assertEqual(ids, self.tok.encode(text, parse_special=True))
 
+    def test_an_assistant_thinking_keeps_the_tool_tags_as_text(self):
+        # its answer keeps the tool tags of a call a client replays; its thinking is a field a client reads back as
+        # text, so a tag inside it is marked like any other role's
+        from serve.frontend import mark_think_literals, unmark_think_literals
+        text = "I will use the <tool_call> tag."
+        marked, _, changed = mark_think_literals([{"role": "assistant", "reasoning_content": text}], None, self.tags)
+        self.assertTrue(changed)
+        prompt, plain = unmark_think_literals(marked[0]["reasoning_content"], self.tags)
+        self.assertEqual(self.tok.encode(prompt, parse_special=True, plain=plain), [*text.encode()])
+        ids, _ = self.encode("assistant", text)                              # its answer is left as it was
+        self.assertEqual(ids, self.tok.encode(text, parse_special=True))
+
     def test_user_tool_result_keeps_its_outer_markers(self):
         # the template tells a tool result sent as a user turn from a question by this outer pair (last_query_index)
         inner = "\nthe log says </tool_call> and <tool_response>\n"
@@ -349,3 +386,173 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+
+class QuotedThinkEndPrefixed(unittest.TestCase):
+    def run_parser(self, raw: str, chunk: int):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, tools=[])
+        reasoning, content = [], []
+        for i in range(0, len(raw), chunk):
+            for ev in p.feed(raw[i:i + chunk]):
+                (reasoning if ev.kind == "reasoning" else content).append(ev.text)
+        for ev in p.finish():
+            (reasoning if ev.kind == "reasoning" else content).append(ev.text)
+        return "".join(reasoning), "".join(content)
+
+    def test_string_prefixed_quotes_stay_in_reasoning(self):
+        for pfx in ("r", "R", "b", "u", "f", "rb", "br", "fr", "rf", "RB", "Rf"):
+            for quote in ('"', "'"):
+                raw = f"pat = {pfx}{quote}</think>{quote}\nDone.</think>\nAnswer."
+                for chunk in (len(raw), 1):
+                    with self.subTest(pfx=pfx, quote=quote, chunk=chunk):
+                        r, c = self.run_parser(raw, chunk)
+                        self.assertIn(f"{pfx}{quote}</think>{quote}", r)
+                        self.assertEqual(c, "Answer.")
+
+    def test_backtick_preceded_prefixed_quotes_stay_in_reasoning(self):
+        raw = 'Use `r"</think>"` in regex.\nDone.</think>\nAnswer.'
+        for chunk in (len(raw), 1):
+            with self.subTest(chunk=chunk):
+                r, c = self.run_parser(raw, chunk)
+                self.assertIn('`r"</think>"`', r)
+                self.assertEqual(c, "Answer.")
+
+    def test_non_prefix_word_and_closed_empty_string_still_end_thinking(self):
+        for raw, expected_c in (
+            ('var"</think>Answer.', "Answer."),
+            ('say "clear"</think>Answer.', "Answer."),
+            ('say "r"</think>Answer.', "Answer."),
+            ('x = r""</think>Answer.', "Answer."),
+            ('x = "use r"</think>Answer.', "Answer."),
+            ("say 'use `a`'</think>Answer.", "Answer."),
+            ('x = ""</think>Answer.', "Answer."),
+            ("x = ''</think>Answer.", "Answer."),
+            ('pattern = x+r"</think>" done.</think>Answer.', "Answer."),
+            ('prefix = "a\\"b"; x=r"</think>" done.</think>Answer.', "Answer."),
+        ):
+            for chunk in (len(raw), 1):
+                with self.subTest(raw=raw, chunk=chunk):
+                    _, c = self.run_parser(raw, chunk)
+                    self.assertEqual(c, expected_c)
+
+    def test_finish_length_preserves_closing_tag_stub(self):
+        from serve.frontend import OutputParser
+        for raw in ("prefix</", "</tool", "abc</t"):
+            with self.subTest(raw=raw):
+                p = OutputParser(thinking=False, tools=[])
+                out = "".join(ev.text for ev in (p.feed(raw) + p.finish("length")) if ev.kind == "content")
+                self.assertEqual(out, raw)
+        p = OutputParser(thinking=False, tools=[])
+        stop_out = "".join(ev.text for ev in (p.feed("done\n</") + p.finish("stop")) if ev.kind == "content")
+        self.assertEqual(stop_out, "done")
+
+
+class PreserveReasoningSwitch(unittest.TestCase):
+    """`chat_template_kwargs.preserve_reasoning` / `preserve_thinking` (Qwen's) reach the
+    template.  Before this, both were dropped and a client could not ask for the reasoning of the earlier turns to
+    be left out of the prompt - the template's default (preserve everything) was the only behaviour available."""
+
+    OLD = "STRATA_OLD_TURN_REASONING"
+    CURRENT = "STRATA_CURRENT_REASONING"
+
+    def setUp(self):
+        self.template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
+        self.history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer", "reasoning_content": self.OLD},
+            {"role": "user", "content": "latest question"},
+        ]
+
+    def render(self, **kwargs):
+        req = {"model": "m", "messages": copy.deepcopy(self.history)}
+        if kwargs:
+            req["chat_template_kwargs"] = kwargs
+        messages, tools, kw = openai_to_messages(req)
+        return self.template.render(messages, tools=tools, **kw), kw
+
+    def test_both_spellings_are_accepted_and_mean_the_same(self):
+        for key in ("preserve_reasoning", "preserve_thinking"):
+            for value in (False, "false", 0, "0"):
+                with self.subTest(key=key, value=value):
+                    _, kw = self.render(**{key: value})
+                    self.assertIs(kw["preserve_thinking"], False)
+                    self.assertIs(kw["preserve_reasoning"], False)
+            for value in (True, "true", 1):
+                with self.subTest(key=key, value=value):
+                    _, kw = self.render(**{key: value})
+                    self.assertIs(kw["preserve_thinking"], True)
+
+    def test_unset_keeps_the_template_default(self):
+        prompt, kw = self.render()
+        self.assertNotIn("preserve_thinking", kw)
+        self.assertIn(self.OLD, prompt)
+
+    def test_off_drops_the_reasoning_of_the_earlier_turns(self):
+        prompt, _ = self.render(preserve_reasoning=False)
+        self.assertNotIn(self.OLD, prompt)
+        self.assertIn("first answer", prompt)                     # the answer itself stays
+
+    def test_off_keeps_the_reasoning_of_the_turn_in_progress(self):
+        messages, tools, kw = openai_to_messages(
+            {"model": "m", "messages": copy.deepcopy(self.history),
+             "chat_template_kwargs": {"preserve_reasoning": False}})
+        messages += [
+            {"role": "assistant", "content": "", "reasoning_content": self.CURRENT,
+             "tool_calls": [{"id": "call_1", "function": {"name": "read", "arguments": {"path": "x"}}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "tool output"}]
+        prompt = self.template.render(messages, tools=tools, **kw)
+        self.assertIn(self.CURRENT, prompt)
+        self.assertNotIn(self.OLD, prompt)
+
+    def test_the_anthropic_dialect_takes_it_too(self):
+        messages, tools, kw = anthropic_to_messages(
+            {"model": "m", "max_tokens": 8, "system": "sys",
+             "messages": copy.deepcopy(self.history)[1:],
+             "chat_template_kwargs": {"preserve_reasoning": False}}, False)
+        self.assertIs(kw["preserve_reasoning"], False)
+        self.assertNotIn(self.OLD, self.template.render(messages, tools=tools, **kw))
+
+
+class BakedPreserveThinking(unittest.TestCase):
+    _BROKEN = (
+        "{%- set ns = namespace(last_query_index=-1) %}\n"
+        "{%- for message in messages %}\n"
+        "    {%- if message.role == \"user\" %}\n"
+        "        {%- set ns.last_query_index = loop.index0 %}\n"
+        "    {%- endif %}\n"
+        "{%- endfor %}\n"
+        "{%- for message in messages %}\n"
+        "    {%- if message.role == \"assistant\" %}\n"
+        "        {%- if (preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index) %}\n"
+        "            {{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' + message.content }}\n"
+        "        {%- else %}\n"
+        "            {{- '<|im_start|>assistant\\n' + message.content }}\n"
+        "        {%- endif %}\n"
+        "    {%- else %}\n"
+        "        {{- '<|im_start|>' + message.role + '\\n' + message.content }}\n"
+        "    {%- endif %}\n"
+        "{%- endfor %}\n"
+    )
+
+    def test_unset_flag_keeps_the_empty_think_block(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "chat_template.jinja"
+            path.write_text(self._BROKEN, encoding="utf-8")
+            template = ChatTemplate(path)
+        self.assertNotIn("preserve_thinking is defined and preserve_thinking is true", template.source)
+        rendered = template.render([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "again"},
+        ], add_generation_prompt=False)
+        self.assertIn("<think>", rendered)
+        self.assertIn("OK", rendered)
+
+    def test_a_correct_template_is_left_alone(self):
+        source = Path(__file__).with_name("chat_template.jinja").read_text(encoding="utf-8")
+        template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
+        self.assertEqual(template.source, source)
+        self.assertNotIn("preserve_thinking is defined and preserve_thinking is true", template.source)

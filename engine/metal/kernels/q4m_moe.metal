@@ -5,7 +5,7 @@
 //   x_h = FWHT128(x);  gu = W_gu x_h;  a = silu(gate) * up / S_xd;  a_h = FWHT128(a);  y = W_dn a_h
 // One pair p = token * topk + slot per row of the grids; ids come from moe_route (the window's router), weights are applied by q4m_combine.
 
-struct SxDesc { ulong off; int gu_code; int dn_code; int dn_off; int body_bytes; };
+struct SxDesc { device const uchar* ptr; int gu_code; int dn_code; int dn_off; int body_bytes; };
 struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; int sxd; };   // sxd: 1 = the expert body starts with fp16 S_xd[n_ff] (the trunk tiers), 0 = it does not (MTP.strata: W_gu at 0, no scaling)
 
 // threadgroup table: [0, 512) the E8P magnitudes (8 bytes an entry, as two uints), [512, 768) the five trits of a byte as 2-bit fields (digit 0 lowest)
@@ -160,6 +160,8 @@ kernel void q4m_swiglu_rot(device const float* g [[buffer(0)]], device const flo
     q4m_put_planes(xp, v, t, blk, lane, n, n_tok);
 }
 
+static inline half q4m_hsat(float v) { return half(clamp(v, -65504.0f, 65504.0f)); }
+
 // Wh[row] = FWHT128(Wh[row]) per 128-block, in place, fp16 rows of `n` (the prompt chain's de-rotation of the dense weights dq_f16 has dequantized: W = W' H128);
 // grid (n / 128 / 4, rows), 128 threads
 kernel void q4m_unrot_f16(device half* Wh [[buffer(0)]], constant uint& n [[buffer(1)]], uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -170,7 +172,7 @@ kernel void q4m_unrot_f16(device half* Wh [[buffer(0)]], constant uint& n [[buff
     const half4 h = *(device const half4*)(Wh + at);
     float v[4] = {float(h.x), float(h.y), float(h.z), float(h.w)};
     q4m_fwht128_simd(v, lane);
-    *(device half4*)(Wh + at) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
+    *(device half4*)(Wh + at) = half4(q4m_hsat(v[0]), q4m_hsat(v[1]), q4m_hsat(v[2]), q4m_hsat(v[3]));
 }
 
 // gu[p][r] = W_gu(row r) . xr[token]; grid (2 n_ff / 4, P), 128 threads (a simdgroup per row)
@@ -184,7 +186,7 @@ kernel void q4m_moe_gu(device const uchar* sec4 [[buffer(0)]], device const SxDe
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + ids[p]];
     const int nsb = a.n_embd >> 8;
-    device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    device const uchar* rowp = d.ptr + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
     float acc = sk_dot_code(d.gu_code, rowp, nsb, xr + (ulong)token * a.n_embd, lane);
     acc = simd_sum(acc);
     if (lane == 0) gu[(ulong)p * rows + row] = acc;
@@ -195,7 +197,7 @@ kernel void q4m_moe_act(device const uchar* sec4 [[buffer(0)]], device const SxD
                         device const float* gu [[buffer(3)]], device float* act [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
                         uint p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint lane = tid & 31, b = tid >> 5;
-    device const half* sxd = (device const half*)(sec4 + desc[a.layer_base + ids[p]].off);
+    device const half* sxd = (device const half*)(desc[a.layer_base + ids[p]].ptr);
     device const float* g = gu + (ulong)p * 2 * a.n_ff;
     float v[4];
 #pragma unroll
@@ -218,7 +220,7 @@ kernel void q4m_moe_dn(device const uchar* sec4 [[buffer(0)]], device const SxDe
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + ids[p]];
     const int nsb = a.n_ff >> 8;
-    device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
+    device const uchar* rowp = d.ptr + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
     float acc = sk_dot_code(d.dn_code, rowp, nsb, act + (ulong)p * a.n_ff, lane);
     acc = simd_sum(acc);
     if (lane == 0) ye[(ulong)p * a.n_embd + row] = acc;
@@ -281,7 +283,7 @@ kernel void q4m_g_scatter(device const int* ids [[buffer(0)]], device atomic_int
 }
 
 // 8 pairs of one expert against one weight row: acc[i] += row . x_i, x_i = x + xi[i] * K
-template <int CODE>
+template <int CODE, int NT = 8>
 inline void sk_row_dot_g(device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
     const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
     constexpr int SBB = sk_sb_bytes(CODE);
@@ -291,7 +293,7 @@ inline void sk_row_dot_g(device const uchar* rowp, int nsb, device const float* 
         float q[8];
         sk_load8<CODE>(blk + 6, idx0, q);
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < NT; ++t) {
             device const float4* xp = (device const float4*)(x + (ulong)xi[t] * K + sb * 256 + idx0);
             const float4 xa = xp[0], xb = xp[1];
             float s = q[0] * xa.x;
@@ -301,18 +303,74 @@ inline void sk_row_dot_g(device const uchar* rowp, int nsb, device const float* 
         }
     }
 }
+template <int NT = 8>
 inline void sk_dot_g_code(int code, device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
     switch (code) {
-        case 1: sk_row_dot_g<1>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 2: sk_row_dot_g<2>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 3: sk_row_dot_g<3>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 4: sk_row_dot_g<4>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 5: sk_row_dot_g<5>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 6: sk_row_dot_g<6>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 7: sk_row_dot_g<7>(rowp, nsb, x, K, xi, lane, acc); break;
-        default: sk_row_dot_g<8>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 1: sk_row_dot_g<1, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 2: sk_row_dot_g<2, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 3: sk_row_dot_g<3, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 4: sk_row_dot_g<4, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 5: sk_row_dot_g<5, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 6: sk_row_dot_g<6, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 7: sk_row_dot_g<7, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        default: sk_row_dot_g<8, NT>(rowp, nsb, x, K, xi, lane, acc); break;
     }
 }
+
+// Short decode windows have few scheduled expert pairs. Pair consecutive
+// occurrences of an expert, preserving the original output row indices.
+// -1: singleton; -2: second member (written by its first member).
+kernel void q4m_pair_plan(device const int* ids [[buffer(0)]], device int* mate [[buffer(1)]],
+                          constant SxArgs& a [[buffer(2)]], uint p [[thread_position_in_grid]]) {
+    const int n = a.n_tok * a.topk;
+    if (int(p) >= n) return;
+    const int e = ids[p];
+    int earlier = 0;
+    for (uint i = 0; i < p; ++i) earlier += ids[i] == e;
+    if (earlier & 1) { mate[p] = -2; return; }
+    int next = -1;
+    for (int i = int(p) + 1; i < n; ++i) {
+        if (ids[i] == e) { next = i; break; }
+    }
+    mate[p] = next;
+}
+
+// Decode each weight row only once for two activations; singleton experts use
+// the original one-activation dot product. Both output rows keep their order.
+template <bool GU>
+kernel void q4m_moe_pair(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]],
+                         device const int* ids [[buffer(2)]], device const float* x [[buffer(3)]],
+                         device float* out [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                         device const int* mate [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    const int p = int(gid.y), other = mate[p];
+    if (other == -2) return;
+    const int rows = GU ? 2 * a.n_ff : a.n_embd;
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= rows) return;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + ids[p]];
+    const int K = GU ? a.n_embd : a.n_ff, nsb = K >> 8;
+    const int code = GU ? d.gu_code : d.dn_code;
+    const ulong offset = GU ? (a.sxd ? ulong(2 * a.n_ff) : 0ul) : ulong(d.dn_off);
+    device const uchar* rowp = d.ptr + offset + ulong(row) * nsb * sk_sb_rt(code);
+    const int first = GU ? p / a.topk : p;
+    if (other < 0) {
+        const float v = simd_sum(sk_dot_code(code, rowp, nsb, x + ulong(first) * K, lane));
+        if (lane == 0) out[ulong(p) * rows + row] = v;
+        return;
+    }
+    const int xi[2] = {first, GU ? other / a.topk : other};
+    float acc[2] = {0.0f, 0.0f};
+    sk_dot_g_code<2>(code, rowp, nsb, x, K, xi, lane, acc);
+    const float v0 = simd_sum(acc[0]), v1 = simd_sum(acc[1]);
+    if (lane == 0) {
+        out[ulong(p) * rows + row] = v0;
+        out[ulong(other) * rows + row] = v1;
+    }
+}
+template [[host_name("q4m_moe_gu_pair")]] kernel void q4m_moe_pair<true>(device const uchar*, device const SxDesc*, device const int*, device const float*, device float*, constant SxArgs&, device const int*, uint2, uint);
+template [[host_name("q4m_moe_dn_pair")]] kernel void q4m_moe_pair<false>(device const uchar*, device const SxDesc*, device const int*, device const float*, device float*, constant SxArgs&, device const int*, uint2, uint);
 
 // gu[p][r] for the pairs of expert gid.y; grid (2 n_ff / 4, 256), 128 threads.  Experts without pairs return at once.
 kernel void q4m_moe_gu_t(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* g [[buffer(2)]],
@@ -327,7 +385,7 @@ kernel void q4m_moe_gu_t(device const uchar* sec4 [[buffer(0)]], device const Sx
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + e];
     const int nsb = a.n_embd >> 8;
-    device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    device const uchar* rowp = d.ptr + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
     for (int j0 = 0; j0 < n; j0 += 8) {
         int pr[8], xi[8];
         float acc[8];
@@ -358,7 +416,7 @@ kernel void q4m_moe_dn_t(device const uchar* sec4 [[buffer(0)]], device const Sx
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + e];
     const int nsb = a.n_ff >> 8;
-    device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
+    device const uchar* rowp = d.ptr + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
     for (int j0 = 0; j0 < n; j0 += 8) {
         int pr[8];
         float acc[8];
@@ -435,8 +493,8 @@ static inline void q4m_sg_gu_body(device const uchar* body, device const half* X
             const float4 fg = qm_q4<CODE>(bg + 6, j, tab) * sk_eff(bg, j >> 6);
             const float4 fu = qm_q4<CODE>(bu + 6, j, tab) * sk_eff(bu, j >> 6);
             // Store transposed [k_local][n_local] so B[k, n] is row-major for simdgroup_load
-            Wg[kc + 0][n] = half(fg.x); Wg[kc + 1][n] = half(fg.y); Wg[kc + 2][n] = half(fg.z); Wg[kc + 3][n] = half(fg.w);
-            Wu[kc + 0][n] = half(fu.x); Wu[kc + 1][n] = half(fu.y); Wu[kc + 2][n] = half(fu.z); Wu[kc + 3][n] = half(fu.w);
+            Wg[kc + 0][n] = q4m_sg_hsat(fg.x); Wg[kc + 1][n] = q4m_sg_hsat(fg.y); Wg[kc + 2][n] = q4m_sg_hsat(fg.z); Wg[kc + 3][n] = q4m_sg_hsat(fg.w);
+            Wu[kc + 0][n] = q4m_sg_hsat(fu.x); Wu[kc + 1][n] = q4m_sg_hsat(fu.y); Wu[kc + 2][n] = q4m_sg_hsat(fu.z); Wu[kc + 3][n] = q4m_sg_hsat(fu.w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -495,7 +553,7 @@ kernel void q4m_sg_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const int2 tl = tiles[tg.y];
     const int e = tl.x, row0 = tl.y, n0 = int(tg.x) * 32;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* body = sec4 + d.off;
+    device const uchar* body = d.ptr;
     switch (d.gu_code) {
         case 1: q4m_sg_gu_body<1>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
         case 2: q4m_sg_gu_body<2>(body, XS, GU, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wg, Wu, ot, sg, lane, tid); break;
@@ -522,7 +580,7 @@ static inline void q4m_sg_dn_run(device const uchar* wbase, device const half* H
             device const uchar* bd = (dbase + (ulong)n * rowb) + (k >> 8) * sk_sb_bytes(CODE);
             const int j = k & 255;
             const float4 fd = qm_q4<CODE>(bd + 6, j, tab) * sk_eff(bd, j >> 6);
-            Wd[kc + 0][n] = half(fd.x); Wd[kc + 1][n] = half(fd.y); Wd[kc + 2][n] = half(fd.z); Wd[kc + 3][n] = half(fd.w);
+            Wd[kc + 0][n] = q4m_sg_hsat(fd.x); Wd[kc + 1][n] = q4m_sg_hsat(fd.y); Wd[kc + 2][n] = q4m_sg_hsat(fd.z); Wd[kc + 3][n] = q4m_sg_hsat(fd.w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int scol = int(sg) * 8;
@@ -559,7 +617,7 @@ kernel void q4m_sg_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const int2 tl = tiles[tg.y];
     const int e = tl.x, row0 = tl.y, n0 = int(tg.x) * 32;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* wbase = sec4 + d.off + (ulong)d.dn_off;
+    device const uchar* wbase = d.ptr + (ulong)d.dn_off;
     switch (d.dn_code) {
         case 1: q4m_sg_dn_run<1>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
         case 2: q4m_sg_dn_run<2>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;

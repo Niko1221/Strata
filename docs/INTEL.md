@@ -10,6 +10,67 @@ no shared upstream file is changed. `engine/sycl/setup_intel.py` and `engine/syc
 
 Pictures are on by default ([below](#pictures-on-an-arc)).
 
+For Compact, Balanced and Ultra on the main SYCL engine, `STRATA_SYCL_QWEN4_GDN_C16=1` enables fused GDN
+prefill on a Battlemage AOT build. The mixer uses BF16 matrix products and can change floating-point results.
+See [Qwen4 DFlash2 configuration](QWEN4_35B.md#13-dflash2-through-the-server-opt-in-nvidia-drafting-config-chosen-packs-and-the-qwen4-tap)
+for the explicit pack option.
+Set `STRATA_PROMPT_ATTN_ESIMD=2` to try packed INT8 prompt attention on the same native tiers.
+It reads selected KV rows directly at longer contexts. This option can change outputs.
+With packed INT8 attention, `STRATA_SELECT_GEMM=2` tries the packed FP16 indexer scorer and the streaming Top-K on long prompts.
+Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=3` to try paired GDN alpha/beta and HC down/inject projections on native Q4S.
+Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=4` to also read the normalized BF16 image for eligible HC
+mixes and retain expanded FP16 projections when they fit alongside the remaining KV growth and VRAM reserve.
+Compact v3 on a B70 uses 2,680 MiB for 250 projections. The cache is built on the first eligible prompt.
+If it does not fit, the engine continues to expand the weights per layer.
+
+Set `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` for native Q4S prompt chunks of at least 1,536 rows on BMG.
+The GPU groups routes, uses one scaled FP16 activation component for XMX, and rounds each down result
+to FP16 before combining the experts in rank order in FP32. This needs a BMG-only AOT build, one request
+slot and all experts resident with a separate prompt workspace selected automatically. Explicit Q4S
+arithmetic or XMX overrides, CPU or peer expert staging and smaller chunks keep their existing paths.
+The paired projections, packed scorer, normalized BF16 input and single-pass expert math can change the output.
+
+On a BMG-only AOT build, native Q4S batches DFlash 2 prompt taps in 64-row panels.
+
+On a BMG-only AOT build, native Q4S uses grouped XMX prompt tiles and pairs cached Q8_0 projections during
+single-request decode and verification. `STRATA_LFUSE_PAIR=0` disables the paired launches. When the native loader converts
+half-precision projections to Q8_0, it skips the redundant device copies.
+The prompt path expands cached Q8_0 projections in 16-row tiles using the existing GEMM scratch.
+For native Qwen4 it can skip indexer scoring when all cells are selected. At up to 8,704 indexer blocks,
+the native radix selector retains the original cell order. The native indexer also specializes
+scoring for verification with 4,097–8,704 blocks of capacity and for prompt batches of 128–256
+rows with 513–2,047 active blocks. Prompt batches of at least 128 rows with
+8,193 to 32,768 cells can stream the existing scores and compact the blocks around the cutoff.
+Packed INT8 prompt attention gathers adjacent scale and value groups and normalizes eight query
+heads together. Single-slot verification with all experts
+resident can use vector loads for INT8 attention. `STRATA_TOPK_OLD=1` restores the original default
+scoring and Top-K kernels. `STRATA_SYCL_QSA_CHUNK_DOWN=0` keeps the original attention reader.
+For native BF16 HC projections with the standard oneMKL settings, prompt chunks of at least 256 rows can
+compute the up projection and the residual mix together. Use `STRATA_HC_UPMIX=0` for separate operations.
+For a fully resident single-slot session with automatic prompt buffers, a chunk of at least 256 rows
+can combine routed and shared outputs in the same kernel as the HC residual update and normalization.
+The all-resident single-request verifier also fuses the native HC read and Q8_1 input preparation.
+An explicit setting, including zero, keeps the original verifier HC read for these kernel choices.
+
+- Dispatch and normalization use `STRATA_NO_MULTI_GR`, `STRATA_GR_FUSED`, `STRATA_GR_V3`,
+  `STRATA_GR_MORE_GROUPS`, `STRATA_GR_LARGE_GRF`, `STRATA_GR_NORM_SPLIT`, `STRATA_GR_CACHED_NORM`,
+  `STRATA_SYCL_GR_CACHED_NORM` and `STRATA_SYCL_GR_NORM_BOUNDS`.
+- Down, reduction and up projections use `STRATA_GR_DOWN_SLICED`, `STRATA_GR_DOWN_DIRECT`,
+  `STRATA_GR_DOWN_MAX4`, `STRATA_GR_REDUCE_ILP`, `STRATA_GR_LO_REUSE`, `STRATA_SYCL_GR_LO_ONCE`,
+  `STRATA_GR_UP_COLS` and `STRATA_GR_UP_ILP`.
+
+With a fixed memory budget and its own prompt buffers, the server can retain a second HC image with
+losslessly packed BF16 exponents. It requires about 491 MiB for Qwen4-35B and leaves the VRAM reserve
+plus 512 MiB free. Groups outside the packed exponent range use their original BF16 values.
+For a mixed image, verification uses packed up weights for 1–3 rows and packed down weights for
+2–6 rows. Other row counts read the corresponding BF16 projection.
+
+With one GPU and one request slot, a full Q4S expert cache can stay resident during prefill. The server checks
+that the requested chunk fits alongside the cache, draft head and VRAM reserve. This automatic choice requires
+a fixed VRAM budget and respects `STRATA_PREFILL_EQUAL=1`, `--prefill-borrow` and `--no-prefill-borrow`. Automatic residency
+preserves the loan's grouping and precision choices, including the exact reduction for CPU-assigned rows.
+An explicit change to the cache policy or chunk size can still change a greedy reply.
+
 ## Quick start
 
 On Ubuntu 24.04 or newer, with Intel's GPU driver installed (`ls /dev/dri` shows a `renderD128`; see
@@ -352,6 +413,11 @@ the GPU reader.
   and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not start, the server falls back to
   the CPU reader with one log line. It takes VRAM the experts would use, which is why the rule gives it to 24 GB cards only. Nobody
   has run it on a card of 24 GB or more.
+- **Qwen4-35B-A3B tiers on the main `strata` route (0.2.32, one engine).** Every Compact / Balanced / Ultra tier on an Intel Arc card runs on the main `strata`; the SYCL package no longer holds `strata-q4-lite`
+  (owner decision 2026-12-14). The q4_lite engine package (component `strata-q4-lite`) carries `strata-vision`, the CPU reader above, beside `strata`, and its manifest declares the capability word `strata_vision`.
+  Read pictures is on by default: the run config's `vision` section starts `strata-vision` (CPU, no `--gpu`, at most 1024 image tokens a picture like the CUDA main route; a kept `--vision-tokens` value wins) and `strata --vision`
+  takes its embeddings the way the CUDA engine does. An older package (0.1.79, 0.1.80) declares no word and holds no reader: the tier runs on the main route with pictures off until the engine is updated, and a saved
+  q4-lite config with pictures moves to the main route without them (said once). The Control decides from the installed engine's manifest (`qwen4_family.main_route_reads_pictures`), never from the table alone.
 - **Known risk on Battlemage.** The first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, CPU reader) logged an xe engine
   reset (ccs + bcs) and `Fault response: Unsuccessful -EINVAL`, and the request ended 503. It has not been looked at since.
   Setup and `strata launch` print one plain line that the card is new to Strata and how to report a problem. `--vision no`
@@ -419,6 +485,19 @@ prefill path (`moe_mmq.cu`) is not built. `--peer-device` (a second GPU as an ex
 message. The sm_90 thread-block-cluster sampler and QSA top-k have no SYCL counterpart. Images on the llama.cpp config are not wired;
 on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
+## Qwen4-35B-A3B GGUF on Battlemage
+
+The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
+
+| Setting | Effect |
+|---|---|
+| `STRATA_SYCL_QWEN4_VERIFY=0` | Disable the resident Qwen4 kernel groups. |
+| `STRATA_SYCL_QWEN4_EXPERTS=0` | Disable the resident Qwen4 expert dequantization path. |
+| `STRATA_SYCL_QWEN4_IQ4=0` | Disable the resident IQ4_XS expert specialization. |
+| `STRATA_SYCL_QWEN4_MOE_DOWN=0` | Disable fused router planning, resident Q8_0 shared projection and ordered fused combine. |
+
+Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.
@@ -445,6 +524,7 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | `STRATA_UMA` | From the device | `1` / `0`: plan the GPU as one that shares the system's RAM (an integrated GPU), or as a card. Linux. See [INTEL_ARC.md](INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3) |
 | `STRATA_UMA_HEADROOM_GIB` | 6 | On such a GPU, the GiB of RAM the engine leaves free when it sizes its cache |
 | `STRATA_PF_XMX` | 2 on Alchemist | Grouped XMX expert launch; `0` off, `1` dequantize first |
+| `STRATA_PF_KQ_GROUP` | On for the kquants (GSQ-RCO-Q3_K_XXS / Q3_K / Q3_K_XL / Q4_K_S) on Battlemage in builds without oneMKL (the Windows package); off in oneMKL builds | Their Q2_K / Q3_K / Q2_0 expert layers on the grouped XMX GEMM instead of one expert at a time (B70: prompt x1.07 to x2.5, the same output). `0` off, `1` on (also in a oneMKL build, not measured there). Only these four builds have such layers; `STRATA_PF_XMX` set decides alone |
 | `STRATA_SYCL_NO_XMX` | Off (XMX on) | Inkling 2 Mini engine: `1` turns the oneMKL XMX matrix path off. On an Alchemist card this makes prompt reading repeatable between runs, at about 60% of the prompt speed ([above](#repeatable-answers-on-an-alchemist-card-inkling-2-mini)). `INK_SYCL_NO_XMX=1` is the older name |
 | `STRATA_GDN_XE` | On for Alchemist | Sub-group GDN recurrence |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | Automatic on Level Zero Battlemage for the 128-wide, 16-key/48-value-head recurrence at 128 or more tokens | Load two consecutive inputs into subgroup registers and update the FP32 state in token order. Unset enables automatic selection. A value beginning with `1` requests the register kernel on supported inputs. Other explicit values, including `0`, an empty string, `on` and `true`, select the original column kernel. |
@@ -602,7 +682,7 @@ decimals. Prompt speed is unchanged.
 | `STRATA_IQ3S_GU_SLM` | no | Stage native IQ3_S gate/up activations (unreachable while the IQ3_S row reuse is on) |
 | `STRATA_IQ4NL_DOWN_SLM` | no | Stage native IQ4_NL down activations |
 | `STRATA_EXPERT_ROW_E3` | no | Three-entry tails in the IQ2_S / IQ3_XXS row-reuse path |
-| `STRATA_RESIDENT_PLAN_COMPACT` | no | Size the resident routing work-group for the entry count |
+| `STRATA_RESIDENT_PLAN_COMPACT` | no; yes for Qwen4 resident serving on Battlemage | Size the resident routing work-group for the entry count |
 | `STRATA_GR_CACHED_NORM` | no | Reuse the hyper-connection normalized input on supported layouts |
 | `STRATA_GR_REDUCE_ILP` | no | Keep partial loads in flight in the cached-lo hyper-connection reduce |
 | `STRATA_Q6_SHAPE_GRF` | no | Large GRF for bounded Q6_K projection shapes |

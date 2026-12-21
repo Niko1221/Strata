@@ -18,10 +18,14 @@ bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;   // 14: Q6_K (Unsloth's Q5/Q6 gate/up)
 }
+// Q2_K (10): an expert format only (moe.metal GU_SET(T_Q2_K) / DNK_SET(T_Q2_K), moe_mm.metal MM3/MM4/MM6/MM_GU2 sets, since
+// 9e3ad2778f).  Kept out of is_iq() so iq_supported() / embed_type_supported() answer as before for every other tensor.
+bool expert_only(int t) { return t == 10; }
 // values per block of the types the grouped expert kernels take (0 = none): STRATA_GU_FMTS / STRATA_D_FMTS
 int gu_qk(int t) {
     switch (t) {
         case 16: case 17: case 18: case 21: case 22: case 23: case 29: case 12: case 13: case 14: return 256;
+        case 10: case 11: return 256;   // Q2_K, Q3_K gate/up (the GSQ-RCO k-quant builds of Qwen4-35B-A3B; moe.metal GU_SET)
         case 42: return 64;
         case 144: case 145: case 147: case 148: case 149: return 128;   // TQ2_T / TQK6 / TQP5-7 gate/up (the CUDA engine's STRATA_GU_FMTS)
         case 8: return 32;   // Q8_0 (the UD-Q5/Q6_K_XL packs); Q5_0 / Q4_0 / Q4_1 gate/up have no Metal kernel (moe.metal GU_SET)
@@ -31,6 +35,9 @@ int gu_qk(int t) {
 int d_qk(int t) {
     switch (t) {
         case 23: return 256;
+        case 10: return 256;   // Q2_K down (moe.metal DNK_SET(T_Q2_K) under STRATA_KQ_DOWN, which window.cpp kq_down_prelude sets for a Q2_K down)
+        case 16: case 17: case 18: case 22: return 256;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S down (the GSQ-RCO Qwen4 packs; CUDA's STRATA_D_FMTS has them;
+                                                          // moe.metal DN_SET, moe_mm.metal MM_DN_SET / MMDN2 / MM3_DN / MM6_DN1)
         case 21: case 11: case 12: case 13: case 14: return 256;   // IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K down (UD files at expert widths divisible by 256: Q4-KQ; moe.metal DNK_SET / DN_SET, moe_mm.metal MM3_DN / MM6_DN1 / MM_DN2_KQ)
         case 42: return 64;
         case 144: case 146: case 147: case 148: case 149: return 128;   // TQ2_T / TQK7 / TQP5-7 down
@@ -53,6 +60,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
@@ -76,7 +84,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
-    return qg > 0 && qd > 0 && (is_iq(gu_type) || is_tq(gu_type)) && (is_iq(d_type) || is_tq(d_type)) && n_embd % qg == 0 && n_ff % qd == 0 &&
+    return qg > 0 && qd > 0 && (is_iq(gu_type) || is_tq(gu_type) || expert_only(gu_type)) &&
+           (is_iq(d_type) || is_tq(d_type) || expert_only(d_type)) && n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;   // (the trellis rows: 128-value blocks, 2560 = 20, 640 = 5)
 }
 

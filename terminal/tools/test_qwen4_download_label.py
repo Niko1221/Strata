@@ -39,6 +39,14 @@ def label_of(s, hw, build):
     raise AssertionError(f"no row for {build}")
 
 
+def main_route_fakes(eng, gpu):
+    """The conversion of the main route (converters, tokenizer, reader) needs the real tools and files: stand-ins that say it worked, so the install goes on to write its config."""
+    tok = {n: Path("tok") / n for n in F.TOKENIZER_FILES}
+    return {"qwen4_main_prepare": lambda mp, strata, ple, tok_, mtp, vision, **kw: {"ok": True, "reason": None, "message": None, "mtp_ok": mtp is not None, "vision_ok": vision is not None},
+            "qwen4_tokenizer_raw": lambda *a, **k: tok, "qwen4_ensure_zstd": lambda *a, **k: None,
+            "free_gb": lambda *a, **k: 10_000.0}          # (the install checks the free disk for the conversion; the test PC's own disk must not decide)
+
+
 class StrataTiers(unittest.TestCase):
     def test_the_label_the_fit_row_and_the_plan_say_what_the_real_install_fetches(self):
         for name, vram, ram, card in PCS:
@@ -46,7 +54,8 @@ class StrataTiers(unittest.TestCase):
                 for ple in (None, "q4", "q8"):
                     with self.subTest(pc=name, build=build, ple=ple), tempfile.TemporaryDirectory() as d:
                         # the real install, with only the network faked: the files it asks for are the ones it fetches
-                        rc, written, says, fetched, _root = T.Install.run_install(T.Install(), model=build, vram_gb=vram, ram=ram, ple=ple, backend="cuda")
+                        # (one engine, owner 2026-12-14: a tier on NVIDIA installs on the main route; only its conversion step is faked here, the files it asks for are the real ones)
+                        rc, written, says, fetched, _root = T.Install.run_install(T.Install(), model=build, vram_gb=vram, ram=ram, ple=ple, backend="cuda", extra_patches=main_route_fakes)
                         self.assertEqual(rc, 0)
                         pc_names = qwen4_fit.strata_install_names(build, backend="cuda", vram_gib=vram, ram_gib=ram, unified=False, ctx=F.DEFAULT_CONTEXT, ple=ple, vision=True, mtp_mode="auto", loop=False, card_name=card)
                         self.assertEqual(sorted(set(fetched)), sorted(set(pc_names)), "the install fetches exactly the files the figure counts")
@@ -89,7 +98,7 @@ class StrataTiers(unittest.TestCase):
 class UnslothQuants(unittest.TestCase):
     def test_the_label_and_the_plan_count_the_shards_the_reader_and_the_drafters_tensors(self):
         for name, vram, ram, card in PCS:
-            for build in (b for b in F.GGUF_BUILDS if not F.gsq_hidden(b, "cuda")):          # (GSQ-RCO-Q2_K_XL is Intel Arc only: not in the CUDA catalog, tests/tools/test_qwen4_intel_auto.py)
+            for build in (b for b in F.GGUF_BUILDS if not F.gsq_hidden(b, "cuda")):          # the CUDA catalog keeps only builds whose engine can run them (UkisAI's Q2_K_XL stays sycl-only)
                 with self.subTest(pc=name, build=build), tempfile.TemporaryDirectory() as d:
                     files = F.gguf_files(build)
                     expect = setup.qwen4_gguf_bytes("shard1", build) + setup.qwen4_gguf_bytes("shard2", build) + setup.qwen4_gguf_bytes("mmproj", build)

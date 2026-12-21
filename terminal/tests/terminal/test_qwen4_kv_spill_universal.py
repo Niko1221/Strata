@@ -1,0 +1,92 @@
+"""Universal auto KV-spill, multi-slot (C8/C16/C32) VRAM protection & 4-tier spill unit tests (Wave 3B)."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from strata_control import gpu_fit, qwen4_family, qwen4_fit
+from serve import qwen4_kind
+
+
+class UniversalKvSpillPolicyTests(unittest.TestCase):
+    def test_8gb_12gb_c1_long_context(self):
+        # 8 GB and 12 GB discrete GPUs (RTX 5070 / 3060 / RX 6700 XT) at C1 128K & 256K:
+        for vram in (8.0, 12.0):
+            for ctx in (131072, 262144):
+                for be in ("cuda", "hip", "sycl"):
+                    p = qwen4_fit.kv_spill_plan(vram, 32.0, ctx, parallel=1, kv="int8", build="Compact", backend=be)
+                    self.assertTrue(p["spill_active"], (vram, ctx, be, p))
+                    self.assertIsNotNone(p["kv_resident"])
+                    self.assertLessEqual(p["kv_resident"], 16384)
+                    self.assertGreater(p["vram_saved_gib"], 0.8)
+                    args = qwen4_family.kv_resident_args(vram, 32.0, ctx, kv="int8", backend=be)
+                    self.assertEqual(args, ["--kv-resident", "16384"])
+
+    def test_24gb_c8_c16_hot_expert_protection(self):
+        # 24 GB card (RTX 4090 / 3090) running Compact at C8 & C16 @ 128K:
+        for par in (8, 16):
+            p = qwen4_fit.kv_spill_plan(24.0, 64.0, 131072, parallel=par, kv="int8", build="Compact", backend="cuda")
+            self.assertTrue(p["spill_active"], (par, p))
+            self.assertGreaterEqual(p["kv_resident"], 8192)
+            self.assertGreater(p["vram_saved_gib"], 8.0)
+            n = gpu_fit.unsloth_kv_resident_default(24.0, 64.0, 131072, kv="int8", parallel=par)
+            self.assertIsNotNone(n)
+            self.assertGreaterEqual(n, 8192)
+            self.assertLessEqual(n, 32768)
+
+    def test_32gb_c8_c32_and_512k_1m_across_all_vendors(self):
+        # 32 GB cards (RTX 5090, R9700, Arc Pro B70):
+        # - Compact C1 128K fits 100% experts + full KV -> no spill needed!
+        c1_fit = qwen4_fit.kv_spill_plan(32.0, 128.0, 131072, parallel=1, kv="int8", build="Compact", backend="cuda")
+        self.assertFalse(c1_fit["spill_active"])
+        self.assertEqual(c1_fit["reason"], "already_all_resident")
+
+        # - Balanced C1 512K & 1M: must auto-spill across CUDA, HIP, SYCL!
+        for ctx in (524288, 1048576):
+            for be in ("cuda", "hip", "sycl"):
+                p = qwen4_fit.kv_spill_plan(32.0, 128.0, ctx, parallel=1, kv="int8", build="Balanced", backend=be)
+                self.assertTrue(p["spill_active"], (ctx, be, p))
+                self.assertGreater(p["vram_saved_gib"], 3.0)
+
+        # - C8 / C16 / C32 @ 128K on 32 GB: must auto-spill across CUDA, HIP, SYCL to protect hot experts!
+        for par in (8, 16, 32):
+            for be in ("cuda", "hip", "sycl"):
+                p = qwen4_fit.kv_spill_plan(32.0, 128.0, 131072, parallel=par, kv="int8", build="Balanced", backend=be)
+                self.assertTrue(p["spill_active"], (par, be, p))
+                self.assertGreaterEqual(p["kv_resident"], 8192)
+                args = qwen4_family.kv_resident_args(32.0, 128.0, 131072, kv="int8", backend=be, parallel=par)
+                self.assertEqual(len(args), 2)
+                self.assertEqual(args[0], "--kv-resident")
+                self.assertGreaterEqual(int(args[1]), 8192)
+
+        # - Even at 32K context, C32 demands 33 * 0.35 = 11.5 GiB -> multi-slot kv_resident_args protects VRAM!
+        args_32k = qwen4_family.kv_resident_args(32.0, 128.0, 32768, kv="int8", backend="cuda", parallel=32)
+        self.assertEqual(args_32k, ["--kv-resident", "16384"])
+
+    def test_uma_and_metal_never_spill(self):
+        for unified, be in ((True, "hip"), (True, "cuda"), (False, "metal")):
+            p = qwen4_fit.kv_spill_plan(64.0, 128.0, 524288, parallel=8, kv="int8", build="Ultra", unified=unified, backend=be)
+            self.assertFalse(p["spill_active"])
+            self.assertEqual(p["reason"], "uma_skip")
+
+    def test_serve_qwen4_kind_preserves_kv_resident_on_multi_slot(self):
+        # When gguf_kv_grow(be) is True (e.g. Windows HIP), single-slot swaps --kv-resident -> --kv-grow,
+        # but multi-slot (parallel >= 2 or --batch N) MUST keep --kv-resident because the engine disables --kv-grow!
+        cfg_multi = {
+            "arch": qwen4_family.ARCH,
+            "backend": "hip",
+            "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+            "parallel": 8,
+            "args": ["--native", "trunk.gguf", "--ple-gguf", "ple.gguf", "--max-context", "131072",
+                     "--kv", "int8", "--kv-resident", "16384", "--batch", "8"],
+        }
+        with patch.object(qwen4_family, "gguf_kv_grow", return_value=True), \
+             patch.object(qwen4_kind, "with_windows_vram_rule", side_effect=lambda c, a, announce=True: a):
+            out = qwen4_kind.extra_args(cfg_multi, cfg_multi["args"], announce=False)
+            self.assertIn("--kv-resident", out)
+            self.assertNotIn("--kv-grow", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

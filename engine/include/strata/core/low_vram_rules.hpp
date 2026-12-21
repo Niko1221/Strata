@@ -139,4 +139,14 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     return pool_workers >= 8;
 }
 
+/// #10531: On tight 4-6 GB GPUs, suggesting a larger `--vram-reserve-mib` that meets or exceeds the VRAM free
+/// before expert-cache sizing (or when the cache already landed on 0 slots) forces a 0-slot cache instead of
+/// helping. Return false when the advice should recommend lowering `--max-context` / `--prefill` instead.
+inline bool vram_reserve_advice_safe(int64_t suggested_reserve_mib, int64_t free_before_cache_mib,
+                                     int64_t cache_slots) noexcept {
+    if (cache_slots <= 0) return false;
+    if (free_before_cache_mib > 0 && suggested_reserve_mib >= free_before_cache_mib) return false;
+    return true;
+}
+
 }  // namespace strata::core

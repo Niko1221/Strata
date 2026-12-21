@@ -30,6 +30,11 @@ class HistoryInNode(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+    def test_qwen4_replays_reasoning_only_for_matching_finished_turns(self):
+        r = subprocess.run([shutil.which("node"), str(Path(__file__).with_name("test_web_qwen4_cache_replay.js"))],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 class OffIsThePageFromBefore(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

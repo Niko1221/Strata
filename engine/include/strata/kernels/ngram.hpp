@@ -55,13 +55,14 @@ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: 
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
 inline constexpr int PLE_ROW_BYTES_NVFP4 = PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16;   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
+inline constexpr int PLE_ROW_BYTES_NGQ2 = PLE_HEAD_DIM / 4 + 2;           // 42 (34 at q4_lite): PLE_HEAD_DIM / 2 4-bit trellis symbols + a BF16 gain
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
 /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,
 /// the error string and the buffers' size all read this list, so a new format cannot be in one switch and missing from
 /// another. A row is always `PLE_HEAD_DIM` = 160 values = 5 blocks of 32 for the block formats.
-enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4 };
+enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4, NGQ2 };
 
 struct PleFormatInfo {
     PleFormat id;
@@ -162,7 +163,7 @@ void bf16_dequant_row(const uint8_t* row, float* out160);
 /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
 /// reads (311 -> 1,575 us per token, bench/results/2026-09-23-p2-ssd-direct). Direct mode drops its own mapping
 /// after the header parse; nothing else in the process may hold one.
-enum class PleIo { Direct, Mmap };
+enum class PleIo { Direct, Mmap, Anon };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -208,6 +209,14 @@ public:
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT: the same rows as their raw Q8_0 bytes (n_tokens x 16 rows of PLE_ROW_BYTES_Q8_0; a row past
+    /// the table is zero-filled, decoding to +0.0f) for ple_q8_0_dequant on the device.  False unless the table is in
+    /// memory (--ple-io ram / mmap) and Q8_0.
+    bool gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT: the same rows as their raw BF16 bytes (n_tokens x 16 rows of PLE_ROW_BYTES_BF16; a row past
+    /// the table is zero-filled, which is +0.0f in BF16) for ple_bf16_dequant on the device.  False unless the table is
+    /// in memory (--ple-io ram / mmap) and BF16.
+    bool gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
     /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
+import io
 import json
 import os
 import threading
@@ -110,6 +113,26 @@ class Base(unittest.TestCase):
 
 
 class StartScreenTests(Base):
+    def test_command_line_overrides_are_forwarded_to_the_guided_launch(self):
+        from strata_cli.launch import cmd
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        parser = argparse.ArgumentParser()
+        cmd.add_parsers(parser.add_subparsers(dest="command"))
+        for flags, expected in ((["--set", "prefill=8192"], "--prefill"),
+                                (["--vram-reserve-mib", "8192"], "--vram-reserve-mib")):
+            with self.subTest(flags=flags), contextlib.redirect_stdout(Terminal()), \
+                    mock.patch.object(cmd.sys, "stdin") as stdin, \
+                    mock.patch("strata_cli.launch.catalog.Catalog", return_value=catalog()), \
+                    mock.patch.object(cmd, "_screens_missing", return_value=None), \
+                    mock.patch("strata_cli.launch.app.run_tui", return_value=0) as guided:
+                stdin.isatty.return_value = True
+                self.assertEqual(cmd.run_launch(parser.parse_args(["launch", *flags])), 0)
+                self.assertEqual(guided.call_args.kwargs["guided_extra"], {expected: "8192"})
+
     def test_no_presets_offers_the_two_ways_in(self):
         async def case(app, pilot, ctx):
             t = text_of(app)
@@ -145,6 +168,21 @@ class StartScreenTests(Base):
             self.assertEqual(FakeRunner.instances[0].s.name, "Office")
             self.assertEqual(app.result.profile, "launch-x")
         self.run_app(case)
+
+    def test_selecting_a_preset_uses_command_line_overrides_for_this_start(self):
+        original = {"--vram-reserve-mib": "4096", "--chunk": "1024"}
+        store.save(S.LaunchSettings(name="Office", family="qwen", model="IQ3_XXS", context=65536, extra=original))
+        ctx = make_ctx()
+        ctx.guided_extra = {"--vram-reserve-mib": "8192", "STRATA_PIN_BY_NEED": "1"}
+
+        async def case(app, pilot, screen_ctx):
+            await press(pilot, "enter")
+            await pilot.pause(0.6)
+            self.assertEqual(FakeRunner.instances[0].s.extra, {**original, **screen_ctx.guided_extra})
+            self.assertEqual(list(FakeRunner.instances[0].s.extra)[-2:], list(screen_ctx.guided_extra))
+            self.assertEqual(store.load("Office").extra, original)
+
+        self.run_app(case, ctx=ctx)
 
     def test_a_model_that_is_not_here_asks_before_downloading(self):
         store.save(S.LaunchSettings(name="Big", family="qwen", model="IQ3_XXS", context=65536))
@@ -479,6 +517,69 @@ class PicturesParallelTuning(Base):
             self.assertEqual(ctx.settings.vision, "cpu")
             self.assertIn("How many requests at the same time?", text_of(app))
         self.run_app(case)
+
+    def test_pictures_are_offered_and_on_for_a_qwen4_tier_on_a_fresh_intel_pc(self):
+        """rel0230 pass, fresh Intel B70 Terminal: "Yes, read pictures: not available for this model yet" (pictures off in the saved config). A Qwen4 tier on an Intel Arc card runs on strata-q4-lite, which reads
+        pictures itself: the screen offers them, on, with no engine installed and no feed kept."""
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from strata_control import qwen4_family as F
+        intel = {**HW_12, "gpus": [{"index": 0, "name": "Intel Arc Pro B70", "vram_gb": 32.0, "usable": True, "vendor": "intel", "arch": "bmg-g31"}]}
+        store.save(S.LaunchSettings(name="Q", family="qwen4-35b-a3b", model="Compact", context=131072))
+        with ExitStack() as st:
+            for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
+                      mock.patch("strata_control.shape_engine.planned_package", return_value=None),
+                      mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "windows-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True),
+                      mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"])):
+                st.enter_context(p)
+
+            async def case(app, pilot, ctx):
+                await press(pilot, "e")                                                     # edit the saved preset, then Enter through the steps to Pictures
+                for _ in range(8):
+                    if "Should the model read pictures?" in text_of(app):
+                        break
+                    await press(pilot, "enter")
+                t = flat(app)
+                self.assertIn("Should the model read pictures?", t)
+                self.assertNotIn("not available", t)
+                self.assertIn("Yes, read pictures", t)
+                self.assertEqual(app.screen.menu().index, 1)                         # "Yes" is preselected: pictures on
+            self.run_app(case, ctx=make_ctx(intel))
+
+    def test_the_pictures_screen_asks_the_catalog_with_the_family_so_a_linux_intel_pc_offers_qwen4_pictures(self):
+        """W1-3 (the 0.2.30 known issue): on LINUX the catalog says "no pictures on this Intel card" for every family that is not passed (T14, the Flash-Next route); Qwen4 (strata-q4-lite reads pictures itself) is
+        exempt only when the family is passed, and the screen did not pass it.  This runs the real screen with the catalog's Linux answer (the rule of Catalog.pictures_not_on_card, family-aware)."""
+        from contextlib import ExitStack
+        from strata_control import qwen4_family as F
+        from strata_cli.launch import catalog as catalog_mod
+        intel = {**HW_12, "gpus": [{"index": 0, "name": "Intel Arc Pro B70", "vram_gb": 32.0, "usable": True, "vendor": "intel", "arch": "bmg-g31"}]}
+        store.save(S.LaunchSettings(name="Q", family="qwen4-35b-a3b", model="Compact", context=131072))
+        asked = []
+
+        def linux_rule(self, family=None):                           # the real method's answer on Linux with an Intel engine that has no reader: True unless the family is exempt
+            asked.append(family)
+            return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b")
+        with ExitStack() as st:
+            for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
+                      mock.patch("strata_control.shape_engine.planned_package", return_value=None),
+                      mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "linux-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True),
+                      mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]), mock.patch.object(catalog_mod.Catalog, "pictures_not_on_card", linux_rule)):
+                st.enter_context(p)
+
+            async def case(app, pilot, ctx):
+                await press(pilot, "e")
+                for _ in range(8):
+                    if "Should the model read pictures?" in text_of(app):
+                        break
+                    await press(pilot, "enter")
+                t = flat(app)
+                self.assertNotIn("not available", t)
+                self.assertIn("Yes, read pictures", t)
+                self.assertEqual(app.screen.menu().index, 1)
+            self.run_app(case, ctx=make_ctx(intel))
+        self.assertIn("qwen4-35b-a3b", asked)                        # the screen passes the family
 
     def test_pictures_no_is_one_key_away(self):
         async def case(app, pilot, ctx):

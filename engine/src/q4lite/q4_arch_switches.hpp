@@ -13,6 +13,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#if defined(STRATA_USE_HIP)
+#include "q4_r9700_pf.hpp"
+#endif
 
 namespace strata::q4lite::arch {
 
@@ -108,13 +111,13 @@ inline bool moe_unified_on(int dev) {
 
 // PR 2.4: BF16 4-stream HC residual in prefill (exact mode keeps FP32 I.h)
 inline bool hc_bf16_on(int dev) {
-    static const bool req = sub_on("STRATA_Q4_HC_BF16", "STRATA_Q4_HC_BF16_EXACT");
-    if (!req) return false;
-    if (sub_exact("STRATA_Q4_HC_BF16_EXACT")) return false;
 #if defined(STRATA_USE_HIP)
     (void)dev;
     return false;
 #else
+    static const bool req = sub_on("STRATA_Q4_HC_BF16", "STRATA_Q4_HC_BF16_EXACT");
+    if (!req) return false;
+    if (sub_exact("STRATA_Q4_HC_BF16_EXACT")) return false;
     return cuda_cc_major(dev) >= 8;
 #endif
 }

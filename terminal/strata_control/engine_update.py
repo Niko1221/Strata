@@ -456,6 +456,10 @@ def summary(out: dict) -> str:
             elif status == "failed":
                 parts.append(f"{who} was not changed: {str(r.get('error', '')).rstrip('.')}")
             continue
+        if r.get("component") == "model-move":           # the one-time move of an installed Qwen4 model to the main engine
+            if status == "moved":
+                parts.append(str(r.get("note") or "A model now runs on the faster engine").rstrip("."))
+            continue
         name = {"engine": "Engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         if status == "updated":
             parts.append(f"{name} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else (r.get('installed_after') or {}).get('version', 'new')}")

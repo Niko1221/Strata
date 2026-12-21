@@ -150,6 +150,7 @@ void build_rope_table(int n_rot, const RopeScaling& sc, int max_pos, float* cos_
 }
 void rope_table_set(const float*, const float*, int, const RopeScaling&) {}   // the window keeps its own table
 void rope_table_release(const float*) {}
+bool rope_table_opted_in() { return false; }
 void native_q6_k_unpack(const void*) {}   // nothing packed on Metal
 
 }  // namespace strata::kernels

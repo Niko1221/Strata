@@ -1,7 +1,7 @@
 """Inkling-2-Mini's thinking is returned, in the field each API has for it, and the request's level reaches the template (the model's own numbers).
 
   chat completions   message.reasoning_content (stream: delta.reasoning_content); usage.completion_tokens_details.reasoning_tokens
-  Anthropic messages a content block {"type": "thinking", "thinking": text, "signature": ""} before the text (stream: thinking_delta)
+  Anthropic messages a content block {"type": "thinking", "thinking": text, "signature": "strata"} before the text (stream: thinking_delta)
   Responses          an output item {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": text}]}
                      (stream: response.reasoning_text.delta); usage.output_tokens_details.reasoning_tokens
 

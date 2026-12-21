@@ -312,9 +312,9 @@ class EngineOutputDecoding(FakeEngines, unittest.TestCase):
         text = text.replace('print("READY 4096 stop", flush=True)', bad, 1)
         script = Path(self.tmp.name) / "fake_strata.py"
         script.write_text(text, encoding="utf-8")
-        real = server.subprocess.Popen
-        self.popen_patch = mock.patch.object(server.subprocess, "Popen",
-                                             lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw))
+        real = server.popen
+        self.popen_patch = mock.patch.object(server, "popen",
+                                             lambda what, cmd, **kw: real(what, [sys.executable, str(script), *cmd[1:]], **kw))
         self.popen_patch.start()
         engine = StrataEngine("strata", [])
         self.engines = [engine]

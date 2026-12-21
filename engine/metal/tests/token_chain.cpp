@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
             vq.push_back(cx.alloc((size_t)MAXC * 2 * 256));
             ksc.push_back(cx.alloc(2 * (size_t)MAXC * 2 * 4));
             vsc.push_back(cx.alloc(2 * (size_t)MAXC * 2 * 4));
-            tail.push_back(cx.alloc(4 * 4 * 128));
+            tail.push_back(cx.alloc(4 * 16 * 128));
             dead.push_back(cx.alloc(4 * 128));
             pooled.push_back(cx.alloc(4 * (size_t)MB * 128));
         }

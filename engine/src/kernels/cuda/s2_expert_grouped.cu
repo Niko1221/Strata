@@ -1240,14 +1240,59 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
         ent_tok[at] = i / k_per_tok;
     }
 }
+__global__ void group_resident_wide_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
+                                           long long blob, unsigned long long* __restrict__ grp_ptr,
+                                           int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
+                                           int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
+    __shared__ int e_s[1024], first_s[1024], rank_s[1024], size_s[1024], gidx_s[1024], gstart_s[1025];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) e_s[i] = ids[i];
+    s2_sync_lds();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int e = e_s[i];
+        int first = i, rank = 0, size = 0;
+        for (int j = 0; j < i; ++j)
+            if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+        if (first == i)
+            for (int j = i; j < n; ++j) size += (e_s[j] == e);
+        first_s[i] = first;
+        rank_s[i] = rank;
+        size_s[i] = (first == i) ? size : 0;
+    }
+    s2_sync_lds();
+    if (threadIdx.x == 0) {
+        int gi = 0, acc = 0;
+        for (int j = 0; j < n; ++j)
+            if (first_s[j] == j) {
+                gidx_s[j] = gi;
+                gstart_s[gi] = acc;
+                grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                grp_start[gi] = acc;
+                acc += size_s[j];
+                ++gi;
+            }
+        grp_start[gi] = acc;
+        counts[0] = gi;
+        counts[1] = acc;
+    }
+    s2_sync_lds();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int at = gstart_s[gidx_s[first_s[i]]] + rank_s[i];
+        ent_dst[at] = i;
+        ent_tok[at] = i / k_per_tok;
+    }
+}
 }  // namespace
 
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
-    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
-    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                               grp_start, counts, ent_dst, ent_tok);
+    if (n < 1 || n > 1024) { std::fprintf(stderr, "moe_group_resident: n must be 1..1024\n"); std::exit(1); }
+    if (n <= 128)
+        group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+                                                                   grp_start, counts, ent_dst, ent_tok);
+    else
+        group_resident_wide_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+                                                                        grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
 
@@ -1292,6 +1337,16 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (max_group > 6 * GMAX) gu_grouped_t_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
                 if (max_group > 7 * GMAX) gu_grouped_t_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
 #endif
+#if STRATA_VERIFY_MAX_T > 64
+                if (max_group > 8 * GMAX)  gu_grouped_t_kernel<8 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 9 * GMAX)  gu_grouped_t_kernel<9 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 10 * GMAX) gu_grouped_t_kernel<10 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 11 * GMAX) gu_grouped_t_kernel<11 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 12 * GMAX) gu_grouped_t_kernel<12 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 13 * GMAX) gu_grouped_t_kernel<13 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 14 * GMAX) gu_grouped_t_kernel<14 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 15 * GMAX) gu_grouped_t_kernel<15 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
             }
         } else {
             gu_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
@@ -1307,6 +1362,16 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (max_group > 5 * GMAX) gu_grouped_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
                 if (max_group > 6 * GMAX) gu_grouped_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
                 if (max_group > 7 * GMAX) gu_grouped_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+                if (max_group > 8 * GMAX)  gu_grouped_kernel<8 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 9 * GMAX)  gu_grouped_kernel<9 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 10 * GMAX) gu_grouped_kernel<10 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 11 * GMAX) gu_grouped_kernel<11 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 12 * GMAX) gu_grouped_kernel<12 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 13 * GMAX) gu_grouped_kernel<13 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 14 * GMAX) gu_grouped_kernel<14 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 15 * GMAX) gu_grouped_kernel<15 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
 #endif
             }
         }
@@ -1359,6 +1424,16 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (max_group > 6 * GMAX) down_grouped_t_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
                 if (max_group > 7 * GMAX) down_grouped_t_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
 #endif
+#if STRATA_VERIFY_MAX_T > 64
+                if (max_group > 8 * GMAX)  down_grouped_t_kernel<8 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 9 * GMAX)  down_grouped_t_kernel<9 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 10 * GMAX) down_grouped_t_kernel<10 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 11 * GMAX) down_grouped_t_kernel<11 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 12 * GMAX) down_grouped_t_kernel<12 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 13 * GMAX) down_grouped_t_kernel<13 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 14 * GMAX) down_grouped_t_kernel<14 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 15 * GMAX) down_grouped_t_kernel<15 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
             }
         } else {
             down_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
@@ -1373,6 +1448,16 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (max_group > 5 * GMAX) down_grouped_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
                 if (max_group > 6 * GMAX) down_grouped_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
                 if (max_group > 7 * GMAX) down_grouped_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+                if (max_group > 8 * GMAX)  down_grouped_kernel<8 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 9 * GMAX)  down_grouped_kernel<9 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 10 * GMAX) down_grouped_kernel<10 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 11 * GMAX) down_grouped_kernel<11 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 12 * GMAX) down_grouped_kernel<12 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 13 * GMAX) down_grouped_kernel<13 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 14 * GMAX) down_grouped_kernel<14 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 15 * GMAX) down_grouped_kernel<15 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
 #endif
             }
         }

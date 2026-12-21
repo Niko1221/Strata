@@ -394,14 +394,12 @@ template <> struct X16<T_Q3_K> {
 template <int UNIT>
 static inline float unit_combine16(thread const half* q, float4 sc, thread const half* xs, thread const float* xsum) {
     constexpr int H = UNIT / 2;
-    half s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    half2 s0 = half2(0.0h), s1 = half2(0.0h);
     for (int j = 0; j < H; j += 2) {
-        s0 = fma(q[j], xs[j], s0);
-        s1 = fma(q[j + 1], xs[j + 1], s1);
-        s2 = fma(q[H + j], xs[H + j], s2);
-        s3 = fma(q[H + j + 1], xs[H + j + 1], s3);
+        s0 = fma(half2(q[j], q[j + 1]), half2(xs[j], xs[j + 1]), s0);
+        s1 = fma(half2(q[H + j], q[H + j + 1]), half2(xs[H + j], xs[H + j + 1]), s1);
     }
-    return sc.x * float(s0 + s1) + sc.y * float(s2 + s3) - (sc.z * xsum[0] + sc.w * xsum[1]);
+    return sc.x * float(s0.x + s0.y) + sc.y * float(s1.x + s1.y) - (sc.z * xsum[0] + sc.w * xsum[1]);
 }
 // a 32-bit word of nibble bytes (the K-quants' mask trick) split into two 16-bit halves: the bytes come out with the
 // factors 1, 2^8, 1, 2^8 - the 2^-8 plane, which half holds (values <= 31 * 256)
@@ -587,11 +585,14 @@ template <> struct X16<T_Q2_K> {
 template <> struct Dec16<T_Q8_0> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + u * 34;
-        device const ushort* p = (device const ushort*)(b + 2);
-        for (int j = 0; j < 16; ++j) {
-            const ushort v = p[j];
-            q[2 * j] = half(as_type<char>(uchar(v & 255)));
-            q[2 * j + 1] = half(as_type<char>(uchar(v >> 8)));
+        device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
+        for (int v = 0; v < 4; ++v) {
+            const ushort4 w = ushort4(p[v]);
+            for (int k = 0; k < 4; ++k) {
+                const ushort x = w[k];
+                q[8 * v + 2 * k]     = half(as_type<char>(uchar(x & 255)));
+                q[8 * v + 2 * k + 1] = half(as_type<char>(uchar(x >> 8)));
+            }
         }
         const float d = rdh(b);
         sc = float4(d, d, 0.0f, 0.0f);

@@ -1,4 +1,4 @@
-// src/q4lite/q4_rdna23.hpp - Per-device Real-Card Guard and config knobs for STRATA_RDNA23 (RX 7900 XT gfx1100 & RX 6700 XT gfx1031).
+// src/q4lite/q4_rdna23.hpp - Per-device Real-Card Guard and config knobs for STRATA_RDNA23 (RX 7900 XT gfx1100 & RX 6700 XT / RX 6750 XT / RX 6700 gfx1031, all Navi 22).
 //
 // Off by default (STRATA_RDNA23=1 enables). When off or on any other GPU, existing code paths run 100% unchanged.
 #pragma once
@@ -8,7 +8,7 @@ namespace strata::q4lite::gpu {
 struct Rdna23DeviceConfig {
     bool active = false;
     bool is_rdna3 = false;   // RX 7900 XT (gfx1100)
-    bool is_rdna2 = false;   // RX 6700 XT (gfx1031)
+    bool is_rdna2 = false;   // RX 6700 XT / RX 6750 XT / RX 6700 (gfx1031, Navi 22)
     bool exact = false;      // STRATA_RDNA23_EXACT=1
 };
 

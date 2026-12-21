@@ -38,6 +38,13 @@ int main() {
     const int64_t edge_free = reserve_b + (kLateAllocMib * MiB) + min_slots * blob;
     check(auto_cache_slots(edge_free, reserve_b, blob, min_slots).late_priced, "exactly min_slots after the late allocation: priced");
     check(!auto_cache_slots(edge_free - 1, reserve_b, blob, min_slots).late_priced, "one byte less: the old sizing");
+    // cap_auto_cache_slots: never allocate phantom slots past n_layers * n_expert when no profile is loaded
+    check(cap_auto_cache_slots(14357, 0, 10240) == 10240, "profile-less full-VRAM pack caps at model experts (10240)");
+    check(cap_auto_cache_slots(6000, 0, 10240) == 6000, "profile-less partial-VRAM fit stays unchanged");
+    check(cap_auto_cache_slots(14357, 4096, 10240) == 4096, "loaded profile smaller than model still wins");
+    check(cap_auto_cache_slots(14357, 10240, 10240) == 10240, "loaded full profile equals model cap");
+    check(cap_auto_cache_slots(14357, 0, 0) == 14357, "unknown/zero model expert count leaves slots uncapped");
+    check(cap_auto_cache_slots(0, 0, 10240) == 0 && cap_auto_cache_slots(-5, 0, 10240) == 0, "non-positive slots clamp to 0");
     std::printf("auto_cache_test: %d checks passed\n", checks);
     return 0;
 }

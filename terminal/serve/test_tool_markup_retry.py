@@ -150,6 +150,34 @@ class ReportShapes(unittest.TestCase):
         self.assertEqual("".join(e.text for e in out if e.kind == "content"), raw)
 
 
+class EmptyEnvelopeBesideACall(unittest.TestCase):
+    """An empty `<tool_call></tool_call>` in a reply that also has a real call is dropped, not sent as answer text."""
+    EMPTY = "<tool_call>\n</tool_call>"
+
+    def sent(self, raw, step=0):
+        out, hold = run_hold(raw, step)
+        out += hold.release()                           # the server's end-of-reply flush
+        return "".join(e.text for e in out if e.kind == "content"), [e for e in out if e.kind == "tool_call"]
+
+    def test_dropped_before_or_after_the_call_whole_or_in_pieces(self):
+        real = call("read", file_path="a")
+        for step in (0, 1, 5):
+            for name, raw, want in [("before", "Looking.\n\n" + self.EMPTY + "\n" + real, "Looking."),
+                                    ("after", real + "\n" + self.EMPTY, ""),
+                                    ("two", self.EMPTY + "\n" + self.EMPTY + "\n" + real, "")]:
+                with self.subTest(name=name, step=step):
+                    text, calls = self.sent(raw, step)
+                    self.assertEqual((text.strip(), len(calls)), (want, 1))
+
+    def test_kept_without_a_call_so_the_retry_sees_it(self):
+        text, calls = self.sent(self.EMPTY)
+        self.assertEqual((text, calls), (self.EMPTY, []))
+
+    def test_other_markup_beside_a_call_is_still_sent(self):
+        text, _ = self.sent(call("nope", a=1) + "\n" + call("read", file_path="a"))
+        self.assertIn("<function=nope>", text)
+
+
 class Scripted(MockEngine):
     """Each generate() call (a pass, the retry included) gets the next text; the last one repeats."""
 
@@ -347,6 +375,24 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         # With strata_min_completion_tokens=2048, ~1600 remaining room < 2048 raises ContextOverflow so Harness compacts:
         with self.assertRaises(ContextOverflow):
             svc.prepare(big_msg, None, {}, 4096, req={"strata_min_completion_tokens": 2048})
+
+    def test_qwen4_family_arms_tool_markup_hold(self):
+        tok = ByteTokenizer()
+        bad = "Let me check.\n<tool_call>\n<function=psh>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        good = "<tool_call>\n<function=pwsh>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        eng = Scripted(tok, ["</think>\n\n" + bad, good])
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.family = "qwen4"
+        evs, done = [], None
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+            if kind == "event":
+                evs.append(payload)
+            elif kind == "done":
+                done = payload
+        calls = [e.call.name for e in evs if e.kind == "tool_call"]
+        self.assertEqual(calls, ["pwsh"])
+        self.assertIsNotNone(done.get("tool_markup_retry"))
+        self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
 
 
 if __name__ == "__main__":
