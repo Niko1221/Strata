@@ -262,7 +262,24 @@ class MuseDialect:
                     out.append(("reasoning", self.buf[:i]))
                     self.buf = self.buf[i:]
                     return True
-                self.state = "content"
+                close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
+                j = self.buf.find(close, len(tag))
+                k, btag = _earliest(self.buf, (EOM, EOT))
+                if k >= 0 and (j < 0 or k < j):                  # unclosed/quoted opener ended at the channel boundary
+                    out.append(("reasoning", self.buf[:k]))
+                    self.buf = self.buf[k + len(btag):]
+                    self.state = "lead" if btag == EOM else "end"
+                    return True
+                if j < 0:
+                    return False                                 # wait for closing tag or channel boundary
+                block = self.buf[:j + len(close)]
+                self.buf = self.buf[j + len(close):]
+                calls = calls_in(block)
+                if calls:
+                    for c in calls:
+                        out.append(("content", c))
+                else:
+                    out.append(("reasoning", block))             # non-call tag block stays inside reasoning
                 return True
             return self._pass(out, "reasoning", (EOM, EOT, TOOL_OPEN, CALLS_OPEN))
         if self.state == "content":
@@ -354,7 +371,13 @@ class MuseDialect:
             self.state = "lead" if tag == EOM else "end"
             return True
         close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
-        j = self.buf.find(close)
+        j = self.buf.find(close, len(tag))
+        k, btag = _earliest(self.buf, (EOM, EOT))
+        if k >= 0 and (j < 0 or k < j):
+            out.append(("content", self.buf[:k]))
+            self.buf = self.buf[k + len(btag):]
+            self.state = "lead" if btag == EOM else "end"
+            return True
         if j < 0:
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]

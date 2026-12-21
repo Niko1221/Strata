@@ -313,5 +313,66 @@ class ForceEffortAndBudgetTest(unittest.TestCase):
         self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "The answer.")
 
 
+class UnclosedTagBoundaryTest(unittest.TestCase):
+    def test_quoted_tool_call_in_reasoning_does_not_swallow_following_call(self):
+        real_call = ('<atem:function_calls>\n'
+                     '<atem:invoke name="write_note">\n'
+                     '<atem:parameter name="title">tagtest</atem:parameter>\n'
+                     '<atem:parameter name="body">keep <tool_call> intact</atem:parameter>\n'
+                     '</atem:invoke>\n</atem:function_calls>')
+        text = (" to=self" + MSG
+                + "We need body literally set to 'keep <tool_call> intact'.\n"
+                + "Example:\n" + real_call + "<|eom|>"
+                + " to=commentary" + MSG + "Calling write_note.<|eom|>"
+                + " to=write_note" + MSG + real_call + "<|eot|>")
+        tools = [{"name": "write_note", "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "body": {"type": "string"}}}}]
+        for size in (1, 2, 3, 5, 7, 17, len(text)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(text), size):
+                ev += p.feed(text[i:i + size])
+            ev += p.finish()
+            calls = [e.call for e in ev if e.kind == "tool_call"]
+            self.assertEqual([c.name for c in calls], ["write_note"], size)
+            self.assertEqual(calls[0].arguments, {"title": "tagtest", "body": "keep <tool_call> intact"}, size)
+            content = "".join(e.text for e in ev if e.kind == "content")
+            self.assertNotIn("<|eom|>", content, size)
+            self.assertNotIn("to=write_note", content, size)
+
+    def test_unclosed_tool_call_in_content_stops_at_channel_boundary(self):
+        real_call = ('<atem:function_calls><atem:invoke name="write_note">'
+                     '<atem:parameter name="title">t</atem:parameter>'
+                     '<atem:parameter name="body">ok</atem:parameter>'
+                     '</atem:invoke></atem:function_calls>')
+        text = (" to=commentary" + MSG + "Literal <tool_call> tag here." + "<|eom|>"
+                + " to=write_note" + MSG + real_call + "<|eot|>")
+        for size in (1, 5, len(text)):
+            got = chunks(text, size)
+            # merge() splits before any content chunk starting with <tool_call>
+            self.assertEqual(got, [("content", "Literal "),
+                                   ("content", "<tool_call> tag here."),
+                                   ("content", whole("write_note", '{"title": "t", "body": "ok"}'))], size)
+        tools = [{"name": "write_note", "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "body": {"type": "string"}}}}]
+        for size in (1, 5, len(text)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(text), size):
+                ev += p.feed(text[i:i + size])
+            ev += p.finish()
+            content = "".join(e.text for e in ev if e.kind == "content")
+            self.assertEqual(content, "Literal <tool_call> tag here.", size)
+            calls = [e.call for e in ev if e.kind == "tool_call"]
+            self.assertEqual([(c.name, c.arguments) for c in calls],
+                             [("write_note", {"title": "t", "body": "ok"})], size)
+
+    def test_closed_non_call_tool_tag_stays_in_reasoning(self):
+        text = " to=self" + MSG + "saw <tool_call>not a call</tool_call> in docs<|eom|> to=user" + MSG + "Done.<|eot|>"
+        self.assertEqual(chunks(text),
+                         [("reasoning", "saw <tool_call>not a call</tool_call> in docs"),
+                          ("content", "Done.")])
+
+
 if __name__ == "__main__":
     unittest.main()
