@@ -68,10 +68,10 @@ Operations:
 |---|---|---|---|
 | #10460 | @cobra91 | engine subtree merged as opt-in `strata-glimmer`; Split-KV GQA-16 and the CPU vision encoder compiled into `strata-muse`; selector/DFlash-2 reference for our drafter | commit and PR body |
 | #10497 | @javanoo6 | packed-INT4 weights ported as GGUF type Q4_M (id 44) with bit-exact reader + tests; the third engine itself stays out (single product) | commit `fc6dd829c` |
-| #55 | @aiordanescu | HIP work reviewed; our engine keeps its CUDA/HIP entry point | PR body |
+| #55 | @aiordanescu | HIP/RDNA2 enablement merged: MUSE_HOST_EMBED, MUSE_INTERLEAVE tiered FFN, wave32 Q4_K HIP kernels, MUSE_CPU_FFN, MUSE_HIP_GRAPH, MUSE_PREFILL_DUTY, QUIT deadlock fix, muse_sampling.hpp extraction | commit `279eeac91` |
 | #57, #58 | @aiordanescu | reader-fallback and tool-image findings feeding the vision/error paths | port planned with the image marker |
 | #59 | @aiordanescu | planted-word SWA idea adapted as an absolute oracle in tests | PR body |
-| #60 | @aiordanescu | unified-glimmer/HIP observations; reviewed, not merged (still open, conflicting) | PR body |
+| #60 | @aiordanescu | unified glimmer build + HIP path merged (CUDA-or-HIP CMake gating, glimmer_config/protocol splits, hip/ kernel stack, HIP GlimmerEngine, protocol/greedy tests); gfx1030 execution is the open follow-up | commit `64b9219f5` |
 | #63 | @aiordanescu | declared-string type resolution ported (alias-aware), nested opener bug fixed here | commit `e08c031f1` |
 | #70 | @zacharyblasczyk | CUDA unit suite; the assertions are ported as `engine/src/museglimmer/tests/muse_unit_tests.cu` | commit `8092975d7` |
 | #10460, #10562 | @dlaszlo | SWA wraparound and Q4_0 selector-codebook reproductions (the SWA ring clamp and BF16 selector conversion answer them) and the boundary-token OCR result behind the vision boundary pair | named in the fix commits and PR body |
