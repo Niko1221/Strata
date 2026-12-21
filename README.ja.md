@@ -1,5 +1,7 @@
 ﻿# Hakua / Strata
 
+![Strata Hakua / はくあ v0.13.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_1_banner.png)
+
 > Windows 版の `Strata-0.13.1-windows-x64-setup.exe` は未公開のテスト候補です。
 
 ## Windows と Ubuntu の CUDA 版
