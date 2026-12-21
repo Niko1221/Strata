@@ -310,6 +310,30 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
+// NCX_SAMPLE_GPU=1: ncx_sample over the candidates the GPU kept (every logit within the cut of the row's best).
+// An entry left out is below exp(-20) of the best token; the default min_p (0.005) drops those anyway, so the draw is the same.
+static int ncx_sample_cands(const int32_t* ids, const float* vals, int n, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    static thread_local std::vector<int> ord;
+    ord.resize((size_t)n);
+    for (int i = 0; i < n; ++i) ord[(size_t)i] = i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return vals[a] > vals[b] || (vals[a] == vals[b] && ids[a] < ids[b]); });
+    if (top_k > 0) n = std::min(n, top_k);
+    static thread_local std::vector<double> p;
+    p.resize((size_t)n);
+    const double mx = vals[ord[0]];
+    double sum = 0;
+    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((vals[ord[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
+    for (int i = 0; i < n; ++i) p[(size_t)i] /= sum;
+    int keep = n;
+    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return ids[ord[(size_t)i]]; }
+    return ids[ord[0]];
+}
+
 static std::string ncx_pct_decode(const std::string& s) {
     std::string o;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -827,8 +851,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             continue;
         }
         // ---- decode ----
+        static const bool gpu_cands = std::getenv("NCX_SAMPLE_GPU") && std::atoi(std::getenv("NCX_SAMPLE_GPU")) != 0;
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
+            if (gpu_cands) {  // the GPU keeps the entries within 20 x temperature of the best; a flatter row takes the full copy below
+                e.row_cands(1, 20.f * std::max(temp, 0.05f), false);
+                const int cnt = e.h_cand_cnt[0];
+                if (cnt >= 1 && cnt <= Engine::CAND_CAP) return ncx_sample_cands(e.h_cand_ids.data(), e.h_cand_val.data(), cnt, temp, top_p, min_p, top_k, rng);
+            }
             CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
         };
