@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include "glimmer_protocol.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -415,14 +416,6 @@ bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std
     }
     if (out.empty()) { err = "had no ids"; return false; }
     return true;
-}
-
-void emit_done16(long long produced, size_t prompt_n, double pp_ms, double dec_ms,
-                 const char* finish, int drafts_acc, int drafts_off, int cached_n,
-                 int fresh_n) {
-    std::printf("DONE %lld %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",
-                produced, prompt_n, pp_ms, dec_ms, finish,
-                drafts_acc, drafts_off, cached_n, fresh_n);
 }
 
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
@@ -1404,6 +1397,9 @@ void print_usage() {
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N]\n"
               << "                 [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1]\n"
+#ifdef STRATA_GLIMMER_HIP
+              << "                 [--tier-hot N] [--tier-slots N] [--chunk N] [--draft-tokens N]\n"
+#endif
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
@@ -1432,6 +1428,9 @@ int main(int argc, char** argv) {
         std::string image_cache_dir;
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
+#ifdef STRATA_GLIMMER_HIP
+        HipOptions hip;
+#endif
         int split_layer = 0;
         int max_batch = 1;
         std::vector<int32_t> cli_ids;
@@ -1442,6 +1441,12 @@ int main(int argc, char** argv) {
             if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
             else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+#ifdef STRATA_GLIMMER_HIP
+            else if (a == "--tier-hot" && i + 1 < argc) hip.hot_layers = std::stoi(argv[++i]);
+            else if (a == "--tier-slots" && i + 1 < argc) hip.slots = std::stoi(argv[++i]);
+            else if (a == "--chunk" && i + 1 < argc) hip.chunk = std::stoi(argv[++i]);
+            else if (a == "--draft-tokens" && i + 1 < argc) hip.draft_tokens = std::stoi(argv[++i]);
+#endif
             else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
             else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
@@ -1507,7 +1512,11 @@ int main(int argc, char** argv) {
                              mmproj_path, mmproj_keep_ram,
                              image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
                              split_layer,
-                             max_batch);
+                             max_batch
+#ifdef STRATA_GLIMMER_HIP
+                             , hip
+#endif
+                             );
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));

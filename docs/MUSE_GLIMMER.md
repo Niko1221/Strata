@@ -1,8 +1,9 @@
 # Muse Glimmer 30B / 1.5-30B (`strata-glimmer`)
 
-`strata-glimmer` is the unified CUDA engine for dense 52-layer Muse Glimmer GGUF packs
-(`muse-glimmer`), with optional DFlash-2 speculative decoding, native CPU/RAM vision encoding
-(`--mmproj`), sliding-window KV ring allocation, continuous batching, and dual-GPU layer splitting.
+`strata-glimmer` is the unified CUDA and AMD HIP (`gfx1030` RDNA2) engine for dense 52-layer
+Muse Glimmer GGUF packs (`muse-glimmer`), with optional DFlash-2 speculative decoding, native
+CPU/RAM vision encoding (`--mmproj`), sliding-window KV ring allocation, and (on CUDA) continuous
+batching and dual-GPU layer splitting.
 
 ## Building
 
@@ -18,9 +19,26 @@ cmake -S engine -B engine/build -G Ninja \
 cmake --build engine/build --target strata-glimmer glimmer_unit_tests
 ```
 
-Currently `strata-glimmer` is CUDA-only (`STRATA_ENABLE_CUDA=ON`, `STRATA_HIP_GFX906=OFF`).
-The AMD RDNA2 helper modules from earlier HIP work remain staged under
-`engine/src/glimmer/hip/` (see [Staged HIP helpers](#staged-hip-helpers) below).
+For AMD HIP (RDNA2 `gfx1030`, single GPU, fixed KV `fp16`/`q8_0`/`q4_0`, `--batch 1`):
+
+```sh
+cmake -S engine -B engine/build-hip -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_BUILD_GLIMMER=ON \
+  -DSTRATA_BUILD_TESTS=ON
+cmake --build engine/build-hip --target strata-glimmer \
+  glimmer_sampling_test glimmer_prefix_test glimmer_tier_test glimmer_protocol_test
+# When -DSTRATA_MUSE_CPU_FFN=ON is set, also build glimmer_cpu_ffn_test.
+ctest --test-dir engine/build-hip -R '^glimmer_' --output-on-failure
+```
+
+Add `-DSTRATA_MUSE_CPU_FFN=ON` on Linux x86-64 (requires AVX2/FMA/F16C, OpenMP, and no
+`STRATA_ISA_FLOOR`) to build the optional CPU cold-FFN decode library and `glimmer_cpu_ffn_test`.
+The hardened HIP integration has not yet been re-compiled or executed on `gfx1030` hardware
+since the rebase onto `38714eb6f`. `STRATA_HIP_GFX906=ON` is excluded.
 
 ## Running it
 
@@ -45,12 +63,16 @@ strata-glimmer --export-tokenizer MODEL.gguf DIR
 | `--elastic 0\|1` | `0` | virtual-memory elastic KV mapping (`on`/`true` accepted); disabled when `--batch > 1` |
 | `--kv-init N` | `4096` | initial mapped KV positions when `--elastic 1` (minimum `256`) |
 | `--batch N` | `1` | continuous-batching slot count (clamped `1..64`; `BGEN` uses `fp16` or `q8_0` KV) |
-| `--split-layer N` | `0` (auto) | manual layer split between GPU 0 and GPU 1 when `--gpus 2` |
+| `--split-layer N` | `0` (auto) | manual layer split between GPU 0 and GPU 1 when `--gpus 2` (CUDA only) |
+| `--tier-hot N` | `-1` (all resident) | HIP only: number of resident FFN layers before streaming cold layers from pinned RAM |
+| `--tier-slots N` | `4` | HIP only: prefetch scratch slots for cold FFN layers (`2..8`) |
+| `--chunk N` | `128` | HIP only: prefill batch chunk size (`16..65535`) |
+| `--draft-tokens N` | `4` | HIP only: DFlash-2 draft tokens proposed per round (`1..15`) |
 | `--mmproj PATH` | unset | optional native CPU/RAM vision projector GGUF (`--mmproj-ram 0\|1` is accepted with parsed default `1`, currently ineffective) |
-| `--image-cache-mib N` | `512` | in-memory image projection cache budget (MiB) |
-| `--image-cache-dir DIR` | unset | optional on-disk image projection cache directory |
-| `--image-cache-disk-mib N` | `2048` | on-disk image projection cache budget (MiB) |
-| `--image-cache-disk-days N` | `30` | on-disk image projection cache retention (days) |
+| `--image-cache-mib N` | `512` | CUDA only: in-memory image projection cache budget (MiB); ignored on HIP |
+| `--image-cache-dir DIR` | unset | CUDA only: optional on-disk image projection cache directory; ignored on HIP |
+| `--image-cache-disk-mib N` | `2048` | CUDA only: on-disk image projection cache budget (MiB); ignored on HIP |
+| `--image-cache-disk-days N` | `30` | CUDA only: on-disk image projection cache retention (days); ignored on HIP |
 | `--ids CSV` | unset | comma-separated prompt token IDs for CLI one-shot runs |
 | `--max-tokens N` | `128` | maximum tokens to generate in CLI one-shot runs |
 | `--temp T` | `0` | sampling temperature for CLI one-shot runs |
@@ -91,10 +113,11 @@ The pack's `attention.sliding_window_pattern` marks 39 of 52 layers as windowed 
 and 13 layers as full attention. Only windowed layers apply RoPE to Q and K; full-attention layers
 use normalized Q and K without rotation (NoPE).
 
-For windowed layers, `compute_swa_ring_caps(max_ctx, sw_win, max_write_t)` chooses the smallest
+On CUDA, for windowed layers, `compute_swa_ring_caps(max_ctx, sw_win, max_write_t)` chooses the smallest
 power-of-two physical ring capacity `>= sw_win + max_write_t`. When that value reaches or exceeds
 `max_ctx`, wrapping is disabled and storage is linear. For example, at `--capacity 8192` and
 `GLIMMER_PREFILL_CHUNK=256`, `2048 + 256 = 2304` rounds up to a **4096-cell** physical ring.
+On HIP, windowed layers allocate `min(ctx, swa + chunk - 1)` cells directly (no power-of-two rounding).
 
 ## Serve protocol (`--serve`)
 
@@ -112,7 +135,7 @@ Solo `GEN` responses may emit `RESUME <cached_tokens>` before `PP`/`T` lines:
 RESUME <cached_tokens>
 PP <done> <total> <ms> <tok/s>
 T <id>
-DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <offered> <cached>
+DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <offered> <cached> 0 0 0 0 0.0 <fresh> 0
 ```
 
 Continuous-batching requests use `BGEN <slot> ...`, `BADM <slot> <active>`, `BT <slot> <id>`,
@@ -139,8 +162,14 @@ Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimme
     python3 engine/tests/muse_tools.py
   ```
 - RDNA2 streaming client probe: `engine/tests/muse_rdna2/client.py`.
-- `engine/tests/muse_hip_greedy.py` is currently an unintegrated staged HIP harness awaiting
-  rebase of external PR #60 onto `strata-glimmer`.
+- HIP host C++ tests (registered with CTest when `STRATA_ENABLE_HIP=ON` and `STRATA_BUILD_TESTS=ON`):
+  `engine/tests/muse_sampling.cpp`, `engine/tests/muse_prefix.cpp`, `engine/tests/muse_tier.cpp`,
+  `engine/tests/muse_protocol.cpp`, and (with `STRATA_MUSE_CPU_FFN=ON`) `engine/tests/muse_cpu_ffn.cpp`.
+- HIP serve greedy/speculative harness: `engine/tests/muse_hip_greedy.py` (tests draft lengths
+  `1`, `4`, and `15` with `ignore_eos=1` and bounded deadlines).
+- `gfx1030` fixed greedy reference regression: `engine/tests/muse_rdna2/greedy.py` and
+  `engine/tests/muse_rdna2/greedy.json` (historical records in
+  `docs/bench-results/glimmer-hip-gfx1030-128k/`).
 
 ## Cleanroom and codebook tables
 
@@ -148,15 +177,21 @@ Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimme
 GGUF quant header [`engine/include/strata/quant/strata-quant-common.h`](../engine/include/strata/quant/strata-quant-common.h)
 (licence text: [`engine/third_party/ggml/LICENSE`](../engine/third_party/ggml/LICENSE)).
 
-## Staged HIP helpers
+## HIP RDNA2 backend
 
-The following helper modules from earlier RDNA2 (`gfx1030`) work are staged under
-`engine/src/glimmer/hip/` but are **not** yet wired into a buildable HIP `strata-glimmer` target:
+The single-GPU AMD HIP backend lives under `engine/src/glimmer/hip/`:
 
-- `muse_q4_hip.cuh`
-- `muse_cpu.cpp` and `muse_cpu_q8.hpp`
-- `nc_elastic_hip.hpp`
+- `glimmer_hip.cu`, `muse_impl.cuh`, `muse_dflash.cuh`, `muse_graph.cuh`
+- `muse_sampling.hpp`, `muse_prefix.hpp`, `muse_tier.hpp`
+- `muse_q4_hip.cuh`, `muse_cpu.cpp`, `muse_cpu_q8.hpp`, `nc_elastic_hip.hpp`
 - [`LICENSE.gufo`](../engine/src/glimmer/hip/LICENSE.gufo) (MIT notice for Gufo DFlash reference)
+
+HIP shares `glimmer_config.hpp`, `glimmer_protocol.hpp` (`emit_done16`), `glimmer_main.cpp`,
+`glimmer_vision.cpp`, and `nc_iq_tables.hpp` (MIT-attributed IQ4_NL table from
+`strata-quant-common.h`). Current HIP limitations: single GPU only (`--gpus 1`), `--batch 1`,
+fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block RMS norm /
+image-embedding ingest aligned with CUDA. Re-compilation and real-GPU validation on `gfx1030`
+(including Golden-36 KLD/top-1) remain pending after this hardening pass.
 
 Reference works credited in earlier drafts include LeoStehlik/skeptikal-strata and Francesco Moca's
 Gufo extension. No model weights or external worker binaries are bundled.

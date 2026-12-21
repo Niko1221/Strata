@@ -72,6 +72,18 @@ int main() {
         check_dot(w, q, blocks);
     }
 
+    // A NaN or infinite activation must reach the result, never a finite code.
+    for (float bad : {std::nanf(""), INFINITY, -INFINITY}) {
+        for (int at : {0, 131, 255}) {
+            float x[256];
+            std::fill_n(x, 256, 1.f);
+            x[at] = bad;
+            muse_cpu_q8::quantize(x, q[0]);
+            check(std::isnan(muse_cpu_q8::dot(w, q, 1)), "non-finite activation in one block");
+            check(std::isnan(muse_cpu_q8::dot(w, q, blocks)), "non-finite activation in a row");
+        }
+    }
+
     // Compare the complete gated FFN, including both quantization stages.
     constexpr int n = 512, ff = 1280, count = n * ff / 256;
     std::vector<uint8_t> matrices(3 * count * 144);
