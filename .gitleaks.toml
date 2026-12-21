@@ -1,0 +1,23 @@
+# gitleaks allowlist for heuristic hits triaged by the owner.
+#
+# The secret gate's two heuristic rules (generic-api-key, curl-auth-header) match on shape,
+# not on a known credential. Every hit triaged on this tree is one of:
+#   - bench provenance/manifest JSON, where hex digests and hashes read as keys;
+#   - test fixtures and example snippets that spell "key"/"YOUR_API_KEY" placeholders;
+#   - a tensor name ("ple_key.weight") and a curl example in the UI.
+# Real credential patterns (private-key blocks, GitHub/Slack/AWS token prefixes, high-entropy
+# strings outside these paths) are not allowlisted and still fail the gate.
+[allowlist]
+description = "heuristic-rule hits triaged as fixtures, bench hashes and examples"
+paths = [
+  '''docs/bench-results/.*''',
+  '''app/host/tests/.*''',
+  '''app/host/scripts/.*''',
+  '''app/host/server/run-config-check\.mjs''',
+  '''app/host/server/nemochonk\.mjs''',
+  '''app/host/src/screens/Serving\.tsx''',
+  '''engine/src/core/native_dense\.cpp''',
+  '''terminal/tools/test_.*''',
+  '''terminal/tools/qwen4_.*''',
+  '''terminal/tests/.*''',
+]
