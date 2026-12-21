@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 
 using namespace strata::core;
@@ -27,6 +28,101 @@ void touch(const fs::path& p) { std::ofstream(p) << "x"; }
 }  // namespace
 
 int main() {
+    {
+        const fs::path root = fs::temp_directory_path() / ("strata-spill-generation-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{21, 91};
+        const std::string a(32, 'a'), b(32, 'b');
+        const std::vector<int32_t> prompt{1, 2, 3, 4};
+        auto image = [&](const std::string& generation) {
+            SavedConversation s;
+            s.cache_generation = generation;
+            s.live.ids = {1, 2, 3};
+            s.live.gdn.resize(512, 1);
+            return s;
+        };
+        std::string error;
+        auto best = [&](const ConversationSpill& spill, const std::string& generation) {
+#ifdef STRATA_WITH_LOOP
+            return spill.best(prompt, {}, true, 0, generation);
+#else
+            return spill.best(prompt, {}, true, generation);
+#endif
+        };
+        {
+            ConversationSpill spill;
+            check(spill.open(root, 16 << 20, error, nullptr, &id) &&
+                  spill.put(image(a), id, error) && spill.put(image(b), id, error) &&
+                  spill.put(image(""), id, error) && spill.size() == 3,
+                  "identical histories in different generations are stored separately");
+        }
+        {
+            ConversationSpill spill;
+            size_t adopted = 0;
+            check(spill.open(root, 16 << 20, error, nullptr, &id, &adopted) && adopted == 3,
+                  "legacy and tagged files retain their scopes after restart");
+            const auto match = best(spill, a);
+            check(match.tokens == 3 && best(spill, b).serial != match.serial && best(spill, "").serial != match.serial,
+                  "SSD lookups use the persisted generation");
+            const auto entry = spill.find(match.serial);
+            SavedConversation restored;
+            check(spill.take_serial(match.serial, id, {}, restored, error) && restored.cache_generation == a,
+                  "SSD restore carries the generation through the payload");
+            std::promise<void> began, resume;
+            auto ready = began.get_future();
+            auto go = resume.get_future();
+            BackgroundWriter<SavedConversation> writer([&](const SavedConversation& old) {
+                began.set_value();
+                go.wait();
+                uint64_t serial = 0;
+                spill.put(old, id, error, &serial);
+                return serial;
+            });
+            writer.push(image(a));
+            ready.wait();
+            writer.push(image(a));   // must be discarded while the first write is still blocked
+            size_t ram = 0, disk = 0;
+            auto released = std::async(std::launch::async, [&] {
+                return release_spilled_generation(spill, &writer, a, ram, disk, error);
+            });
+            size_t held = 2;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (held == 2 && std::chrono::steady_clock::now() < deadline) {
+                held = 0;
+                writer.for_each_held([&](const auto&) { ++held; });
+                std::this_thread::yield();
+            }
+            check(held == 1, "release removes the queued retired image before the write finishes");
+            resume.set_value();
+            check(released.get() && ram == 2 && disk == 1 && best(spill, a).tokens == 0 &&
+                  best(spill, b).tokens == 3 && best(spill, "").tokens == 3,
+                  "release drains the active write and removes its file while keeping the other owners");
+            check(entry && !fs::exists(entry->file), "the superseded file is gone");
+            size_t again = 5;
+            check(spill.release_generation(a, again, error) && again == 0, "SSD release is idempotent");
+        }
+        {
+            ConversationSpill restarted;
+            check(restarted.open(root, 16 << 20, error, nullptr, &id) && restarted.size() == 2 &&
+                  best(restarted, a).tokens == 0 && best(restarted, b).tokens == 3 && best(restarted, "").tokens == 3,
+                  "after restart only the other generation and the legacy file can be found");
+            const auto other = restarted.find(best(restarted, b).serial);
+            if (other) {
+                fs::remove(other->file);
+                fs::create_directory(other->file);
+                touch(other->file / "obstruction");
+                size_t removed = 0;
+                check(!restarted.release_generation(b, removed, error) && removed == 0 && restarted.size() == 2,
+                      "failure to unlink a tagged spill is reported and remains retryable");
+                fs::remove_all(other->file);
+                check(restarted.release_generation(b, removed, error) && removed == 1 && restarted.size() == 1,
+                      "retry removes the index and keeps the other owner");
+            } else {
+                check(false, "the other generation has a persistent file");
+            }
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
     // the budget: min(32 GiB, 25% of the free space), never into the floor
     check(spill_default_budget(400 * GiB, 4 * GiB) == 32 * GiB, "400 GiB free: 32 GiB");
     check(spill_default_budget(40 * GiB, 4 * GiB) == 10 * GiB, "40 GiB free: a quarter, 10 GiB");

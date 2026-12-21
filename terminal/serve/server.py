@@ -706,6 +706,13 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+CACHE_GENERATION_KEY = "strata_cache_generation"
+
+
+def valid_generation(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 class ConvCacheLog:
     """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
@@ -726,6 +733,7 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
+    RELEASED = re.compile(r"conversation cache: released generation; parked=(\d+) bytes=(\d+)$")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
@@ -830,6 +838,10 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                continue
+            m = self.RELEASED.search(line)
+            if m:
+                self.state["parked"], self.state["bytes"] = int(m.group(1)), int(m.group(2))
                 continue
             m = self.EVENT.search(line)
             if m:
@@ -942,6 +954,7 @@ class StrataEngine:
         ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
+        self.cache_release = False
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
@@ -1029,6 +1042,7 @@ class StrataEngine:
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
+                self.cache_release = "cache_release" in f[2:]
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
@@ -2946,6 +2960,9 @@ class StrataEngine:
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        generation = (sampling or {}).get(CACHE_GENERATION_KEY)
+        if generation is not None and (not valid_generation(generation) or not getattr(self, "cache_release", False)):
+            raise ValueError("this engine does not support the requested cache generation")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "batch", 0):
@@ -2963,12 +2980,19 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
+        keys = self.sampling_keys(sampling or {}, hy4=getattr(self, "hy4_engine", False),
+                                  inkling=getattr(self, "inkling_engine", False), ling32=getattr(self, "ling32_engine", False),
+                                  nemochonk=getattr(self, "nemochonk_engine", False),
+                                  split=getattr(self, "split_engine", False))
+        head = f"{'GENI' if embeddings else 'GEN'} {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
+        if generation:
+            head += f" cache_generation={generation}"
+        if embeddings:
+            head += f" {embeddings}"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
@@ -3193,12 +3217,12 @@ class StrataEngine:
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
 
-    def session_file(self, action: str, path: str) -> dict:
+    def session_file(self, action: str, path: str, *, generation: str = '') -> dict:
         with self._exclusive_control():
-            return self._session_file(action, path)
+            return self._session_file(action, path, generation)
 
-    def _session_file(self, action: str, path: str) -> dict:
-        """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
+    def _session_file(self, action: str, path: str, generation: str = '') -> dict:
+        """Exchange a cache or session-file command between requests while the caller holds the service FIFO.
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
         malformed one, a bare ERR, an answer with negative counts or a non-finite time - means the two sides lost
@@ -3209,16 +3233,27 @@ class StrataEngine:
         a step that blocks in one call (a flush, the device transfer): until the next line the wait is that step's
         explicit allowance (at most SESSION_WAIT_MAX_S) when it is longer than engine_silence_s - no more, so a step
         that never ends is still ended."""
-        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+        if action not in ("save", "restore", "release") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        if action == "release":
+            if generation or not valid_generation(path) or not getattr(self, "cache_release", False):
+                raise ValueError("cache release requires a supported engine and a valid generation")
+            command, want = f"RELEASEGEN {path}", "RELEASED"
+        else:
+            verb, want = ("SAVE", "SAVED") if action == "save" else ("RESTORE", "RESTORED")
+            if generation:
+                if not valid_generation(generation) or not getattr(self, "cache_release", False):
+                    raise ValueError("cache session requires a supported engine and a valid generation")
+                command = f"{verb}GEN {generation} {path}"
+            else:
+                command = f"{verb} {path}"
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.write(f"{command}\n")
             self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
-        want = "SAVED" if action == "save" else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
             self.ended = True                               # not alive from now: the next request restarts it
@@ -3290,6 +3325,8 @@ class StrataEngine:
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
+                if action == "release":
+                    return {"ram": tokens, "spill": size, "ms": ms}
                 return {"tokens": tokens, "bytes": size, "ms": ms}
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
@@ -5005,6 +5042,30 @@ class Service:
             cancel.set()
         return len(active)
 
+    def validate_cache_generation(self, req: dict) -> None:
+        if CACHE_GENERATION_KEY not in req:
+            return
+        if not valid_generation(req[CACHE_GENERATION_KEY]):
+            raise ValueError("strata_cache_generation must contain 32 lowercase hex digits")
+        if not getattr(self.engine, "cache_release", False):
+            raise ValueError("this server does not support managed cache generations")
+
+    def release_cache_generation(self, generation: str) -> dict:
+        if not valid_generation(generation):
+            raise ValueError("generation must contain 32 lowercase hex digits")
+        if not self.fifo.acquire(blocking=False):
+            raise ModelBusy("a request is running or queued")
+        try:
+            with self.status_lock:
+                if self.draining or self.admission_reserved or self.status.get("busy") or self.status.get("queued"):
+                    raise ModelBusy("a request is running or queued")
+            if not self.loaded():
+                raise EngineDied("the model must be loaded to release a cache generation")
+            self.validate_cache_generation({CACHE_GENERATION_KEY: generation})
+            return self.engine.session_file("release", generation)
+        finally:
+            self.fifo.release()
+
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
         to or from a file in slot_save_path.  -> (HTTP status, body)."""
@@ -5926,6 +5987,8 @@ class Service:
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
                   **dict(getattr(self.engine, "info", {}) or {})}
+        if getattr(self.engine, "cache_release", False):
+            engine["cache_release"] = True
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
             engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.engine, "nemochonk_engine", False) is True:   # NemoChonk-Nano-95B-A7B: the memory tier, experts per tier, tok/s (serve/nemochonk_kind.py)
@@ -8529,6 +8592,8 @@ def make_handler(svc: Service):
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
+            if path == "/v1/cache/release" and not self._own_page("cache generations can be released"):
+                return
             if path == "/unload":                            # give the GPU back now (between requests)
                 try:
                     wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
@@ -8573,6 +8638,14 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/v1/cache/release":
+                    try:
+                        self._json(200, svc.release_cache_generation(req.get("generation")))
+                    except SessionRefused as e:
+                        self._json(e.status, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if CACHE_GENERATION_KEY in req and path not in ("/v1/chat/completions", "/v1/messages"):
+                    raise ValueError("strata_cache_generation is supported on chat and messages only")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -9034,6 +9107,7 @@ def make_handler(svc: Service):
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
+            svc.validate_cache_generation(req)
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -9382,6 +9456,7 @@ def make_handler(svc: Service):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
+            svc.validate_cache_generation(req)
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted

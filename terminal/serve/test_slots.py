@@ -135,6 +135,40 @@ class Slots(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
+    def test_cache_release_http_and_protocol(self):
+        generation = "a" * 32
+        path = "/v1/cache/release"
+        self.assertEqual(self.post(path, {"generation": generation})[0], 400)
+        self.assertEqual(self.engine.proc.sent, [])
+        self.engine.cache_release = True
+        self.addCleanup(setattr, self.engine, "cache_release", False)
+        self.assertEqual(self.post(path, {"generation": "a\\nb"})[0], 400)
+        self.assertEqual(self.post(path, {"generation": generation},
+                                   {"Content-Type": "application/json", "Origin": "https://other.example"})[0], 403)
+        with self.svc.fifo:
+            self.assertEqual(self.post(path, {"generation": generation})[0], 409)
+        self.assertEqual(self.engine.proc.sent, [])
+        self.engine.script = ["SWAIT release 120\n", "RELEASED 2 1 5.5\n"]
+        status, body = self.post(path, {"generation": generation})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ram": 2, "spill": 1, "ms": 5.5})
+        self.assertEqual(self.engine.proc.sent, [f"RELEASEGEN {generation}\n"])
+        self.engine.script = ["RELEASED 0 0 0.1\n"]
+        self.assertEqual(self.post(path, {"generation": generation})[1]["ram"], 0)
+
+    def test_scoped_chat_reaches_the_engine(self):
+        generation = "b" * 32
+        body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 1, "strata_cache_generation": generation}
+        self.assertEqual(self.post("/v1/chat/completions", body)[0], 400)
+        self.assertEqual(self.engine.proc.sent, [])
+        self.engine.cache_release = True
+        self.addCleanup(setattr, self.engine, "cache_release", False)
+        self.engine.script = ["T 65\n", "DONE 1 20 2.0 1.0 length\n"]
+        self.assertEqual(self.post("/v1/chat/completions", body)[0], 200)
+        self.assertTrue(self.engine.proc.sent[0].startswith("GEN 1 "))
+        self.assertIn(f" cache_generation={generation} ", self.engine.proc.sent[0])
+
     def test_hy4_flash_refuses_session_files_without_touching_the_engine(self):
         self.svc.model_arch = "hy4-flash"
         self.addCleanup(setattr, self.svc, "model_arch", None)

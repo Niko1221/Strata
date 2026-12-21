@@ -12,6 +12,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -23,6 +24,12 @@
 #endif
 
 namespace strata::core {
+
+inline bool valid_cache_generation(std::string_view generation) {
+    return generation.size() == 32 && std::all_of(generation.begin(), generation.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
 
 /// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
 /// malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable, which the
@@ -231,6 +238,7 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    std::string cache_generation;   // empty for ordinary token-prefix caching
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -405,15 +413,16 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, std::string_view generation = {}) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec, std::string_view generation = {}) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
+            if (e.cache_generation != generation) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -560,6 +569,20 @@ public:
         return n;
     }
 
+    // Explicit retirement bypasses the eviction sink, including for pinned entries.
+    size_t release_generation(std::string_view generation) {
+        if (generation.empty()) return 0;
+        size_t removed = 0;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            if (entries_[i].cache_generation != generation) continue;
+            bytes_ -= entries_[i].bytes();
+            if (guarded_ == serials_[i]) unguard();
+            erase(i);
+            ++removed;
+        }
+        return removed;
+    }
+
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
     size_t clear() {
@@ -603,9 +626,9 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, std::string_view generation = {}) {
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr, std::string_view generation = {}) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -616,6 +639,7 @@ public:
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
+            if (e.cache_generation != generation) { ++i; continue; }
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -680,12 +704,13 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                                uint64_t loop_key = 0) const {
+                                uint64_t loop_key = 0, std::string_view generation = {}) const {
 #else
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, std::string_view generation = {}) const {
 #endif
         size_t longest = 0;
         for (const auto& e : entries_) {
+            if (e.cache_generation != generation) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -707,9 +732,9 @@ public:
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
 #ifdef STRATA_WITH_LOOP
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key, image.cache_generation);
 #else
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.cache_generation);
 #endif
         if (!make_room(n, held)) return false;
         entries_.push_back(std::move(image));
@@ -738,9 +763,9 @@ public:
             throw;
         }
 #ifdef STRATA_WITH_LOOP
-        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.loop_key);
+        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.loop_key, staged.cache_generation);
 #else
-        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
+        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.cache_generation);
 #endif
         entries_.back() = std::move(staged);
         ++next_serial_;

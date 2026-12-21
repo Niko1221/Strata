@@ -239,6 +239,38 @@ void publication_allocation_failures() {
 }
 
 int main() {
+    {
+        ConversationCache cache(1u << 20, 4);
+        const std::string a(32, 'a'), b(32, 'b');
+        check(valid_cache_generation(a) && !valid_cache_generation(std::string(32, 'G')) &&
+              !valid_cache_generation(a + " "), "cache generations use fixed lowercase hex");
+        auto prior = image({1, 2, 3});
+        auto other = image({1, 2, 3, 4});
+        prior.cache_generation = a;
+        other.cache_generation = b;
+        prior.checkpoints = {prior.live};
+        prior.checkpoints[0].pinned = true;
+        size_t spills = 0;
+        cache.set_evict_sink([&](SavedConversation&&) { ++spills; });
+        const size_t prior_bytes = prior.bytes();
+        check(cache.put(std::move(prior)) && cache.put(std::move(other)) &&
+              cache.put(image({1, 2, 3, 4, 5})) && cache.size() == 3, "different scopes do not supersede");
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6};
+        auto best = [&](const std::string& generation) {
+#ifdef STRATA_WITH_LOOP
+            return cache.best(prompt, {}, true, 0, generation);
+#else
+            return cache.best(prompt, {}, true, generation);
+#endif
+        };
+        check(best(a).tokens == 3 && best(b).tokens == 4 && best("").tokens == 5, "each owner has its own match");
+        const size_t before = cache.bytes();
+        check(cache.release_generation(a) == 1 && cache.bytes() == before - prior_bytes &&
+              cache.size() == 2 && spills == 0, "release frees a pinned snapshot without spilling");
+        check(best(a).tokens == 0 && best(b).tokens == 4 && best("").tokens == 5 &&
+              cache.release_generation(a) == 0 && cache.release_generation("") == 0,
+              "release is scoped and repeatable");
+    }
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
     {

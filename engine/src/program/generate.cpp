@@ -16836,6 +16836,7 @@ int main(int argc, char** argv) {
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
+        std::string live_generation;
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key_cached = strata::kernels::loop_cache_key(
@@ -17207,6 +17208,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            std::string_view generation{};
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -17286,9 +17288,9 @@ int main(int argc, char** argv) {
             {
                 std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.generation);
 #else
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.generation);
 #endif
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
@@ -17297,9 +17299,9 @@ int main(int argc, char** argv) {
                 // (never spilled, and a spilled one is deleted with its index file)
                 if (spill.enabled()) {
 #ifdef STRATA_WITH_LOOP
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.generation);
 #else
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.generation);
 #endif
                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
                 }
@@ -17498,6 +17500,7 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+                image.cache_generation = src.generation;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -17558,7 +17561,7 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
-                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, "", live_generation};
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -17570,6 +17573,17 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
                 return true;
             }
+        };
+        auto discard_live_generation = [&]() {
+            strata::core::conversation_checkpoint_join(nullptr);
+            strata::core::conversation_park_join();
+            live_ok = false;
+            live.clear();
+            live_imgs.clear();
+            checks.clear();
+            tail_ckpt_len = -1;
+            conversations.take_reuse();
+            live_generation.clear();
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
@@ -19711,7 +19725,12 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        const char* release_env = std::getenv("STRATA_CACHE_RELEASE");
+        const bool cache_release = release_env && std::string_view(release_env) == "1" &&
+            conversations.enabled() && o.prompt_cache > 0 && o.batch == 0 && stages.empty() &&
+            !multi_gpu && o.peer_device < 1;
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    cache_release ? " cache_release" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -23810,6 +23829,38 @@ int main(int argc, char** argv) {
                 }
             }
             err.clear();
+            if (line.rfind("RELEASEGEN ", 0) == 0) {
+                const std::string_view generation = std::string_view(line).substr(11);
+                if (!cache_release || !strata::core::valid_cache_generation(generation)) {
+                    std::printf("SERR invalid 0 cache release requires a valid generation and an enabled engine\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const auto started = Clock::now();
+                strata::core::progress_at("releasing a cache generation");
+                strata::core::progress_allow(120);
+                std::printf("SWAIT release 120\n");
+                std::fflush(stdout);
+                size_t ram = conversations.release_generation(generation);
+                if (live_generation == generation) {
+                    ram += live_ok ? 1 : 0;
+                    discard_live_generation();
+                }
+                size_t disk = 0;
+                const bool released = strata::core::release_spilled_generation(
+                    spill, spill_writer ? &*spill_writer : nullptr, generation, ram, disk, err);
+                if (ram) strata::core::release_free_heap();
+                std::fprintf(stderr, "strata serve: conversation cache: released generation; parked=%zu bytes=%zu\n",
+                             conversations.size(), conversations.bytes());
+                if (released) {
+                    std::printf("RELEASED %zu %zu %.1f\n", ram, disk,
+                           std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+                } else {
+                    std::printf("SERR io 0 unable to remove a cache spill; retry release\n");
+                }
+                std::fflush(stdout);
+                continue;
+            }
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
             // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
@@ -23820,9 +23871,22 @@ int main(int argc, char** argv) {
             // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
-            if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+            const bool tagged_file = line.rfind("SAVEGEN ", 0) == 0 || line.rfind("RESTOREGEN ", 0) == 0;
+            if (tagged_file || line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
                 const bool save = line[0] == 'S';
-                const std::string path = line.substr(save ? 5 : 8);
+                size_t path_start = (save ? 5 : 8) + (tagged_file ? 3 : 0);
+                std::string generation;
+                if (tagged_file) {
+                    const size_t sep = line.find(' ', path_start);
+                    if (sep != std::string::npos) generation = line.substr(path_start, sep - path_start);
+                    if (!cache_release || !strata::core::valid_cache_generation(generation)) {
+                        std::printf("SERR invalid 0 invalid cache generation\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    path_start = sep + 1;
+                }
+                const std::string path = line.substr(path_start);
                 const auto t0 = Clock::now();
                 auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
                 auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
@@ -23855,6 +23919,10 @@ int main(int argc, char** argv) {
                 // or writes the checkpoints (a join inside the session file writer would match only the copy of a checkpoint)
                 strata::core::conversation_checkpoint_join(nullptr);
                 strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
+                if (save && tagged_file && generation != live_generation) {
+                    refuse("the current state belongs to a different cache generation");
+                    continue;
+                }
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
@@ -24020,6 +24088,11 @@ int main(int argc, char** argv) {
                                strata::core::SessionError::memory);
                         continue;
                     }
+                    if (live_generation != generation && live_ok && !park_current(0)) {
+                        std::printf("FATAL parking before a cache restore failed\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
                     if (ss.shared_kv && ss.shared_kv->arena && !image.live.ids.empty()) {
@@ -24056,6 +24129,7 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     live_ok = true;
+                    live_generation = std::move(generation);
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -24097,7 +24171,7 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
-            std::string req_bias_text;
+            std::string req_bias_text, req_generation;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
@@ -24170,6 +24244,7 @@ int main(int argc, char** argv) {
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
 #endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "cache_generation") req_generation = tok.substr(eq + 1);
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
@@ -24281,6 +24356,11 @@ int main(int argc, char** argv) {
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
                 (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+                continue;
+            }
+            if (!req_generation.empty() && (!cache_release || !strata::core::valid_cache_generation(req_generation))) {
+                std::printf("ERR cache generation is invalid or unsupported\n");
+                std::fflush(stdout);
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
@@ -24620,6 +24700,15 @@ int main(int argc, char** argv) {
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
+            if (live_generation != req_generation) {
+                if (!park_current(0)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return 1;
+                }
+                discard_live_generation();
+                live_generation = req_generation;
+            }
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
@@ -24725,9 +24814,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key, req_generation);
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto parked = conversations.best(ids, req_imgs, want_cvec, req_generation);
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -24982,6 +25071,7 @@ int main(int argc, char** argv) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+                    if (s.cache_generation != req_generation) return;
 #ifdef STRATA_WITH_LOOP
                     held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key).first);
 #else
@@ -24995,6 +25085,7 @@ int main(int argc, char** argv) {
                     size_t at = SIZE_MAX;
                     std::pair<int64_t, bool> m{0, false};
                     for (size_t i = 0; i < done.size(); ++i) {
+                        if (done[i].item.cache_generation != req_generation) continue;
 #ifdef STRATA_WITH_LOOP
                         const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -25017,9 +25108,9 @@ int main(int argc, char** argv) {
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
-                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
+                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key, req_generation);
 #else
-                const auto sp = spill.best(ids, req_imgs, want_cvec);
+                const auto sp = spill.best(ids, req_imgs, want_cvec, req_generation);
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
@@ -25188,9 +25279,9 @@ int main(int argc, char** argv) {
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = o.conversation_cache_park_gain > 0
 #ifdef STRATA_WITH_LOOP
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached, live_generation)
 #else
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, live_generation)
 #endif
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
@@ -25255,7 +25346,7 @@ int main(int argc, char** argv) {
             // A retained K/V matching the live prefix stays for park_current;
             // unrelated retained K/V does not block an ordinary RAM-tier exchange.
             const size_t swap_block_bytes = strata::core::conversation_cache_swap_block_bytes(o.conversation_cache_swap_block_mib);
-            if (swap_block_bytes != 0 && incoming && !from_ssd && taken.live &&
+            if (live_generation.empty() && swap_block_bytes != 0 && incoming && !from_ssd && taken.live &&
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
 #ifdef STRATA_WITH_LOOP

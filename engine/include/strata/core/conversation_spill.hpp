@@ -276,6 +276,7 @@ public:
         std::filesystem::path file;
         uint64_t bytes = 0;
         bool cvec = false;
+        std::string cache_generation;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -351,6 +352,7 @@ public:
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
+            e.cache_generation = image.cache_generation;
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
@@ -379,14 +381,15 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
+                                  bool cvec, uint64_t loop_key = 0, std::string_view generation = {}) const {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec, std::string_view generation = {}) const {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
+            if (e.cache_generation != generation) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -407,11 +410,13 @@ public:
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
+        std::string generation;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
+            generation = entries_[i].cache_generation;
             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
                 std::error_code ec;
@@ -431,7 +436,10 @@ public:
         } else if (!ok) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
-        if (ok) out = std::move(image);
+        if (ok) {
+            image.cache_generation = std::move(generation);
+            out = std::move(image);
+        }
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -458,14 +466,15 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0) {
+                                        bool cvec, uint64_t loop_key = 0, std::string_view generation = {}) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, std::string_view generation = {}) {
 #endif
         SavedConversation image_live;   // (tokens and pictures only)
         image_live.live.ids = ids;
         image_live.live.imgs = imgs;
         image_live.cvec = cvec;
+        image_live.cache_generation = generation;
 #ifdef STRATA_WITH_LOOP
         image_live.loop_key = loop_key;
 #endif
@@ -474,6 +483,26 @@ public:
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
+    }
+
+    // Call after draining the background writer. Leave a failed entry indexed for retry.
+    bool release_generation(std::string_view generation, size_t& removed, std::string& error) {
+        std::lock_guard<std::mutex> lk(mu_);
+        removed = 0;
+        if (generation.empty()) return true;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            if (entries_[i].cache_generation != generation) continue;
+            std::error_code ec;
+            std::filesystem::remove(entries_[i].file, ec);
+            if (!ec) std::filesystem::remove(meta_path(entries_[i].file), ec);
+            if (ec) {
+                error = "cannot remove cached spill: " + ec.message();
+                return false;
+            }
+            drop_locked(i);
+            ++removed;
+        }
+        return true;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
     size_t clear() {
@@ -506,6 +535,7 @@ private:
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
+        if (e.cache_generation != image.cache_generation) return false;
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
         if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
@@ -537,14 +567,17 @@ private:
 #else
         std::string b = "SPM1";
 #endif
+        const bool tagged = !e.cache_generation.empty();
+        if (tagged) b = "SPM3";
         put_pod(b, id.model); put_pod(b, id.config);
-#ifdef STRATA_WITH_LOOP
         put_pod(b, (uint8_t) e.cvec);
-        if (e.loop_key != 0) put_pod(b, e.loop_key);
-        put_pod(b, e.bytes);
+#ifdef STRATA_WITH_LOOP
+        if (tagged || e.loop_key != 0) put_pod(b, e.loop_key);
 #else
-        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+        if (tagged) put_pod(b, uint64_t{0});
 #endif
+        if (tagged) b.append(e.cache_generation);
+        put_pod(b, e.bytes);
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
@@ -611,19 +644,27 @@ private:
                     std::fclose(fp);
                 } else good = false;
                 Rd r{b};
+                const bool tagged = b.compare(0, 4, "SPM3") == 0;
 #ifdef STRATA_WITH_LOOP
                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
-                good = good && (is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
+                good = good && (tagged || is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
 #else
-                good = good && b.compare(0, 4, "SPM1") == 0;
+                good = good && (tagged || b.compare(0, 4, "SPM1") == 0);
 #endif
                 if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
                     f.e.cvec = r.pod<uint8_t>() != 0;
 #ifdef STRATA_WITH_LOOP
-                    f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
+                    f.e.loop_key = is_v2 || tagged ? r.pod<uint64_t>() : 0;
+#else
+                    if (tagged && r.pod<uint64_t>() != 0) r.bad = true;
 #endif
+                    if (tagged) {
+                        f.e.cache_generation = b.substr(std::min(r.at, b.size()), 32);
+                        if (!valid_cache_generation(f.e.cache_generation)) r.bad = true;
+                        r.at += 32;
+                    }
                     f.e.bytes = r.pod<uint64_t>();
                     good = !r.bad && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
                            get_ckpt(r, f.e.live, f.e.bytes);
@@ -753,6 +794,22 @@ public:
         cv_.notify_all();
         return out;
     }
+    template <class Predicate>
+    size_t discard_queued(Predicate matches) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t before = queue_.size();
+        queue_.erase(std::remove_if(queue_.begin(), queue_.end(), matches), queue_.end());
+        cv_.notify_all();
+        return before - queue_.size();
+    }
+    template <class Predicate>
+    size_t discard_done(Predicate matches) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t before = done_.size();
+        done_.erase(std::remove_if(done_.begin(), done_.end(),
+                                   [&](const Done& d) { return matches(d.item); }), done_.end());
+        return before - done_.size();
+    }
     /// f(const Item&) over every image not yet handed back - queued, in flight, written - under the lock (the writer only
     /// reads an image in flight, so reading it here as well is safe)
     template <class F>
@@ -793,5 +850,20 @@ private:
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
+
+// Only the serve thread can enqueue a spill. Drop matching queued images,
+// wait for any active write to publish, then erase its committed file.
+inline bool release_spilled_generation(ConversationSpill& spill, BackgroundWriter<SavedConversation>* writer,
+                                       std::string_view generation, size_t& ram, size_t& disk,
+                                       std::string& error) {
+    if (generation.empty()) return true;
+    if (writer) {
+        const auto matches = [&](const SavedConversation& item) { return item.cache_generation == generation; };
+        ram += writer->discard_queued(matches);
+        writer->wait_idle();
+        ram += writer->discard_done(matches);
+    }
+    return spill.release_generation(generation, disk, error);
+}
 
 }  // namespace strata::core

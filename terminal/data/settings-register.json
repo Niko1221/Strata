@@ -4461,6 +4461,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CACHE_RELEASE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 19728,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:936"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Enable client-scoped conversation cache generations and release for single-slot Qwen serving.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CHECK_SWAPS",
    "backends": [
     "sycl"

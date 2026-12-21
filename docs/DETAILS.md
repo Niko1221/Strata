@@ -930,6 +930,37 @@ unverified mappings, asynchronous snapshots and diagnostic captures use the orig
 if the image and working block cannot fit without an eviction. The block is temporary; it is not a limit on the engine's
 total host RAM.
 
+#### Release a retired conversation after compaction
+
+On a single-slot Qwen3.8 Flash-Next server with the conversation cache enabled,
+start with `STRATA_CACHE_RELEASE=1` to accept client-scoped cache generations.
+`GET /metrics` includes `engine.cache_release: true` when the engine supports it.
+
+1. Generate a private random 128-bit ID as 32 lowercase hexadecimal characters.
+   Pass it as `strata_cache_generation` on `/v1/chat/completions` or `/v1/messages`.
+   Keep the same ID for ordinary requests and for the summary. Give a fork its own ID.
+2. When the client has saved the compacted history, stop using the old ID. Send
+   `POST /v1/cache/release` with `{"generation":"<old ID>"}` to the same Strata instance.
+   Send the regular server credentials if needed.
+3. The reply counts released RAM entries (`ram`) and native SSD spills (`spill`).
+   Retry a 409 when the engine is idle. Releasing the same generation again is
+   safe. A subsequent request using the old ID can fill its cache again.
+4. Send the compacted conversation under a fresh ID. The engine reads its new
+   context normally. Keep the old ID if compaction fails or is cancelled.
+
+To reuse the cache during the summary, keep the same model-visible system
+prompt, tools and leading messages, and append the summary instruction at
+the end. Rewriting the beginning can make Strata read the old history again.
+Even with a fast summary, the old state can stay parked until eviction if
+the client skips release. Keep unfinished releases with the saved history
+and retry them after the client restarts.
+
+Untagged traffic continues to use ordinary prefix matching. A tagged request
+does not reuse another generation's KV state, even with identical messages.
+Release does not change another generation, an explicit slot export, or the
+client's transcript. The first implementation covers the native Qwen cache
+on single-slot CUDA and HIP.
+
 ### Session files (disk)
 
 The conversation the engine holds can be saved to a file and restored later, also after a restart of the same engine version,
