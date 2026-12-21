@@ -327,6 +327,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
         int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
         if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
+        // Turing sm_75 caps dynamic shared memory at 64 KiB/SM: limit NT so smem1/smem2 stay within 64 KiB.
+        static int s_sm[16] = {};
+        if (s_sm[gdev] == 0) {
+            int maj = 0, min = 0;
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, gdev);
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, gdev);
+            s_sm[gdev] = maj * 10 + min;
+        }
+        if (s_sm[gdev] == 75 && nt > (g_grouped_i8 >= 2 ? 2 : 4)) nt = (g_grouped_i8 >= 2 ? 2 : 4);
 #define NCX_I8_GO(NTV)                                                                                                                                       \
     k_group_pairs_t<8 * NTV><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);                     \
     if (g_grouped_i8 >= 2) launch_i8_chain<true, NTV>(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, st);     \
