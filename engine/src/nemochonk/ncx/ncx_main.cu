@@ -637,7 +637,7 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
@@ -3251,7 +3251,7 @@ bool Engine::ensure_kv_for(int tokens) {
 
 // sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
@@ -3260,7 +3260,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
     const char* peer_pp = std::getenv("NCX_PEER_PP");
-    const bool peer_pp_on = peer && peer_pool && peer_pp && std::strcmp(peer_pp, "1") == 0;
+    const bool peer_pp_on = peer && peer_pool && allow_super && peer_pp && std::strcmp(peer_pp, "1") == 0;
     if (peer && (!peer_pp_on || prof || n_tokens <= tmax)) return tmax;
     if (tmax <= 8 || (!peer_pp_on && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
@@ -3747,7 +3747,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
-    const int ppc = pp_begin(n_tokens, tmax);
+    const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/!prof);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
         for (int o = 0; o < n_tokens; o += step_cap) {
