@@ -314,22 +314,24 @@ public:
         {
             const strata::TensorInfo* ti = nullptr;
             read_gguf_tensor_bytes(gm, "token_embd.weight", tok_embd.data, &ti);
-            if (ti->shape.size() < 2) {
+            if (ti->shape.size() != 2) {
                 throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+            }
+            if (ti->shape[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                ti->shape[1] == 0 || ti->shape[1] > static_cast<uint64_t>(INT32_MAX)) {
+                throw std::runtime_error("Unexpected shape for token_embd.weight: [" +
+                                         std::to_string(ti->shape[0]) + ", " +
+                                         std::to_string(ti->shape[1]) +
+                                         "] expected n_embd=" + std::to_string(cfg.n_embd));
             }
             tok_embd.ggml_type = static_cast<int>(ti->type);
             tok_embd.n_embd = static_cast<int>(ti->shape[0]);
             tok_embd.vocab_size = static_cast<int>(ti->shape[1]);
-            if (tok_embd.n_embd != cfg.n_embd || tok_embd.vocab_size <= 0) {
-                throw std::runtime_error("Unexpected shape for token_embd.weight: [" +
-                                         std::to_string(tok_embd.n_embd) + ", " +
-                                         std::to_string(tok_embd.vocab_size) +
-                                         "] expected n_embd=" + std::to_string(cfg.n_embd));
-            }
             tok_embd.row_bytes = row_byte_size(ti->type, tok_embd.n_embd);
             if (tok_embd.row_bytes == 0 ||
-                static_cast<size_t>(tok_embd.vocab_size) > tok_embd.data.size() / tok_embd.row_bytes) {
-                throw std::runtime_error("Truncated token_embd.weight payload");
+                tok_embd.data.size() % tok_embd.row_bytes != 0 ||
+                tok_embd.data.size() / tok_embd.row_bytes != static_cast<size_t>(tok_embd.vocab_size)) {
+                throw std::runtime_error("Unexpected token_embd.weight payload size");
             }
             // Validate embedding quant type is supported by convert_to_f32 up front.
             std::vector<float> probe_row(static_cast<size_t>(tok_embd.n_embd));

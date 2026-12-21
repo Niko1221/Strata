@@ -212,6 +212,7 @@ struct DeviceWorkspace {
     float* df_norm = nullptr;   // [16, H]
     float* df_gate = nullptr;   // [15, 256]
     kernels::DraftCand* df_cands = nullptr; // [15, 16]
+    uint8_t* df_cand_cnt = nullptr; // [15] valid candidate counts per draft row
     float* df_cand_q = nullptr; // [15, 16] softmax proposal probs
     int32_t* df_ids = nullptr;  // [16]
     int32_t* df_accept = nullptr; // [16] Leviathan accept flags
@@ -600,10 +601,20 @@ struct GlimmerEngine::Impl {
         if (model.output_weight.n_in != cfg.n_embd || model.output_weight.n_out != cfg.vocab_size) {
             throw std::runtime_error("strata-glimmer output_weight shape mismatch");
         }
+        const size_t expected_emb_row_bytes =
+            (model.tok_embd.ggml_type >= 0)
+                ? row_byte_size(static_cast<uint32_t>(model.tok_embd.ggml_type), cfg.n_embd)
+                : 0;
         if (model.tok_embd.n_embd != cfg.n_embd || model.tok_embd.vocab_size != cfg.vocab_size ||
-            model.tok_embd.row_bytes == 0 ||
-            static_cast<size_t>(model.tok_embd.vocab_size) > model.tok_embd.data.size() / model.tok_embd.row_bytes) {
-            throw std::runtime_error("strata-glimmer token_embd shape/payload mismatch");
+            expected_emb_row_bytes == 0 || model.tok_embd.row_bytes != expected_emb_row_bytes ||
+            model.tok_embd.data.size() % expected_emb_row_bytes != 0 ||
+            model.tok_embd.data.size() / expected_emb_row_bytes != static_cast<size_t>(cfg.vocab_size)) {
+            throw std::runtime_error("strata-glimmer token_embd shape/stride/payload mismatch");
+        }
+        {
+            std::vector<float> emb_probe(static_cast<size_t>(cfg.n_embd));
+            convert_to_f32(static_cast<uint32_t>(model.tok_embd.ggml_type),
+                           model.tok_embd.data.data(), emb_probe.data(), cfg.n_embd);
         }
         if (model.df_cfg.enabled) {
             const auto& dc = model.df_cfg;
@@ -700,6 +711,10 @@ struct GlimmerEngine::Impl {
             const auto& dc = model.df_cfg;
             max_k = std::max({max_k, dc.n_ff, dc.n_head * dc.head_dim, dc.selector_rank});
         }
+        if (max_k > INT32_MAX - 31) {
+            throw std::runtime_error("strata-glimmer max_k overflow");
+        }
+        max_k = (max_k + 31) & ~31;
 
         if (model.num_gpus == 2) {
             int can01 = 0, can10 = 0;
@@ -843,6 +858,7 @@ struct GlimmerEngine::Impl {
                     w.df_norm  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * H);
                     w.df_gate  = w.alloc<float>(15 * dc.selector_rank);
                     w.df_cands = w.alloc<kernels::DraftCand>(15 * 16);
+                    w.df_cand_cnt = w.alloc<uint8_t>(15);
                     w.df_cand_q = w.alloc<float>(15 * 16);
                     w.df_ids   = w.alloc<int32_t>(kMaxDraft);
                     w.df_accept = w.alloc<int32_t>(kMaxDraft);
@@ -1881,9 +1897,9 @@ struct GlimmerEngine::Impl {
                 kernels::k_topk16_s1<<<dim3(kTopkSplits, 15), 256, 0, w.stream>>>(
                     w.logits, w.topk_part, w.topk_part_cnt, cfg.vocab_size, kTopkSplits);
                 kernels::k_topk16_s2<<<15, 32, 0, w.stream>>>(
-                    w.topk_part, w.topk_part_cnt, w.df_cands, kTopkSplits, cfg.vocab_size);
+                    w.topk_part, w.topk_part_cnt, w.df_cands, kTopkSplits, cfg.vocab_size, w.df_cand_cnt);
             } else {
-                kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
+                kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size, w.df_cand_cnt);
             }
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
         };
@@ -1896,7 +1912,8 @@ struct GlimmerEngine::Impl {
         kernels::k_dflash_selector_chain15<<<1, 512, 0, w.stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
             reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
-            w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank, cfg.vocab_size);
+            w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank, cfg.vocab_size,
+            w.df_cand_cnt);
 
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
