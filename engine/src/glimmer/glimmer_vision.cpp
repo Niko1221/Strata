@@ -3,6 +3,7 @@
 #include "glimmer_vision.hpp"
 #if defined(STRATA_VISION_CUDA)
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #endif
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -27,6 +29,8 @@
 #endif
 
 namespace strata::glimmer {
+VisionGemm g_device_gemm = nullptr;   // set by the embedding engine: its own BF16 GEMM, no cuBLAS in this process
+void GlimmerVision::set_gemm(VisionGemm fn) { g_device_gemm = fn; }
 
 namespace {
 
@@ -240,12 +244,59 @@ cublasHandle_t blas = nullptr;
 bool ready = false;
 __nv_bfloat16* xbuf = nullptr;
 size_t xcap = 0;
+// The projector's staging buffers live for the process lifetime and are shared by every call, so one
+// projector product runs on the card at a time even if two encodes ever overlap.
+std::mutex proj_mu;
+// y[t][o] = sum_k x[t][k] * bf16_w[o][k], 32x32 output tiles with the K slices staged in shared.
+__global__ void bf16_gemm_tiled(const __nv_bfloat16* W, const float* x, float* y, int K, int N, int T) {
+    constexpr int TO = 32, TT = 32, TK = 32;
+    __shared__ float sw[TO][TK];
+    __shared__ float sx[TT][TK];
+    const int o0 = blockIdx.y * TO, t0 = blockIdx.x * TT;
+    const int r = threadIdx.x >> 5, l = threadIdx.x & 31;   // 8 warps: o-slice r/ r+8/... , lane over 32 o or t
+    float acc[4] = {0, 0, 0, 0};                            // 4 outputs per thread: o = r + 8*i, t pair
+    const int my_t = t0 + r + 24 * (l >> 3);                // unused shape guard below
+    (void) my_t;
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        for (int i = threadIdx.x; i < TO * TK; i += blockDim.x) {
+            const int o = i / TK, kk = i % TK;
+            sw[o][kk] = (o0 + o < N && k0 + kk < K) ? __bfloat162float(W[(size_t) (o0 + o) * K + k0 + kk]) : 0.f;
+        }
+        for (int i = threadIdx.x; i < TT * TK; i += blockDim.x) {
+            const int t = i / TK, kk = i % TK;
+            sx[t][kk] = (t0 + t < T && k0 + kk < K) ? x[(size_t) (t0 + t) * K + k0 + kk] : 0.f;
+        }
+        __syncthreads();
+        for (int oi = 0; oi < 4; ++oi) {
+            const int o = r + 8 * oi;
+            for (int t = l; t < TT; t += 32) {   // each lane takes one t; replace with 2 accumulators below
+            }
+        }
+        // 8 o per warp, 32 t lanes: thread (r, l) computes o = r + 8*o and t = l
+        for (int oi = 0; oi < 4; ++oi) {
+            const int o = r + 8 * oi;
+            float a = 0.f;
+            for (int kk = 0; kk < TK; ++kk) a += sw[o][kk] * sx[l][kk];
+            acc[oi] += a;
+        }
+        __syncthreads();
+    }
+    for (int oi = 0; oi < 4; ++oi) {
+        const int o = o0 + r + 8 * oi, t = t0 + (threadIdx.x & 31);
+        if (o < N && t < T) y[(size_t) t * N + o] = acc[oi];
+    }
+}
+__global__ void transpose_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int cols) {
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;   // dst [cols, rows]
+    if (i < (long) rows * cols) dst[i] = src[(i % cols) * rows + (i / cols)];
+}
 __global__ void to_bf16(const float* src, __nv_bfloat16* dst, long n) {
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16(src[i]);
 }
 void ensure() {
     if (!ready) {
+        cudaFree(nullptr);   // force the context before cuBLAS initializes against it
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { blas = nullptr; return; }
         cudaSetDevice(0);
         ready = true;
@@ -254,9 +305,67 @@ void ensure() {
 }  // namespace gpu
 #endif
 
-void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
+
+
+// x_staged is a caller promise that x still holds the bytes the previous product staged on the card:
+// true only for a linear_batch run back to back on the same untouched host buffer (q/k/v share one norm).
+void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
+                  bool x_staged = false) {
+    (void) x_staged;
 #if defined(STRATA_VISION_CUDA)
     static const bool use_gpu = [] { const char* e = std::getenv("MUSE_VISION_CPU"); return !(e && *e && *e != '0'); }();
+    static bool traced = false;
+    if (w.type == 30 && w.row_bytes == (size_t) 2 * w.n_in && T > 0) {
+        // Weights upload once and stay.  x/y staging buffers persist and grow to the largest product seen,
+        // so no call pays cudaMalloc/cudaFree; consecutive products on the same host buffer keep the
+        // activation on the card, and the blocking D2H copy that returns y is the only sync in the loop.
+        std::lock_guard<std::mutex> lock(gpu::proj_mu);
+        static std::unordered_map<const void*, __nv_bfloat16*> wcache;
+        static float* xd = nullptr;
+        static float* yd = nullptr;
+        static size_t xcap = 0, ycap = 0;        // capacity in floats
+        static const float* staged_x = nullptr;  // host buffer whose bytes xd currently holds
+        static size_t staged_n = 0;
+        auto wit = wcache.find(w.data);
+        bool ok = wit != wcache.end();
+        if (!ok) {
+            __nv_bfloat16* d = nullptr;
+            const size_t wn = (size_t) w.n_in * w.n_out;
+            ok = cudaMalloc(&d, wn * 2) == cudaSuccess &&
+                 cudaMemcpy(d, w.data, wn * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (ok) wit = wcache.emplace(w.data, d).first;
+            else if (d) cudaFree(d);
+        }
+        const size_t xn = (size_t) T * w.n_in, yn = (size_t) T * w.n_out;
+        if (ok && xn > xcap) {
+            if (xd) cudaFree(xd);
+            xd = nullptr; xcap = 0; staged_x = nullptr; staged_n = 0;
+            ok = cudaMalloc(&xd, xn * 4) == cudaSuccess;
+            if (ok) xcap = xn;
+        }
+        if (ok && yn > ycap) {
+            if (yd) cudaFree(yd);
+            yd = nullptr; ycap = 0;
+            ok = cudaMalloc(&yd, yn * 4) == cudaSuccess;
+            if (ok) ycap = yn;
+        }
+        if (ok && !(x_staged && x == staged_x && xn == staged_n)) {
+            ok = cudaMemcpy(xd, (const void*) x, xn * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (ok) { staged_x = x; staged_n = xn; }
+            else { staged_x = nullptr; staged_n = 0; }
+        }
+        if (ok) {
+            gpu::bf16_gemm_tiled<<<dim3((T + 31) / 32, (w.n_out + 31) / 32), 256>>>(wit->second, xd, yd, w.n_in, w.n_out, T);
+            ok = cudaMemcpy(y, yd, yn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        if (ok) {
+            if (bias)
+                for (int t = 0; t < T; ++t)
+                    for (int o = 0; o < w.n_out; ++o) y[(size_t) t * w.n_out + o] += bias[o];
+            return;
+        }
+        // A device failure drops to the CPU path with y still unwritten rather than half-answering.
+    }
     if (use_gpu && w.type == 1) {   // f16 source: upload once as bf16
         gpu::ensure();
         if (gpu::blas) {
@@ -264,14 +373,28 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
             auto it = cache.find(w.data);
             if (it == cache.end()) {
                 const size_t n = (size_t) w.n_in * w.n_out;
-                std::vector<__nv_bfloat16> host(n);
-                for (int o = 0; o < w.n_out; ++o) {
-                    const uint16_t* row = (const uint16_t*) (w.data + (size_t) o * w.row_bytes);
-                    for (int k = 0; k < w.n_in; ++k) host[(size_t) o * w.n_in + k] = __float2bfloat16(f16_to_f32(row[k]));
-                }
                 void* d = nullptr;
                 if (cudaMalloc(&d, n * sizeof(__nv_bfloat16)) != cudaSuccess) return;   // fall through to CPU below
-                cudaMemcpy(d, host.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+                if (w.type == 30) {
+                    __nv_bfloat16* raw = nullptr;
+                    if (cudaMalloc(&raw, n * 2) == cudaSuccess) {
+                        cudaMemcpy(raw, w.data, n * 2, cudaMemcpyHostToDevice);   // BF16 rows, then transposed once
+                        gpu::transpose_bf16<<<(int) ((n + 255) / 256), 256>>>(raw, (__nv_bfloat16*) d, w.n_out, w.n_in);
+                        cudaFree(raw);
+                    } else return;
+                } else {
+                    std::vector<__nv_bfloat16> host(n);
+                    for (int o = 0; o < w.n_out; ++o) {
+                        const uint16_t* row = (const uint16_t*) (w.data + (size_t) o * w.row_bytes);
+                        for (int k = 0; k < w.n_in; ++k) host[(size_t) o * w.n_in + k] = __float2bfloat16(f16_to_f32(row[k]));
+                    }
+                    __nv_bfloat16* raw = nullptr;
+                    if (cudaMalloc(&raw, n * 2) == cudaSuccess) {
+                        cudaMemcpy(raw, host.data(), n * 2, cudaMemcpyHostToDevice);
+                        gpu::transpose_bf16<<<(int) ((n + 255) / 256), 256>>>(raw, (__nv_bfloat16*) d, w.n_out, w.n_in);
+                        cudaFree(raw);
+                    } else return;
+                }
                 it = cache.emplace(w.data, d).first;
             }
             const size_t xn = (size_t) T * w.n_in, need = xn * sizeof(__nv_bfloat16);
@@ -281,11 +404,58 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
                 gpu::xcap = need;
             }
             gpu::to_bf16<<<(int) ((xn + 255) / 256), 256>>>(x, gpu::xbuf, (long) xn);
+            if (auto ke = cudaGetLastError(); ke) std::fprintf(stderr, "vision: to_bf16 launch error %d\n", (int) ke);
             float alpha = 1.0f, beta = 0.0f;
             const int m = T, n = w.n_out, k = w.n_in;
-            const auto st = cublasGemmEx(gpu::blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, (const void*) it->second,
-                                         CUDA_R_16BF, k, (const void*) gpu::xbuf, CUDA_R_16BF, k, &beta, y, CUDA_R_32F, n,
-                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            // Pick the first combination this cuBLAS accepts; a rejected call changes nothing (it returns before work).
+            struct Combo { cublasOperation_t a, b; cublasComputeType_t comp; cublasGemmAlgo_t algo; int lda_kind; };
+            static int chosen = -1;
+            static const Combo combos[] = {
+                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT, 0},
+                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT, 0},
+                {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT_TENSOR_OP, 0},
+                {CUBLAS_OP_T, CUBLAS_OP_N, CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT, 1},
+                {CUBLAS_OP_T, CUBLAS_OP_N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT, 1},
+            };
+            cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+            {   // cuBLASLt first: the same API the tree's other kernels use successfully in this process
+                static cublasLtHandle_t lt = nullptr;
+                static cublasLtMatmulDesc_t desc = nullptr;
+                static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+                if (!lt) {
+                    st = CUBLAS_STATUS_SUCCESS;
+                    cudaSetDevice(0);
+                    if (!lt) st = cublasLtCreate(&lt);
+                    if (st != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "vision: LtCreate %d %s\n", (int) st, cublasGetStatusString(st));
+                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F_FAST_16BF, CUDA_R_32F);
+                    if (st != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "vision: LtDesc %d %s\n", (int) st, cublasGetStatusString(st));
+                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, n, k, n);
+                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k);
+                    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, n, m, n);
+                }
+                auto set_lda = [&] { cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_LD, &n, sizeof(n)); };
+                set_lda();
+                if (lt && desc && la && lb && lc) {
+                    st = cublasLtMatmul(lt, desc, &alpha, it->second, la, gpu::xbuf, lb, &beta, y, lc, y, lc, nullptr, nullptr, 0, 0);
+                    if (st != CUBLAS_STATUS_SUCCESS && !traced) std::fprintf(stderr, "vision: LtMatmul %d %s\n", (int) st, cublasGetStatusString(st));
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        if (!traced) { traced = true; std::fprintf(stderr, "vision: cuBLASLt projector active (T=%d N=%d K=%d)\n", m, n, k); }
+                        if (bias)
+                            for (int t = 0; t < T; ++t)
+                                for (int o = 0; o < n; ++o) y[(size_t) t * n + o] += bias[o];
+                        return;
+                    }
+                }
+            }
+            for (int c0 = 0; c0 < (int) (sizeof(combos) / sizeof(combos[0])); ++c0) {
+                if (chosen >= 0 && c0 != chosen) continue;
+                const Combo& c = combos[c0];
+                const int lda = c.lda_kind ? k : n;   // transposed weights: lda=k and the shared x; else transposed staging
+                st = cublasGemmEx(gpu::blas, c.a, c.b, n, m, k, &alpha, (const void*) it->second, CUDA_R_16BF, lda,
+                                  (const void*) gpu::xbuf, CUDA_R_16BF, k, &beta, y, CUDA_R_32F, n, c.comp, c.algo);
+                if (st == CUBLAS_STATUS_SUCCESS) { chosen = c0; break; }
+            }
+            if (!traced) { traced = true; std::fprintf(stderr, "vision: cuBLAS first T=%d N=%d K=%d status=%d %s\n", m, n, k, (int) st, cublasGetStatusString(st)); }
             if (st == CUBLAS_STATUS_SUCCESS) {
                 if (bias)
                     for (int t = 0; t < T; ++t)
@@ -715,8 +885,9 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
                          Impl::as_f32(lw.ln1_b, "ln1_b"),
                          norm.data(), n_patches, H, impl_->eps);
         linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads);
-        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads);
-        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads);
+        // k and v read the same norm the q product just staged on the card: no second upload.
+        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads, true);
+        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads, true);
 
         // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
         const int half_d = head_dim >> 1;
