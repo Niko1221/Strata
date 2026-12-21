@@ -1017,7 +1017,8 @@ k_bf16_gemv_m1_r2(const __nv_bfloat16* __restrict__ A,
     const uint4* w1_row = has1 ? reinterpret_cast<const uint4*>(W + (int64_t)(row0 + 1) * K) : w0_row;
     const uint4* a_row  = reinterpret_cast<const uint4*>(A);
 
-    float acc0 = 0.0f, acc1 = 0.0f;
+    float acc0a = 0.0f, acc0b = 0.0f;
+    float acc1a = 0.0f, acc1b = 0.0f;
     for (int j = lane; j < K8; j += 32) {
         uint4 wv0 = nc_ld_cs_u4(w0_row + j);
         uint4 wv1 = nc_ld_cs_u4(w1_row + j);
@@ -1028,15 +1029,15 @@ k_bf16_gemv_m1_r2(const __nv_bfloat16* __restrict__ A,
         float2 a3 = nc_bf162_to_f32x2_dev(av.w);
         float2 u0 = nc_bf162_to_f32x2_dev(wv0.x), u1 = nc_bf162_to_f32x2_dev(wv0.y);
         float2 u2 = nc_bf162_to_f32x2_dev(wv0.z), u3 = nc_bf162_to_f32x2_dev(wv0.w);
-        acc0 = fmaf(u0.x, a0.x, fmaf(u0.y, a0.y, fmaf(u1.x, a1.x, fmaf(u1.y, a1.y,
-               fmaf(u2.x, a2.x, fmaf(u2.y, a2.y, fmaf(u3.x, a3.x, fmaf(u3.y, a3.y, acc0))))))));
+        acc0a = fmaf(u0.x, a0.x, fmaf(u0.y, a0.y, fmaf(u1.x, a1.x, fmaf(u1.y, a1.y, acc0a))));
+        acc0b = fmaf(u2.x, a2.x, fmaf(u2.y, a2.y, fmaf(u3.x, a3.x, fmaf(u3.y, a3.y, acc0b))));
         float2 v0 = nc_bf162_to_f32x2_dev(wv1.x), v1 = nc_bf162_to_f32x2_dev(wv1.y);
         float2 v2 = nc_bf162_to_f32x2_dev(wv1.z), v3 = nc_bf162_to_f32x2_dev(wv1.w);
-        acc1 = fmaf(v0.x, a0.x, fmaf(v0.y, a0.y, fmaf(v1.x, a1.x, fmaf(v1.y, a1.y,
-               fmaf(v2.x, a2.x, fmaf(v2.y, a2.y, fmaf(v3.x, a3.x, fmaf(v3.y, a3.y, acc1))))))));
+        acc1a = fmaf(v0.x, a0.x, fmaf(v0.y, a0.y, fmaf(v1.x, a1.x, fmaf(v1.y, a1.y, acc1a))));
+        acc1b = fmaf(v2.x, a2.x, fmaf(v2.y, a2.y, fmaf(v3.x, a3.x, fmaf(v3.y, a3.y, acc1b))));
     }
-    float s0 = warp_reduce_sum(acc0);
-    float s1 = warp_reduce_sum(acc1);
+    float s0 = warp_reduce_sum(acc0a + acc0b);
+    float s1 = warp_reduce_sum(acc1a + acc1b);
     if (lane == 0) {
         if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
             C[row0] = nc_f32_to_bf16_dev(s0);
@@ -1062,9 +1063,11 @@ k_bf16_gemv_m(const __nv_bfloat16* __restrict__ A,
     const int K8 = K >> 3;
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
 
-    float acc[M_CONST];
+    // Same two-chain accumulation as k_bf16_gemv_m1 / k_bf16_gemv_m1_r2 (two chains of four products
+    // per 8 values, summed at the end), so a row's bits do not depend on how many rows share the launch.
+    float acc[M_CONST], accb[M_CONST];
     #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M_CONST; ++m) { acc[m] = 0.0f; accb[m] = 0.0f; }
 
     for (int j = lane; j < K8; j += 32) {
         uint4 wv = nc_ld_cs_u4(w_row + j);
@@ -1080,15 +1083,13 @@ k_bf16_gemv_m(const __nv_bfloat16* __restrict__ A,
             float2 a1 = nc_bf162_to_f32x2_dev(av.y);
             float2 a2 = nc_bf162_to_f32x2_dev(av.z);
             float2 a3 = nc_bf162_to_f32x2_dev(av.w);
-            acc[m] = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y,
-                     fmaf(w1.x, a1.x, fmaf(w1.y, a1.y,
-                     fmaf(w2.x, a2.x, fmaf(w2.y, a2.y,
-                     fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, acc[m]))))))));
+            acc[m]  = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc[m]))));
+            accb[m] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, accb[m]))));
         }
     }
     #pragma unroll
     for (int m = 0; m < M_CONST; ++m) {
-        float s = warp_reduce_sum(acc[m]);
+        float s = warp_reduce_sum(acc[m] + accb[m]);
         if (lane == 0) {
             if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
                 C[(int64_t)m * N + row] = nc_f32_to_bf16_dev(s);
@@ -1172,7 +1173,9 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
                 case 3: k_bf16_gemv_m_ksplit<OutT, 3, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
                 case 4: k_bf16_gemv_m_ksplit<OutT, 4, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
                 case 5: k_bf16_gemv_m_ksplit<OutT, 5, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
-                default: k_bf16_gemv_m_ksplit<OutT, 6, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
+                case 6: k_bf16_gemv_m_ksplit<OutT, 6, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
+                case 7: k_bf16_gemv_m_ksplit<OutT, 7, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
+                default: k_bf16_gemv_m_ksplit<OutT, 8, 8><<<N, 256, 0, stream>>>(A, W, C, N, K); break;
             }
             return;
         }
@@ -1182,7 +1185,9 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
             case 3: k_bf16_gemv_m_ksplit<OutT, 3, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
             case 4: k_bf16_gemv_m_ksplit<OutT, 4, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
             case 5: k_bf16_gemv_m_ksplit<OutT, 5, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
-            default: k_bf16_gemv_m_ksplit<OutT, 6, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
+            case 6: k_bf16_gemv_m_ksplit<OutT, 6, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
+            case 7: k_bf16_gemv_m_ksplit<OutT, 7, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
+            default: k_bf16_gemv_m_ksplit<OutT, 8, 4><<<N, 128, 0, stream>>>(A, W, C, N, K); break;
         }
         return;
     }
@@ -1193,7 +1198,9 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
         case 3: k_bf16_gemv_m<OutT, 3><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 4: k_bf16_gemv_m<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 5: k_bf16_gemv_m<OutT, 5><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
-        default: k_bf16_gemv_m<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 6: k_bf16_gemv_m<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 7: k_bf16_gemv_m<OutT, 7><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        default: k_bf16_gemv_m<OutT, 8><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
     }
 }
 
@@ -1201,7 +1208,7 @@ void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
                     __nv_bfloat16* sm75_scratch) {
-    if (M <= 6 && (K & 7) == 0) {
+    if (M <= 8 && (K & 7) == 0) {  // up to 8 rows (decode / verify window) stay on the row-invariant GEMV
         launch_bf16_gemv_small<__nv_bfloat16>(A, W, C, M, N, K, stream);
         return;
     }
@@ -1266,7 +1273,7 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         const __nv_bfloat16* A, const __nv_bfloat16* W,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch) {
-    if (M <= 6 && (K & 7) == 0) {
+    if (M <= 8 && (K & 7) == 0) {  // up to 8 rows (decode / verify window) stay on the row-invariant GEMV
         launch_bf16_gemv_small<float>(A, W, C, M, N, K, stream);
         return;
     }
@@ -4042,7 +4049,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
-        T > 6 && out_act_q8 == nullptr && inbatch_pos == nullptr) {   // the tiled path is causal, not tree
+        T > 8 && out_act_q8 == nullptr && inbatch_pos == nullptr) {   // the tiled path is causal, not tree
         {
             static uint32_t s_mqa_carveout_mask = 0u;
             int cur_dev = 0;
@@ -4084,13 +4091,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 #endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
-        if (T == 1 && max_kv >= 512) n_splits = 32;
-        else if (T == 1 && max_kv >= 128) n_splits = 16;
-        else if (T == 1 && max_kv >= 32) n_splits = 8;
-        else if (T <= 4 && max_kv >= 256) n_splits = 16;
-        else if (T <= 4 && max_kv >= 64) n_splits = 8;
-        else if (T <= 6 && max_kv >= 256) n_splits = 8;
-        else if (T <= 6 && max_kv >= 64) n_splits = 4;
+        if (T <= 8) n_splits = 32;  // one split count for every decode/verify window so each row matches T == 1 bit-for-bit
         else if (T <= 16 && max_kv >= 512) n_splits = 4;
         dim3 grid(T * (n_heads >> 4), n_splits);
         if (kv_type == NcKvType::BF16) {
@@ -4120,7 +4121,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     }
 
     int n_splits = 1;
-    if (T <= 4 && max_kv >= 128) n_splits = 8;
+    if (T <= 8) n_splits = 8;
     else if (T <= 16 && max_kv >= 512) n_splits = 4;
 
     dim3 grid(T * n_heads, n_splits);
