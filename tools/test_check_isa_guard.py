@@ -26,6 +26,14 @@ class WideInstruction(unittest.TestCase):
         self.assertTrue(G.is_wide(0xC5, "vpxor", "ymm17, ymm17, ymm17"))
         self.assertTrue(G.is_wide(0xC5, "kmovb", "k1, eax"))
 
+    def test_strip_insn_prefix_catches_vex_vpdpbusd(self):
+        mn, ops = G.strip_insn_prefix("{vex} vpdpbusd %ymm10,%ymm1,%ymm2")
+        self.assertEqual(mn, "vpdpbusd")
+        self.assertTrue(G.is_wide(0xC4, mn, ops))
+        mn2, ops2 = G.strip_insn_prefix("data16 {evex} vpdpwssd %zmm0,%zmm1,%zmm2")
+        self.assertEqual(mn2, "vpdpwssd")
+        self.assertTrue(G.is_wide(0x62, mn2, ops2))
+
 
 class Policy(unittest.TestCase):
     def test_kernel_in_an_anonymous_namespace_of_a_wide_file_is_fine(self):
@@ -71,6 +79,20 @@ class Policy(unittest.TestCase):
         self.assertIsNotNone(G.judge(elf, "sk_codecs_avx512.cpp.o", "", False, True, True))
         avx2_elf = "strata::quant::sk::avx2::dot_sk_q8_1_row(unsigned char const*, strata::quant::sk::SkCode, strata::quant::sk::BlockQ8_1_G64 const*, unsigned long)"
         self.assertIsNotNone(G.judge(avx2_elf, None, "", False, False, True))
+
+    def test_ncx_wide_entrypoints_and_non_wide_rejection(self):
+        cases = (
+            ("ncx::cpux::post128_avx512(float*, int)", "ncx_cpu_expert_avx512.cpp.o"),
+            ("ncx::cpux::rows_dot_avx512(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, float*)", "ncx_cpu_expert_avx512.cpp.o"),
+            ("ncx::cpux::rows_dot_q_avx512vnni(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx512vnni.cpp.o"),
+            ("ncx::cpux::rows_dot_q_avxvnni(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx2q.cpp.o"),
+            ("ncx::cpux::rows_dot_qm_avxvnni(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const* const*, ncx::cpux::QAct const*, int, float* const*)", "ncx_cpu_expert_avx2q.cpp.o"),
+            ("void ncxv::ukr512<1>(float const*, unsigned long, float const*, float const*, int, float*, unsigned long, bool)", None),
+        )
+        for name, obj in cases:
+            self.assertIsNone(G.judge(name, obj, "", False, False, True), (name, obj))
+        self.assertIsNotNone(G.judge("ncx::cpux::quant_act_code_avx2(float const*, int, int, signed char*, signed char*, signed char*, float*, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge("ncx::cpux::rows_dot_q_avx2(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
 
 
 if __name__ == "__main__":

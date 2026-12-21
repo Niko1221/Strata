@@ -45,9 +45,13 @@ WIDE_PUBLIC = {
     "nc_q3k_row_multi_tok_avx512_impl", "nc_q8_0_row_multi_tok_avx512_impl",   # nemochonk K-quant AVX-512 VNNI rows (nc_cpu_mxfp4.cpp: behind nc_cpu_has_avx512())
     "nc_mxfp4_dot_f32_avx512_impl", "nc_mxfp4_gemv_4rows_avx512_impl", "nc_mxfp4_row_multi_tok_avx512_impl",
     "nc_mxfp4blk_row_multi_tok_avx512_impl",   # nemochonk MXFP4 AVX-512 rows (nc_cpu_mxfp4.cpp: behind nc_cpu_has_avx512())
+    "post128_avx512", "rows_dot_avx512", "rows_dot_q_avx512vnni",
+    "rows_dot_q_avxvnni", "rows_dot_qm_avxvnni",   # ncx CPU routed experts (runtime-dispatched)
+    "ukr512",   # ncx CPU vision microkernel (behind avx512_available())
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
-                "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp")
+                "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp",
+                "ncx_cpu_expert_avx512.cpp", "ncx_cpu_expert_avx512vnni.cpp", "ncx_cpu_expert_avx2q.cpp")
 # Tier-scoped namespace prefixes whose non-weak entry points are compiled in a dedicated wide-ISA TU and reached
 # strictly behind a runtime CPU feature check (e.g. sk_dispatch.cpp / nc_sk_dispatch.cpp).
 def _matches_wide_ns(name: str) -> bool:
@@ -69,6 +73,23 @@ INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cp
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
 WIDE_MNEMONIC = re.compile(r"^(vpdp|vgf2p8|vaes|vpclmul|sha(1|256)|vp2intersect|vpmadd52|vcvtne|vbcstnebf16|vsha512|vsm[34]|tdp|ldtilecfg)")
 WIDE_OPERAND = re.compile(r"\bzmm|\bk[0-7]\b|[xy]mm(1[6-9]|2\d|3[01])\b|\{k[0-7]\}")
+
+
+_INSN_PREFIX = re.compile(r"^(?:\{(?:vex|vex3|evex|rex|rex2|disp8|disp32)\}|data16|rep|repz|repnz|lock)\s+", re.I)
+
+
+def strip_insn_prefix(text: str) -> tuple[str, str]:
+    """Strip GNU objdump encoding/repeat prefixes (e.g. `{vex} vpdpbusd`) and return (mnemonic, ops)."""
+    s = text.strip()
+    while True:
+        m = _INSN_PREFIX.match(s)
+        if not m:
+            break
+        s = s[m.end():].lstrip()
+    parts = s.split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0], (parts[1] if len(parts) > 1 else "")
 
 
 def is_wide(raw0, mnemonic, ops):
@@ -131,17 +152,16 @@ def run_elf(path):
         if len(parts) < 3:
             continue
         raw = parts[1].split()
-        text = parts[2].strip().split(None, 1)
-        if not raw or not text:
+        mnemonic, ops = strip_insn_prefix(parts[2])
+        if not raw or not mnemonic:
             continue
-        ops = text[1] if len(text) > 1 else ""
-        if is_wide(int(raw[0], 16), text[0], ops):
-            e = wide.setdefault((obj, cur), [0, text[0]])
+        if is_wide(int(raw[0], 16), mnemonic, ops):
+            e = wide.setdefault((obj, cur), [0, mnemonic])
             e[0] += 1
         # a static initialiser of a wide-ISA / older-CPU object: any VEX / EVEX encoding is an illegal instruction on a
         # CPU without AVX (or FMA, AVX2), and the initialiser runs before main
-        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in INIT_FREE_OBJECTS) and                 (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw"))):
-            e = inits.setdefault((obj, cur), [0, text[0]])
+        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in INIT_FREE_OBJECTS) and                 (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (mnemonic.startswith("v") and mnemonic not in ("verr", "verw"))):
+            e = inits.setdefault((obj, cur), [0, mnemonic])
             e[0] += 1
     bad = []
     for (obj, name), (n, first) in sorted(wide.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])):
