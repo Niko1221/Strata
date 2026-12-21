@@ -4,6 +4,10 @@
     python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
 
+Note (#10459): On Qwen4-35B-A3B, prefer `--q4_0` (BF16 selector codebooks, ~174 MiB larger) over `--q4_0 --q4_0-selector`
+whenever VRAM allows (>= 16 GB discrete GPUs and unified memory): Q4_0 selector codebooks measurably cost ~4.2 pp
+draft acceptance and ~7% decode speed. Reserve `--q4_0-selector` for tight <= 12 GB VRAM budgets.
+
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
 the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines: "cfg <key> <value>", "t <name> <dtype> <rows>
 <cols> <offset> <bytes>" (a matrix [out][in] is rows x cols; a vector or codebook row set is the leading dims folded into rows), "end".
@@ -163,6 +167,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    if cfg.get("is_causal"):   # block attention causal inside the drafted rows (RadixArk Qwen4-35B-A3B-Dflash2); absent: non-causal (Flash-Next)
+        meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

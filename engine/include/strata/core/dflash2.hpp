@@ -15,6 +15,7 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 #include <cstdlib>
+#include "strata/core/tap_pages.hpp"
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -80,15 +81,16 @@ public:
     int64_t ring_hi() const { return ring_hi_; }
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
-    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, allocated at the first deferral); catch_up replays
+    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, allocated by page for batched deferrals); catch_up replays
     /// them through context() (the same kernels, in order, so the ring ends up as if every row had been taken at once) when spare rows return.
     /// defer_rows returns where to write `n` rows of taps for positions pos0 ... (a position that does not follow the held run starts a new one); the caller
     /// fills them (and waits for the copy) before the next catch_up.
-    float* defer_rows(int64_t pos0, int n, std::string& err);
+    using TapRing = TapPages<kRing2048>;
+    float* defer_rows(int64_t pos0, int n, std::string& err, bool batch = false);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
-    const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
+    const float* deferred_row(int64_t pos) const { return dpend_.row(pos, taps_.size() * (size_t) N_); }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
 #ifdef STRATA_RTX30_CUDA
@@ -99,8 +101,14 @@ public:
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
     double ms_catchup = 0;
 
-    /// A new request: the ring is empty again.
+    /// A new request: the ring is empty again (clears parked stash too).
     void reset();
+    /// Invalidate only the live ring without wiping parked conversation lineages in stash_.
+#if defined(STRATA_GPU_METAL)
+    void discard_live() { reset(); }
+#else
+    void discard_live();
+#endif
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
@@ -134,6 +142,9 @@ public:
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
     /// Serve: rows [pos0, pos0 + n) were committed with these tokens (a prompt chunk, a prompt window, a decode window's accepted rows).
     void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
+    /// Dynamic draft-vocab shortlist: clear live context tokens (new request) or append unseen prompt/output tokens (up to 1,024).
+    void shortlist_reset_live();
+    void shortlist_observe_tokens(const int32_t* toks, int64_t n);
     /// Context rows without a draft: `n` rows of taps (device, [n][n_taps * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// The same without the wait: the rows are queued on the drafter's stream (n <= kRows) and a later context_wait() (or the next draft / context call, which
@@ -170,6 +181,38 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+    void enable_shared_head() {}
+    static bool shared_head(Dflash2Drafter**, int, std::string&) { return true; }
+    bool ensure_drafts(int, int32_t*, float*, std::string&) { return true; }
+#else
+    void enable_shared_head();
+    static bool shared_head(Dflash2Drafter** slots, int count, std::string& err);
+    bool ensure_drafts(int count, int32_t* drafts, float* probs, std::string& err);
+#endif
+
+    /// Batched multi-slot DFlash2 drafting: runs `n_items` (2..8) slot drafters through ONE batched context pass and ONE batched
+    /// block/head/topk pass (reading the shared pack weights once instead of n_items times), while writing/reading each slot's private KV ring.
+    struct BatchSlotItem {
+        Dflash2Drafter* slot = nullptr;
+        const float* taps_dev = nullptr;  ///< optional per-slot device taps [n_new][n_taps * N] when taps_in_batch == false
+        int n_new = 0;                    ///< committed rows for this slot in this round (>= 1)
+        int64_t pos0 = 0;                 ///< position of first committed row
+        int32_t anchor = 0;               ///< last committed token (anchor at pos0 + n_new)
+        int32_t* out_drafts = nullptr;    ///< receives kDrafts entries (first nd populated, rest 0)
+        float* out_probs = nullptr;       ///< optional; receives kDrafts probabilities
+        bool taps_in_batch = false;       ///< true when caller already gathered this slot's taps into batch_taps() at its contiguous offset
+    };
+    static constexpr int kMaxBatchSlots = 8;
+#if defined(STRATA_GPU_METAL)
+    float* batch_taps(std::string&) { return nullptr; }
+    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
+    bool draft_slots(const BatchSlotItem*, int, int, std::string&) { return false; }
+#else
+    float* batch_taps(std::string& err);
+    bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
+    bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
+#endif
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -219,7 +262,9 @@ public:
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
+    double ms_batch_slots = 0;
     int64_t rounds = 0;
+    int64_t batch_slot_rounds = 0;
 
 private:
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
@@ -231,6 +276,16 @@ private:
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    void select_head(const float* logits, int count, cudaStream_t stream);
+    bool split_head_ = false;
+    bool split_block_ = false;
+    bool pending_block_ = false;
+    bool partial_block_ = false;
+    cudaGraphExec_t slot_graph_ = nullptr;
+    Dflash2Drafter* partners_[2] = {};
+    bool joint_block(Dflash2Drafter** slots, std::string& err);
+    bool finish_block(std::string& err);
+    int head_done_ = 0;
     bool capture(int n, const float* taps, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
@@ -252,12 +307,11 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
+    TapRing dpend_;        ///< pinned host (or bounded-pool pageable fallback on STRATA_RTX30_CUDA): deferred taps, row = position % kRing2048
 #ifdef STRATA_RTX30_CUDA
-    float* dpend_ = nullptr;        ///< pinned host (or bounded-pool pageable fallback): deferred taps, row = position % kRing2048
     size_t dpend_bytes_ = 0;
     bool dpend_pinned_ = true;
-#else  // not STRATA_RTX30_CUDA: the base text
-    float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
+    bool dpend_pooled_ = false;
 #endif  // STRATA_RTX30_CUDA
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
@@ -423,6 +477,29 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    // Lazy batched multi-slot drafting workspace (up to kMaxBatchSlots = 8 slots = 64 block rows, ~27 MiB)
+    struct BatchSlotsWork;
+    BatchSlotsWork* batch_work_ = nullptr;
+    bool ensure_batch_work(std::string& err);
+    void free_batch_work();
+    // Dynamic Draft-Vocab Shortlist (base frequency vocab + 1,024 live prompt/output tokens) + fused INT8 MMA top-16 head
+    static constexpr int kShortlistLiveMax = 1024;
+    int8_t* short_i8_ = nullptr;
+    float* short_sc_ = nullptr;
+    int32_t* short_vocab_ = nullptr;
+    int32_t* short_live_ids_dev_ = nullptr;
+    int32_t* short_n_dev_ = nullptr;
+    uint32_t* short_scratch_ = nullptr;
+    const void* full_head_w_ = nullptr;
+    int full_head_type_ = -1;
+    int64_t full_head_rows_ = 0;
+    int short_base_ = 0;
+    int short_live_ = 0;
+    bool short_shared_ = false;
+    bool short_live_on_ = false;
+    std::vector<uint8_t> short_in_base_;
+    std::vector<uint8_t> short_in_live_;
+    std::vector<int32_t> short_live_list_;
 };
 
 }  // namespace strata::core

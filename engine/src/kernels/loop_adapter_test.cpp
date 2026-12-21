@@ -257,12 +257,32 @@ void test_cache_and_spill_isolation() {
     std::filesystem::remove_all(tmp_root, ec);
 }
 
+void test_needs_separate_m0() {
+    using namespace strata::kernels;
+    LoopAdapter a{};
+    CHECK(!a.needs_separate_m0());
+
+    a.is_loaded = true;
+    a.num_passes = 2;
+    CHECK(!a.needs_separate_m0());
+
+    a.num_passes = 3;
+    CHECK(a.needs_separate_m0());
+
+    a.dual_coda = true;
+    CHECK(!a.needs_separate_m0());
+
+    a.num_passes = 2;
+    CHECK(!a.needs_separate_m0());
+}
+
 }  // namespace
 
 int main() {
     test_think_mask_semantics();
     test_loop_cache_keys();
     test_cache_and_spill_isolation();
+    test_needs_separate_m0();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

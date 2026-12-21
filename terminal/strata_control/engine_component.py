@@ -777,7 +777,7 @@ def gfx_from_name(name: str) -> str:
         return "gfx1103"
     if re.search(r"\b(?:880M|890M)\b", text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if re.search(r"\b8[46]0M\b", text):
         return "gfx1152"
     found = re.search(r"\bRX (6\d{3})\b", text)
     if found:
@@ -912,10 +912,8 @@ def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
             continue
         if device not in WIN_AMD_IGPU_IDS:
             guess = gfx_from_name(adapter.get("name", ""))              # a card whose id is not in the table: its name says
-            if guess in ("gfx1151", "gfx1150", "gfx1103"):
+            if guess in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
                 uma.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
-                continue
-            if guess == "gfx1152":                                      # Krackan Point: still unvalidated
                 continue
             if guess or float(adapter.get("vram_gb") or 0) >= 3.0:
                 discrete.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
@@ -1192,7 +1190,8 @@ def driver_notice(have: str | None, need: str) -> str:
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
 HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
-                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)))
+                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
 
 
 def hip_family(arch: str) -> str:

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // include/strata/kernels/hip_unsloth_wmma.hpp - Clean-room AMD Wave32 WMMA traits & prefill/verify
-// GEMM dispatch for RDNA3 (gfx1100..1103), RDNA3.5 / Strix Halo (gfx1150/1151), and RDNA4 (gfx1200/1201).
+// GEMM dispatch for RDNA3 (gfx1100..1103), RDNA3.5 / Strix Halo and Krackan Point (gfx1150/1151/1152), and RDNA4 (gfx1200/1201).
 //
 // Key architectural difference handled cleanly at compile time:
 //   * RDNA3 / RDNA3.5 (gfx11*): Wave32 WMMA 16x16x16 takes DUPLICATED 16-element A/B fragments per lane
@@ -41,7 +41,7 @@ inline bool gcn_is_rdna2(const char* gcn) noexcept {
 
 inline bool gcn_is_gfx11_wmma(const char* gcn) noexcept {
     return gcn_is(gcn, "gfx1100") || gcn_is(gcn, "gfx1101") || gcn_is(gcn, "gfx1102") ||
-           gcn_is(gcn, "gfx1103") || gcn_is(gcn, "gfx1150") || gcn_is(gcn, "gfx1151");
+           gcn_is(gcn, "gfx1103") || gcn_is(gcn, "gfx1150") || gcn_is(gcn, "gfx1151") || gcn_is(gcn, "gfx1152");
 }
 
 inline bool gcn_is_gfx12_wmma(const char* gcn) noexcept {
@@ -58,7 +58,7 @@ inline bool gcn_has_wmma(const char* gcn) noexcept {
 #if defined(__HIPCC__)
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define STRATA_HIP_UNSLOTH_WMMA_GFX11 1
 #else
 #define STRATA_HIP_UNSLOTH_WMMA_GFX11 0

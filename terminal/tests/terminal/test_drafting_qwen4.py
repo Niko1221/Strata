@@ -78,6 +78,50 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 model,
             )
 
+    def test_sycl_native_tier_explicit_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _write_fake_gguf_exe(Path(tmp))
+            # The SYCL program advertises the file vocabulary with its own help text.
+            exe.write_bytes(exe.read_bytes().replace(
+                b"--mtp-draft-vocab FILE (or --mtp DIR",
+                b"--mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)",
+            ))
+            for tier in qwen4_family.BUILDS:
+                for explicit_width in (None, "4"):
+                    with self.subTest(tier=tier, width=explicit_width):
+                        cfg = {
+                            "arch": qwen4_family.ARCH, "backend": "sycl", "exe": str(exe),
+                            "model_name": qwen4_family.model_key(tier), "drafting": "dflash2",
+                            "args": ["--pack", "pack", "--native", tier + ".gguf", "--kv-grow",
+                                     "--draft-model", "df2.pack", "--mtp-draft-vocab", "vocab.bin",
+                                     "--mtp", "mtp-rt", "--spec", "2", "--draft-conf", "0"],
+                            "user_args": ["--spec", explicit_width, "--draft-conf", "0.45"] if explicit_width else [],
+                        }
+                        decision = drafting.apply(cfg, backend="sycl", archs=["arc_b"], slots=1, engine=exe)
+                        self.assertEqual(decision.drafter, "dflash2")
+                        self.assertNotIn("--mtp", cfg["args"])
+                        self.assertEqual(cfg["args"].count("--spec"), 1)
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--spec"), explicit_width or "6")
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--draft-conf"), "0.45" if explicit_width else "0.35")
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--draft-model"), "df2.pack")
+
+    def test_sycl_native_tier_explicit_pack_checks_engine_and_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_exe = _write_fake_gguf_exe(root)
+            standalone = _write_fake_q4lite_exe(root)
+            for exe, arch, slots in [(main_exe, "arc_a", 1), (main_exe, "arc_b", 2), (standalone, "arc_b", 1)]:
+                with self.subTest(exe=exe.name, arch=arch, slots=slots):
+                    cfg = {
+                        "arch": qwen4_family.ARCH, "backend": "sycl", "exe": str(exe),
+                        "model_name": qwen4_family.model_key("Compact"), "drafting": "dflash2",
+                        "args": ["--pack", "pack", "--native", "Compact.gguf", "--kv-grow",
+                                 "--draft-model", "df2.pack", "--mtp-draft-vocab", "vocab.bin"],
+                    }
+                    decision = drafting.apply(cfg, backend="sycl", archs=[arch], slots=slots, engine=exe)
+                    self.assertNotEqual(decision.drafter, "dflash2")
+                    self.assertNotIn("--draft-model", cfg["args"])
+
     def test_offered_only_on_nvidia_sm75_plus_with_capable_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -334,6 +378,97 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
                 auto = self._argv({**cfg, "drafting": "auto"}, exe_new)
                 self.assertNotIn("--draft", auto, build)
                 self.assertIn("--mtp", auto, build)
+
+    def test_qwen4_mtp_mode_off_keeps_explicit_dflash2_while_mtp_false_disables_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            pack_df2 = _seed_qwen4_selq4_pack(data_dir)
+            gguf_exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
+
+            m_dir = data_dir / "models" / "qwen4-35b-a3b"
+            m_dir.mkdir(parents=True, exist_ok=True)
+            trunk = m_dir / "trunk40.gguf"
+            shard2 = m_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            prof = m_dir / "expert-profile-40x256.bin"
+            pack_dir = data_dir / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            for f in (trunk, shard2, prof):
+                f.write_bytes(b"stub")
+
+            cfg_gguf = {
+                "exe": str(gguf_exe),
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+                "args": qwen4_family.gguf_engine_args(trunk, shard2, pack=pack_dir, profile=prof, ctx=131072, kv="int8", backend="cuda"),
+                "qwen4_mtp_mode": "off",
+                "drafting": "dflash2",
+            }
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+                mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
+                mock.patch.object(server, "drafting_vram_mib", return_value=24576.0),
+            ):
+                argv_g = server.engine_args(cfg_gguf, str(gguf_exe), announce=False)
+                argv_g_off = server.engine_args({**cfg_gguf, "mtp": False}, str(gguf_exe), announce=False)
+
+            # qwen4_mtp_mode="off" disables MTP, not an explicit drafting="dflash2"
+            self.assertEqual(argv_g[argv_g.index("--draft") + 1], "dflash2")
+            self.assertEqual(argv_g[argv_g.index("--draft-model") + 1], str(pack_df2))
+            self.assertNotIn("--mtp", argv_g)
+            # Master "mtp": False still disables all drafting
+            self.assertNotIn("--draft", argv_g_off)
+
+
+class Qwen4Dflash2ApplyBackendTests(unittest.TestCase):
+    def test_apply_keeps_dflash2_on_sycl_like_cuda(self) -> None:
+        """#8915: the q4_lite branch of apply() kept DFlash2 only on CUDA; the SYCL engine runs the Qwen4 drafter too (serve/qwen4_kind.py allows both)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            pack = _seed_qwen4_selq4_pack(data_dir)
+            exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
+            for backend, archs, drafter in (("cuda", ["sm_120"], "dflash2"), ("sycl", ["8086"], "dflash2"), ("hip", ["gfx1151"], "mtp")):
+                cfg = {"exe": str(exe), "model_name": "qwen4-35b-a3b-sycl-iq3xxs", "drafting": "dflash2",
+                       "args": ["--native", "x.gguf", "--draft", "dflash2", "--draft-model", str(pack), "--draft-tap", "block-input"]}
+                d = drafting.apply(cfg, data_dir=data_dir, backend=backend, archs=archs, engine=exe)
+                self.assertEqual(d.drafter, drafter, backend)
+                if drafter == "dflash2":
+                    self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "dflash2", backend)
+                else:
+                    self.assertEqual(d.note, drafting.NOT_THIS_CARD, backend)
+                    self.assertNotIn("--draft", cfg["args"], backend)
+
+    def test_selector_defaults_to_bf16_on_16gb_or_uma_and_q4_only_on_tight_cards(self) -> None:
+        """#10459: Q4_0 selector costs -4.2 pp acceptance / -7% decode; prefer BF16 selector on >= 16 GB / UMA."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
+            selq4_pack = _seed_qwen4_selq4_pack(data_dir)
+            # Legacy selq4-only install still works without re-download
+            self.assertEqual(drafting.qwen4_pack_path(data_dir, exe, vram_mib=24576, backend="cuda"), selq4_pack)
+
+            # Seed BF16-selector pack alongside selq4
+            bf16_pack = drafting.qwen4_target_path(data_dir)
+            with bf16_pack.open("wb") as fh:
+                fh.truncate(drafting.QWEN4_PACK_BYTES)
+            st = bf16_pack.stat()
+            bf16_pack.with_name(bf16_pack.name + ".ok").write_text(
+                json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": drafting.QWEN4_PACK_SHA256}),
+                encoding="utf-8",
+            )
+            # >= 16 GB discrete, Metal, and UMA default to BF16 selector
+            self.assertFalse(drafting.qwen4_wants_selq4(exe, vram_mib=16384, backend="cuda", archs=["sm_120"]))
+            self.assertFalse(drafting.qwen4_wants_selq4(exe, vram_mib=24576, backend="cuda", archs=["sm_89"]))
+            self.assertFalse(drafting.qwen4_wants_selq4(exe, vram_mib=8192, backend="metal"))
+            self.assertFalse(drafting.qwen4_wants_selq4(exe, vram_mib=8192, backend="hip", archs=["gfx1151"]))
+            self.assertEqual(drafting.qwen4_pack_path(data_dir, exe, vram_mib=24576, backend="cuda"), bf16_pack)
+            self.assertEqual(drafting.qwen4_pack_path(data_dir, exe, vram_mib=16384, backend="cuda"), bf16_pack)
+            # Tight <= 12 GB discrete card prefers Q4_0 selector to save ~174 MiB VRAM
+            self.assertTrue(drafting.qwen4_wants_selq4(exe, vram_mib=12288, backend="cuda", archs=["sm_120"]))
+            self.assertTrue(drafting.qwen4_wants_selq4(exe, vram_mib=8192, backend="hip", archs=["gfx1031"]))
+            self.assertEqual(drafting.qwen4_pack_path(data_dir, exe, vram_mib=12288, backend="cuda"), selq4_pack)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ inline float bf16_hsum8(const __m256 x) {
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: kqd::q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case 14: kqd::q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 7: kqd::q5_1_dot_nt((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: kqd::q8_0_dot_nt((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;
@@ -87,6 +88,10 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    if (kqd::kq256_zen3_enabled()) {
+        if (type == 12) { kqd::q4k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
+        if (type == 14) { kqd::q6k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float g[MAXT], u[MAXT];
@@ -101,6 +106,10 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if (kqd::kq256_zen3_enabled()) {
+        if (type == 12) { kqd::q4k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
+        if (type == 14) { kqd::q6k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float s[MAXT];

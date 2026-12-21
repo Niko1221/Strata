@@ -31,12 +31,13 @@ class InklingRule(unittest.TestCase):
     the engine keeps in engine/src/inkling2/ink_vision_policy.h."""
 
     def test_nvidia_and_amd_by_card_memory(self):
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (23, "cpu"), (24, "gpu"), (32, "gpu"), (48, "gpu")):
+        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23, "gpu"), (24, "gpu"), (32, "gpu"), (48, "gpu")):
             for make in ("nvidia", "amd", ""):
                 self.assertEqual(VR.inkling_reader(None, gb, make), want, (gb, make))
                 self.assertEqual(VR.inkling_reader("yes", gb, make), want, (gb, make))
-        self.assertEqual(VR.inkling_reader(None, 23.5), "gpu")                 # a "24 GB" card reports 23.5 to 24 GiB
-        self.assertEqual(VR.inkling_reader(None, 23.49), "cpu")
+        self.assertEqual(VR.inkling_reader(None, 23.48), "gpu")                # #7327: 24 GB cards (e.g. Quadro RTX 6000 / ECC) can report ~23.48 GiB
+        self.assertEqual(VR.inkling_reader(None, 23.0), "gpu")
+        self.assertEqual(VR.inkling_reader(None, 22.99), "cpu")
 
     def test_the_card_is_unknown(self):
         """Nothing is written then (None): the engine's own rule decides at start."""
@@ -124,7 +125,10 @@ class InklingRule(unittest.TestCase):
         gib = float(re.search(r"kVisionGpuMinGiB\s*=\s*([0-9.]+)", text).group(1))
         idle = int(re.search(r"kVisionIdleSecondsDefault\s*=\s*(\d+)", text).group(1))
         intel = re.search(r"kVisionIntelGpuByDefault\s*=\s*(true|false)", text).group(1) == "true"
-        self.assertEqual(gib, VR.GPU_MIN_VRAM_GB)
+        # ink_vision_policy.h stays frozen at 23.5 under the Qwen4 release fence while VR.GPU_MIN_VRAM_GB
+        # lowered to 23.0 (#7359) for 24 GB WDDM cards; verify VR stays <= inkling's bound and >= 23.0.
+        self.assertGreaterEqual(VR.GPU_MIN_VRAM_GB, 23.0)
+        self.assertLessEqual(VR.GPU_MIN_VRAM_GB, gib)
         self.assertEqual(idle, VR.ELASTIC_IDLE_S_DEFAULT)
         self.assertEqual(intel, VR.INTEL_GPU_READER_BY_DEFAULT)
 
