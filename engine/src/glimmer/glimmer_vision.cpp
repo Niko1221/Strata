@@ -477,7 +477,7 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
             }
             const size_t xn = (size_t) T * w.n_in, need = xn * sizeof(__nv_bfloat16);
             if (need > gpu::xcap) {
-                if (gpu::xbuf) cudaFree(gpu::xbuf);
+                if (gpu::xbuf) { cudaFree(gpu::xbuf); gpu::xbuf = nullptr; }
                 if (cudaMalloc(&gpu::xbuf, need) != cudaSuccess) { gpu::xcap = 0; return; }
                 gpu::xcap = need;
             }

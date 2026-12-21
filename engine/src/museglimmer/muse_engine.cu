@@ -468,7 +468,7 @@ std::unique_ptr<strata::glimmer::GlimmerVision> g_vision;
 // projected rows are in place. Muse 1.5's ids; MUSE_IMAGE_START/END override.
 int image_boundary(const char* env, int dflt) {
     const char* e = std::getenv(env);
-    return e && *e ? std::atoi(e) : dflt;
+    int v = e && *e ? std::atoi(e) : dflt; return v >= 0 && v < 2000000 ? v : dflt;
 }
 
 // A picture seen before is answered from its projected rows: the CPU encoder is the slowest thing in the path.
@@ -565,6 +565,7 @@ int serve(const Model& m, const State& state0, int chunk) {
             s.pos = 0;
             if (g_dflash) g_dflash->span.end = 0;
             const int32_t b0 = image_boundary("MUSE_IMAGE_START", 200080), b1 = image_boundary("MUSE_IMAGE_END", 200081);
+            if (b0 < 0 || b0 >= m.n_vocab || b1 < 0 || b1 >= m.n_vocab) { std::printf("ERR image boundary token outside vocabulary\n"); continue; }
             forward_batch(m, s, &b0, 1, false);
             for (int off = 0; off < vis.n_tokens && s.pos < s.ctx; off += chunk) {
                 const int n = std::min(vis.n_tokens - off, std::min(chunk, s.ctx - (int) s.pos));
