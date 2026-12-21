@@ -3,6 +3,8 @@
 #pragma once
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/quant/dequant.hpp"
+#include "strata/quant/act.hpp"
+#include "../glimmer/nc_iq_tables.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cuda_fp16.h>
@@ -78,7 +80,7 @@ struct DraftSpan {
 
 namespace {
 
-enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
 
 int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
 
@@ -128,6 +130,23 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const float d = h2f(ld16(b));
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) out[l] = d * (float) q[l];
+    } else if constexpr (T == T_IQ2_XS) {
+        // 74-byte superblock: d, 32 grid/sign entries, 8 packed scales; 32 values per c chunk
+        const uint8_t* b = row + 74 * (c >> 3);
+        const int ib = c & 7;
+        const float d = h2f(ld16(b));
+        const float db0 = d * (0.5f + (float) (b[66 + ib] & 0xF)) * 0.25f;
+        const float db1 = d * (0.5f + (float) (b[66 + ib] >> 4)) * 0.25f;
+        for (int g = 0; g < 4; ++g) {
+            const uint16_t q = ld16(b + 2 + 2 * (4 * ib + g));
+            const uint64_t grid = strata::nemochonk::iq::c_iq2xs_grid[q & 511];
+            const uint8_t signs = strata::nemochonk::iq::c_ksigns_iq2xs[q >> 9];
+            for (int j = 0; j < 8; ++j) {
+                const float v = (float) ((grid >> (8 * j)) & 0xFF);
+                out[8 * g + j] = (g < 2 ? db0 : db1) * v *
+                                 ((signs & strata::nemochonk::iq::c_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+        }
     } else if constexpr (T == T_Q2_K) {
         // 84-byte superblock: d, dmin, 16 (scale|min<<4) bytes, 64 bytes of 2-bit quants.
         // Within a 128-value half the byte index runs over l and l+16 at shift 2*j.
@@ -1287,6 +1306,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_BF16: gemv_t<T_BF16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q8_0: gemv_t<T_Q8_0>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q2_K: gemv_t<T_Q2_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_IQ2_XS: gemv_t<T_IQ2_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q3_K: gemv_t<T_Q3_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q4_K: gemv_t<T_Q4_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q5_K: gemv_t<T_Q5_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -1494,6 +1514,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     auto go = [&](auto tag) {
         constexpr int T = decltype(tag)::value;
         k_gemm<T><<<grid, 256>>>(w.d, w.row_bytes, (int) w.shape[0], x, y, (int) w.shape[1], nt);
+        if (std::getenv("MUSE_GEMM_TRACE")) std::fprintf(stderr, "gemm t=%d rb=%zu in=%lld out=%lld nt=%d\n", T, w.row_bytes, (long long) w.shape[0], (long long) w.shape[1], nt);
     };
     switch (w.type) {
     case T_F32: go(std::integral_constant<int, T_F32>{}); break;
@@ -1501,6 +1522,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_BF16: go(std::integral_constant<int, T_BF16>{}); break;
     case T_Q8_0: go(std::integral_constant<int, T_Q8_0>{}); break;
     case T_Q2_K: go(std::integral_constant<int, T_Q2_K>{}); break;
+    case T_IQ2_XS: go(std::integral_constant<int, T_IQ2_XS>{}); break;
     case T_Q3_K: go(std::integral_constant<int, T_Q3_K>{}); break;
     case T_Q4_K: go(std::integral_constant<int, T_Q4_K>{}); break;
     case T_Q5_K: go(std::integral_constant<int, T_Q5_K>{}); break;
@@ -1719,7 +1741,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             }
             switch (w.type) {   // the projections' kernels (gemv and gemm) read exactly these types
             case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
-            case T_IQ4_XS:
+            case T_IQ4_XS: case T_Q2_K: case T_Q3_K: case T_IQ2_XS:
                 break;
             default:
                 err = ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel";
@@ -1954,6 +1976,8 @@ void embed(const Model& m, int tok, float* dst) {
     switch (e.type) {
     case T_Q8_0: k_row<T_Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q4_K: k_row<T_Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q2_K: k_row<T_Q2_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q3_K: k_row<T_Q3_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q5_K: k_row<T_Q5_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q6_K: k_row<T_Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_IQ4_XS: k_row<T_IQ4_XS><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
