@@ -563,6 +563,16 @@ The shipped gfx1200 table (`gfx1200-hipblaslt-100202.txt`) against plain hipBLAS
 
 ## RDNA2 (gfx1030)
 
+**Slower generation on an RX 6000 card.** On builds with the inline preset, try
+`STRATA_RDNA2_PERF=inline` in the engine environment and restart the engine. Look for
+`RDNA2 perf preset inline` in the startup log. Older builds may interpret this value as preset off.
+This keeps the usual discrete gfx103x optimizations but runs the shared expert and side mixer
+in line. Explicit settings for `STRATA_SH_STREAM` and `STRATA_SIDE_MIXER` still win.
+For a clean comparison, unset both overrides, use the same model and prompt, and compare
+prompt reading and generation separately. Unset `STRATA_RDNA2_PERF` and restart to restore
+the default. As with the full preset, selecting inline explicitly overrides the legacy
+`STRATA_DEFAULTS=026` preset opt-out.
+
 **A distribution's rocBLAS with only generic RX 6000 kernels.** Fedora 45's rocBLAS 10.2 ships the gfx1030..1036 kernels
 only for the generic target `gfx10-3-generic` and looks for files named after the card (`*gfx1030*`). It finds none,
 and an engine built against it stops at its first prompt with `prefill gemm: cublasGemmEx: cuBLAS status 6` after a
