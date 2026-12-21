@@ -167,6 +167,7 @@ struct DeviceWorkspace {
     // Split-KV + GQA-16 Q8_0 scratch (allocated only when kv_mode == Q8_0 && use_kv_split)
     static constexpr int kMaxKvSplits = 64;
     float* kv_part_o = nullptr; // [kMaxDraft, n_head, kMaxKvSplits, head_dim] (16.0 MiB)
+    size_t kv_part_o_floats = 0;
     float* kv_part_m = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
     float* kv_part_l = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
     std::vector<VmmBuffer> vmm_k;
@@ -497,7 +498,8 @@ struct GlimmerEngine::Impl {
             if (use_kv_split &&
                 cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * cfg.n_head * DeviceWorkspace::kMaxKvSplits;
-                w.kv_part_o = w.alloc<float>(n_ml * cfg.head_dim);
+                w.kv_part_o_floats = n_ml * cfg.head_dim;
+                w.kv_part_o = w.alloc<float>(w.kv_part_o_floats);
                 w.kv_part_m = w.alloc<float>(n_ml);
                 w.kv_part_l = w.alloc<float>(n_ml);
             }
@@ -649,6 +651,11 @@ struct GlimmerEngine::Impl {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
+            }
+            if (mat.ggml_type == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
+                tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
+                                             K, N, T, w.stream)) {
+                return;
             }
             if (tc16_bm_mode != 16 &&
                 tc16::launch_tc16_wide(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
@@ -880,12 +887,52 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
 
-            // Q, K, V, Gate (reuse x_norm quantization)
+            // Q, K, V, Gate (reuse x_norm quantization; fuse uniform Q4_K into 1 launch when T in 4..16)
             prof_op_cat = 0;
-            project(w, lw.wq, w.x_norm, w.q, T, false);
-            project(w, lw.wk, w.x_norm, w.k, T, true);
-            project(w, lw.wv, w.x_norm, w.v, T, true);
-            project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+            static const bool disable_tc16_qkvg = (std::getenv("GLIMMER_NO_TC16") != nullptr &&
+                                                   std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0);
+            if (!disable_tc16_qkvg && T >= 4 && T <= 16 &&
+                lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 &&
+                lw.wv.ggml_type == 12 && lw.wgate.ggml_type == 12) {
+                const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_this) cudaEventRecord(ev_op0, w.stream);
+                const int n_total = lw.wq.n_in * T;
+                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
+                    w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
+                w.q8_1_valid = true;
+                w.nc_img_valid = false;
+                w.pf_q8_valid = false;
+                w.nc_bf16_valid = false;
+                w.nc_fp8_valid = false;
+                if (!tc16::launch_tc16_q4k_multi(
+                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                        lw.wk.d_ptr, w.k, lw.wk.n_out,
+                        lw.wv.d_ptr, w.v, lw.wv.n_out,
+                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, T, w.stream)) {
+                    project(w, lw.wq, w.x_norm, w.q, T, true);
+                    project(w, lw.wk, w.x_norm, w.k, T, true);
+                    project(w, lw.wv, w.x_norm, w.v, T, true);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                } else if (time_this) {
+                    cudaEventRecord(ev_op1, w.stream);
+                    cudaEventSynchronize(ev_op1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0, ev_op1);
+                    const double btot = static_cast<double>(lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes);
+                    op_stats[0].ms += ms;
+                    op_stats[0].calls += 4;
+                    op_stats[0].bytes += btot;
+                    qtype_stats[12].ms += ms;
+                    qtype_stats[12].calls += 4;
+                    qtype_stats[12].bytes += btot;
+                }
+            } else {
+                project(w, lw.wq, w.x_norm, w.q, T, false);
+                project(w, lw.wk, w.x_norm, w.k, T, true);
+                project(w, lw.wv, w.x_norm, w.v, T, true);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+            }
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0, w.stream);
@@ -1354,9 +1401,27 @@ struct GlimmerEngine::Impl {
                 kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
                     w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr, w.df_prep, M, H, 0);
 
-                project(w, dl.wq, w.df_prep, w.q, M, false);
-                project(w, dl.wk, w.df_prep, w.k, M, true);
-                project(w, dl.wv, w.df_prep, w.v, M, true);
+                if (dl.wq.ggml_type == 12 && dl.wk.ggml_type == 12 && dl.wv.ggml_type == 12 && M >= 4 && M <= 16) {
+                    const int n_total = dl.wq.n_in * M;
+                    kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
+                        w.df_prep, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
+                    w.q8_1_valid = true;
+                    w.nc_img_valid = false; w.pf_q8_valid = false; w.nc_bf16_valid = false; w.nc_fp8_valid = false;
+                    if (!tc16::launch_tc16_q4k_multi(
+                            dl.wq.d_ptr, w.q, dl.wq.n_out,
+                            dl.wk.d_ptr, w.k, dl.wk.n_out,
+                            dl.wv.d_ptr, w.v, dl.wv.n_out,
+                            nullptr, nullptr, 0,
+                            w.q8_1, dl.wq.n_in, M, w.stream)) {
+                        project(w, dl.wq, w.df_prep, w.q, M, true);
+                        project(w, dl.wk, w.df_prep, w.k, M, true);
+                        project(w, dl.wv, w.df_prep, w.v, M, true);
+                    }
+                } else {
+                    project(w, dl.wq, w.df_prep, w.q, M, false);
+                    project(w, dl.wk, w.df_prep, w.k, M, true);
+                    project(w, dl.wv, w.df_prep, w.v, M, true);
+                }
 
                 kernels::k_qk_norm_rope_kv<<<dim3(dc.n_head + dc.n_kv, M), dc.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
