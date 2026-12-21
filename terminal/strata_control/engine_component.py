@@ -47,6 +47,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from strata_control import acquisition, longpath
@@ -1522,6 +1523,57 @@ def program_path(exe: Path, program: str) -> Path:
     return Path(exe).parent / (program + suffix)
 
 
+# A .strata pack and a GGUF can have similar model names but different native
+# protocols. Only these exact run-config architectures select a dispatcher.
+NATIVE_FAMILY = {
+    "ling32": "ling32", "hy4flash": "hy4", "inkling2_loop": "inkling2",
+    "ergo": "ergo", "nemochonk": "nemochonk", "qwen38_dense": "qwen35",
+    "qwen4exp_q4_lite": "q4_lite", "deepseek41": "deepseek41", "muse-glimmer": "muse-glimmer",
+}
+
+
+def reference_arch(reference: str) -> str | None:
+    """Keep older shape-only configs identifiable once their reference becomes a shared executable path."""
+    from strata_control import shape_engine
+    shape = shape_engine.shape_of_component(reference_component(reference))
+    return next((arch for arch, family in NATIVE_FAMILY.items() if family == shape), None)
+
+
+@lru_cache(maxsize=32)
+def _native_families(path: Path, size: int, mtime_ns: int, inode: int, family: str = "") -> frozenset[str]:
+    """Ask this build once. The file identity and timestamp invalidate a previous answer on update."""
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    env[key] = os.pathsep.join(package_lib_dirs(path.parent) + ([env[key]] if env.get(key) else []))
+    selector = ["--family", family] if family else []
+    done = subprocess.run([str(path), *selector, "--families"], cwd=str(path.parent), env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, errors="replace", timeout=10,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    line = done.stdout.strip()
+    if done.returncode or not re.fullmatch(r"[a-z][a-z0-9_-]*(?:[ \t]+[a-z][a-z0-9_-]*)*", line):
+        return frozenset()
+    return frozenset(line.split())
+
+
+def family_args(exe, family: str | None) -> list[str]:
+    """Native dispatcher arguments only for an advertised family. Leave standalone runners alone."""
+    if not family or not exe or Path(exe).name.lower() not in ("strata", "strata.exe"):
+        return []
+    try:
+        path = Path(exe).absolute()
+        st = path.stat()
+        identity = (path, st.st_size, st.st_mtime_ns, st.st_ino)
+        families = _native_families(*identity)
+        # Older automatic dispatchers listed some of the same GGUF families
+        # without supporting --family. Check the selector itself as well.
+        if family in families and _native_families(*identity, family) == families:
+            return ["--family", family]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return []
+
+
 def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> str:
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
     start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
@@ -1537,12 +1589,9 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
         shape = shape_engine.shape_of_component(name)
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
-        try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name, cuda_devices=cuda_devices_of_config(cfg))
-        except EngineIntegrityError:
-            raise
-        except EngineMissing as exc:
-            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
+        found = shape_engine.find(shape, root, backend=backend if backend in BACKEND_MATRIX else None, full=full,
+                                  title=(cfg or {}).get("shape_title"), cuda_devices=cuda_devices_of_config(cfg),
+                                  allow_unified=not program)
         if not program:
             return str(found.exe)
         wanted = program_path(found.exe, program)
@@ -1566,11 +1615,15 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             return str(package.exe)
     selected = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=True if runner else full, cuda_devices=cuda_devices_of_config(cfg))
     if runner:
-        if verify_signature(selected) != "verified":
-            raise EngineIntegrityError("dedicated runner requires a verified signed parent component", selected.root)
         name = "strata-q38.exe" if selected.platform.startswith("windows-") else "strata-q38"
         helper = selected.root / name
         covered = {entry[0] for entry in selected.files}
+        # The selected main entrypoint already passed resolve(full=True). A
+        # separate helper retains its original signed-package requirement.
+        if name not in covered and not helper.exists() and family_args(selected.exe, "qwen35"):
+            return str(selected.exe)
+        if verify_signature(selected) != "verified":
+            raise EngineIntegrityError("dedicated runner requires a verified signed parent component", selected.root)
         if name not in covered or helper.is_symlink() or not helper.is_file() or helper.resolve().parent != selected.root.resolve():
             raise EngineIntegrityError("dedicated runner is missing, uncovered or escapes component", selected.root)
         return str(helper)

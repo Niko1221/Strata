@@ -843,6 +843,8 @@ def with_component_engine(cfg: dict) -> dict:
             return with_current_reader(cfg, Path(exe).parent)
         return cfg
     cfg = dict(cfg)
+    if not cfg.get("arch") and (arch := engine_component.reference_arch(cfg["exe"])):
+        cfg["arch"] = arch
     cfg["exe"] = _component_exe(cfg["exe"], cfg)
     cfg["lib_dirs"] = [*engine_component.package_lib_dirs(Path(cfg["exe"]).parent), *(cfg.get("lib_dirs") or [])]
     cfg = with_current_reader(cfg, Path(cfg["exe"]).parent)

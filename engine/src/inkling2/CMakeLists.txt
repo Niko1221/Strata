@@ -108,7 +108,12 @@ if(NOT TARGET strata_quant)
 endif()
 
 # Core Inkling-2-Mini + .strata v1.1 + Official HF safetensors + Community GGUF static library
+set(_ink_reader ${_ink_engine_root}/src/artifact/strata_reader.cpp)
+if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
+  set(_ink_reader "")
+endif()
 add_library(strata_inkling_core STATIC
+  ${_ink_reader}
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_loop.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_cpu_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
@@ -133,7 +138,6 @@ if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
   # Reuse the packaged reader. The unified runtime does not ship libgomp or VCOMP.
   target_link_libraries(strata_inkling_core PRIVATE strata_kernels_cpu)
 else()
-  target_sources(strata_inkling_core PRIVATE ${_ink_engine_root}/src/artifact/strata_reader.cpp)
   find_package(OpenMP QUIET)
   if(OpenMP_CXX_FOUND)
     target_link_libraries(strata_inkling_core PUBLIC OpenMP::OpenMP_CXX)

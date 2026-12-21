@@ -95,13 +95,14 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     if key in _PROBES:
         return _PROBES[key]
     from strata_control.childenv import quiet_crash_env
+    from strata_control.engine_component import family_args
     env = quiet_crash_env(dict(os.environ))
     dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--info", str(model), "--kv"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        done = subprocess.run([str(exe), *family_args(exe, "q4_lite"), "--info", str(model), "--kv"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         info = None

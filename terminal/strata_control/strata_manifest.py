@@ -202,12 +202,13 @@ def _engine_programs() -> list:
     return found
 
 
-def _run_info(exe: Path, path: Path, timeout: float = INFO_TIMEOUT) -> str | None:
+def _run_info(exe: Path, path: Path, timeout: float = INFO_TIMEOUT, *, family: str | None = None) -> str | None:
     """`exe --info FILE`: the program's own account of the pack's header (it reads Section 0 and starts no graphics card, loads no weights); its output, or None when it fails."""
     import subprocess
     from strata_control.childenv import quiet_crash_env
     try:
-        done = subprocess.run([str(exe), "--info", str(path)], capture_output=True, text=True, errors="replace", timeout=timeout,
+        from strata_control.engine_component import family_args
+        done = subprocess.run([str(exe), *family_args(exe, family), "--info", str(path)], capture_output=True, text=True, errors="replace", timeout=timeout,
                               env=quiet_crash_env(dict(os.environ)), cwd=str(Path(exe).parent), stdin=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))        # no console window flashes on Windows, as for every engine call
     except (OSError, subprocess.SubprocessError):
@@ -229,8 +230,12 @@ def family_from_engine(path: Path) -> tuple[str | None, dict]:
     programs = _engine_programs()
     hint = family_from_hints(Path(path).name, 0)
     programs.sort(key=lambda item: item[0] != hint)
+    dispatch = {INKLING: "inkling2", HY4: "hy4", LING32: "ling32", NEMOCHONK: "nemochonk"}
     for family, exe in programs:
-        facts = parse_info(_run_info(exe, Path(path)))
+        if exe.name.lower() in ("strata", "strata.exe"):
+            facts = parse_info(_run_info(exe, Path(path), family=dispatch.get(family)))
+        else:
+            facts = parse_info(_run_info(exe, Path(path)))
         named = family_of_manifest({"arch": facts.get("arch")}) if facts.get("arch") else None
         if named is not None and named == family:                    # an answer counts only for the family of the engine that gave it (a wrong-family file must not pass as this one)
             return named, facts

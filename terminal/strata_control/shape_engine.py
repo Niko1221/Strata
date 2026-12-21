@@ -1,6 +1,6 @@
 """The engine of one Qwen4 model shape, as its own component (feed member ``shape_engines``), picked by the model.
 
-An engine is compiled for ONE model geometry (``-DSTRATA_GEOMETRY=...``, cmake/strata_geometry.cmake) and refuses a GGUF of another one at load. The Strata engine is
+A dedicated engine is compiled for ONE model geometry (``-DSTRATA_GEOMETRY=...``, cmake/strata_geometry.cmake) and refuses a GGUF of another one at load. The Strata engine is
 built for Flash-Next. A Qwen4 model of a different shape therefore ships with its own engine package, and that package never replaces the Strata engine:
 
 * name: the shape is the compiled geometry's name (``q4_lite``); its component is ``strata-q4-lite``; a feed model of that shape has the family ``qwen4exp_q4_lite``;
@@ -10,7 +10,8 @@ built for Flash-Next. A Qwen4 model of a different shape therefore ships with it
 * feed: member ``shape_engines`` (the same entry as ``engine``, plus ``shape``). A Control from before this member ignores it, and ignores the models of those shapes too (their
   family is one it does not know);
 * use: the run config of a model of that shape says ``"exe": "component:strata-q4-lite"``. Every start asks ``engine_component.expand``, which resolves it in the shape's folder
-  (checks every file's SHA-256 and the signature, as for the Strata engine). The Strata engine and every model that runs on it are not touched;
+  (checks every file's SHA-256 and the signature, as for the Strata engine). If no dedicated package fits, the selected main component
+  can supply a family when both its advertised set and the explicit family selector agree. Extra programs still need their own package;
 * fetch: setup (the app's Download and the Terminal's launch) fetches the shape's engine through the signed feed when the model is chosen, as it does for DeepSeek's. An explicit
   `strata update` brings an installed shape engine up to date. Starting a model never downloads anything.
 
@@ -224,13 +225,26 @@ def newest_version(shape: str, components: Path | None = None) -> str | None:
     return found[-1].version if found else None
 
 
-def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None) -> ec.EngineComponent:
+def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False,
+         title: str | None = None, cuda_devices=None, allow_unified: bool = True) -> ec.EngineComponent:
     """The engine of `shape` for this PC (`ShapeEngineMissing` / `EngineIntegrityError` when there is none that can start)."""
     try:
-        return ec.resolve(root(shape, components), backend=backend, full=full, component_id=component_id(shape))
+        return ec.resolve(root(shape, components), backend=backend, full=full, component_id=component_id(shape), cuda_devices=cuda_devices)
     except ec.EngineIntegrityError:
         raise
     except ec.EngineMissing as exc:
+        # Respect existing shape packages, their chosen version, and explicit
+        # secondary programs (notably the old .strata-only strata-q4-lite).
+        if allow_unified and not exc.problems and shape in CUSTOM_SHAPES | {"ergo", "q4_lite"}:
+            try:
+                main = ec.resolve(components, backend=backend, full=full, cuda_devices=cuda_devices)
+            except ec.EngineIntegrityError:
+                raise
+            except ec.EngineMissing:
+                pass
+            else:
+                if ec.family_args(main.exe, shape):
+                    return main
         raise ShapeEngineMissing(shape, exc.reason, root(shape, components), problems=exc.problems, title=title) from None
 
 
@@ -652,6 +666,13 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     have = newest_version(shape, components)
     name = shown(shape, title)
     if not have:
+        try:
+            local = find(shape, components, backend=hw.get("backend"), title=title)
+        except ShapeEngineMissing:
+            pass
+        else:
+            if local.id == ec.COMPONENT_ID:
+                return local.exe
         emit(WORDS["fetching"].format(model=name))
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
                           feed_timeout=5.0 if have else 30.0,           # an installed engine: a launch must not wait long for a feed that is not there

@@ -1412,7 +1412,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, nemochonk: bool = False):
+                 inkling: bool = False, nemochonk: bool = False, native_family: str | None = None):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
@@ -1436,7 +1436,11 @@ class StrataEngine:
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
-        self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
+        # Keep the requested family across lazy start, restart and retry. The
+        # dispatcher selector precedes --serve, outside the model's own argv.
+        self._native_family = native_family or getattr(self, "_native_family", None)
+        selector = engine_component.family_args(exe, self._native_family)
+        self.hy4_engine = self._native_family == "hy4" or hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._last_exit_code = None
         self.closing = False
@@ -1444,7 +1448,7 @@ class StrataEngine:
         self._nemo_engine = nemochonk
         from strata_control import qwen4_family as _q4fam
         self.q4s_engine = _q4fam.program_of(exe) == _q4fam.STRATA_PROGRAM   # 0.2.34 moved the program name into qwen4_family (is_strata_q4_exe is gone)
-        self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
+        self.ling32_engine = self._native_family == "ling32" or ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.nemochonk_engine = nemochonk or nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, no logprobs, no logit bias
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1506,7 +1510,7 @@ class StrataEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
-                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
+                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} {' '.join([*selector, '--serve'])} "
                                f"{' '.join(args)}\n")
                 self.log.flush()
             except OSError:
@@ -1542,11 +1546,11 @@ class StrataEngine:
                 raise OSError("Qwen3.6 engine binary changed after memory capability negotiation")
             _, vector = control_vector.split(args)
             if vector:
-                probe = q36_probe_capabilities(exe, vector_help=True)
+                probe = q36_probe_capabilities(exe, vector_help=True, selector=selector) if selector else q36_probe_capabilities(exe, vector_help=True)
                 control_vector.require_support(vector, probe.get("help", ""))
                 if probe["sha256"] != q36_binary_sha256(exe):
                     raise ValueError("control vector engine changed after capability check")
-            proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            proc = popen("the Strata engine", [exe, *selector, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=child_env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
             with self.__dict__.setdefault("_process_guard_lock", threading.RLock()):
@@ -4846,7 +4850,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
             known = b"--tail-role-token" in f.read()
     except OSError:
         known = False
-    if inkling_kind.is_inkling_exe(exe):         # #7241: the thinking level of Inkling-2-Mini at the end of the prompt, its own system turn
+    if inkling_kind.is_inkling(cfg) or inkling_kind.is_inkling_exe(exe):         # #7241: the thinking level of Inkling-2-Mini at the end of the prompt, its own system turn
         role = tok.encode(inkling_dialect.TAIL_ROLE_TEXT, parse_special=True)
         if not known or len(role) != 1:
             print("[strata] effort_position \"end\" for Inkling-2-Mini needs an Inkling engine that keeps a checkpoint in front of the trailing "
@@ -5387,7 +5391,7 @@ def q36_parse_memory_capabilities(text: str) -> dict | None:
         return None
 
 
-def q36_probe_capabilities(exe: str, *, vector_help=False) -> dict:
+def q36_probe_capabilities(exe: str, *, vector_help=False, selector=()) -> dict:
     """Bounded no-model help query. Legacy help has no marker and remains unknown."""
     unknown = {"kvCapability": None, "memoryCapability": None}
     before = q36_binary_sha256(exe)
@@ -5398,7 +5402,7 @@ def q36_probe_capabilities(exe: str, *, vector_help=False) -> dict:
     env = quiet_crash_env(env)
     chunks: list[bytes] = []
     try:
-        with subprocess.Popen([exe, "--help"], cwd=str(Path(exe).resolve().parent), env=env,
+        with subprocess.Popen([exe, *selector, "--help"], cwd=str(Path(exe).resolve().parent), env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as proc:
             def read_bounded() -> None:
@@ -12391,6 +12395,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
+                            native_family=engine_component.NATIVE_FAMILY.get(cfg.get("arch")),
                             inkling=inkling_kind.is_inkling(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
@@ -12421,6 +12426,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
+                          native_family=engine_component.NATIVE_FAMILY.get(cfg2.get("arch")),
                           inkling=inkling_kind.is_inkling(cfg2), nemochonk=nemochonk_kind.is_nemochonk(cfg2))
     engine.info["split_fallback"] = True
     return engine
@@ -12451,6 +12457,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=replica_env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      native_family=engine_component.NATIVE_FAMILY.get(rc.get("arch")),
                                       inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc))
             # Resolve once at launch. The status endpoint must never start a CUDA probe.
             if rc.get("backend") in (None, "cuda"):
@@ -12523,6 +12530,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
+                                         native_family=engine_component.NATIVE_FAMILY.get(rc.get("arch")),
                                          retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc))
     except BaseException:
         for e in engines.values():
@@ -12738,6 +12746,8 @@ def with_component_engine(cfg: dict) -> dict:
     if not engine_component.is_reference(cfg.get("exe")):
         return cfg
     cfg = dict(cfg)
+    if not cfg.get("arch") and (arch := engine_component.reference_arch(cfg["exe"])):
+        cfg["arch"] = arch
     cfg["exe"] = _component_exe(cfg["exe"], cfg)
     cfg["lib_dirs"] = [*engine_component.package_lib_dirs(Path(cfg["exe"]).parent), *(cfg.get("lib_dirs") or [])]
     cfg = with_current_reader(cfg, Path(cfg["exe"]).parent)

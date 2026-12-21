@@ -1192,7 +1192,7 @@ endif()
 
 # ---- strata-ling32: inclusionAI Ling-3.2-Air .strata v1.1 engine (src/ling32: 35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE, CUDA) ----
 # OFF by default.  A standalone project (own zstd lookup, own tests): `cmake -S engine/src/ling32 -B build-ling32 -DLING32_CUDA=ON`, or turn this on to build it
-# inside the engine tree (the CUDA targets also need -DLING32_CUDA=ON).  No existing target depends on it.
+# inside the engine tree (the standalone CUDA targets also need -DLING32_CUDA=ON).
 option(STRATA_BUILD_LING32 "Build strata-ling32: Ling-3.2-Air .strata v1.1 engine (CUDA, Mode A)" OFF)
 if((STRATA_BUILD_LING32 OR STRATA_UNIFIED_FAMILIES) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeLists.txt")
   add_subdirectory(src/ling32 ling32)
@@ -1328,6 +1328,14 @@ if(STRATA_UNIFIED_FAMILIES)
     string(TOUPPER "${_family}" _upper)
     target_compile_definitions(strata PRIVATE STRATA_HAVE_UNIFIED_${_upper}=1)
     target_link_libraries(strata PRIVATE strata_${_family})
+    if(STRATA_BUILD_TESTS)
+      set(_family_id "${_family}")
+      if(_family STREQUAL "inkling")
+        set(_family_id inkling2)
+      endif()
+      add_test(NAME unified_${_family}_version COMMAND strata --family ${_family_id} --version)
+      set_tests_properties(unified_${_family}_version PROPERTIES PASS_REGULAR_EXPRESSION "^strata-${_family} ${PROJECT_VERSION}")
+    endif()
   endforeach()
 endif()
 

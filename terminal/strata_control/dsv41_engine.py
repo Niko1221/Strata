@@ -323,7 +323,10 @@ def _test_start(exe: Path, timeout: float = 120.0) -> tuple[bool, str]:
     The package's own folders go on the library path first: a Windows HIP package carries the ROCm runtime it loads in rocm/bin."""
     import subprocess
     try:
-        selector = ["--dsv41"] if Path(exe).name.lower() in ("strata", "strata.exe") else []
+        from strata_control.engine_component import family_args
+        selector = family_args(exe, "deepseek41")
+        if not selector and Path(exe).name.lower() in ("strata", "strata.exe"):
+            selector = ["--dsv41"]
         done = subprocess.run([str(exe), *selector, "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent),
                               env=start_env(exe))
     except (OSError, subprocess.SubprocessError) as exc:

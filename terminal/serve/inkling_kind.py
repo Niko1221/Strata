@@ -101,12 +101,13 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float |
     if key in _PROBES:
         return _PROBES[key]
     from strata_control.childenv import quiet_crash_env
+    from strata_control.engine_component import family_args
     env = quiet_crash_env(dict(os.environ))
     dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
-    cmd = [str(exe), "--info", str(model)]
+    cmd = [str(exe), *family_args(exe, "inkling2"), "--info", str(model)]
     if vision:
         cmd += ["--vision", str(vision)]
     if dspark:

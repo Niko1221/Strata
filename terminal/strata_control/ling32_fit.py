@@ -594,7 +594,8 @@ def probe_cap(exe, timeout: float = 120.0) -> float | None:
         return None
     try:
         from strata_control.childenv import quiet_crash_env
-        done = subprocess.run([str(exe), "--probe-cap"], capture_output=True, text=True, errors="replace", timeout=timeout, env=quiet_crash_env(dict(os.environ)))
+        from strata_control.engine_component import family_args
+        done = subprocess.run([str(exe), *family_args(exe, "ling32"), "--probe-cap"], capture_output=True, text=True, errors="replace", timeout=timeout, env=quiet_crash_env(dict(os.environ)))
     except (OSError, subprocess.SubprocessError):
         return None
     got = parse_probe_cap(done.stdout) if done.returncode == 0 else {}

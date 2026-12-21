@@ -265,7 +265,10 @@ def test_start(exe, timeout: float = 120.0) -> tuple[bool, str]:
     if dirs:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        selector = ["--dsv41"] if Path(exe).name.lower() in ("strata", "strata.exe") else []
+        from strata_control.engine_component import family_args
+        selector = family_args(exe, "deepseek41")
+        if not selector and Path(exe).name.lower() in ("strata", "strata.exe"):
+            selector = ["--dsv41"]
         done = subprocess.run([str(exe), *selector, "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as exc:
