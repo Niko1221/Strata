@@ -231,9 +231,11 @@ def write_mtp(src: Path, mm, out: Path) -> None:
             source[f"{a}_hyper_connection.input_mix_weight_down.weight"] = whole(b + "_down.weight")
             source[f"{a}_hyper_connection.block_inject_weight.weight"] = whole(b + "_inject.weight")
 
+    roles = [where[f"ffn_{r}_exps.weight"] for r in ("gate", "up", "down")]
+    experts_fmt = "q8_0" if any(t.type_name in P.FLOAT for _, _, t in roles) else "native"
     with tempfile.TemporaryDirectory(dir=out.parent, ignore_cleanup_errors=True) as td:
         tmp = Path(td)
-        RT.build_mtp_rt(src, tmp, experts_fmt="native")
+        RT.build_mtp_rt(src, tmp, experts_fmt=experts_fmt)
         blob = (tmp / "dense.bin").read_bytes()
         dense = Map(out / "dense.bin", src, mm)
         for line in (tmp / "dense.txt").read_text(encoding="utf-8").splitlines():
@@ -243,7 +245,6 @@ def write_mtp(src: Path, mm, out: Path) -> None:
         dense.write()
         want = np.fromfile(tmp / "experts.bin", dtype=np.uint8)
         experts = Map(out / "experts.bin", src, mm)
-        roles = [where[f"ffn_{r}_exps.weight"] for r in ("gate", "up", "down")]
         n_expert = int(roles[0][2].shape[2])
         size = want.size // n_expert
         for e in range(n_expert):

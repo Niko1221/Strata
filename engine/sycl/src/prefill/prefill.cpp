@@ -2204,12 +2204,29 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
     if (o.base != nullptr && ok) {
-        m.pp_tracker.configure(pre_ring_end, ring_base_off, ring_stride_b, ring_n, post_ring_lo, o.used);
+        m.pp_tracker.configure(o.cap, 0, pre_ring_end, post_ring_lo, o.used, ring_base_off, ring_stride_b, ring_n);
+    } else if (m.borrowed) {
+        m.pp_tracker.mark_all_dirty();
     } else {
-        m.pp_tracker.configure(0, 0, 0, 0, 0, 0);
+        m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
     }
     m.T = (int64_t) T;
     return ok;
+}
+
+bool Prefill::idle(std::string& err) try {
+    if (!impl_) return true;
+    Impl& m = *impl_;
+    if ((m.cs && DPCT_CHECK_ERROR(m.cs->wait()) != 0) ||
+        (m.copy && DPCT_CHECK_ERROR(m.copy->wait()) != 0) ||
+        (m.kv_copy && DPCT_CHECK_ERROR(m.kv_copy->wait()) != 0)) {
+        err = "prefill: the prompt path's streams failed";
+        return false;
+    }
+    return true;
+} catch (sycl::exception const& exc) {
+    err = std::string("prefill: the prompt path's streams failed: ") + exc.what();
+    return false;
 }
 
 bool Prefill::borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const {
@@ -2218,7 +2235,7 @@ bool Prefill::borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const {
 }
 
 void Prefill::reset_borrow_tracking() {
-    if (impl_) impl_->pp_tracker.reset();
+    if (impl_) impl_->pp_tracker.reset_dirty();
 }
 
 int Prefill::pp_stg_used_hi() const {

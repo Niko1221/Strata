@@ -9405,6 +9405,11 @@ int main(int argc, char** argv) {
         const char* skv_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SHARED_KV_POOL");
         const char* ske_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
         const char* kpk_env_pre = ::strata::program::RuntimeConfig::value("STRATA_KQP_PARALLEL_KV");
+#if defined(STRATA_GPU_METAL)
+        (void) ske_env_pre;
+        (void) kpk_env_pre;
+        const bool kqp_cuda_24gb_skv_pre = false;
+#else
         const bool kqp_cuda_24gb_skv_pre =
             strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8 &&
             have_kas_prop && (uint64_t) kas_prop.totalGlobalMem > 0 &&
@@ -9412,6 +9417,7 @@ int main(int argc, char** argv) {
             (skv_env_pre == nullptr || skv_env_pre[0] == '\0') &&
             (ske_env_pre == nullptr || ske_env_pre[0] == '\0') &&
             (kpk_env_pre == nullptr || kpk_env_pre[0] == '\0' || kpk_env_pre[0] != '0');
+#endif
         const bool kqp_skv_pre =
             (strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
              !(skv_env_pre != nullptr && skv_env_pre[0] == '0')) ||

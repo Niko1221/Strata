@@ -9399,6 +9399,71 @@ def move_over_old_layout() -> list:
 
 
 
+def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
+    """Re-plan an untouched stale run config with the current Strata defaults without downloading anything.
+    Runs ONLY when state_epoch.needs_auto_refresh(cfg) is True (stale epoch and args == args_written).
+    Hand-edited configs and custom builds are never modified. Preserves user_args, context choice, vision choice,
+    backend, GPU selection, data folder, and all user keys via write_setup_config/carry_over."""
+    if not state_epoch.needs_auto_refresh(cfg) or custom_models.is_custom_cfg(cfg):
+        return False
+    try:
+        ch = choices_from_config(cfg_path)
+    except (OSError, ValueError):
+        return False
+    if not ch.get("family") or not ch.get("model"):
+        return False
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--setup", "--yes", "--no-start",
+           "--family", str(ch["family"]), "--model", str(ch["model"])]
+    if ch.get("context"):
+        cmd += ["--context", str(ch["context"])]
+    if ch.get("kv"):
+        cmd += ["--kv", str(ch["kv"])]
+    vision = ch.get("vision")
+    if vision in ("yes", "no", "none", "gpu", "cpu"):
+        cmd += ["--vision", "no" if vision == "none" else str(vision)]
+    vis_mode = cfg.get("nemochonk_vision_device") or cfg.get("vision_device")
+    if vis_mode in ("cpu", "gpu") and ch.get("family") in NEMOCHONK_FAMILIES:
+        cmd += ["--vision-mode", str(vis_mode)]
+    if ch.get("host"):
+        cmd += ["--host", str(ch["host"])]
+    if ch.get("api_key"):
+        cmd += ["--api-key", str(ch["api_key"])]
+    if ch.get("port"):
+        cmd += ["--port", str(ch["port"])]
+    if ch.get("vram_reserve_mib") is not None:
+        cmd += ["--vram-reserve-mib", str(ch["vram_reserve_mib"])]
+    if ch.get("cuda") == 12:
+        cmd += ["--cuda", "12"]
+    if isinstance(ch.get("gpu"), list):
+        cmd += ["--gpus", ",".join(str(g) for g in ch["gpu"])]
+        if ch.get("layer_split"):
+            cmd += ["--layer-split", str(ch["layer_split"])]
+    elif ch.get("gpu") is not None:
+        cmd += ["--gpu", str(ch["gpu"])]
+    backend = str(cfg.get("backend") or "").lower()
+    if backend in ("cuda", "hip", "sycl"):
+        cmd += ["--backend", backend]
+    if ch.get("mtp") in ("on", "off"):
+        cmd += ["--mtp", str(ch["mtp"])]
+    if a is not None:
+        if getattr(a, "data_dir", None):
+            cmd += ["--data-dir", str(a.data_dir)]
+        if getattr(a, "models_dir", None):
+            cmd += ["--models-dir", str(a.models_dir)]
+    env = {**os.environ, acquisition.ENV: "1"}
+    try:
+        res = subprocess.run(cmd, cwd=str(cfg_path.parent), env=env, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    try:
+        updated = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(updated, dict) and not state_epoch.is_stale(updated)
+
+
 def update_install(have: list, a) -> int:
     """#475: `setup.py --update` (START-HERE.bat --update, ./setup.sh --update, after update_pull): what a plain START-HERE.bat does to
     an install before it starts the model, without starting it - the Python packages, the ready-made engine when this
@@ -9424,9 +9489,15 @@ def update_install(have: list, a) -> int:
             hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461
         inkling_dflash2_for_config(a, cfg)                  # the DFlash 2 drafter beside an Inkling .strata model (an update brings it to an install that predates it)
         old = state_epoch.status(cfg)
-        if old["stale"]:                                    # planned by an older Strata: said, never rewritten behind the person's back (strata_control/state_epoch.py)
-            warn(f"{cfg.get('model_name', cfg_path.stem)}: {old['why']}. Run {'START-HERE.bat' if WIN else './setup.sh'} again for it" + (" to refresh them" if old["refresh"] else "") +
-                 f", or `strata models reset {cfg_path.stem[len('strata-'):]}` to start it from the current defaults")
+        if old["stale"] and old["refresh"]:
+            if refresh_untouched_config(cfg_path, cfg, a):
+                ok(f"{cfg.get('model_name', cfg_path.stem)}: refreshed to current defaults (your choices kept, nothing downloaded)")
+            else:
+                warn(f"{cfg.get('model_name', cfg_path.stem)}: {old['why']}. Run {'START-HERE.bat' if WIN else './setup.sh'} again for it to refresh them, "
+                     f"or `strata models reset {cfg_path.stem[len('strata-'):]}` to start it from the current defaults")
+        elif old["stale"]:                                  # hand-edited config planned by an older Strata: never rewritten behind the person's back
+            warn(f"{cfg.get('model_name', cfg_path.stem)}: {old['why']}. Run {'START-HERE.bat' if WIN else './setup.sh'} again for it, "
+                 f"or `strata models reset {cfg_path.stem[len('strata-'):]}` to start it from the current defaults")
         else:
             ok(f"{cfg.get('model_name', cfg_path.stem)}: up to date")
     ver = config_engine_version(json.loads(have[0].read_text(encoding="utf-8-sig")))

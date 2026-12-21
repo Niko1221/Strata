@@ -448,7 +448,7 @@ class _AmdWin:
         cards = _adl_cards(buf, count)
         self.card_count = len(cards)
         names = [c[2] for c in cards]
-        registry = windows_amd_cards()
+        registry = windows_amd_cards(hip_names=hip_names)
         # `hip_names`: the cards the HIP runtime itself enumerates, in its own order, when the server could ask the engine
         # package (server.hip_device_names) - a card the runtime cannot run (an older AMD generation beside a 7900 XTX) is
         # not in that list, so the Monitor's number lines up with the engine's, not the registry's (#7900XTX + RX 550: the
@@ -1814,7 +1814,110 @@ def _dx_amd_lists() -> tuple:
     return gone - live, live
 
 
-def windows_amd_cards(adapters=None) -> list:
+_WIN_HIP_NAMES_CACHE: dict = {"at": 0.0, "exe": None, "names": None}
+_WIN_HIP_NAMES_TTL = 60.0
+
+_HIP_PROBE_SCRIPT = (
+    "import ctypes, os, sys\n"
+    "cands = sys.argv[1:] + ['amdhip64_7.dll', 'amdhip64_6.dll', 'amdhip64.dll']\n"
+    "for cand in cands:\n"
+    "    try:\n"
+    "        lib = ctypes.CDLL(cand)\n"
+    "    except OSError:\n"
+    "        continue\n"
+    "    cnt = ctypes.c_int(0)\n"
+    "    try:\n"
+    "        if lib.hipGetDeviceCount(ctypes.byref(cnt)) != 0 or cnt.value <= 0:\n"
+    "            continue\n"
+    "        buf = ctypes.create_string_buffer(256)\n"
+    "        names = []\n"
+    "        for i in range(cnt.value):\n"
+    "            if lib.hipDeviceGetName(buf, ctypes.c_int(256), ctypes.c_int(i)) == 0:\n"
+    "                names.append(buf.value.decode('utf-8', 'replace').strip())\n"
+    "        if names:\n"
+    "            sys.stdout.write('\\n'.join(names) + '\\n')\n"
+    "            raise SystemExit(0)\n"
+    "    except (AttributeError, OSError):\n"
+    "        continue\n"
+    "raise SystemExit(1)\n"
+)
+
+
+def _windows_hip_device_names(exe: str | None = None) -> list[str] | None:
+    """Card names in AMD HIP runtime enumeration order on Windows, cached for 60 s.
+    Only ever called when more than one AMD card is present (single-GPU PCs never reach here).
+    Runs out-of-process so amdhip64 is never loaded into the long-lived server process (no DLL lock, no VRAM context)."""
+    if os.name != "nt" or sys.platform != "win32":
+        return None
+    now = time.monotonic()
+    key = str(exe or "")
+    if _WIN_HIP_NAMES_CACHE["at"] > 0.0 and _WIN_HIP_NAMES_CACHE["exe"] == key and now - _WIN_HIP_NAMES_CACHE["at"] < _WIN_HIP_NAMES_TTL:
+        return _WIN_HIP_NAMES_CACHE["names"]
+    names = None
+    try:
+        # 1. Reuse server.hip_device_names(exe) when a strata-device.exe probe sits next to `exe`
+        if exe:
+            from serve import server as _srv
+            names = _srv.hip_device_names(exe)
+    except Exception:  # noqa: BLE001
+        names = None
+    if not names:
+        # 2. One-shot child process querying amdhip64 (next to exe first, then standard DLL search)
+        extra_dlls: list[str] = []
+        if exe:
+            try:
+                folder = os.path.dirname(os.path.abspath(str(exe)))
+                for pat in ("amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"):
+                    p = os.path.join(folder, pat)
+                    if os.path.isfile(p):
+                        extra_dlls.append(p)
+            except OSError:
+                pass
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", _HIP_PROBE_SCRIPT, *extra_dlls],
+                capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if done.returncode == 0:
+                parsed = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+                if parsed:
+                    names = parsed
+        except (OSError, subprocess.SubprocessError):
+            names = None
+    _WIN_HIP_NAMES_CACHE.update(at=now, exe=key, names=names)
+    return names
+
+
+def _align_amd_cards_to_hip(cards: list, hip_names: list[str] | None) -> list:
+    """Reorder a multi-card Windows AMD registry list to match HIP runtime device order.
+    Gated strictly on len(cards) > 1 so single-GPU PCs are a literal no-op.
+    Unmatched cards (e.g. a non-HIP legacy card alongside a modern GPU) are preserved after matched cards;
+    if no names match, returns `cards` unchanged."""
+    if len(cards) <= 1 or not hip_names:
+        return cards
+    used: set[int] = set()
+    ordered: list = []
+    normed = [_norm_card(c.get("name", "")) for c in cards]
+    for hname in hip_names:
+        want = _norm_card(hname)
+        if not want:
+            continue
+        match = next((i for i, n in enumerate(normed) if i not in used and n == want), None)
+        if match is None:
+            # Unambiguous substring match (e.g. "Radeon AI PRO R9700" vs "AMD Radeon AI PRO R9700")
+            cands = [i for i, n in enumerate(normed) if i not in used and n and (want in n or n in want)]
+            if len(cands) == 1:
+                match = cands[0]
+        if match is not None:
+            used.add(match)
+            ordered.append(cards[match])
+    if not ordered:
+        return cards
+    return ordered + [c for i, c in enumerate(cards) if i not in used]
+
+
+def windows_amd_cards(adapters=None, hip_names=None, exe=None) -> list:
     """The AMD cards HIP runs on, as windows_display_adapters lists them.  A Ryzen's integrated Radeon is listed too,
     and size cannot tell it apart: 512 MiB on a Ryzen 5 7600, but exactly 2 GiB on a board carrying a 7900 XTX
     (gfx1036, measured) and 43 GiB on a Strix Halo - so like _adl_cards the driver name decides, an integrated Radeon
@@ -1822,7 +1925,8 @@ def windows_amd_cards(adapters=None) -> list:
     out: the DirectX adapter list names every adapter Windows and Task Manager see, so when it names at least one
     live AMD adapter, a key it does not name is a removed card's (#6801: a FirePro W5100's keys took the RX 6800's
     row while the list did not know the name at all), and a key it names with AdapterLuid 0 is one too (#3892).
-    With no live AMD adapter to trust, only the names it marks absent are dropped."""
+    With no live AMD adapter to trust, only the names it marks absent are dropped.
+    When more than one AMD card is present, the list is aligned to HIP runtime order (single-GPU PCs are a no-op)."""
     cards = windows_display_adapters("amd") if adapters is None else adapters
     gone, live = _dx_amd_lists()
     if live:
@@ -1830,7 +1934,12 @@ def windows_amd_cards(adapters=None) -> list:
     elif gone:
         cards = [c for c in cards if _norm_card(c["name"]) not in gone] or cards
     discrete = [c for c in cards if "graphics" not in c["name"].lower()]
-    return discrete or cards
+    cards = discrete or cards
+    if len(cards) <= 1:
+        return cards
+    if hip_names is None and adapters is None:
+        hip_names = _windows_hip_device_names(exe)
+    return _align_amd_cards_to_hip(cards, hip_names)
 
 
 def free_vram_mib(index=0, amd=False):
@@ -2015,7 +2124,7 @@ class Telemetry:
         if gpu_name is None and amd and os.name == "nt":
             # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
             # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
-            cards = windows_amd_cards()
+            cards = windows_amd_cards(hip_names=hip_names)
             win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
             gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
         # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere

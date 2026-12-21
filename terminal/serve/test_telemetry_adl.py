@@ -252,6 +252,68 @@ class WindowsAmdCards(unittest.TestCase):
         self.assertEqual(t._pick_card(["AMD Radeon RX 7900 XTX"], 0, hip), 0)              # was None: the iGPU's name, no ADL row
 
 
+class DualAmdHipOrder(unittest.TestCase):
+    """Multi-AMD Windows card ordering: align registry order to HIP runtime order ONLY when len(cards) > 1
+    (single-GPU PCs are a literal no-op with zero HIP probes)."""
+
+    RX9070 = {"name": "AMD Radeon RX 9070 XT", "vram_bytes": int(15.92 * (1 << 30))}
+    R9700 = {"name": "AMD Radeon AI PRO R9700", "vram_bytes": int(31.86 * (1 << 30))}
+    RX550 = {"name": "Radeon RX550/550 Series", "vram_bytes": 4 << 30}
+    RX7900 = {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}
+
+    def test_single_amd_gpu_is_strict_noop(self):
+        with mock.patch.object(t, "windows_display_adapters", return_value=[self.RX9070]), \
+                mock.patch.object(t, "_dx_amd_lists", return_value=(set(), {t._norm_card(self.RX9070["name"])})), \
+                mock.patch.object(t, "_windows_hip_device_names") as probe:
+            got = t.windows_amd_cards()
+        self.assertEqual([c["name"] for c in got], ["AMD Radeon RX 9070 XT"])
+        probe.assert_not_called()
+
+    def test_dual_amd_matching_order_untouched(self):
+        rows = [self.R9700, self.RX9070]
+        live = {t._norm_card(c["name"]) for c in rows}
+        with mock.patch.object(t, "windows_display_adapters", return_value=rows), \
+                mock.patch.object(t, "_dx_amd_lists", return_value=(set(), live)), \
+                mock.patch.object(t, "_windows_hip_device_names", return_value=[self.R9700["name"], self.RX9070["name"]]):
+            got = t.windows_amd_cards()
+        self.assertEqual([c["name"] for c in got], ["AMD Radeon AI PRO R9700", "AMD Radeon RX 9070 XT"])
+
+    def test_dual_amd_reversed_order_maps_index_0_to_r9700(self):
+        # Registry order puts 16 GB RX 9070 XT first and 32 GB R9700 second, while HIP enumerates R9700 as device 0
+        rows = [self.RX9070, self.R9700]
+        live = {t._norm_card(c["name"]) for c in rows}
+        with mock.patch.object(t, "windows_display_adapters", return_value=rows), \
+                mock.patch.object(t, "_dx_amd_lists", return_value=(set(), live)), \
+                mock.patch.object(t, "_windows_hip_device_names", return_value=[self.R9700["name"], self.RX9070["name"]]):
+            got = t.windows_amd_cards()
+        self.assertEqual([c["name"] for c in got], ["AMD Radeon AI PRO R9700", "AMD Radeon RX 9070 XT"])
+        self.assertAlmostEqual(got[0]["vram_bytes"] / (1 << 30), 31.86, places=2)
+        self.assertAlmostEqual(got[1]["vram_bytes"] / (1 << 30), 15.92, places=2)
+        # ADL _pick_card also resolves HIP index 0 to the R9700 ADL row even when ADL lists RX 9070 XT first
+        adl_names = [self.RX9070["name"], self.R9700["name"]]
+        self.assertEqual(t._pick_card(adl_names, 0, [c["name"] for c in got]), 1)
+        self.assertEqual(t._pick_card(adl_names, 1, [c["name"] for c in got]), 0)
+
+    def test_mixed_modern_and_non_hip_legacy_amd_card_is_safe_and_accurate(self):
+        rows = [self.RX550, self.RX7900]
+        live = {t._norm_card(c["name"]) for c in rows}
+        with mock.patch.object(t, "windows_display_adapters", return_value=rows), \
+                mock.patch.object(t, "_dx_amd_lists", return_value=(set(), live)), \
+                mock.patch.object(t, "_windows_hip_device_names", return_value=[self.RX7900["name"]]):
+            got = t.windows_amd_cards()
+        self.assertEqual([c["name"] for c in got], ["AMD Radeon RX 7900 XTX", "Radeon RX550/550 Series"])
+        self.assertEqual(got[0]["vram_bytes"], 24 << 30)
+        # Graceful fallback when HIP runtime is unavailable or names do not match
+        with mock.patch.object(t, "windows_display_adapters", return_value=rows), \
+                mock.patch.object(t, "_dx_amd_lists", return_value=(set(), live)), \
+                mock.patch.object(t, "_windows_hip_device_names", return_value=None):
+            fallback = t.windows_amd_cards()
+        self.assertEqual([c["name"] for c in fallback], ["Radeon RX550/550 Series", "AMD Radeon RX 7900 XTX"])
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), live)):
+            unmatched = t.windows_amd_cards(rows, hip_names=["Unknown Device"])
+        self.assertEqual([c["name"] for c in unmatched], ["Radeon RX550/550 Series", "AMD Radeon RX 7900 XTX"])
+
+
 class DxListParsing(unittest.TestCase):
     """The registry parse behind _dx_amd_lists on a fake winreg, the #6801 PC: the DirectX list names the RX 6800
     live, an RX 9070 XT with AdapterLuid 0 and no live twin, and nothing about the removed FirePro W5100 at all.

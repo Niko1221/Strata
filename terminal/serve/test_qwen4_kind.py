@@ -494,6 +494,24 @@ class AutoIsThePlanAtTheStart(unittest.TestCase):
         self.assertTrue(drafting.qwen4_auto_plain("cuda", "qwen4-35b-a3b-ultra", 12 * 1024))
         self.assertFalse(drafting.qwen4_auto_plain("cuda", "qwen4-35b-a3b-compact", 12 * 1024))
 
+    def test_windows_card_gib_aligns_dual_amd_to_hip_order_and_single_gpu_is_noop(self):
+        from serve import telemetry as T
+        from strata_control import engine_component as ec
+        single = [{"vendor": "1002", "device": 0x7550, "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0}]
+        with mock.patch.object(ec, "windows_display_adapters", return_value=single), \
+                mock.patch.object(T, "windows_amd_cards") as hip_cards:
+            self.assertEqual(K.windows_card_gib({"backend": "hip"}), 16.0)
+            hip_cards.assert_not_called()
+        dual = [{"vendor": "1002", "device": 0x7550, "name": "AMD Radeon RX 9070 XT", "vram_gb": 15.92},
+                {"vendor": "1002", "device": 0x7551, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.86}]
+        hip_ordered = [{"name": "AMD Radeon AI PRO R9700", "vram_bytes": int(31.86 * (1 << 30))},
+                       {"name": "AMD Radeon RX 9070 XT", "vram_bytes": int(15.92 * (1 << 30))}]
+        with mock.patch.object(ec, "windows_display_adapters", return_value=dual), \
+                mock.patch.object(T, "windows_amd_cards", return_value=hip_ordered):
+            self.assertAlmostEqual(K.windows_card_gib({"backend": "hip", "gpu": 0}), 31.86, places=2)
+            self.assertAlmostEqual(K.windows_card_gib({"backend": "hip", "gpu": 1}), 15.92, places=2)
+            self.assertAlmostEqual(K.windows_card_gib({"backend": "hip"}), 31.86, places=2)
+
 
 _PATCHES = []
 

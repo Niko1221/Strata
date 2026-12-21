@@ -589,15 +589,26 @@ def memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: 
 def windows_card_gib(cfg: dict | None) -> float | None:
     """The video memory (GiB) of the discrete card this Windows start uses: NVIDIA from nvidia-smi, AMD from the display adapters' memory size; None when it cannot be read."""
     backend = str((cfg or {}).get("backend") or "cuda").lower()
+    gpus = (cfg or {}).get("gpu")
+    device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
     try:
         from strata_control import engine_component, qwen4_family
         if backend == "hip":
             adapters = engine_component.windows_display_adapters()
-            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            amd_cards = engine_component.windows_amd_cards(adapters)
+            devices = {c.get("device") for c in amd_cards}
             sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            if len(amd_cards) > 1:
+                try:
+                    from serve.telemetry import windows_amd_cards as hip_ordered_amd_cards
+                    exe = (cfg or {}).get("exe")
+                    ordered = hip_ordered_amd_cards(exe=exe if isinstance(exe, str) and not engine_component.is_reference(exe) else None)
+                    idx = device if device is not None else 0
+                    if 0 <= idx < len(ordered) and ordered[idx].get("vram_bytes"):
+                        return float(ordered[idx]["vram_bytes"]) / (1 << 30)
+                except Exception:  # noqa: BLE001 - fall back to max(sizes)
+                    pass
             return max(sizes) if sizes and max(sizes) > 0 else None
-        gpus = (cfg or {}).get("gpu")
-        device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
         return qwen4_family.card_vram_gib(device)
     except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
         return None

@@ -16,7 +16,9 @@
 namespace strata::prefill {
 
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* residual, const float* rs,
-              const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+              bool r16) {
+    if (r16) return false;
     constexpr int N = 2048, HC = 4, D = HC * N, LR = 256;
     constexpr auto geo = core::kCompiledGeometry;
     if constexpr (geo.n_embd != N || geo.hc != HC || geo.hc_lr != LR)
