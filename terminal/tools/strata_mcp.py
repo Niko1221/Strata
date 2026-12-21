@@ -670,9 +670,7 @@ class Strata:
         data folder's models folder.  Unreleased with none of those, it is not listed."""
         try:
             from strata_control import qwen4_family
-            if os.environ.get(qwen4_family.SHOW_ENV) == "1" or qwen4_family.released() or qwen4_family.sources():
-                return True
-            return bool(qwen4_family.local_files(self.data_dir() / "models" / qwen4_family.FAMILY))
+            return qwen4_family.offered(self.data_dir() / "models" / qwen4_family.FAMILY)
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 

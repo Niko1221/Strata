@@ -3579,7 +3579,7 @@ def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cf
     """Is the family in the menus: released, a source set by hand, STRATA_QWEN4_SHOW=1, or at least one model file already in `folder`."""
     if released() or sources(env, cfg) or shown(env):
         return True
-    return bool(folder is not None and any(n in local_files(folder) for n in MODEL_FILES.values()))
+    return bool(folder is not None and (any(n in local_files(folder) for n in MODEL_FILES.values()) or local_gguf_files(folder)))
 
 
 def find_file(name: str, model: str | os.PathLike | None, extra_dirs=(), *, aliases: tuple[str, ...] = ()) -> Path | None:
@@ -3613,6 +3613,27 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
         p = base / name
         try:
             if p.is_file() and size_matches(name, p.stat().st_size):        # v3 or the earlier v2 file
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
+def local_gguf_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The family's GGUF shard 1 files that are already in `folder` at their pinned size."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for build in GGUF_QUANTS:
+        shard1 = gguf_files(build).get("shard1")
+        if not shard1:
+            continue
+        raw_name, size = shard1[0], shard1[1]
+        name = raw_name.rsplit("/", 1)[-1]
+        if not name or size is None:
+            continue
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
                 found[name] = p
         except OSError:
             continue
