@@ -406,6 +406,7 @@ struct Verify {
     void init(const Model& m, int n) {
         limit = n;
         scores.resize((size_t) (limit + 1) * m.n_vocab);
+        if (rows) (void) cudaFree(rows);   // the tune sweeps re-init per arm; the old rows must not be stranded
         rows = dalloc(scores.size());
     }
 
@@ -700,6 +701,252 @@ int serve(const Model& m, const State& state0, int chunk) {
     return 0;
 }
 
+// ------------------------------------------------------------------- --tier-hot auto (the startup calibration)
+constexpr int kTuneBatch = 32;    // 12 prompt rows + a draft block of 16 (DFlash's minimum) fit in one workspace
+constexpr int kTuneCtx = 512;     // 12 prompt + 24 decoded positions; a small K / V keeps the sweep cheap
+constexpr double kTuneBudgetMs = 180000.0;   // the whole calibration stays under ~3 minutes
+
+const int kCalibPrompt[] = {9707, 11, 1879, 13, 576, 6821, 13, 677, 1122, 336, 6072, 13};
+
+/// load()'s counterpart, for the fresh load each --tier-hot auto candidate gets.
+void free_model(Model& m) {
+    (void) cudaDeviceSynchronize();
+    for (auto& e : m.t) {
+        Tensor& w = e.second;
+        if (w.d) (void) cudaFree((void*) w.d);
+        if (w.h) (void) cudaFreeHost((void*) w.h);
+    }
+    m.t.clear();
+    for (auto& e : m.f32)
+        if (e.second) (void) cudaFree(e.second);
+    m.f32.clear();
+    for (int i = 0; i < Model::kSlotsMax; ++i) {
+        if (m.sbuf[i]) (void) cudaFree(m.sbuf[i]);
+        if (m.sready[i]) (void) cudaEventDestroy(m.sready[i]);
+        if (m.sfree[i]) (void) cudaEventDestroy(m.sfree[i]);
+        m.sbuf[i] = nullptr;
+        m.sready[i] = m.sfree[i] = nullptr;
+    }
+    if (m.cstream) (void) cudaStreamDestroy(m.cstream);
+    m.cstream = nullptr;
+    if (g_xq) (void) cudaFree(g_xq);
+    if (g_dxq) (void) cudaFree(g_dxq);
+    g_xq = nullptr;
+    g_dxq = nullptr;
+    m.off.clear();
+    m.swa_layer.clear();
+    m.scratch_bytes = 0;
+    m.tiered_bytes = 0;
+    m.hot_ffn = -1;
+}
+
+/// Frees an init_state'd calibration state and the shared scratch init_state staged into the globals (run()
+/// re-inits both for real after the final load).
+void free_state(State& s) {
+    auto freep = [](auto*& p) {
+        if (p) (void) cudaFree(p);
+        p = nullptr;
+    };
+    freep(s.x); freep(s.h); freep(s.y); freep(s.q); freep(s.k); freep(s.v); freep(s.gate); freep(s.att);
+    freep(s.fg); freep(s.fu); freep(s.fh); freep(s.logits);
+    freep(s.xb); freep(s.hb); freep(s.yb); freep(s.qb); freep(s.kb); freep(s.vb); freep(s.gateb); freep(s.attb);
+    freep(s.fgb); freep(s.fub); freep(s.fhb);
+    freep(s.kvp_o); freep(s.kvp_m); freep(s.kvp_l);
+    for (void* p : s.kc)
+        if (p) (void) cudaFree(p);
+    for (void* p : s.vc)
+        if (p) (void) cudaFree(p);
+    s.kc.clear();
+    s.vc.clear();
+    s.ring.clear();
+    freep(g_pf_half);
+    freep(g_pf_scratch);
+    freep(g_xqb);
+    freep(g_dxqb);
+    g_pf_bytes = 0;
+    g_xqb_rows = 0;
+}
+
+/// The bytes load() would leave on the GPU at this tier depth: everything but the FFN tensors of layers `tier`
+/// and past (those pin to host).  Used to skip a depth that cannot fit before a CK'd cudaMalloc ends the process.
+uint64_t resident_bytes(const strata::GgufModel& gm, int64_t n_layers, int tier) {
+    uint64_t bytes = 0;
+    for (size_t s = 0; s < gm.size(); ++s) {
+        for (const strata::TensorInfo& ti : gm.shard(s).tensors()) {
+            if (ti.name.rfind("blk." + std::to_string(n_layers) + ".", 0) == 0) continue;   // no MTP block in 30B
+            bool one_d = true;
+            for (size_t i = 1; i < ti.shape.size(); ++i)
+                if (ti.shape[i] != 1) one_d = false;
+            bool cold = false;
+            if (!one_d && ti.name.rfind("blk.", 0) == 0 && ti.shape.size() >= 2 && ti.shape[1] > 1) {
+                const size_t dot = ti.name.find('.', 4);
+                if (dot != std::string::npos && ti.name.compare(dot, 5, ".ffn_") == 0 &&
+                    std::atol(ti.name.c_str() + 4) >= tier)
+                    cold = true;
+            }
+            if (!cold) bytes += strata::tensor_payload_bytes(ti);
+        }
+    }
+    return bytes;
+}
+
+/// --tier-hot auto: time (tier depth, draft length) candidates on a short fixed prompt and keep the fastest.
+/// Each candidate gets a fresh load(), a 24-token greedy calibration, then free; run() reloads with the winner
+/// and serves as before.  Without --dflash the arms are decode-only (n=0); with it the draft length sweeps 2..7
+/// and the winner becomes --draft-tokens.  Returns 0 ok, 2 on a printed usage error, 1 with err set.
+int tier_tune(const std::string& model_path, const std::string& assistant, int tier_slots, int kv_mode, int chunk,
+              int& tier_hot, int& draft_tokens, std::string& err) {
+    int64_t n_layers = 0;
+    std::vector<int> tiers;
+    std::map<int, uint64_t> gpu_bytes;   // per tier: what would stay resident on the GPU
+    try {
+        const strata::GgufModel gm = strata::GgufModel::open(model_path);
+        bool ok = true;
+        n_layers = meta_u(gm.shard(0), "muse-glimmer.block_count", ok);
+        if (!ok || n_layers <= 0) {
+            err = "muse-glimmer metadata incomplete";
+            return 1;
+        }
+        for (const int t : {52, 48, 44}) {   // the candidate depths, clamped to the pack's layer count
+            const int c = (int) std::min<int64_t>(t, n_layers);
+            if (std::find(tiers.begin(), tiers.end(), c) == tiers.end()) {
+                tiers.push_back(c);
+                gpu_bytes[c] = resident_bytes(gm, n_layers, c);
+            }
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return 1;
+    }
+    const bool dflash = !assistant.empty();
+    const std::vector<int> ns = dflash ? std::vector<int>{2, 3, 4, 5, 6, 7} : std::vector<int>{0};
+    size_t draft_need = size_t(2100) << 20;
+    if (dflash) {
+        std::error_code ec;
+        if (const auto dsz = std::filesystem::file_size(assistant, ec); !ec && dsz > 0)
+            draft_need = dsz + (size_t(72) << 20);
+    }
+    Model m;
+    State sc;
+    Verify tv;
+    std::unique_ptr<DFlash> draft;
+    bool inited = false;
+    int best_tier = tiers[0], best_n = ns[0], measured = 0;
+    double best_tps = -1.0;
+    const auto t_sweep = std::chrono::steady_clock::now();
+    std::vector<float> tlg;
+    auto done = [&](int rc) {   // the caller reloads into its own model and state afterwards
+        if (tv.rows) (void) cudaFree(tv.rows);
+        tv.rows = nullptr;
+        draft.reset();
+        g_dflash = nullptr;
+        if (inited) free_state(sc);
+        free_model(m);
+        return rc;
+    };
+    bool stop = false;
+    for (const int tier : tiers) {
+        for (const int n : ns) {
+            if (stop) break;
+            if (measured && ms_since(t_sweep) > kTuneBudgetMs) {
+                std::fprintf(stderr, "tier-tune: stopping after %d candidates at %.0f s (budget %.0f s)\n", measured,
+                             ms_since(t_sweep) / 1000.0, kTuneBudgetMs / 1000.0);
+                stop = true;
+                break;
+            }
+            size_t free_b = 0, total_b = 0;
+            CK(cudaMemGetInfo(&free_b, &total_b));
+            // the depth must fit its resident weights, the drafter and the sweep's margin; a candidate that cannot
+            // is skipped, because load()'s CK'd cudaMalloc would end the process instead of trying the next one
+            const uint64_t need = gpu_bytes[tier] + (uint64_t(512) << 20) + (dflash ? (uint64_t) draft_need : 0);
+            if (need > free_b) {
+                std::fprintf(stderr, "tier-tune: tier=%d n=%d skipped (%.2f GiB needed, %.2f GiB free)\n", tier, n,
+                             (double) need / (1 << 30), (double) free_b / (1 << 30));
+                continue;
+            }
+            std::string lerr;
+            bool ok = false;
+            try {
+                ok = load(model_path, m, lerr, tier, tier_slots);
+            } catch (const std::exception& e) {
+                lerr = e.what();
+            }
+            if (!ok) {
+                std::fprintf(stderr, "tier-tune: tier=%d n=%d skipped (%s)\n", tier, n, lerr.c_str());
+                free_model(m);   // a partial load must not carry to the next candidate
+                continue;
+            }
+            if (!inited) {
+                sc.ctx = kTuneCtx;
+                sc.kv16 = kv_mode == 1;
+                sc.kv8 = kv_mode == 2;
+                sc.kv4 = kv_mode == 3;
+                init_state(m, sc, kTuneBatch);
+                inited = true;
+                tlg.assign((size_t) m.n_vocab, 0.f);
+                if (dflash) {   // the same preconditions the serve path checks before its own DFlash
+                    CK(cudaMemGetInfo(&free_b, &total_b));
+                    if (chunk < 16 || chunk > 65535 || draft_tokens < 0 || draft_tokens > 15 || m.n_ff != df::F ||
+                        free_b < draft_need + size_t(chunk) * 2 * df::N * sizeof(float)) {
+                        std::fprintf(stderr,
+                                     "DFlash needs --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and %zu MiB free "
+                                     "(drafter + workspace; %zu MiB free now)\n",
+                                     draft_need >> 20, free_b >> 20);
+                        return done(2);
+                    }
+                    try {
+                        draft.reset(new DFlash(m, assistant));
+                    } catch (const std::exception& e) {
+                        err = e.what();
+                        return done(1);
+                    }
+                    g_dflash = draft.get();
+                }
+            }
+            sc.pos = 0;
+            if (g_dflash) g_dflash->span.end = 0;   // each arm rewinds to position 0
+            forward_batch(m, sc, kCalibPrompt, (int) (sizeof(kCalibPrompt) / sizeof(kCalibPrompt[0])), true);
+            const auto t_arm = std::chrono::steady_clock::now();
+            int got = 0;
+            if (g_dflash) {
+                tv.init(m, n);
+                std::mt19937_64 tune_rng(0);
+                for (int g = 0; g < 24 && sc.pos < sc.ctx; ++g) {
+                    CK(cudaMemcpy(tlg.data(), sc.logits, tlg.size() * 4, cudaMemcpyDeviceToHost));
+                    const int id = (int) (std::max_element(tlg.begin(), tlg.end()) - tlg.begin());
+                    const auto blk = tv.step(m, sc, id, 24 - g, tune_rng);
+                    got += (int) blk.size();
+                    g += (int) blk.size() - 1;
+                }
+            } else {
+                for (int g = 0; g < 24 && sc.pos < sc.ctx; ++g) {
+                    CK(cudaMemcpy(tlg.data(), sc.logits, tlg.size() * 4, cudaMemcpyDeviceToHost));
+                    const int id = (int) (std::max_element(tlg.begin(), tlg.end()) - tlg.begin());
+                    forward(m, sc, id);
+                    ++got;
+                }
+            }
+            const double tps = 1000.0 * (double) got / std::max(1.0, ms_since(t_arm));
+            std::fprintf(stderr, "tier-tune: tier=%d n=%d %.2f t/s\n", tier, n, tps);
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_tier = tier;
+                best_n = n;
+            }
+            ++measured;
+            free_model(m);   // then free: the next candidate loads fresh
+        }
+    }
+    if (!measured) {
+        err = "tier-tune: no candidate depth fits";
+        return done(1);
+    }
+    std::fprintf(stderr, "tier-tune: chose tier=%d n=%d (%.2f t/s)\n", best_tier, best_n, best_tps);
+    tier_hot = best_tier;
+    if (dflash) draft_tokens = best_n;
+    return done(0);
+}
+
 }  // namespace
 
 int run(int argc, char** argv) {
@@ -711,6 +958,7 @@ int run(int argc, char** argv) {
     int draft_tokens = 4;
     std::string model_path, tokens_s, mmproj_path, image_path;
     int n_gen = 64, ctx = 8192, chunk = 512, tier_hot = -1;
+    bool tier_hot_auto = false;   // --tier-hot auto: calibrate the depth (and draft length) at startup
     bool serve_mode = false;
     int kv_mode = 1;   // 0 f32, 1 fp16, 2 q8
     for (int i = 1; i < argc; ++i) {
@@ -755,7 +1003,11 @@ int run(int argc, char** argv) {
             const std::string v = next();
             chunk = v == "auto" ? 512 : std::atoi(v.c_str());
         } else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA_VISIBLE_DEVICES)
-        else if (a == "--tier-hot") tier_hot = std::atoi(next().c_str());
+        else if (a == "--tier-hot") {
+            const std::string v = next();
+            tier_hot_auto = v == "auto";
+            tier_hot = tier_hot_auto ? -1 : std::atoi(v.c_str());
+        }
         else if (a == "--greedy") {}              // --tokens decodes greedily here anyway
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -776,7 +1028,7 @@ int run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr, "usage: strata-muse --model GGUF [--max-context 8192] [--kv fp32|fp16|q8|q4] "
-                                 "[--tier-hot N] [--tier-slots N] [--chunk 512]\n"
+                                 "[--tier-hot N|auto] [--tier-slots N] [--chunk 512]\n"
                                  "       (--serve | --tokens IDS | --ids-file FILE) [--n 64]\n"
                                  "       --export-tokenizer GGUF DIR\n");
             return 2;
@@ -792,6 +1044,11 @@ int run(int argc, char** argv) {
     }
     Model m;
     std::string err;
+    if (tier_hot_auto) {   // calibrate once at startup; the winner reloads below and serves as before
+        const int rc = tier_tune(model_path, assistant, tier_slots, kv_mode, chunk, tier_hot, draft_tokens, err);
+        if (rc == 1) std::fprintf(stderr, "strata-muse: %s\n", err.c_str());
+        if (rc) return rc;
+    }
     bool loaded = false;
     try {
         loaded = load(model_path, m, err, tier_hot, tier_slots);
@@ -943,7 +1200,8 @@ int run(int argc, char** argv) {
     if (draft && draft_tokens == 0) {
         // --draft-tokens auto: time draft lengths 2..7 on a short fixed prompt and keep the best. The state is
         // rewound to position 0 after tuning; every KV cell the sweep wrote is overwritten by the real prompt.
-        static const int calib[] = {9707, 11, 1879, 13, 576, 6821, 13, 677, 1122, 336, 6072, 13};
+        // (--tier-hot auto has already swept n together with the tier depths and set draft_tokens, so this block
+        // only runs for a fixed --tier-hot.)
         int best_n = 4;
         double best_tps = -1.0;
         std::vector<float> tlg((size_t) m.n_vocab);
@@ -951,7 +1209,7 @@ int run(int argc, char** argv) {
             verify.init(m, n);
             s.pos = 0;
             g_dflash->span.end = 0;   // the sweep rewinds between arms
-            forward_batch(m, s, calib, (int) (sizeof(calib) / sizeof(calib[0])), true);
+            forward_batch(m, s, kCalibPrompt, (int) (sizeof(kCalibPrompt) / sizeof(kCalibPrompt[0])), true);
             std::mt19937_64 tune_rng(0);
             const auto t0 = std::chrono::steady_clock::now();
             int got = 0;
