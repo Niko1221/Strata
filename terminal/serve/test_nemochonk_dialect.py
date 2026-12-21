@@ -460,9 +460,16 @@ class MultimodalToolTemplateTest(unittest.TestCase):
         self.assertEqual(len([t for _, t in chunks(good_next, 1) if "<tool_call>" in t]), 2)
 
         # Non-finite JSON constants (NaN / Infinity) must be rejected as text, not emitted as tool calls
-        for bad_const in ('[TOOL_CALLS]fn[ARGS]{"x":[NaN}', '[TOOL_CALLS]fn[ARGS]{"x":Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":-Infinity}'):
+        for bad_const in ('[TOOL_CALLS]fn[ARGS]{"x":[NaN}', '[TOOL_CALLS]fn[ARGS]{"x":Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":-Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":1e999}', '[TOOL_CALLS][{"name":"fn","arguments":{"x":1e999}}]'):
             evs_nf = chunks(bad_const, 1)
             self.assertEqual([t for _, t in evs_nf if "<tool_call>" in t], [], bad_const)
+
+    def test_array_call_invalid_string_arguments_aborts_to_text(self):
+        raw = '[TOOL_CALLS][{"name":"ok","arguments":{"a":1}},{"name":"bad","arguments":"{not json"}]'
+        evs = chunks(raw, 4)
+        self.assertEqual([t for _, t in evs if "<tool_call>" in t], [], evs)
+        joined = "".join(t for k, t in evs if k == "content")
+        self.assertIn("not json", joined)
 
     def test_mark_tool_json_keys_marks_added_tools_on_all_roles(self):
         tags = frontend.literal_tags(["[IMG]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]"])

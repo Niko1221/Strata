@@ -397,6 +397,20 @@ class DraftingDefaultNote(unittest.TestCase):
         vram_gib = float(got[got.index("--vram-gib") + 1])
         self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
 
+    def test_generic_amd_mixed_archs_returns_none(self):
+        from unittest import mock
+        from strata_control import qwen4_family, tune_machine
+
+        cfg = {"backend": "hip", "gpu": [0]}
+        with mock.patch.object(tune_machine, "gpus", return_value=[{"index": 0, "vendor": "amd", "name": "AMD GPU 0"}]), \
+                mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1030", "gfx1100"]):
+            self.assertIsNone(K._lead_card(cfg, amd=True))
+        with mock.patch.object(tune_machine, "gpus", return_value=[{"index": 0, "vendor": "amd", "name": "AMD GPU 0"}]), \
+                mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1100", "gfx1100"]):
+            card = K._lead_card(cfg, amd=True)
+            self.assertIsNotNone(card)
+            self.assertEqual(card.get("gfx"), "gfx1100")
+
 
 if __name__ == "__main__":
     unittest.main()

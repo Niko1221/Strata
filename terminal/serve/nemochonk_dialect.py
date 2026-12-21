@@ -24,10 +24,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 
 LOGGER = logging.getLogger(__name__)
 _ARRAY_OPEN = re.compile(r"\[\s*\{")
+
+
+def _reject_nonfinite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return val
 _ARRAY_WAIT = re.compile(r"\[\s+")
 THINK, THINK_END = "[THINK]", "[/THINK]"
 CALLS, ARGS = "[TOOL_CALLS]", "[ARGS]"
@@ -359,7 +367,7 @@ class NemochonkDialect:
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         args = fixed.strip() if fixed is not None else raw
         try:
-            ok = isinstance(json.loads(args, parse_constant=_reject_nonfinite), dict)
+            ok = isinstance(json.loads(args, parse_constant=_reject_nonfinite, parse_float=_reject_nonfinite_float), dict)
         except ValueError:
             ok = False
         if not ok:
@@ -392,24 +400,28 @@ class NemochonkDialect:
             return False
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         try:
-            items = json.loads(raw, parse_constant=_reject_nonfinite)
+            items = json.loads(raw, parse_constant=_reject_nonfinite, parse_float=_reject_nonfinite_float)
         except ValueError:
             items = None
         if not isinstance(items, list) or not items or not all(isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("arguments", {}), (dict, str)) for x in items):
             self._call_text += raw
             self._abort(out)
             return True
+        parsed: list[tuple[str, dict]] = []
         for x in items:
             args = x.get("arguments", {})
             if isinstance(args, str):
                 try:
-                    args = json.loads(args, parse_constant=_reject_nonfinite)
+                    args = json.loads(args, parse_constant=_reject_nonfinite, parse_float=_reject_nonfinite_float)
                 except ValueError:
                     args = None
                 if not isinstance(args, dict):
-                    out.append(("content", ""))
-                    continue
-            out.append(("content", call_text(x["name"], json.dumps(args, ensure_ascii=False))))
+                    self._call_text += raw
+                    self._abort(out)
+                    return True
+            parsed.append((x["name"], args))
+        for name, args in parsed:
+            out.append(("content", call_text(name, json.dumps(args, ensure_ascii=False, allow_nan=False))))
             self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
         return True

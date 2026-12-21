@@ -298,8 +298,12 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
                     try:
                         from strata_control import qwen4_family
                         archs = qwen4_family._hip_archs_detected(None)
-                        if archs:
-                            card["gfx"] = " ".join(str(a) for a in archs)
+                        unique_archs = {str(a).strip().lower() for a in (archs or []) if str(a).strip()}
+                        discrete_archs = {a for a in unique_archs if a != "gfx1036"}
+                        if len(discrete_archs) == 1:
+                            card["gfx"] = next(iter(discrete_archs))
+                        elif len(unique_archs) == 1:
+                            card["gfx"] = next(iter(unique_archs))
                         elif _GENERIC_AMD_NAME_RE.match(name):
                             return None
                     except Exception:  # noqa: BLE001 - not knowing the card keeps the name as it is
