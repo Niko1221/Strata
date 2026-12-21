@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -101,7 +102,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("engine", "model", "qsa", "text", "output"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--gpus", default="0000:04:00.0,0000:01:00.0")
+    parser.add_argument("--gpus", default=os.getenv("STRATA_MUSE_GPUS") or "0,1",
+                        help="CUDA indices or PCI IDs in layer order, from --list-devices")
     parser.add_argument("--count", type=int, default=256)
     parser.add_argument("--ram", type=int, default=512)
     parser.add_argument("--reference", type=Path)

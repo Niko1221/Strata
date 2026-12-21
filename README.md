@@ -13,7 +13,23 @@ The local tests below cover the listed devices and builds only.
 
 ## Local Windows CUDA build
 
-The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks. With QSA enabled, a development MoE-4 runner processed 366.87 prompt tokens/s and generated 163.42 tokens/s on a repetitive prompt. Python generation reached 25.73 tokens/s. Full-vocabulary scores matched Dense at 65 measured positions. Perplexity and matched comparisons against other engines remain open.
+The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks. With QSA enabled, a development MoE-4 runner processed 366.87 prompt tokens/s and generated 163.42 tokens/s on a repetitive prompt. Python generation reached 25.73 tokens/s. Full-vocabulary scores matched Dense at 65 measured positions. On a separate [64-token Japanese probe](docs/muse-ppl-20261222.json), Q4_K Dense and MoE-4 both reached perplexity 6.5572 with identical logits. Matched comparisons against other engines remain open.
+
+### QSA Indexer
+
+Use [tamanekokoro’s QSA Indexer, revision fc97aa68](https://huggingface.co/tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer/tree/fc97aa68ff2d75d56dc8699d5e116ee38484d62c). It is a separate download. The same index works with Muse Q4_K Dense, Q4_K MoE-4 and Q8_0 MoE-4. Run this once from the [Strata source tree](https://github.com/zapabob/Strata) with Python and the Hugging Face CLI installed.
+
+```powershell
+hf download tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer model-qsa-indexer.safetensors --revision fc97aa68ff2d75d56dc8699d5e116ee38484d62c --local-dir .\muse-index
+python tools/evolution/pack_muse_qsa.py .\muse-index\model-qsa-indexer.safetensors .\muse-index\muse.qsa
+$env:STRATA_MUSE_QSA_INDEX = (Resolve-Path .\muse-index\muse.qsa).Path
+```
+
+Launch Strata from that PowerShell session, or put `muse.qsa` beside the GGUF. For a persistent GUI setting, set the user environment variable to the absolute path and restart the app. QSA is on by default. Check that the `Muse QSA loaded` lines add up to 13 layers. At position 2,051 the first sparse selection keeps 512 of 513 complete four-token pages. Short prompts do not exercise pruning.
+
+The packer verifies the original file. The packed file is 110,762,504 bytes and its SHA-256 is `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba`.
+
+### Muse models and measurements
 
 [Convert Muse Q8_0 and train its Julietta router](docs/MUSE_MOE4.md#q8_0-on-four-experts).
 The Q8 path uses all four experts and can check draft tokens one at a time.

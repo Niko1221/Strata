@@ -4,7 +4,7 @@
 
 ## Muse-Glimmer をローカルで試す
 
-[12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) に、QSA、Q8_0、トークナイザーと2枚の GPU での検証結果をまとめました。QSA を有効にした開発版 MoE-4 は、反復入力でプリフィル366.87、生成163.42トークン/秒でした。Python の生成では約25.73トークン/秒です。65地点の全語彙スコアが Dense と一致しました。PPL と他エンジンとの同条件比較は未完了です。
+[12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) に、QSA、Q8_0、トークナイザーと2枚の GPU での検証結果をまとめました。QSA を有効にした開発版 MoE-4 は、反復入力でプリフィル366.87、生成163.42トークン/秒でした。Python の生成では約25.73トークン/秒です。65地点の全語彙スコアが Dense と一致しました。別の[日本語64トークンの試験](docs/muse-ppl-20261222.json)では、Q4_K の Dense と MoE-4 がともに PPL 6.5572、KL 0、コサイン類似度 1.0 でした。他エンジンとの同条件比較は未完了です。
 
 開発版は上流 [v0.2.36.1](https://github.com/Niko1221/Strata/releases/tag/v0.2.36.1) を取り込んでいます。アプリ、Terminal、Control、エンジンの版は個別に管理しています。公開版のインストーラーは下にあります。
 
@@ -18,6 +18,22 @@
 [RTX 3080 と RTX 5060 Ti での記録](docs/CUDA_MUSE_135.md#resident-30b-on-21-december) です。512 入力・32 出力をウォームアップ後に 3 回測った中央値です。5 入力の先頭予測は語彙全体のスコアが一致しました。目標の 2,000／150 には届いていません。[実用試験](docs/MUSE_MOE4.md#practical-generation-tasks) の Python は 22 件を通過し、Pagoda は未完了です。
 
 [Q8_0 版の変換・学習・チャット](docs/MUSE_MOE4.md#q8_0-on-four-experts) では、Julietta が第 0 層の 4 個の専門家を GPU の処理単位に割り当てます。次トークンの候補は本体が逐次照合します。全専門家を使うため、この構成では RAM も必要です。Q4_K の [Top-3 実験](docs/MUSE_MOE4.md#julietta-top-3) は別設定です。
+
+### QSAインデクサー
+
+[tamanekokoro の QSA Indexer（固定版 fc97aa68）](https://huggingface.co/tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer/tree/fc97aa68ff2d75d56dc8699d5e116ee38484d62c) を GGUF とは別に取得します。Q4_K Dense、Q4_K MoE-4、Q8_0 MoE-4 で共通です。Python と Hugging Face CLI がある環境で、Strata のソース直下から初回のみ実行してください。
+
+```powershell
+hf download tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer model-qsa-indexer.safetensors --revision fc97aa68ff2d75d56dc8699d5e116ee38484d62c --local-dir .\muse-index
+python tools/evolution/pack_muse_qsa.py .\muse-index\model-qsa-indexer.safetensors .\muse-index\muse.qsa
+$env:STRATA_MUSE_QSA_INDEX = (Resolve-Path .\muse-index\muse.qsa).Path
+```
+
+同じ PowerShell から Strata を起動します。通常の GUI 起動でも使う場合は、ユーザー環境変数に絶対パスを保存してアプリを再起動するか、GGUF と同じフォルダーに `muse.qsa` を置きます。QSA は既定でオンです。
+
+ログの `Muse QSA loaded` を全 GPU で合計して13層になれば読み込み成功です。4トークンを1ページとし、位置2,051で初めて513ページから512ページを選びます。短い入力ではページの絞り込みは起きません。
+
+変換時に配布ファイルのハッシュを検証します。変換後は110,762,504バイト、SHA-256 は `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba` です。
 
 ## 公開済みの Windows 版
 
