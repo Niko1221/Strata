@@ -844,6 +844,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (!n) return;    // empty checkpoint vectors can have a null data pointer
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1100,11 +1101,8 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
 }
 
 namespace {
-bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
-                const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
-                SessionStatus& st) {
-    st = {};
-    st.error = SessionError::invalid;   // refusals before any disk access
+bool encoded_size(const SavedConversation& image, const std::vector<SessionKvSource>* sources, uint64_t& total,
+                  std::string& error) {
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
@@ -1114,7 +1112,18 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: the state is too large for this build";
         return false;
     }
-    const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+    total = kHeader + sizing.n + kTrailer;
+    return true;
+}
+
+bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
+                const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
+                SessionStatus& st) {
+    st = {};
+    st.error = SessionError::invalid;   // refusals before any disk access
+    uint64_t total = 0;
+    if (!encoded_size(image, sources, total, error)) return false;
+    const uint64_t payload = total - kHeader - kTrailer;
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
@@ -1192,6 +1201,37 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     return ok;
 }
 } // namespace
+
+bool session_file_size(const SavedConversation& image, uint64_t& bytes, std::string& error) {
+    return encoded_size(image, nullptr, bytes, error);
+}
+
+bool session_index_write(const std::string& path, const std::string& data, std::string& error,
+                         const SessionWriteOptions& options) {
+    Publisher pub;
+    RawFile f;
+    if (!pub.open(path, error) || !pub.create_temp(f, error)) return false;
+    if (!f.write_all(reinterpret_cast<const uint8_t*>(data.data()), data.size()) ||
+        (options.durable && !f.sync()) || !f.close()) {
+        error = "spill index: " + f.error();
+        return false;
+    }
+    SessionStatus st;
+    return pub.publish(error, options.durable, st, options.fault ? &options.fault : nullptr);
+}
+
+bool session_index_read(const std::string& path, size_t limit, std::string& data) {
+    RawFile f;
+    uint64_t size = 0;
+    if (!f.open_session(path, size) || size > limit) return false;
+    data.resize((size_t) size);
+    for (size_t pos = 0; pos < data.size();) {
+        const auto n = f.read_some(reinterpret_cast<uint8_t*>(data.data()) + pos, data.size() - pos);
+        if (n <= 0) return false;
+        pos += (size_t) n;
+    }
+    return true;
+}
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);

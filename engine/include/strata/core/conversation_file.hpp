@@ -163,6 +163,16 @@ struct SessionWriteOptions {
     std::function<int(const char* step)> fault;
 };
 
+// Spill reserves the whole group before it starts a write. This is the serialized size of one stage, including
+// the session header, tables and trailer. No payload data is copied.
+bool session_file_size(const SavedConversation& image, uint64_t& bytes, std::string& error);
+
+// A spill index is published last, with the same private temporary file, flush and rename as its session files.
+// Reads refuse links and check the size on the opened file before allocating.
+bool session_index_write(const std::string& path, const std::string& data, std::string& error,
+                         const SessionWriteOptions& options = {});
+bool session_index_read(const std::string& path, size_t limit, std::string& data);
+
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder
 // flush: the rename is MoveFileExW with MOVEFILE_WRITE_THROUGH).  A failure BEFORE the rename keeps an existing file

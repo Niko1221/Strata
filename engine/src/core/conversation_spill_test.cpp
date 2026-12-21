@@ -489,6 +489,52 @@ int main() {
         }
         sp.close();
     }
+    {   // Persistent split: both host snapshots fit. Restart before RAM has to evict either one.
+        auto split_img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 16, fill);
+            s.cvec = true;
+            ConversationCheckpoint c;
+            c.ids = {ids[0]};
+            s.checkpoints.push_back(c);
+            s.layer_hi = 20;
+            SavedConversation stage = s;
+            stage.layer_lo = 20;
+            stage.layer_hi = 40;
+            stage.live.gdn.assign(1 << 16, (uint8_t) (fill + 1));
+            s.stage_images.push_back(stage);
+            return s;
+        };
+        const SessionFileIdentity id{11, 22}, other{11, 23};
+        const auto dir = root / "split-restart";
+        std::string err;
+        ConversationSpill sp;
+        size_t adopted = 0;
+        auto start = [&] { return sp.open(dir, 64 << 20, err, nullptr, &id, &adopted) && sp.persistent(); };
+        auto a = split_img({1, 2, 3}, 5);
+        auto b = split_img({7, 8}, 9);
+        check(start() && sp.put(a, id, err) && sp.put(b, id, err), "write the parked and live split histories");
+        const auto folder = sp.dir();
+        sp.close();
+        check(start() && adopted == 2, "adopt both complete histories");
+        SavedConversation back;
+        auto resume = [&](const SavedConversation& s) {
+            auto prompt = s.live.ids;
+            prompt.push_back(42);
+            const auto m = sp.best(prompt, {}, s.cvec);
+            return m.tokens == (int64_t) s.live.ids.size() && sp.take_serial(m.serial, id, {}, back, err) &&
+                   back.live.gdn == s.live.gdn && back.stage_images.size() == 1 &&
+                   back.stage_images[0].live.gdn == s.stage_images[0].live.gdn;
+        };
+        check(resume(a) && resume(b), "resume every stage after restart");
+        sp.close();
+        fs::remove(folder / "conv-1.s1.session", ec);
+        check(start() && adopted == 1 && !fs::exists(folder / "conv-1.session") && resume(b),
+              "skip an incomplete group and keep its intact neighbour");
+        sp.close();
+        check(sp.open(dir, 64 << 20, err, nullptr, &other, &adopted) && !adopted, "a different layout cannot resume");
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
