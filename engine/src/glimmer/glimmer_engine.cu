@@ -64,6 +64,7 @@ struct VmmBuffer {
         if (target > reserved_bytes) return false;
         if (target <= mapped_bytes) return true;
         const size_t add = target - mapped_bytes;
+        handles.reserve(handles.size() + 1);
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -185,6 +186,7 @@ struct DeviceWorkspace {
     float* logits = nullptr;    // [max_draft_t, V]
     int32_t* argmax_ids = nullptr; // [max_draft_t]
     kernels::DraftCand* topk_part = nullptr; // [15 * 16 * 16] scratch for 2-stage argmax & topk16 (30 KiB)
+    uint8_t* topk_part_cnt = nullptr;        // [15 * 16] valid candidate counts per topk16 split
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
@@ -236,6 +238,7 @@ struct DeviceWorkspace {
 
     template <typename T>
     T* alloc(size_t count) {
+        ptrs_.reserve(ptrs_.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         T* p = nullptr;
         const size_t bytes = count * sizeof(T);
@@ -400,6 +403,7 @@ struct GlimmerEngine::Impl {
     int draft_sw_win = 0;
     int draft_kv_alloc_cap = 0;
     int draft_kv_ring_cap = 0;
+    int max_k = 0;
 
     DeviceWorkspace ws[2];
     PinnedBuf<float> h_emb;
@@ -596,6 +600,11 @@ struct GlimmerEngine::Impl {
         if (model.output_weight.n_in != cfg.n_embd || model.output_weight.n_out != cfg.vocab_size) {
             throw std::runtime_error("strata-glimmer output_weight shape mismatch");
         }
+        if (model.tok_embd.n_embd != cfg.n_embd || model.tok_embd.vocab_size != cfg.vocab_size ||
+            model.tok_embd.row_bytes == 0 ||
+            static_cast<size_t>(model.tok_embd.vocab_size) > model.tok_embd.data.size() / model.tok_embd.row_bytes) {
+            throw std::runtime_error("strata-glimmer token_embd shape/payload mismatch");
+        }
         if (model.df_cfg.enabled) {
             const auto& dc = model.df_cfg;
             if (dc.block_size != kMaxDraft) {
@@ -653,6 +662,12 @@ struct GlimmerEngine::Impl {
                 model.df_sel_succ.n_in != dc.selector_rank || model.df_sel_succ.n_out != cfg.vocab_size) {
                 throw std::runtime_error("strata-glimmer draft projection/selector matrix shape mismatch");
             }
+            const size_t min_sel_bytes = static_cast<size_t>(dc.selector_rank) *
+                                         static_cast<size_t>(cfg.vocab_size) * sizeof(__nv_bfloat16);
+            if (model.df_sel_pred.ggml_type != 30 || model.df_sel_succ.ggml_type != 30 ||
+                model.df_sel_pred.bytes < min_sel_bytes || model.df_sel_succ.bytes < min_sel_bytes) {
+                throw std::runtime_error("strata-glimmer requires BF16 (type 30) draft selector tables");
+            }
             for (int l = 0; l < dc.n_layers; ++l) {
                 const auto& dl = model.df_layers[l];
                 if (dl.attn_conv_proj.n_in != dc.n_embd || dl.attn_conv_proj.n_out != 1664 ||
@@ -679,7 +694,12 @@ struct GlimmerEngine::Impl {
 
         const int H = cfg.n_embd;
         const int I = cfg.n_ff;
-        const int max_k = std::max(I, cfg.n_embd * 5);
+        const int q_dim_i = cfg.n_head * cfg.head_dim;
+        max_k = std::max({I, q_dim_i, cfg.n_embd * 5});
+        if (model.df_cfg.enabled) {
+            const auto& dc = model.df_cfg;
+            max_k = std::max({max_k, dc.n_ff, dc.n_head * dc.head_dim, dc.selector_rank});
+        }
 
         if (model.num_gpus == 2) {
             int can01 = 0, can10 = 0;
@@ -746,7 +766,7 @@ struct GlimmerEngine::Impl {
                 w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
             }
 
-            const size_t q8_blocks = static_cast<size_t>(kMaxChunk) * (max_k / 32);
+            const size_t q8_blocks = static_cast<size_t>(kMaxChunk) * ((static_cast<size_t>(max_k) + 31u) / 32u);
             w.q8_1      = w.alloc<uint8_t>(q8_blocks * 36);
             w.x_f16     = w.alloc<__half>(static_cast<size_t>(kMaxChunk) * max_k);
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
@@ -811,6 +831,7 @@ struct GlimmerEngine::Impl {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
                 w.argmax_ids = w.alloc<int32_t>(kMaxDraft);
                 w.topk_part  = w.alloc<kernels::DraftCand>(15 * 16 * 16);
+                w.topk_part_cnt = w.alloc<uint8_t>(15 * 16);
                 if (model.df_cfg.enabled) {
                     const auto& dc = model.df_cfg;
                     w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
@@ -1012,8 +1033,7 @@ struct GlimmerEngine::Impl {
         // Prefill T > 16: BF16-TC dequant+cuBLAS is faster than dense_i8_tc_prefill_from_q8 (203ms vs 241ms on 5080)
         static const bool force_int8_pf = (std::getenv("GLIMMER_INT8_PREFILL") != nullptr);
         if (force_int8_pf && w.sm_major >= 8 && T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
-            const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(
-                kMaxChunk, std::max(model.cfg.n_ff, model.cfg.n_embd * 5));
+            const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (!w.pf_q8_valid) {
                 if (w.x_f16_fmt != ActBufFormat::Fp16) {
                     kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
@@ -1856,12 +1876,12 @@ struct GlimmerEngine::Impl {
                     w.logits, 15 * cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
             }
 
-            if ((cfg.vocab_size & 3) == 0 && w.topk_part != nullptr) {
+            if ((cfg.vocab_size & 3) == 0 && w.topk_part != nullptr && w.topk_part_cnt != nullptr) {
                 constexpr int kTopkSplits = 16;
                 kernels::k_topk16_s1<<<dim3(kTopkSplits, 15), 256, 0, w.stream>>>(
-                    w.logits, w.topk_part, cfg.vocab_size, kTopkSplits);
+                    w.logits, w.topk_part, w.topk_part_cnt, cfg.vocab_size, kTopkSplits);
                 kernels::k_topk16_s2<<<15, 32, 0, w.stream>>>(
-                    w.topk_part, w.df_cands, kTopkSplits, cfg.vocab_size);
+                    w.topk_part, w.topk_part_cnt, w.df_cands, kTopkSplits, cfg.vocab_size);
             } else {
                 kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
             }

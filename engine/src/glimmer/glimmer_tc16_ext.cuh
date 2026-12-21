@@ -722,7 +722,9 @@ __global__ void __launch_bounds__(256) k_tc16_q8_0_2stage(
     const uint8_t* const wb0 = weights + static_cast<size_t>(ok0 ? (m0 + r_ld0) : 0) * rbytes + static_cast<size_t>(s_ld0) * 16u;
     const int z0 = ok0 ? 16 : 0;
     const bool ok1 = (m0 + 15) < n_out;
-    const uint8_t* const wb1 = weights + static_cast<size_t>(ok1 ? (m0 + 15) : 0) * rbytes + static_cast<size_t>(1 + tid) * 16u;
+    const uint8_t* const wb1 = (tid < 16)
+        ? (weights + static_cast<size_t>(ok1 ? (m0 + 15) : 0) * rbytes + static_cast<size_t>(1 + tid) * 16u)
+        : nullptr;
     const int z1 = ok1 ? 16 : 0;
 
     auto stage = [&](int chunk, int slot) {
@@ -1023,7 +1025,9 @@ __global__ void __launch_bounds__(256) k_tc16_q8_0_splitk_s1(
         const uint8_t* const wb0 = weights + static_cast<size_t>(ok0 ? (m0 + r_ld0) : 0) * rbytes + static_cast<size_t>(s_ld0) * 16u;
         const int z0 = ok0 ? 16 : 0;
         const bool ok1 = (m0 + 15) < n_out;
-        const uint8_t* const wb1 = weights + static_cast<size_t>(ok1 ? (m0 + 15) : 0) * rbytes + static_cast<size_t>(1 + tid) * 16u;
+        const uint8_t* const wb1 = (tid < 16)
+            ? (weights + static_cast<size_t>(ok1 ? (m0 + 15) : 0) * rbytes + static_cast<size_t>(1 + tid) * 16u)
+            : nullptr;
         const int z1 = ok1 ? 16 : 0;
 
         auto stage = [&](int chunk, int slot) {
