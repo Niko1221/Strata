@@ -476,6 +476,63 @@ struct GlimmerEngine::Impl {
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
+    static bool is_tc16_type(int gt) {
+        return gt == 8 || gt == 10 || gt == 11 || gt == 12 || gt == 13 || gt == 16 ||
+               gt == 17 || gt == 18 || gt == 19 || gt == 21 || gt == 22 || gt == 23 ||
+               gt == 29 || gt == 42 || strata::kernels::dense_i8_tc_type_ok(gt);
+    }
+
+    static bool is_native_mmvq_type(int gt) {
+        return gt == 2 || gt == 6 || gt == 8 || gt == 11 || gt == 12 || gt == 13 ||
+               gt == 14 || gt == 19 || gt == 23 || gt == 42 || is_iq_type(gt);
+    }
+
+    // Must stay in sync with nc_kquant_kernels.cu:nc_dequant_t_supports(qt).
+    static bool nc_dequant_supported(strata::nemochonk::NcQuantType qt) noexcept {
+        using QT = strata::nemochonk::NcQuantType;
+        switch (qt) {
+            case QT::Q8_0:
+            case QT::Q2_0:
+            case QT::Q4_K:
+            case QT::Q6_K:
+            case QT::Q5_K:
+            case QT::Q3_K:
+            case QT::Q2_K:
+            case QT::IQ2_XXS:
+            case QT::IQ2_XS:
+            case QT::IQ2_S:
+            case QT::IQ3_XXS:
+            case QT::IQ3_S:
+            case QT::IQ4_XS:
+            case QT::IQ1_S:
+            case QT::IQ1_M:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool will_consume_q8_1(const DeviceWorkspace& w, const GpuMatrix& mat, int T) const {
+        if (T <= 0 || T > 16) return false;
+        const int gt = mat.ggml_type;
+        if (gt == 0 || gt == 1 || gt == 30) return false;
+        if (is_native_mmvq_type(gt)) return true;
+        // For TC16-only types not covered by native/iq MMVQ, only claim Q8_1
+        // consumption when launch_tc16_ext preconditions are guaranteed to hold;
+        // otherwise a runtime rejection can fall through to the DP4A F32/BF16 path.
+        if (allow_tc16(w) && T >= 4 && (gt == 10 || gt == 29) &&
+            (mat.n_in & 255) == 0 && mat.d_ptr != nullptr &&
+            (reinterpret_cast<uintptr_t>(mat.d_ptr) & 3u) == 0) {
+            return true;
+        }
+        strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
+        if (strata::nemochonk::nc_qtype_from_gguf(gt, nc_qt) &&
+            nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
+            return false;
+        }
+        return true;
+    }
+
     bool allow_tc16(const DeviceWorkspace& w) const {
         return w.sm_major >= 8 && !disable_tc16;
     }
@@ -861,12 +918,14 @@ struct GlimmerEngine::Impl {
             const size_t q8_blocks = static_cast<size_t>(kMaxChunk) * ((static_cast<size_t>(max_k) + 31u) / 32u);
             const size_t act_scratch = std::max({
                 q8_blocks * 36u,
-                static_cast<size_t>(kMaxChunk) * max_k * sizeof(__half),
-                static_cast<size_t>(kMaxChunk) * strata::nemochonk::nc_act_img_col_bytes(max_k)});
+                static_cast<size_t>(kMaxChunk) * max_k * sizeof(__half)});
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
             w.q8_1       = shared_act;
             w.x_f16      = reinterpret_cast<__half*>(shared_act);
-            w.nc_act_img = shared_act;
+            // Dedicated non-overlapping 6-row staging buffer for Nemochonk DP4A so
+            // nc_quant_bf16_to_act_img never overwrites BF16 inputs held in w.x_f16.
+            w.nc_act_img = w.alloc<uint8_t>(
+                6u * strata::nemochonk::nc_act_img_col_bytes(max_k));
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
             // Keep nc_deq_scratch allocated so FP8 TC prefill (line 1176) stays active.
@@ -1071,6 +1130,7 @@ struct GlimmerEngine::Impl {
                 if (w.x_f16_fmt != ActBufFormat::Fp16) {
                     kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
                     w.x_f16_fmt = ActBufFormat::Fp16;
+                    w.q8_1_valid = false;
                 }
                 b_ptr = w.x_f16;
                 dt_b = CUDA_R_16F;
@@ -1079,6 +1139,7 @@ struct GlimmerEngine::Impl {
                     kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(
                         x_f32, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * K);
                     w.x_f16_fmt = ActBufFormat::Bf16;
+                    w.q8_1_valid = false;
                 }
                 b_ptr = w.x_f16;
                 dt_b = CUDA_R_16BF;
@@ -1110,16 +1171,11 @@ struct GlimmerEngine::Impl {
             const int v = std::atoi(e);
             return (v == 16 || v == 32 || v == 64) ? v : 0;
         }();
-        if (allow_tc16(w) && T >= 4 && T <= 16 &&
-                                  (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
-                                   mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 16 ||
-                                   mat.ggml_type == 17 || mat.ggml_type == 18 || mat.ggml_type == 19 ||
-                                   mat.ggml_type == 21 || mat.ggml_type == 22 || mat.ggml_type == 23 ||
-                                   mat.ggml_type == 29 || mat.ggml_type == 42 ||
-                                   strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
+        if (allow_tc16(w) && T >= 4 && T <= 16 && is_tc16_type(mat.ggml_type)) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
             }
             if (mat.ggml_type == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
                 tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
@@ -1167,6 +1223,7 @@ struct GlimmerEngine::Impl {
                 if (w.x_f16_fmt != ActBufFormat::Fp16) {
                     kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
                     w.x_f16_fmt = ActBufFormat::Fp16;
+                    w.q8_1_valid = false;
                 }
                 if (strata::kernels::dense_i8_tc_prefill_quantize_x(
                         reinterpret_cast<const uint16_t*>(w.x_f16), T, K, w.pf_scratch, sc_bytes, w.stream) ==
@@ -1198,6 +1255,7 @@ struct GlimmerEngine::Impl {
                     if (w.x_f16_fmt != ActBufFormat::Fp8) {
                         tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
                         w.x_f16_fmt = ActBufFormat::Fp8;
+                        w.q8_1_valid = false;
                     }
                     strata::nemochonk::nc_dequant_to_fp8(nc_qt, static_cast<const uint8_t*>(mat.d_ptr), w_fp8,
                                                          static_cast<int64_t>(N) * K, w.stream);
@@ -1211,7 +1269,9 @@ struct GlimmerEngine::Impl {
                     ? static_cast<size_t>(N) * K
                     : (fp32_pf ? 2u * (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N))
                                : (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N)));
-                if (deq_need <= w.nc_deq_elems) {
+                // Guard on nc_dequant_supported so types without a dequant kernel (e.g. Q4_0)
+                // fall through to the 6-row tiled DP4A path instead of passing M>6 to nc_act_img.
+                if (nc_dequant_supported(nc_qt) && deq_need <= w.nc_deq_elems) {
                     auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
                     strata::nemochonk::NcLinearWeight nc_w;
                     nc_w.qtype = nc_qt;
@@ -1221,6 +1281,7 @@ struct GlimmerEngine::Impl {
                     if (w.x_f16_fmt != ActBufFormat::Bf16) {
                         kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                         w.x_f16_fmt = ActBufFormat::Bf16;
+                        w.q8_1_valid = false;
                     }
                     strata::nemochonk::nc_kquant_linear_f32(
                         w.cublas, nc_bf16, nullptr, nc_w, y_f32, T,
@@ -1231,14 +1292,12 @@ struct GlimmerEngine::Impl {
         }
 
         // Decode / verify T <= 16: strata_kernels (8-col MMVQ) for supported IQ/native types
-        const bool native_ok = (mat.ggml_type == 2 || mat.ggml_type == 6 || mat.ggml_type == 8 ||
-                                mat.ggml_type == 11 || mat.ggml_type == 12 || mat.ggml_type == 13 ||
-                                mat.ggml_type == 14 || mat.ggml_type == 19 || mat.ggml_type == 23 ||
-                                mat.ggml_type == 42 || is_iq_type(mat.ggml_type));
+        const bool native_ok = is_native_mmvq_type(mat.ggml_type);
         if (native_ok && T <= 8) {
             if (!w.q8_1_valid) {
                 strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
                 w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
             }
             if (is_iq_type(mat.ggml_type)) {
                 strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
@@ -1253,6 +1312,7 @@ struct GlimmerEngine::Impl {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
             }
             const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
             for (int t0 = 0; t0 < T; t0 += 8) {
@@ -1282,28 +1342,31 @@ struct GlimmerEngine::Impl {
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
                 kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                 w.x_f16_fmt = ActBufFormat::Bf16;
+                w.q8_1_valid = false;
             }
-            if (!w.nc_img_valid) {
-                const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
+            if (T <= 6) {
+                if (!w.nc_img_valid) {
+                    strata::nemochonk::nc_quant_bf16_to_act_img(nc_bf16, w.nc_act_img, T, K, w.stream);
+                    w.nc_img_valid = true;
+                }
+                strata::nemochonk::nc_kquant_linear_f32(
+                    w.cublas, nc_bf16, w.nc_act_img, nc_w, y_f32,
+                    T, w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
+            } else {
+                // w.nc_act_img holds 6 rows; quantize and consume each slice immediately.
+                w.nc_img_valid = false;
                 for (int t0 = 0; t0 < T; t0 += 6) {
                     const int nt = std::min(6, T - t0);
                     strata::nemochonk::nc_quant_bf16_to_act_img(
+                        nc_bf16 + static_cast<size_t>(t0) * K, w.nc_act_img, nt, K, w.stream);
+                    strata::nemochonk::nc_kquant_linear_f32(
+                        w.cublas,
                         nc_bf16 + static_cast<size_t>(t0) * K,
-                        w.nc_act_img + static_cast<size_t>(t0) * col_bytes,
-                        nt, K, w.stream);
+                        w.nc_act_img,
+                        nc_w,
+                        y_f32 + static_cast<size_t>(t0) * N,
+                        nt, w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
                 }
-                w.nc_img_valid = true;
-            }
-            const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
-            for (int t0 = 0; t0 < T; t0 += 6) {
-                const int nt = std::min(6, T - t0);
-                strata::nemochonk::nc_kquant_linear_f32(
-                    w.cublas,
-                    nc_bf16 + static_cast<size_t>(t0) * K,
-                    w.nc_act_img + static_cast<size_t>(t0) * col_bytes,
-                    nc_w,
-                    y_f32 + static_cast<size_t>(t0) * N,
-                    nt, w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
             }
             return;
         }
@@ -1312,6 +1375,7 @@ struct GlimmerEngine::Impl {
         if (!w.q8_1_valid) {
             quantize_q8_chunks(T);
             w.q8_1_valid = true;
+            w.x_f16_fmt = ActBufFormat::Invalid;
         }
         const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
         for (int t0 = 0; t0 < T; t0 += 8) {
@@ -1643,8 +1707,7 @@ struct GlimmerEngine::Impl {
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-            const bool wo_quant = (lw.wo.ggml_type != 0 && lw.wo.ggml_type != 1 && lw.wo.ggml_type != 30);
-            const bool can_fuse_wo = fuse_q8_epi && wo_quant && T <= 16 && ((q_dim & 31) == 0);
+            const bool can_fuse_wo = fuse_q8_epi && ((q_dim & 31) == 0) && will_consume_q8_1(w, lw.wo, T);
             if (can_fuse_wo) {
                 kernels::k_attn_gate_quant_q8_1<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(
                     w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * q_dim);
@@ -1674,11 +1737,10 @@ struct GlimmerEngine::Impl {
             static const bool fuse_q8_epi_ffn =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-            const bool can_fuse_dn = fuse_q8_epi_ffn && T <= 16 && ((I & 31) == 0);
+            const bool can_fuse_dn = fuse_q8_epi_ffn && ((I & 31) == 0) && will_consume_q8_1(w, lw.wffn_down, T);
             if (can_fuse_dn) {
-                const bool need_f32 = (lw.wffn_down.ggml_type == 0 || lw.wffn_down.ggml_type == 1 || lw.wffn_down.ggml_type == 30);
                 kernels::k_swiglu_quant_q8_1<<<(T * I + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, need_f32);
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, /*write_f32=*/false);
                 w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
                 kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, T * I);
@@ -1756,7 +1818,8 @@ struct GlimmerEngine::Impl {
         forward_target_body(T, compute_logits, capture_taps);
     }
 
-    void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps) {
+    void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps,
+                        bool allow_graph = true) {
         const int H = model.cfg.n_embd;
         wait_h_emb();
         model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
@@ -1773,14 +1836,14 @@ struct GlimmerEngine::Impl {
         h_emb_busy_dev = 0;
         note_target_kv_write(pos0, T);
 
-        if (!prof_ops_active && model.num_gpus == 1 && T == 1 && compute_logits && !capture_taps) {
+        if (allow_graph && !prof_ops_active && model.num_gpus == 1 && T == 1 && compute_logits && !capture_taps) {
             if (run_or_capture_graph(0, ws[0].stream, graph_t1, graph_t1_tried, [&]() {
                     forward_target_body(1, true, false);
                 })) {
                 return;
             }
         }
-        if (!prof_ops_active && model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
+        if (allow_graph && !prof_ops_active && model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
             if (run_or_capture_graph(0, ws[0].stream, graph_t16, graph_t16_tried, [&]() {
                     forward_target_body(16, true, true);
                 })) {
@@ -2761,11 +2824,15 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
     // One-step multi-slot decode across B <= kMaxDraft active sequences.
     auto forward_batch_step = [&](const int32_t* tok_ids, const int* positions, const int* slot_ids,
                                   int B, int32_t* out_next) {
+        im.wait_h_emb();
         im.model.dequant_embeddings_to_f32(tok_ids, B, im.h_emb.get(), true);
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(im.ws[0].res, im.h_emb.get(),
                                            static_cast<size_t>(B) * H * sizeof(float),
                                            cudaMemcpyHostToDevice, im.ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(im.ws[0].ev_emb_h2d.get(), im.ws[0].stream));
+        im.h_emb_busy = true;
+        im.h_emb_busy_dev = 0;
         std::vector<size_t> h_gbase(B), h_sbase(B);
         for (int r = 0; r < B; ++r) {
             h_gbase[r] = static_cast<size_t>(slot_ids[r]) * static_cast<size_t>(im.slot_global_cap);
@@ -2857,8 +2924,8 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-            const bool wo_quant = (lw.wo.ggml_type != 0 && lw.wo.ggml_type != 1 && lw.wo.ggml_type != 30);
-            if (fuse_q8_epi && wo_quant && B <= 16 && ((q_dim & 31) == 0)) {
+            const bool can_fuse_wo = fuse_q8_epi && ((q_dim & 31) == 0) && im.will_consume_q8_1(w, lw.wo, B);
+            if (can_fuse_wo) {
                 kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
                     w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * q_dim);
                 w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
@@ -2872,10 +2939,10 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
 
             im.project(w, lw.wffn_gate, w.x_norm, w.ffn_g, B, false);
             im.project(w, lw.wffn_up, w.x_norm, w.ffn_u, B, true);
-            if (fuse_q8_epi && B <= 16 && ((I & 31) == 0)) {
-                const bool need_f32 = (lw.wffn_down.ggml_type == 0 || lw.wffn_down.ggml_type == 1 || lw.wffn_down.ggml_type == 30);
+            const bool can_fuse_dn = fuse_q8_epi && ((I & 31) == 0) && im.will_consume_q8_1(w, lw.wffn_down, B);
+            if (can_fuse_dn) {
                 kernels::k_swiglu_quant_q8_1<<<(B * I + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * I, need_f32);
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * I, /*write_f32=*/false);
                 w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
                 im.project(w, lw.wffn_down, w.ffn_act, w.branch, B, true);
             } else {
@@ -2935,7 +3002,8 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
             while (cur < n_p) {
                 const int chunk = std::min(im.kMaxChunk, n_p - cur);
                 const bool is_last = (cur + chunk == n_p);
-                im.forward_target(r.prompt_ids.data() + cur, chunk, cur, is_last, false);
+                // Shifted per-slot KV pointers must never capture or replay slot-0 CUDA graphs.
+                im.forward_target(r.prompt_ids.data() + cur, chunk, cur, is_last, false, /*allow_graph=*/false);
                 cur += chunk;
             }
             std::mt19937_64 rng(r.opts.seed ? r.opts.seed : 42u + i);
