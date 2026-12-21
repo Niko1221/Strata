@@ -80,9 +80,12 @@ Every merged piece keeps its commit message and this table names the author; rev
 
 ## Still open
 
-- HTTP vision end-to-end confirmation on :8090 (engine `img=` proven; data-URL path being tested).
+- HTTP vision end-to-end confirmation on :8090: server-side data-URL -> `img=` path is wired and the
+  engine caches projected rows per image hash; the cold CPU encode is the remaining latency.
 - Image placement at an in-prompt image marker instead of the sequence head.
 - EXIF fast-orientation and CPU-reader ports from #10054/#9818.
 - Single-binary namespace pass for the glimmer subtree (the one-binary blocker in
   `docs/SINGLE_ENGINE.md`).
+- A strata-native weight requantizer (`docs/MUSE_GLIMMER.md`, GGUF section): Q4_0 encoder and GGUF
+  writer exist in-tree; a smaller target pack is what makes the CUDA vision encoder fit.
 - Fleet runner on ucs03 must fetch the current head before its gate verdicts count.
