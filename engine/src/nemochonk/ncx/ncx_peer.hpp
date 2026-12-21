@@ -66,7 +66,10 @@ public:
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // d_wts0 (optional): the routing weights; with them a prefill chunk of the hybrid plan sends back the peer's partial sums
+    // [T, 768] instead of all its pair rows [T*10, 768] (NCX_HYBRID_PEER_PSUM, see ncx_peer.cu)
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                  const float* d_wts0 = nullptr);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -74,6 +77,13 @@ public:
     bool has_cpu() const { return has_cpu_; }
     void run_cpu(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, ExpertScratch& xs0, cudaStream_t st0,
                  float clamp = 0.f, const uint8_t* d_e8p0 = nullptr);
+    // 2c) DualGPU fast hybrid prefill (NCX_HYBRID_FAST_PREFILL, default on): a prefill chunk asks for its router ids right after
+    // dispatch() (stage_request, no host wait) and copies + computes the RAM experts it routes to after the engine has queued the
+    // mixer and the shared expert (stage_finish): the host waits on an event while the GPU computes, the slabs come from a pinned
+    // copy of the RAM experts on a copy stream. Replaces run_cpu() for such a chunk; decode steps never take it.
+    bool fast_prefill(int T) const { return fp_on_ && has_cpu_ && h_ram_ && d_stage_ && !use_direct(T) && T >= stage_min_t_; }
+    void stage_request(int moe_slot, int T, const int32_t* d_ids0, cudaStream_t st0);
+    void stage_finish(int moe_slot, int T, const int32_t* d_ids0, ExpertScratch& xs0, cudaStream_t st0, float clamp, const uint8_t* d_e8p0);
     // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
@@ -144,6 +154,28 @@ private:
     std::vector<ExpDesc> h_tabh_;
     int stage_min_t_ = 16;         // chunks of at least this many rows use the staging path
     bool run_staged(int slot, int T, const int32_t* d_ids0, ExpertScratch& xs0, cudaStream_t st0, float clamp, const uint8_t* d_e8p0);
+    // fast hybrid prefill (see stage_request / stage_finish)
+    bool fp_on_ = false;               // NCX_HYBRID_FAST_PREFILL (default 1)
+    uint8_t* h_ram_ = nullptr;         // pinned copy of the host-RAM experts (NCX_HYBRID_PIN_RAM, default 1)
+    size_t h_ram_bytes_ = 0;
+    std::vector<int64_t> h_ram_off_;   // expert -> offset in h_ram_, -1 none
+    cudaStream_t s0s_ = nullptr;       // dev0 copy stream of the prefill staging
+    cudaEvent_t ev_sids_ = nullptr, ev_scp_ = nullptr, ev_sfree_ = nullptr;
+    bool sfree_rec_ = false, stage_pending_ = false;
+    int stage_slot_ = -1, stage_T_ = 0;
+    static constexpr int kTabRing = 16;
+    ExpDesc* h_tabr_ = nullptr;        // pinned ring of staged tables [kTabRing][n_exp]
+    int tabr_i_ = 0;
+    std::vector<char> fp_want_;
+    std::vector<int> fp_list_;
+    uint64_t fp_chunks_ = 0, fp_staged_ = 0, fp_bytes_ = 0, fp_pc_ = 0;
+    bool pc_async_dirty_ = false;      // table updates of the promotion cache were queued without a host sync (fast prefill)
+    // peer partial sums for prefill chunks (NCX_HYBRID_PEER_PSUM, default 1)
+    bool psum_on_ = false, psum_now_ = false;
+    float* d_wts1_ = nullptr;          // dev1 [tmax*10] routing weights
+    float* d_z1_ = nullptr;            // dev1 [tmax, 768] partial sums of the peer's pairs
+    uint8_t* d_own1p_ = nullptr;       // dev1 [n_moe * n_exp] 1 = the peer owns it
+    void fp_init(const Pack& pack, const PeerPlan& plan);
     void save_use();
     // DualGPU, hybrid plan: promotion cache. A RAM expert in use is copied to a slot on this card (the CPU answers its first use in a decode
     // step; a prefill chunk copies the ones it routes to), the least recently used slot gives way. Slots: a small dedicated block
@@ -176,7 +208,7 @@ private:
     int pc_min_age_ = 32, pc_per_token_ = 2, pc_guard_rows_ = 1024;
     void pc_init(const Pack& pack, const PeerPlan& plan);
     void pc_loop();
-    void pc_apply(cudaStream_t st0, int upto);
+    void pc_apply(cudaStream_t st0, int upto, int T = 1);
     int pc_pick_slot(uint32_t tick);
     void pc_install(int slot, int32_t g, const uint8_t* h_src, cudaStream_t st0);
     void pc_demote(int slot, cudaStream_t st0);
