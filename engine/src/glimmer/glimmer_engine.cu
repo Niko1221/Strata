@@ -855,9 +855,9 @@ struct GlimmerEngine::Impl {
             w.nc_act_img = shared_act;
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
-            // Lazy-alloc nc_deq_scratch only if the BF16-TC dequant path executes.
-            w.nc_deq_elems = 0;
-            w.nc_deq_scratch = nullptr;
+            // Keep nc_deq_scratch allocated so FP8 TC prefill (line 1176) stays active.
+            w.nc_deq_elems = static_cast<size_t>(I) * H;
+            w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
 
             // KV cache for layers owned by this device
             w.cache_k.resize(cfg.n_layers, nullptr);
