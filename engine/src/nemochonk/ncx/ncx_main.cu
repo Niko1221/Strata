@@ -3309,7 +3309,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
         if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
-        if (super_cap > 0) default_cap = std::min(default_cap, std::max(T, super_cap));
+        else if (super_cap > 0) default_cap = std::min(default_cap, std::max(T, super_cap));
         const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : 0.35;
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
         int cand = std::min(n_tokens, default_cap);
