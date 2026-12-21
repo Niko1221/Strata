@@ -251,7 +251,8 @@ inline ArchConfig arch_table(ArchClass c) {
         // top-1 91.9-92.0% / KL 0.085-0.086, same as without (91.95% / 0.0859).
         case ArchClass::TURING:
             k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
-            k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
+            k.trunk_dp = true;  // Issue #10484: dp4a 16-bit-plane single-token trunk GEMV on sm_75
+            k.grouped_f16 = false; k.grouped_prefill = true; k.grouped_i8 = 1;  // sm_75 INT8 mma (4x m8n8k16) grouped prefill experts
             k.expert_i8 = 2;  // sp-fleet 05:15 (2080 Ti):16-bit-activation dp4a experts decode +6%, prefill +24%, golden 92.30 / 0.0846
             k.cpu_on_pool_frac = 0.40;  // sp-fleet 05:15: CPU experts (8 threads) decode +47% on a 12-thread host when the pool holds < 40% of the experts
             k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
