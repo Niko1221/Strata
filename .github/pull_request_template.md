@@ -2,8 +2,8 @@
 
 <!--
 Read .github/CONTRIBUTING.md first.
-Keep EVERY heading below verbatim and in order — do not delete headings or replace this template with a custom summary.
-Replace placeholders with real observations. If a section truly does not apply, write "n/a — <reason>" (bare "n/a" or "none" is rejected).
+Keep EVERY heading below verbatim and in order - do not delete headings or replace this template with a custom summary.
+Replace placeholders with real observations. If a section truly does not apply, write "n/a - <reason>" (bare "n/a" or "none" is rejected).
 PRs touching >15 files or >600 lines require a linked, scope-approved issue in "Related discussion".
 -->
 
@@ -11,7 +11,7 @@ PRs touching >15 files or >600 lines require a linked, scope-approved issue in "
 <!-- What triggered this change, and how it behaves before and after. For perf PRs, summarize same-day ABBA decode + prefill results. -->
 
 ## Related discussion
-<!-- Link the issue URL or #number and maintainer scope agreement (required for features, refactors, new backends, default changes, or PRs >15 files / >600 lines). Otherwise write "n/a — <reason>". -->
+<!-- Link the issue URL or #number and maintainer scope agreement (required for features, refactors, new backends, default changes, or PRs >15 files / >600 lines). Otherwise write "n/a - <reason>". -->
 
 ## Scope and cleanroom
 <!-- State which single engine/area is touched (no unrelated engines), confirm cleanroom checks (python tools/check_no_ggml.py --sources; check_no_mmq.py on binaries; zero ggml/llama.cpp/MMQ/MITNC-1.0), and disclose any AI assistance + confirm you read every line and ran the checks yourself. -->
@@ -32,7 +32,7 @@ PRs touching >15 files or >600 lines require a linked, scope-approved issue in "
 <!-- check, why, and what stays unverified (for example CUDA, HIP, SYCL, or Metal builds/hardware you could not run; keep PR as Draft if touched backends/hardware were not verified) -->
 
 ## Quality and parity
-<!-- Full Golden-36 KLD/top-1 vs BF16 and greedy/speculative lossless parity results for quant/kernel/numerics changes, or "n/a — <reason>" if no model math/kernels changed. -->
+<!-- Full Golden-36 KLD/top-1 vs BF16 and greedy/speculative lossless parity results for quant/kernel/numerics changes, or "n/a - <reason>" if no model math/kernels changed. -->
 
 ## Limits
-<!-- Known limitations, tradeoffs, or remaining work, or "n/a — <reason>". -->
+<!-- Known limitations, tradeoffs, or remaining work, or "n/a - <reason>". -->

@@ -128,7 +128,7 @@ export function markLocalFilesOnDisk(catalog,folder){
 }
 
 /** The plain words for "no usable engine": the model still downloads, but loading needs the engine (owner decision 2026-10-18). */
-export const ENGINE_NOT_RECOGNISED='Strata didn’t recognise an engine for this computer. The model is downloaded, but it can’t run until the right engine is installed. Open Settings → About.';
+export const ENGINE_NOT_RECOGNISED='Strata didn't recognise an engine for this computer. The model is downloaded, but it can't run until the right engine is installed. Open Settings -> About.';
 export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,connectWaitMs=8000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
@@ -292,7 +292,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  let packagedInstall=null;
  /* The component updates and the rollback go through Control, not through the native snapshot, so they work in the first seconds after the app starts and on a PC that has no engine yet. */
  const COMPONENT_KINDS=['update-engine','update-strata','rollback','install-engine-file'];
- const updateLog=line=>{try{console.log(`update · ${line}`);}catch{/* no console */}};
+ const updateLog=line=>{try{console.log(`update | ${line}`);}catch{/* no console */}};
  const NO_INSTALL='Installing, updating, tuning with calibration or rolling back model files and engines happens from the Terminal (strata install), never while the app runs.';
  let defaultId=null,timer=null,closing=false,polling=false;
  /* Models the engine update stopped (with the person's yes): kept so the app can offer to start them again with the same settings. */
@@ -429,8 +429,8 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function checkedSettingsConfig(text){const check=checkAndParseRunConfig(text);if(!check.ok)throw new Error(`The settings file for this model has a mistake, so the model was not started. ${describeIssues(check.issues,'error').join(' ')}`);return check.config;}
  function settings(model){const {entry,config}=record(model);const values=Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null]));if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isNemochonk(config)){values.ling_mtp=nemochonkMtpChoice(config);values.mtp=null;values.nemo_effort=nemochonkEffortChoice(config);}if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:retiredDeepSeek(config),arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
  /* The Drafting hint of this model's settings: the size of the drafter DFlash2 would fetch for it (Control's plan with the choice DFlash2); the generic hint when Control does not say. */
- async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isNemochonk(config))return {ling_mtp:'DMTP5 is NemoChonk-Nano-95B-A7B’s drafter: a 1.00 GB file (NemoChonk-Nano-95B-A7B-DMTP5.strata) that setup downloads beside the model and the engine loads at the start. Auto and On draft with it, Off never loads it.',vram_reserve_mib:'The model gets the card’s memory less this number, for other apps. Empty (the default) gives it all of the card.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
- function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='nemo_effort'){if(isNemochonk(next)){for(const [k,v] of Object.entries(nemochonkEffortPatch(value??'high'))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(isNemochonk(next)?nemochonkMtpPatch(value):ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')&&!isNemochonk(next)){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}if(isNemochonk(next))next=nemochonkNormalized(next);copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
+ async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash's built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isNemochonk(config))return {ling_mtp:'DMTP5 is NemoChonk-Nano-95B-A7B's drafter: a 1.00 GB file (NemoChonk-Nano-95B-A7B-DMTP5.strata) that setup downloads beside the model and the engine loads at the start. Auto and On draft with it, Off never loads it.',vram_reserve_mib:'The model gets the card's memory less this number, for other apps. Empty (the default) gives it all of the card.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini's drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
+ function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model's requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings -> About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='nemo_effort'){if(isNemochonk(next)){for(const [k,v] of Object.entries(nemochonkEffortPatch(value??'high'))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(isNemochonk(next)?nemochonkMtpPatch(value):ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')&&!isNemochonk(next)){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}if(isNemochonk(next))next=nemochonkNormalized(next);copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
  function previousEngine(){if(packaged)return !!snapshot.engine?.previous;try{const data=snapshot.installed?.data_dir??snapshot.installed?.data_folder;return [join(repo(),'engine/.previous'),data&&join(data,'engine/.previous')].filter(Boolean).some(existsSync)&&readFileSync(join(repo(),'setup.py'),'utf8').includes('--rollback-engine');}catch{return false;}}
  /* Re-prepare the selected custom build from its original file or folder. The source path is part of Control's run id. */
  function customModelArgs(args){
@@ -464,8 +464,8 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function ownFilesDataFolder(candidate,args){if(!candidate||args.data_dir!==undefined||!args.gguf_dir)return candidate;const same=(a,b)=>{const x=resolve(a),y=resolve(b);return process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;};const inside=(a,b)=>{const rel=relative(resolve(b),resolve(a));return rel===''||(!!rel&&!rel.startsWith('..')&&!isAbsolute(rel));};if(!same(candidate,args.gguf_dir)&&!inside(candidate,args.gguf_dir))return candidate;const models=dirname(resolve(args.gguf_dir)),top=dirname(models);return basename(models).toLowerCase()==='models'&&/strata/i.test(basename(top))?top:undefined;}
  function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','gguf_files','prepared_beside','drafter','mtp','tier'];/* The word table (PLE) of a Qwen4 kquants build or GSQ-RCO-IQ3_S: default or bf16 (Control's setup --ple; any other word is dropped here). */if(isQwen4Family(args.family)&&['default','bf16'].includes(String(args.ple??'')))allowed.push('ple');/* A custom build (the person's own fine-tune or quantization, named by them): the name is cleaned to a short printable string, never a path, and the build is never matched to the official install of the same size (its own run config is written). */const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');if(isQwen4Family(args.family)&&args.loop==='on'&&!custom)allowed.push('loop');/* A Hy4-Flash GGUF build (AngelSlim's, NVIDIA only): its drafter is the built-in MTP, so the only choice that reaches setup is Off; and a context the person did not pick is left to the engine's own fit (128K, or the largest step the card holds). */const hy4Gguf=args.family==='hy4-flash'&&isHy4GgufModel(args.model);if(hy4Gguf){const off=[args.drafting,args.drafter,args.mtp].some(v=>String(v??'').toLowerCase()==='off');args={...args,drafting:undefined,drafter:off?'off':undefined,mtp:off?'off':undefined,...(args.contextChosen===true?{}:{context:undefined})};}/* One drafter per run: when the choice means DFlash2 the installer does not fetch the MTP layer's ~5 GB (the drafter is fetched by the load); choosing the MTP later fetches the layer once. *//* Ling-3.2-Air: no Qwen draft pack or DFlash 2; its draft layer is the MTP sidecar, and the only choice that reaches setup is `--mtp on|off` (nothing = the family default: on, except on a card of 12 GB or less); a context the person did not pick is the family's 128K. */const ling=isLing32Family(args.family)||isNemochonkFamily(args.family)||isQwen4Family(args.family);if(ling){const word=[args.mtp,args.drafting,args.drafter].map(v=>String(v??'').toLowerCase()).find(v=>v==='on'||v==='off'||v==='mtp');args={...args,drafting:undefined,drafter:undefined,mtp:word==='off'?'off':word?'on':undefined};}if(!hy4Gguf&&!ling&&(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true)){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}/* Drafting Off: setup is told `--mtp off`, so it fetches no draft layer (the Mac's setup step too: the Terminal's 1821f298d) */const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);/* A model adopted from the person's own GGUF folder reports that folder's parent as its data folder: it is theirs, not Strata's, so a second preparation never uses it for the packs. */if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir,...(args.gguf_files===undefined&&existing.ownGgufFiles?{gguf_files:existing.ownGgufFiles}:{})};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};/* A model that is installed keeps working in the data folder its own run config names (where its pack and draft layer are), whether its files are under it or in the person's own folder: that is never changed or written to the settings from here. Only a folder taken from the app's models folder is the person's choice, and the one the installer is told about. */const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),/* One card is "gpu", never "gpus" (the installer wants two or more there: "Gpus='0' is not valid", #3203). */...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),/* Picture reading is only downloaded when it was asked for (Read pictures); the default stays the smaller download (Hy4-Flash and Inkling-2-Mini default pictures on). */...(packaged&&args.vision===undefined&&!isNativeStrataFamily(args.family)?{vision:'no'}:{}),confirm};}
 
- function begin(kind,run,metadata={}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish or cancel the current engine operation first.');const job={id:randomUUID(),kind,state:'running',startedAt:new Date().toISOString(),summary:'Starting…',result:null,error:null,...metadata};for(const [id,old] of jobs)if(jobs.size>=12&&old.state!=='running')jobs.delete(id);jobs.set(job.id,job);emit();void run(job).then(result=>{if(job.state==='running'){Object.assign(job,{state:'done',summary:result?.summary??'Complete',result,finishedAt:new Date().toISOString()});}}).catch(error=>{if(job.state==='running')Object.assign(job,{state:'error',error:error.message,summary:error.message,...(error.details?{details:error.details}:{}),finishedAt:new Date().toISOString()});}).finally(()=>{if(['install','remove','models-move','pictures','update-engine','update-strata','rollback','install-engine-file'].includes(job.kind))invalidateDiskSpace();if(job.kind.startsWith('update')||job.kind==='rollback')disconnect();lastRead=0;emit();void refresh(true);});return state().jobs.find(j=>j.id===job.id);}
- async function watchInstall(job,current){job.summary=current.step??'Resuming preparation status…';job.result={install:current};while(job.state==='running'){await new Promise(r=>setTimeout(r,1500));const result=await tool('strata_install');job.summary=result.summary;job.result=result;emit();if(!result.install?.running){if(result.install?.exit_code!==0)throw new Error(result.install?.error??'Preparation did not finish. Retry to reuse completed files.');return {summary:'Model preparation complete. Load it from Models.'};}}}
+ function begin(kind,run,metadata={}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish or cancel the current engine operation first.');const job={id:randomUUID(),kind,state:'running',startedAt:new Date().toISOString(),summary:'Starting...',result:null,error:null,...metadata};for(const [id,old] of jobs)if(jobs.size>=12&&old.state!=='running')jobs.delete(id);jobs.set(job.id,job);emit();void run(job).then(result=>{if(job.state==='running'){Object.assign(job,{state:'done',summary:result?.summary??'Complete',result,finishedAt:new Date().toISOString()});}}).catch(error=>{if(job.state==='running')Object.assign(job,{state:'error',error:error.message,summary:error.message,...(error.details?{details:error.details}:{}),finishedAt:new Date().toISOString()});}).finally(()=>{if(['install','remove','models-move','pictures','update-engine','update-strata','rollback','install-engine-file'].includes(job.kind))invalidateDiskSpace();if(job.kind.startsWith('update')||job.kind==='rollback')disconnect();lastRead=0;emit();void refresh(true);});return state().jobs.find(j=>j.id===job.id);}
+ async function watchInstall(job,current){job.summary=current.step??'Resuming preparation status...';job.result={install:current};while(job.state==='running'){await new Promise(r=>setTimeout(r,1500));const result=await tool('strata_install');job.summary=result.summary;job.result=result;emit();if(!result.install?.running){if(result.install?.exit_code!==0)throw new Error(result.install?.error??'Preparation did not finish. Retry to reuse completed files.');return {summary:'Model preparation complete. Load it from Models.'};}}}
  function externalRunning(){return Array.isArray(snapshot.external)?snapshot.external.filter(s=>![...instances.values()].some(i=>i.port===s.port)):[];}
  async function install(job,args){
   if(ready)await ready.catch(()=>{});
@@ -514,7 +514,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
     publish(result);
     if(result.install&&!result.install.running){
      if(result.install.exit_code!==0)throw new Error(result.install.error??result.summary);
-     if(engineTask){job.summary='Model files are ready. Finishing the engine for this PC…';emit();await engineTask;publish(result);}
+     if(engineTask){job.summary='Model files are ready. Finishing the engine for this PC...';emit();await engineTask;publish(result);}
      await refresh(true);
      /* Re-preparing already has an exact model id. A first import may need the installed label when Control omits run_id. */
      const runId=typeof result.install.run_id==='string'&&result.install.run_id?result.install.run_id:undefined;
@@ -564,7 +564,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   return {summary:'The model is ready on the faster engine. Load it from Models.'};}
  function terminate(proc,signal='SIGTERM'){if(!proc)return;if(process.platform!=='win32'&&proc.pid){try{process.kill(-proc.pid,signal);return;}catch{}}proc.kill(signal);}
  async function stopProcess(proc){if(!proc||proc.exitCode!=null)return;await new Promise(resolve=>{const timeout=setTimeout(()=>{terminate(proc,'SIGKILL');resolve();},8000);proc.once('exit',()=>{clearTimeout(timeout);resolve();});terminate(proc);});}
- async function unload(id,force=false){const instance=instances.get(id);if(!instance)throw new Error('This model is no longer loaded.');if(!force&&[...jobs.values()].some(j=>j.kind==='benchmark'&&j.state==='running'&&j.instanceId===id))throw new Error('Stop the benchmark before unloading this model.');if(!force&&busy(requests().filter(r=>r.instanceId===id)))throw new Error('Finish or cancel this model’s requests first.');instance.status='unloading';if(instance.profile){try{await control.stop(instance.profile);}catch(error){if(!force){instance.status='error';instance.error=error.message;emit();throw error;}}}else await stopProcess(processes.get(id));processes.delete(id);instances.delete(id);if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}try{unlinkSync(instance.configPath);}catch{}if(defaultId===id)defaultId=instances.keys().next().value??null;emit();return state();}
+ async function unload(id,force=false){const instance=instances.get(id);if(!instance)throw new Error('This model is no longer loaded.');if(!force&&[...jobs.values()].some(j=>j.kind==='benchmark'&&j.state==='running'&&j.instanceId===id))throw new Error('Stop the benchmark before unloading this model.');if(!force&&busy(requests().filter(r=>r.instanceId===id)))throw new Error('Finish or cancel this model's requests first.');instance.status='unloading';if(instance.profile){try{await control.stop(instance.profile);}catch(error){if(!force){instance.status='error';instance.error=error.message;emit();throw error;}}}else await stopProcess(processes.get(id));processes.delete(id);instances.delete(id);if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}try{unlinkSync(instance.configPath);}catch{}if(defaultId===id)defaultId=instances.keys().next().value??null;emit();return state();}
  /* Delete a downloaded model: stop it first, then the installer removes the model's own files and its run config and keeps
     whatever another installed model still uses (shared MTP draft, shared PLE shard). */
  /* "Reset this model's settings" (A9): Control's strata_reset_model puts the run config back to the current defaults and keeps the files. The plan text (what goes, what stays)
@@ -575,7 +575,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   if(externalRunning().length)throw new Error('Stop the native server running outside this UI before resetting a model.');
   if(!args.install||typeof args.install!=='object')throw new Error('Choose how to prepare the model after the reset.');
   for(const instance of [...instances.values()].filter(i=>i.model===args.model)){if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Finish or cancel requests before resetting this model.');await unload(instance.id);}
-  job.summary='Resetting this model’s settings…';emit();
+  job.summary='Resetting this model's settings...';emit();
   await tool('strata_reset_model',{model:args.model,confirm:true});
   await refresh(true);if(job.state!=='running')return;
   return install(job,{...args.install,model:args.install.model??args.model});}
@@ -589,9 +589,9 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   for(const instance of [...instances.values()].filter(i=>i.model===args.model)){if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Finish or cancel requests before updating this model.');await unload(instance.id);}
   if(job.state!=='running')return;
   const abort=new AbortController();job.abort=abort;
-  job.summary=row.update.engine?'Updating the Qwen4 engine, then downloading v3…':'Updating to the v3 file…';job.details=undefined;emit();
+  job.summary=row.update.engine?'Updating the Qwen4 engine, then downloading v3...':'Updating to the v3 file...';job.details=undefined;emit();
   let got;
-  try{got=await control.modelUpdate({configPath:row.configPath,signal:abort.signal,onEvent:event=>{if(job.state!=='running')return;if(event?.event==='progress'){job.summary=/Qwen4 engine/i.test(String(event.step??''))?'Updating the Qwen4 engine, then downloading v3…':'Updating to the v3 file…';job.details=event.total>1&&event.done<event.total?`${(event.done/1e9).toFixed(2)} of ${(event.total/1e9).toFixed(2)} GB`:undefined;emit();}else if(event?.event==='line'&&/Preparing the model/i.test(String(event.text??''))){job.summary='Preparing the model for the new file…';job.details=undefined;emit();}}});}
+  try{got=await control.modelUpdate({configPath:row.configPath,signal:abort.signal,onEvent:event=>{if(job.state!=='running')return;if(event?.event==='progress'){job.summary=/Qwen4 engine/i.test(String(event.step??''))?'Updating the Qwen4 engine, then downloading v3...':'Updating to the v3 file...';job.details=event.total>1&&event.done<event.total?`${(event.done/1e9).toFixed(2)} of ${(event.total/1e9).toFixed(2)} GB`:undefined;emit();}else if(event?.event==='line'&&/Preparing the model/i.test(String(event.text??''))){job.summary='Preparing the model for the new file...';job.details=undefined;emit();}}});}
   finally{job.abort=undefined;}
   await refresh(true);
   if(job.state!=='running')return;
@@ -602,7 +602,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   for(const instance of [...instances.values()].filter(i=>i.model===args.model)){if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Finish or cancel requests before deleting this model.');await unload(instance.id);}
   /* A custom build is a reference to the person's own files: only Strata's run config is removed (Control does it), the model files stay where they are. */
   const customRow=(snapshot.installed?.models??[]).find(m=>m.model===args.model&&m.custom===true);
-  job.summary=customRow?'Removing from Strata…':'Deleting downloaded files…';emit();
+  job.summary=customRow?'Removing from Strata...':'Deleting downloaded files...';emit();
   const result=await tool('strata_remove',{model:args.model,confirm:true});
   if(result.failed?.length)throw new Error(`Some files could not be removed: ${result.failed.slice(0,3).join('; ')}`);
   await refresh(true);
@@ -773,7 +773,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function installMtpLayer(job,args,config,{keepRunning=false}={}){
   const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
   if(!fam||!size)return;
-  job.summary='Downloading the MTP drafter…';emit();
+  job.summary='Downloading the MTP drafter...';emit();
   /* the model's own files folder (the run config's --native): without it the installer, asked for this model by name, would fetch the whole model again next to the layer (an app install adopted from the person's own GGUF folder has its files elsewhere) */const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();try{await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),context:isQwen4Family(fam.family)?qwen4DrafterContext(args,config):undefined,...(mtpSourceDir(config,native)?{gguf_dir:mtpSourceDir(config,native)}:{}),...(keepRunning?{drafterOnly:true}:{})});
    /* offline the installer goes on without the layer (tools/mtp_fetch.py OFFLINE): the same words as the Terminal's (strata_control/drafting.py MTP_OFFLINE_NOTE) */const layer=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--mtp');return i>=0?(a[i+1]??''):'';})();
    if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
@@ -784,8 +784,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     mtp_repair, strata_control/qwen4_mtp_repair.py) is repaired in the Load: the installer runs with Drafting still Auto (no --mtp word, so the choice stays Auto) and fetches only the missing
     layer, checked against its pin, converts it and writes the run config's draft-layer keys (setup install_qwen4_main). It never stops the Load: offline, no room or an error leave the model
     starting without the draft layer, with one plain line; the next Load tries again. */
- const MTP_REPAIR_SUMMARY='The draft layer (MTP) is missing; downloading it once so replies use it again…';
- const MTP_REPAIR_ON='Turning the draft layer (MTP) back on: its file is already on this computer, nothing is downloaded…';
+ const MTP_REPAIR_SUMMARY='The draft layer (MTP) is missing; downloading it once so replies use it again...';
+ const MTP_REPAIR_ON='Turning the draft layer (MTP) back on: its file is already on this computer, nothing is downloaded...';
  const MTP_REPAIR_FAILED='The draft layer (MTP) could not be downloaded now, so the model starts without it. It is tried again at the next Load.';
  /* A Load's own drafter word counts as Auto when it is absent, null or 'auto' (any case): the Models screen sends values.drafting 'auto' whenever its Drafting menu shows "Auto (recommended)". */
  const loadSaysAuto=v=>v===undefined||v===null||String(v).trim().toLowerCase()==='auto';
@@ -805,7 +805,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     Control (strata drafting refresh) makes it again, once, fetching only that layer; the earlier one stays in place until the new one is whole. It runs in the Load the person presses (no extra click), for a model whose draft layer
     is on, after the engines this load replaces are stopped (never while that model's engine runs: Control also refuses then). It never stops the load: no connection, no room, a wrong file, an error or the person's Stop leave the earlier
     draft layer, the model loads with it, and one plain line says why. The first Stop in this step skips only the update; Stop again stops the load as always. Nothing is asked of Control again once it said there is nothing to do. */
- const DRAFT_REFRESH_SUMMARY="Updating the draft layer to Qwen's new version…";
+ const DRAFT_REFRESH_SUMMARY="Updating the draft layer to Qwen's new version...";
  const DRAFT_REFRESH_FAILED='The draft layer could not be updated now, so the model starts with the earlier one. It is tried again at a later load.';
  const DRAFT_REFRESH_SKIPPED='The draft layer update was skipped, so the model starts with the earlier one. It is tried again at a later load.';
  const draftRefreshClear=new Set();
@@ -827,7 +827,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(got?.refreshed===true)draftRefreshClear.add(configFile);else note=abort.signal.aborted?DRAFT_REFRESH_SKIPPED:DRAFT_REFRESH_FAILED;
   }catch{note=abort.signal.aborted?DRAFT_REFRESH_SKIPPED:DRAFT_REFRESH_FAILED;}
   finally{job.refreshAbort=undefined;}
-  if(job.state==='running'){job.summary='Loading the model…';job.details=undefined;if(note)job.drafterNote=job.drafterNote??note;emit();}
+  if(job.state==='running'){job.summary='Loading the model...';job.details=undefined;if(note)job.drafterNote=job.drafterNote??note;emit();}
  }
  /* The DFlash2 drafter, before a load that uses it: Control says whether the choice needs it (and the file is not here), downloads it pinned and checked, and packs it, with plain progress in the job.
     Never stops the load: a drafter that cannot be had leaves the MTP running if its layer is here, else no drafter, and the job says so. The choice itself is remembered in the model's settings file. */
@@ -847,8 +847,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    job.engineAbort??=new AbortController();
    if(job.state==='running'){drafterDownloadStart(job,drafts);emit();}
    await control.draftingFetch({configPath:probe,mode:cfg.drafting??'auto',...(noSplit?{noSplit:true}:{}),...(unloadsRunning(args)?{unloading:true}:{}),signal:job.engineAbort.signal,onEvent:drafterProgress(job,emit)});
-   if(job.state==='running'){job.summary='Loading the model…';job.details=undefined;emit();}
-  }catch(error){if(job.state==='running'){job.drafterNote=error.message;job.summary=drafts.mtp_here===false?'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…':'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…';emit();}}
+   if(job.state==='running'){job.summary='Loading the model...';job.details=undefined;emit();}
+  }catch(error){if(job.state==='running'){job.drafterNote=error.message;job.summary=drafts.mtp_here===false?'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model...':'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model...';emit();}}
   finally{try{rmSync(probe,{force:true});}catch{/* best effort */}}
  }
 
@@ -874,7 +874,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!drafts||(drafts.needed!==true&&drafts.mtp_needed!==true))return {summary:'The draft layer is already on this computer.'};
   let got=false;
   if(drafts.mtp_needed===true)got=await installMtpLayer(job,own,config,{keepRunning:true});
-  else{config=readJson(configFile);got=await fetchAutoDrafter(job,own,configFile,{...drafts,needed:true},{after:'Downloading the drafter…'})||await (async()=>{try{await prepareDrafter(job,{...own,values:{drafting:config.drafting??null},downloadDrafter:true},config,configFile,drafts);return true;}catch{return false;}})();}
+  else{config=readJson(configFile);got=await fetchAutoDrafter(job,own,configFile,{...drafts,needed:true},{after:'Downloading the drafter...'})||await (async()=>{try{await prepareDrafter(job,{...own,values:{drafting:config.drafting??null},downloadDrafter:true},config,configFile,drafts);return true;}catch{return false;}})();}
   const after=await draftPlan(own,configFile),ready=!!after&&after.needed!==true&&after.mtp_needed!==true;
   /* 0.2.33 (QA 0232): which drafter came, so a loaded model offers "Reload to use DFlash2" (the running engine keeps the drafter it started with until the next load) */
   const kind=drafts.mtp_needed===true?'mtp':'dflash2';
@@ -902,7 +902,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     Only the Load or the "Download picture-reading files" button the person pressed reaches the network, and only for the picture file (about 0.9 GB, one copy
     shared by the models of a data folder). The model's own files, its pack, its draft layer, the data folder and the settings' data_dir are not touched; the one change
     to the model's run config is the picture section. A restart, a tuning run or any other load that does not ask for pictures never downloads. */
- const PICTURES_WORDS={download:'Downloading the picture files (0.9 GB, once)…',check:'Checking the picture files…',loading:'Loading the model…',
+ const PICTURES_WORDS={download:'Downloading the picture files (0.9 GB, once)...',check:'Checking the picture files...',loading:'Loading the model...',
   offline:'No internet connection: the model is loaded without picture reading. Load it again when you are online.',
   disk:'There is not enough free disk space for the picture files, so the model is loaded without picture reading.',
   failed:'The picture files could not be downloaded, so the model is loaded without picture reading. Try again later.',
@@ -1014,7 +1014,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!fam||!size)return false;
   const visionChoice=args.vision??(config.ui_vision_enabled===false?'no':(config.ui_vision_device??(config.vision||nativeStrataVisionShard(config)?'yes':'no')));
   const ctxChoice=entry.context>0?entry.context:undefined;
-  job.summary='Updating saved model settings to Strata defaults…';job.details=undefined;emit();
+  job.summary='Updating saved model settings to Strata defaults...';job.details=undefined;emit();
   try{
    await install(job,{family:fam.family,model:size.model,...(ctxChoice?{context:ctxChoice}:{}),...(visionChoice?{vision:visionChoice}:{}),...(entry.kv?{kv:entry.kv}:{}),...(entry.lowRamMode&&entry.lowRamMode!=='auto'?{low_ram:entry.lowRamMode}:{}),...(config.ui_context_chosen===true?{contextChosen:true}:{}),loadAfter:false});
    return true;
@@ -1022,8 +1022,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  }
  async function loadEngine(job,args){
   repairAllControlPaths();await refresh(true);if(job.state!=='running')return;let {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);let config=checkedSettingsConfig(readFileSync(configFile,'utf8'));if(packaged&&!isNativeStrata(config)){const engine=await control.engine();if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
-  if(await refreshStaleUntouched(job,args,entry,config)){if(job.state!=='running')return;({entry,path:configFile}=recordFile(args.model));config=checkedSettingsConfig(readFileSync(configFile,'utf8'));job.summary='Loading the model…';job.details=undefined;emit();}
-  if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
+  if(await refreshStaleUntouched(job,args,entry,config)){if(job.state!=='running')return;({entry,path:configFile}=recordFile(args.model));config=checkedSettingsConfig(readFileSync(configFile,'utf8'));job.summary='Loading the model...';job.details=undefined;emit();}
+  if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings -> Models.');
   if(args.multiple&&instances.size>=8)throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
   /* Ling-3.2-Air's Expert skip chosen in this Load is saved with the model, as the Terminal's `--expert-skip` saves it (the pair in the args and in user_args), so it is still there after a restart and in the Terminal. A Load that carries no choice leaves the saved config alone. */
   if(isLing32(config)&&LING32_SKIP_CHOICES.includes(args.values?.ling_skip)&&ling32SkipChoice(config)!==args.values.ling_skip){const saved=ling32WithSkip(config,args.values.ling_skip);try{writeConfigExact(configFile,saved);config=saved;}catch{/* a read-only folder: this start still carries the choice (buildConfig) */}}
@@ -1043,14 +1043,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(q4Repair?.mtp_repair===true&&q4Repair?.mtp_needed===true){
    await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
    if((await qwen4RepairPlan(args,configFile))?.mtp_needed===true){job.drafterNote=job.drafterNote??MTP_REPAIR_FAILED;}
-   job.summary='Loading the model…';job.details=undefined;emit();}
+   job.summary='Loading the model...';job.details=undefined;emit();}
   if(args.downloadDrafter===true&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){/* firstLoad: the load right after a setup (Prepare and load), whose plan listed the layer: Auto meaning the MTP on this card fetches it, as the Models screen does (QAGUI 0213) *//* the Models screen's own Load carries the choice; a plain Auto load fetches the layer too when Control says the all-cards split engine will take the start (it runs the MTP and nothing else): the same as the Terminal */await installMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
    /* the offline words say the model starts without a drafter: not when another drafter on this computer stands in (Control's plan names the one the start runs) */
    if(job.drafterNote===MTP_OFFLINE_NOTE&&typeof drafts?.drafter==='string'&&drafts.drafter!=='off'){job.drafterNote=undefined;emit();}
    /* The draft layer for the split could not be had (no internet, disk): the load goes on as the 0.2.10 app did, the normal layer split with the plan DFlash2's again (the Models screen's own Load fetches that drafter below). One plain line says so. */
-   if(drafts?.split===true&&drafts.mtp_needed===true){noSplit=true;job.drafterNote=job.drafterNote??'The MTP drafter could not be downloaded.';job.summary='Loading the model…';emit();drafts=await draftPlan(args,configFile,{noSplit:true});}}
+   if(drafts?.split===true&&drafts.mtp_needed===true){noSplit=true;job.drafterNote=job.drafterNote??'The MTP drafter could not be downloaded.';job.summary='Loading the model...';emit();drafts=await draftPlan(args,configFile,{noSplit:true});}}
   /* A plain load (the Models screen's own Load carries its choice and fetches below): Auto on a set that has the tuned drafter fetches it now, so the start uses it. Not on this computer and not reachable: the MTP or the stock drafter runs as before. */
-  if(args.downloadDrafter===true&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
+  if(args.downloadDrafter===true&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model...'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
   const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
   let parallelNote=chosenNote;
   await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
@@ -1152,12 +1152,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const allow8080=Number(requested)===8080||configured===8080;
   for(let port=base;port<=Math.min(65535,base+20);port++){
    if(!allow8080&&port===8080)continue;
-   if([...instances.values()].some(i=>i.port===port)){if(requested)throw new Error('This private engine port is already in use. Choose another model server port in Settings → General, or stop the other program.');continue;}
+   if([...instances.values()].some(i=>i.port===port)){if(requested)throw new Error('This private engine port is already in use. Choose another model server port in Settings -> General, or stop the other program.');continue;}
    const available=await new Promise(resolve=>{const probe=createServer();probe.once('error',()=>resolve(false));probe.listen(port,'127.0.0.1',()=>probe.close(()=>resolve(true)));});
    if(available)return port;
-   if(requested)throw new Error('This private engine port is already in use. Choose another model server port in Settings → General, or stop the other program.');
+   if(requested)throw new Error('This private engine port is already in use. Choose another model server port in Settings -> General, or stop the other program.');
   }
-  throw new Error('No free private engine port was found. Choose another model server port in Settings → General.');
+  throw new Error('No free private engine port was found. Choose another model server port in Settings -> General.');
  }
  let pollCount=0;
  const MAX_METRICS_REQUESTS=200;
@@ -1168,7 +1168,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  /* The engine of a ready instance stopped answering. After a few looks in a row Control is asked: an owner that says the engine is stopped, failed or lost ends the "ready" the app was still showing (the model looked loaded for good while every request failed, #4973); an engine that is only busy stays as it is. */
  async function reconcileLost(instance){if(instance.misses<3||instance.status!=='ready'||!instance.profile||typeof control.status!=='function')return;let st=null;try{st=await control.status(instance.profile);}catch{return;}if(instance.status==='ready'&&['stopped','failed','stale'].includes(st?.state)){instance.status='error';instance.error='Engine stopped. Open diagnostics or reload.';}}
  function ensurePoll(){if(!timer){timer=setInterval(()=>void poll(),2000);timer.unref?.();}void poll();}
- async function benchmark(job,args){const instance=resolveInstance(args.instanceId);job.instanceId=instance.id;if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Wait for this model to finish before benchmarking.');const started=Date.now();job.abort=new AbortController();const response=await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:AbortSignal.any([job.abort.signal,AbortSignal.timeout(180000)]),body:JSON.stringify({model:instance.apiModelId,messages:[{role:'user',content:'Explain how a rainbow forms in clear, simple language.'}],temperature:0,reasoning_effort:'none',max_tokens:200,stream:false})});const body=await response.json();if(!response.ok)throw new Error(body.error?.message??'Benchmark failed.');if(job.state!=='running')return;const result={summary:'Measured benchmark complete.',at:new Date().toISOString(),model:instance.apiModelId,durationMs:Date.now()-started,tokensIn:body.usage?.prompt_tokens??null,tokensOut:body.usage?.completion_tokens??null,outputTps:body.timings?.predicted_per_second??null,promptTps:body.timings?.prompt_per_second??null,source:'engine',settings:'Greedy · thinking off · up to 200 output tokens'};writeFileSync(join(directory,'native-benchmark.json'),JSON.stringify(result,null,2),{mode:0o600});return result;}
+ async function benchmark(job,args){const instance=resolveInstance(args.instanceId);job.instanceId=instance.id;if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Wait for this model to finish before benchmarking.');const started=Date.now();job.abort=new AbortController();const response=await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:AbortSignal.any([job.abort.signal,AbortSignal.timeout(180000)]),body:JSON.stringify({model:instance.apiModelId,messages:[{role:'user',content:'Explain how a rainbow forms in clear, simple language.'}],temperature:0,reasoning_effort:'none',max_tokens:200,stream:false})});const body=await response.json();if(!response.ok)throw new Error(body.error?.message??'Benchmark failed.');if(job.state!=='running')return;const result={summary:'Measured benchmark complete.',at:new Date().toISOString(),model:instance.apiModelId,durationMs:Date.now()-started,tokensIn:body.usage?.prompt_tokens??null,tokensOut:body.usage?.completion_tokens??null,outputTps:body.timings?.predicted_per_second??null,promptTps:body.timings?.prompt_per_second??null,source:'engine',settings:'Greedy | thinking off | up to 200 output tokens'};writeFileSync(join(directory,'native-benchmark.json'),JSON.stringify(result,null,2),{mode:0o600});return result;}
  function resolveInstance(id){const aliases=[...instances.values()].filter(i=>i.aliases?.includes(id));if(aliases.length>1&&!instances.has(id)&&![...instances.values()].some(i=>i.apiModelId===id))throw new Error('This alias matches more than one instance. Choose its exact model ID.');const i=instances.get(id)??[...instances.values()].find(i=>i.apiModelId===id)??aliases[0]??(!id&&instances.size===1?[...instances.values()][0]:undefined);if(!i)throw new Error('Choose a loaded model ID.');if(i.status!=='ready')throw new Error('This model is not ready.');return i;}
  /* FIX-APP A7: a model whose load FAILED stays listed in state error (its engine process is gone or was stopped), and it made both Settings -> Updates jobs refuse with "Unload native models before changing engine files."
     for the person who went there to fix the failure. An instance in error holds no engine file open: it is unloaded here, so the update goes on. A model that is loading, ready or unloading still refuses. */
@@ -1212,9 +1212,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(status.trim())throw new Error('This Strata checkout has local edits. Save or commit them before updating.');
    const remote=await execute('git',['remote','get-url','origin'],folder);
    if(!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote))throw new Error('The native installation must use the official Strata repository to update here.');
-   job.step='downloading';job.summary='Downloading update…';emit();
+   job.step='downloading';job.summary='Downloading update...';emit();
    await execute('git',['fetch','origin'],folder);
-   job.step='applying';job.summary='Pausing model and applying update…';emit();
+   job.step='applying';job.summary='Pausing model and applying update...';emit();
    const savedResume=writeUpdateResume();
    let unloaded=false;
    try{
@@ -1225,7 +1225,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     await new Promise((resolve,reject)=>{const proc=spawnProcess(command,[...prefix,join(folder,'setup.py'),'--update'],{cwd:folder,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});job.process=proc;for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{chunk.toString().split('\n').filter(Boolean).forEach(line=>append(job.id,line));job.summary=chunk.toString().trim().slice(-500);emit();});proc.on('error',reject);proc.on('exit',code=>{delete job.process;code===0?resolve():reject(new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));});});
     try{rmSync(resumePath,{force:true});}catch{}
     lastRead=0;await refresh(true).catch(()=>{});
-    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(savedResume){job.summary='Reloading your model...';emit();await reloadFromResumeSnapshot(savedResume);}
     return {summary:'Strata is updated.',result:{reloadWindow:true}};
    }catch(error){
     try{rmSync(resumePath,{force:true});}catch{}
@@ -1290,7 +1290,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const onEvent=event=>{
    if(event.event==='progress'){job.summary=`Downloading: ${event.percent}%`;job.result={install:{step:job.summary,download:{file:event.label,percent:event.percent}}};}
    else if(event.event==='phase'&&PHASE_TEXT[event.phase])job.summary=PHASE_TEXT[event.phase];
-   else if(event.event==='waiting')job.summary='Waiting for the running model to stop…';
+   else if(event.event==='waiting')job.summary='Waiting for the running model to stop...';
    emit();
   };
   updateLog(`${job.kind} started (app ${thisAppVersion()??'unknown'})`);
@@ -1304,7 +1304,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    catch(error){gate?.finish(false);if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});throw error;}
   }
   if(job.kind==='update-strata'&&args.seamless===true){
-   job.step='downloading';job.summary='Downloading update…';emit();
+   job.step='downloading';job.summary='Downloading update...';emit();
    const notes=[];
    const engineWaiting=!!snapshot.engine?.updateAvailable?.engine;
    let verdict={available:false};
@@ -1334,7 +1334,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      });
     }
    }
-   job.step='applying';job.summary='Pausing model and applying update…';emit();
+   job.step='applying';job.summary='Pausing model and applying update...';emit();
    const savedResume=writeUpdateResume();
    let unloaded=false;
    try{
@@ -1384,7 +1384,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     }
     try{rmSync(resumePath,{force:true});}catch{}
     lastRead=0;await refresh(true).catch(()=>{});
-    if(savedResume&&unloaded){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(savedResume&&unloaded){job.summary='Reloading your model...';emit();await reloadFromResumeSnapshot(savedResume);}
     if(!controlChanged&&!engineWaiting&&!verdict.available){
      return {summary:notes.filter(Boolean).join(' '),result:done};
     }
@@ -1407,7 +1407,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const controlSwitched=(done.results??[]).some(x=>x.status==='updated')&&switchControl();
   const notes=[controlSwitched?'Strata is updated.':updateSummary(done)];
   if(appUpdater){
-   job.summary='Looking for a new version of the app…';emit();
+   job.summary='Looking for a new version of the app...';emit();
    let verdict;
    /* The app's own step (the shell's signed updater) comes AFTER Control's update, which already worked. Whatever happens in the app's check, Control's result stays what it was:
       the job stays done and its summary does not follow a success with a failure sentence (W-F1, 0.2.16 retest: "Strata is updated... The app updater is not ready yet." read as a
@@ -1443,7 +1443,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     job.step='getting-ready';job.models=models.map(label);job.summary=`Getting the new engine ready. ${job.models.join(' and ')} keeps running until it is ready.`;
    }
    else if(e.phase==='stopping'){for(const m of models){const i=mine.get(m.profile);if(i)i.status='unloading';}job.step='stopping';job.models=models.map(label);job.summary=`Stopping ${job.models.join(' and ')}. Answers in progress finish first.`;}
-   else if(e.phase==='stopped'){for(const m of models){const i=mine.get(m.profile);if(i&&instances.get(i.id)===i){instances.delete(i.id);stopped.push(i);if(defaultId===i.id)defaultId=instances.keys().next().value??null;}}job.step='stopped';job.models=models.map(label);job.summary=`${job.models.join(' and ')} stopped. Updating the engine…`;}
+   else if(e.phase==='stopped'){for(const m of models){const i=mine.get(m.profile);if(i&&instances.get(i.id)===i){instances.delete(i.id);stopped.push(i);if(defaultId===i.id)defaultId=instances.keys().next().value??null;}}job.step='stopped';job.models=models.map(label);job.summary=`${job.models.join(' and ')} stopped. Updating the engine...`;}
    emit();
   },finish(updated){stoppedForUpdate=stopped.length?{updated,at:new Date().toISOString(),instances:stopped}:null;emit();}};
   return gate;
@@ -1492,15 +1492,15 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   for(const id of [...instances.keys()])await unload(id);
   if(job.state!=='running')return;
   const initialValues=resourceFor(chosen.config);writeModelConfig(chosen.path,{...chosen.config,...initialValues,ui_resource_profile:args.profile});
-  if(args.calibrate!==false&&state().capabilities.calibration){job.summary='Measuring the best engine settings for this computer…';emit();await program(job,args);}
+  if(args.calibrate!==false&&state().capabilities.calibration){job.summary='Measuring the best engine settings for this computer...';emit();await program(job,args);}
   if(job.state!=='running')return;
   const current=record(args.model),values=resourceFor(current.config);
   const next={...current.config,...values,ui_resource_profile:args.profile};
   writeModelConfig(current.path,next);
-  job.summary='Applying your resource preference and loading the model…';emit();
+  job.summary='Applying your resource preference and loading the model...';emit();
   const loaded=await loadEngine(job,{model:args.model,multiple:false,vision:(isNativeStrata(current.config)||current.config.vision)?args.vision:'no',...(args.visionUnavailable===true?{visionUnavailable:true}:{})});
   if(job.state!=='running'||!loaded?.instanceId)return;
-  job.summary='Checking your model’s speed…';emit();
+  job.summary='Checking your model's speed...';emit();
   const measured=await benchmark(job,{instanceId:loaded.instanceId});
   return {...loaded,...measured,summary:'Your model is tuned and ready.',profile:args.profile};
  }
@@ -1515,10 +1515,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const cfg=tuneConfig(args);
   if(externalRunning().length)throw new Error('Stop the native server running outside this UI before tuning.');
   if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish requests before tuning.');
-  await autoDrafterFor(job,args.model,'Finding the fastest settings for your PC…');if(job.state!=='running')return;
+  await autoDrafterFor(job,args.model,'Finding the fastest settings for your PC...');if(job.state!=='running')return;
   for(const id of [...instances.keys()])await unload(id);
   if(job.state!=='running')return;
-  job.summary='Finding the fastest settings for your PC…';emit();
+  job.summary='Finding the fastest settings for your PC...';emit();
   const room=args.resourceProfile==='work';
   return withTuneConfig(directory,cfg,path=>autotuner.start(job,job.kind==='recheck'?'recheck':'tune',{configPath:path,presetId:args.presetId,mode:args.mode,use:args.use,goal:room?'room':'speed',leaveRam:room?20:0,allowSmallDifferences:args.allowSmallDifferences===true,name:args.name},{onProgress:p=>{job.summary=p.text??job.summary;emit();}}));
  }
@@ -1587,7 +1587,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  function runModelsMove(old,target,run){
   rmSync(moveFile(),{force:true});
   return begin('models-move',async job=>{
-   job.cancelFile=moveFile();job.summary='Starting…';
+   job.cancelFile=moveFile();job.summary='Starting...';
    try{
     const result=await run(old,target,{installDir:repo(),cancelFile:moveFile(),onEvent:event=>{
      if(event.event!=='progress')return;
@@ -1629,7 +1629,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   invalidateDiskSpace();lastRead=0;await refresh(true);
   return {done:true,folder:st.from,partial:st.to,removed:result.removed??0,restored:result.restored??0};
  }
- async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
+ async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update...';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping...';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
  /* A call to the installer made while the connection is being closed: it may start the installer again (connect() refuses once closing is set). */
  async function quitCall(name,args,timeout){if(!child||!definitions.length){if(connecting)await connecting;else await startClient();}const result=await send('tools/call',{name,arguments:args},timeout);let value=result.structuredContent;if(!value){const text=result.content?.find(c=>c.type==='text')?.text;try{value=JSON.parse(text);}catch{value={summary:text};}}return value??{};}
  /* Quitting while "Prepare and load" runs: the installer's job (setup and the model packer under it) is stopped, and the stop is checked. Three things made it miss before: a start

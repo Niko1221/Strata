@@ -12,8 +12,8 @@ const bugForm = (over = {}) => {
     'What happened': 'Decode stops after two minutes with "CUDA error 700". I expected it to continue.',
     'Smallest steps or command that reproduce it': '_No response_',
     'Reproduction status': 'Reproduced locally',
-    'Strata version': 'Strata 0.2.36 · engine 0.1.87',
-    'Graphics card, memory and system': 'RTX 5070 12 GB · 64 GB RAM · Windows 11',
+    'Strata version': 'Strata 0.2.36 | engine 0.1.87',
+    'Graphics card, memory and system': 'RTX 5070 12 GB | 64 GB RAM | Windows 11',
     ...over,
   };
   return Object.entries(f).map(([k, v]) => `### ${k}\n\n${v}`).join('\n\n');
@@ -22,7 +22,7 @@ const bugForm = (over = {}) => {
 const benchmarkForm = (over = {}) => {
   const f = {
     'Model / Engine Family': 'Qwen4-35B-A3B',
-    'What did you measure, or what went wrong': 'RTX 4090 24 GB · 64 GB RAM · Ubuntu 24.04 · Strata 0.2.36: decode 42.1 tok/s, prefill 1180 tok/s with strata launch.',
+    'What did you measure, or what went wrong': 'RTX 4090 24 GB | 64 GB RAM | Ubuntu 24.04 | Strata 0.2.36: decode 42.1 tok/s, prefill 1180 tok/s with strata launch.',
     'Reproduction status': 'Measured locally',
     ...over,
   };
@@ -68,7 +68,7 @@ test('benchmark form requires Model / Engine Family and 0.2.x on reopen', () => 
   assert.ok(noFam.missing.some((m) => m.includes('Model / Engine Family')));
   const oldBench = c.checkIssue({
     title: '[Benchmark] RTX 4090 Qwen4',
-    body: benchmarkForm({ 'What did you measure, or what went wrong': 'RTX 4090 24 GB · Ubuntu 24.04 · Strata 0.1.44: decode 28.0 tok/s, prefill 600 tok/s.' }),
+    body: benchmarkForm({ 'What did you measure, or what went wrong': 'RTX 4090 24 GB | Ubuntu 24.04 | Strata 0.1.44: decode 28.0 tok/s, prefill 600 tok/s.' }),
     mode: 'reopen',
   });
   assert.ok(!oldBench.ok);
@@ -113,7 +113,7 @@ test('free-form issue', () => {
 const prBody = (over = {}) => {
   const p = {
     problem: 'Decode stopped on prompts above 8k because the stop check read the wrong length. Now it continues cleanly.',
-    related: 'n/a — standalone bug fix',
+    related: 'n/a - standalone bug fix',
     scope: 'Touched only engine/src/core; python tools/check_no_ggml.py --sources clean; human-reviewed every line.',
     approach: 'Fix the stop-length calculation without adding new env vars or touching other engines.',
     validation: '**Passed:** `ctest -R decode`, commit abcdef1, RTX 3060 12 GB Ubuntu 24.04, 12 of 12.\n\n**Failed:** none observed\n\n**Not run:** HIP build (no AMD GPU)',
@@ -139,22 +139,22 @@ test('filled PR passes in intake and reopen modes', () => {
 
 test('PR accepts n/a with a real reason in optional sections and rejects bare n/a or none', () => {
   const docsOk = prBody({
-    scope: 'n/a — docs and .github templates only, no engine files touched',
+    scope: 'n/a - docs and .github templates only, no engine files touched',
     validation: '**Passed:** `python tools/check --only docs`, commit 498e834, Windows 11, 7 passed.\n\n**Failed:** none observed\n\n**Not run:** GPU builds (docs only)',
-    quality: 'n/a — docs only',
-    limits: 'n/a — self-contained documentation update',
+    quality: 'n/a - docs only',
+    limits: 'n/a - self-contained documentation update',
   });
   assert.deepStrictEqual(c.checkPull({ title: '[Docs] clarify rules', body: docsOk }).missing, []);
 
   // Also accept colon / parentheses / dash variants with a reason
   const variantsOk = prBody({
     quality: 'N/A: test-only script change',
-    limits: 'none — only touches CI scripts',
+    limits: 'none - only touches CI scripts',
   });
   assert.deepStrictEqual(c.checkPull({ title: '[Other] update intake test', body: variantsOk }).missing, []);
 
-  // Bare "n/a", bare "none", and empty "n/a —" must fail
-  const bareNa = prBody({ quality: 'n/a', limits: 'none', scope: 'n/a —' });
+  // Bare "n/a", bare "none", and empty "n/a -" must fail
+  const bareNa = prBody({ quality: 'n/a', limits: 'none', scope: 'n/a -' });
   const r = c.checkPull({ title: '[Docs] bad na', body: bareNa });
   assert.ok(!r.ok);
   assert.ok(r.missing.some((m) => m.includes('Scope and cleanroom')));
@@ -162,7 +162,7 @@ test('PR accepts n/a with a real reason in optional sections and rejects bare n/
   assert.ok(r.missing.some((m) => m.includes('Limits')));
 
   // Problem and result cannot be n/a even with a reason
-  const naProblem = prBody({ problem: 'n/a — just a quick cleanup patch' });
+  const naProblem = prBody({ problem: 'n/a - just a quick cleanup patch' });
   const rp = c.checkPull({ title: '[Engine] cleanup', body: naProblem });
   assert.ok(!rp.ok);
   assert.ok(rp.missing.some((m) => m.includes('Problem and result')));
@@ -216,7 +216,7 @@ test('PR validation requires command or revision evidence, and reopen requires r
 });
 
 test('oversized PR requires a linked issue in Related discussion', () => {
-  const noIssue = prBody({ related: 'n/a — no issue opened' });
+  const noIssue = prBody({ related: 'n/a - no issue opened' });
   // Small PR passes without an issue link
   assert.ok(c.checkPull({ title: '[Engine] small fix', body: noIssue, diffStats: { files: 3, lines: 120 } }).ok);
   // >15 files fails without linked issue
@@ -278,7 +278,7 @@ test('intake flags oversized PR without linked issue and clears when issue is li
   const pr = {
     number: 9,
     title: '[Engine] wide change',
-    body: prBody({ related: 'n/a — standalone' }),
+    body: prBody({ related: 'n/a - standalone' }),
     labels: [],
     user: { type: 'User' },
     author_association: 'NONE',

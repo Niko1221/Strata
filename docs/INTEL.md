@@ -38,8 +38,8 @@ half-precision projections to Q8_0, it skips the redundant device copies.
 The prompt path expands cached Q8_0 projections in 16-row tiles using the existing GEMM scratch.
 For native Qwen4 it can skip indexer scoring when all cells are selected. At up to 8,704 indexer blocks,
 the native radix selector retains the original cell order. The native indexer also specializes
-scoring for verification with 4,097–8,704 blocks of capacity and for prompt batches of 128–256
-rows with 513–2,047 active blocks. Prompt batches of at least 128 rows with
+scoring for verification with 4,097-8,704 blocks of capacity and for prompt batches of 128-256
+rows with 513-2,047 active blocks. Prompt batches of at least 128 rows with
 8,193 to 32,768 cells can stream the existing scores and compact the blocks around the cutoff.
 Packed INT8 prompt attention gathers adjacent scale and value groups and normalizes eight query
 heads together. Single-slot verification with all experts
@@ -62,8 +62,8 @@ An explicit setting, including zero, keeps the original verifier HC read for the
 With a fixed memory budget and its own prompt buffers, the server can retain a second HC image with
 losslessly packed BF16 exponents. It requires about 491 MiB for Qwen4-35B and leaves the VRAM reserve
 plus 512 MiB free. Groups outside the packed exponent range use their original BF16 values.
-For a mixed image, verification uses packed up weights for 1–3 rows and packed down weights for
-2–6 rows. Other row counts read the corresponding BF16 projection.
+For a mixed image, verification uses packed up weights for 1-3 rows and packed down weights for
+2-6 rows. Other row counts read the corresponding BF16 projection.
 
 With one GPU and one request slot, a full Q4S expert cache can stay resident during prefill. The server checks
 that the requested chunk fits alongside the cache, draft head and VRAM reserve. This automatic choice requires

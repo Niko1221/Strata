@@ -214,7 +214,7 @@ The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is a full `blk.40` + `nextn.*` b
 layout.  `tools/mtp_qwen4_rt.py` converts it into a drafter runtime without engine changes:
 
 - `nextn.eh_proj` `[2N, N]` is split into `fc_embedding` (columns 0..N-1, applied to `enorm(e)`) and `fc_hidden`
-  (columns N..2N-1, per hc stream): `eh_proj·[e;h] = E·e + H·h`, which is what the runtime already computes.
+  (columns N..2N-1, per hc stream): `eh_proj|[e;h] = E|e + H|h`, which is what the runtime already computes.
 - `hc_attn_*` / `hc_ffn_*` become `attn_hyper_connection.*` / `mlp_hyper_connection.*`; the sidecar's fused
   `down_inject` `[hc_dim, hc_lr+hc]` is split into the down matrix and the 4-row inject.
 - `nextn.hc_head_*` becomes `hyper_connection_mixer.*`; `ffn_*_shexp` becomes `mlp.shared_expert.*`; the 256 Q8_0
@@ -541,7 +541,7 @@ This second switch defaults to off, independently of `STRATA_HALO_Q4_EXACT`. Uns
 The kernel follows the three-way reduction order observed with rocBLAS `5.5.0.cd957402` on the integrated
 40-CU Radeon 8060S. Every visible device must be a Strix Halo, even in builds that also include Strix Point (gfx1150).
 The kernel only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
-1–4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
+1-4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
 selections keep their existing paths.
 
 Mode `1` compares all four FP32 outputs per row with the library on first use and whenever the row count or stride

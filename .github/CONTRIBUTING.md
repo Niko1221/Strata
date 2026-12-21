@@ -12,7 +12,7 @@ Small, well-evidenced PRs get reviewed and merged fast:
 - [ ] **Focused scope:** One problem, one engine or component (`<= 15` files and `<= 600` lines, or linked to a maintainer-approved issue).
 - [ ] **Cleanroom verified:** Zero `ggml`, `llama.cpp`, `MMQ`, copied codebooks, or non-commercial (`MITNC-1.0`) code (`tools/check_no_ggml.py`, `tools/check_no_mmq.py`).
 - [ ] **Before/after proof:** Exact commands, commit SHAs, hardware/OS, and observed results (including both decode and prefill for performance changes, and Golden-36 KLD/parity for quant/numerics changes).
-- [ ] **Full PR template:** [.github/pull_request_template.md](pull_request_template.md) filled in completely and in order — never deleted or replaced with a custom summary.
+- [ ] **Full PR template:** [.github/pull_request_template.md](pull_request_template.md) filled in completely and in order - never deleted or replaced with a custom summary.
 
 ## Hard Scope and Architecture Guardrails
 
@@ -31,7 +31,7 @@ Small, well-evidenced PRs get reviewed and merged fast:
 3. Get maintainer agreement on scope in an issue before substantial features, refactors, new backends, architecture
    changes, or changes to defaults. Describe the user problem, proposed behavior, and tradeoffs first. Agreement on
    scope does not guarantee a merge. Focused bug fixes and benchmark reports can go straight to a PR.
-4. Keep one problem per PR. Update the existing PR after feedback — do not open competing attempts for the same change,
+4. Keep one problem per PR. Update the existing PR after feedback - do not open competing attempts for the same change,
    and do not force-push or rewrite history after review begins.
 
 Do not resubmit a declined proposal under a different title or through another agent. If new evidence changes
@@ -75,7 +75,7 @@ switch`. The issue forms ask for the area and a CI check fails when the prefix i
 
 Fill out [pull_request_template.md](pull_request_template.md) **in full and in order**. Lead with the problem and resulting
 behavior, not a file-by-file narration or an AI-generated diff summary. For sections that truly do not apply, keep the
-heading and write `n/a — <reason>` (never bare `n/a` or deleted headings).
+heading and write `n/a - <reason>` (never bare `n/a` or deleted headings).
 
 - Keep unrelated formatting, cleanup, dependency changes, and speculative helper scripts or abstractions out of the PR.
 - Add documentation only where it changes what a user or developer needs to know. Avoid repeated summaries,
@@ -100,7 +100,7 @@ heading and write `n/a — <reason>` (never bare `n/a` or deleted headings).
   [BENCHMARK_PROTOCOL.md](../docs/BENCHMARK_PROTOCOL.md) once activated).
 - **Numerics and Quantization PRs (Golden-36 + parity required):** Any change affecting quantization, dequantization,
   kernels, sampling, or numerical precision requires full **Golden-36** KLD/top-1 results vs. BF16 plus greedy and
-  speculative-drafting lossless parity checks — smoke tests alone are not sufficient. Anything that materially hurts
+  speculative-drafting lossless parity checks - smoke tests alone are not sufficient. Anything that materially hurts
   Golden-36 KLD/top-1 vs. BF16 stays strictly opt-in.
 - **Real Hardware vs. Compile:** Build every backend a code change touches (CUDA, HIP, SYCL, Metal) before asking for
   review. Report compilation separately from real-hardware execution. A mock, static check, or clean compile does not
@@ -114,7 +114,7 @@ Example PR body (replace every placeholder with real observations):
 <trigger; exact behavior before and after the change>
 
 ## Related discussion
-<issue URL or #number and scope agreement, or "n/a — standalone bug fix">
+<issue URL or #number and scope agreement, or "n/a - standalone bug fix">
 
 ## Scope and cleanroom
 <touched engine/area only; check_no_ggml.py --sources and check_no_mmq.py results; AI assistance and human review>
@@ -128,10 +128,10 @@ Example PR body (replace every placeholder with real observations):
 **Not run:** <check, reason, and what remains unverified>
 
 ## Quality and parity
-<Golden-36 KLD/top-1 and greedy/speculative parity results, or "n/a — docs only">
+<Golden-36 KLD/top-1 and greedy/speculative parity results, or "n/a - docs only">
 
 ## Limits
-<known limitations or remaining work, or "n/a — self-contained docs update">
+<known limitations or remaining work, or "n/a - self-contained docs update">
 ```
 
 ## Run the whole check before you merge
@@ -164,7 +164,7 @@ AI coding tools are welcome **only** when the human contributor:
 
 1. Reads and understands every changed line in the diff.
 2. Runs the build, test, and benchmark commands themselves on real hardware (or marks the PR **Draft** when hardware is unavailable).
-3. Fills out [pull_request_template.md](pull_request_template.md) **in full and in order** (writing `n/a — <reason>` for untouched sections; never deleting headings or replacing the template with a custom AI summary).
+3. Fills out [pull_request_template.md](pull_request_template.md) **in full and in order** (writing `n/a - <reason>` for untouched sections; never deleting headings or replacing the template with a custom AI summary).
 4. Verifies every claim against source code, actual command output, or a cited primary reference.
 
 The following are strictly prohibited and may be closed without review:

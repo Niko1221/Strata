@@ -1,9 +1,9 @@
 #!/bin/sh
-# muse_parity.sh — greedy parity of the Muse-Glimmer engines.
+# muse_parity.sh - greedy parity of the Muse-Glimmer engines.
 #
 # Two suites, picked with MUSE_CASES (default: all four groups, the gate a release runs).
 #
-# strict chunk tiers — the src/museglimmer serve engine (strata-muse) against the exactness path
+# strict chunk tiers - the src/museglimmer serve engine (strata-muse) against the exactness path
 # (strata-muse-ref):
 #
 #   MUSE_MODEL=/path/to/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf \
@@ -19,7 +19,7 @@
 # not fit); the reference has its own fixed layout. An engine that dies is reported with its stderr, never as an
 # empty result.
 #
-# kvs — greedy parity checks for the unified strata-glimmer engine (src/glimmer):
+# kvs - greedy parity checks for the unified strata-glimmer engine (src/glimmer):
 #
 #   MUSE_MODEL=/path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
 #   MUSE_DRAFT=/path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \

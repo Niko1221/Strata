@@ -7,7 +7,7 @@ const TITLE_RE = new RegExp('^\\[(' + AREAS.join('|') + ')\\] \\S');
 const NO_ANSWER = /^(_no response_|none|n\/a|na|-|todo|tbd|\.|\?)$/i;
 const NOT_RUN_LABELS = /^\*\*(passed|failed|not run)\s*:?\*\*\s*:?/gim;
 const NA_START_RE = /^(?:n\/a|na|none)\b/i;
-const NA_REASON_RE = /^(?:n\/a|na|none)\b(?:\s*(?:—|–|--|-|:|\(|\|)\s*|\s+)(.*)$/i;
+const NA_REASON_RE = /^(?:n\/a|na|none)\b(?:\s*(?:-|-|--|-|:|\(|\|)\s*|\s+)(.*)$/i;
 
 const LATEST_RELEASE_LABEL = 'the latest Strata release (0.2.36+)';
 // Version the reopened work must be tested on.
@@ -52,7 +52,7 @@ function realText(value) {
   return NO_ANSWER.test(t) ? '' : t;
 }
 
-// Validates a PR template section value. Accepts "n/a — <reason>" (and "none — <reason>") when
+// Validates a PR template section value. Accepts "n/a - <reason>" (and "none - <reason>") when
 // allowNaWithReason is true, while rejecting bare "n/a", bare "none", or missing reasons.
 function sectionAnswer(value, { allowNaWithReason = true, minChars = 10 } = {}) {
   const t = realText(value);
@@ -178,12 +178,12 @@ function checkPull({ title, body, mode = 'intake', diffStats = null }) {
 
   const problemAns = problem ? sectionAnswer(problem.value, { allowNaWithReason: false, minChars: 20 }) : { ok: false };
   if (!problemAns.ok) {
-    missing.push('Fill in "## Problem and result": what triggered the change and how it behaves before and after (use the PR template in full, in order — do not delete or replace headings).');
+    missing.push('Fill in "## Problem and result": what triggered the change and how it behaves before and after (use the PR template in full, in order - do not delete or replace headings).');
   }
 
   const scopeAns = scope ? sectionAnswer(scope.value, { allowNaWithReason: true, minChars: 10 }) : { ok: false };
   if (!scopeAns.ok) {
-    missing.push('Fill in "## Scope and cleanroom": confirm single-engine/area scope, cleanroom checks (no ggml/llama.cpp/MMQ), and human review of any AI-assisted code, or write "n/a — <reason>".');
+    missing.push('Fill in "## Scope and cleanroom": confirm single-engine/area scope, cleanroom checks (no ggml/llama.cpp/MMQ), and human review of any AI-assisted code, or write "n/a - <reason>".');
   }
 
   const valAns = validation ? sectionAnswer(validation.value, { allowNaWithReason: false, minChars: 20 }) : { ok: false };
@@ -201,12 +201,12 @@ function checkPull({ title, body, mode = 'intake', diffStats = null }) {
 
   const qualityAns = quality ? sectionAnswer(quality.value, { allowNaWithReason: true, minChars: 10 }) : { ok: false };
   if (!qualityAns.ok) {
-    missing.push('Fill in "## Quality and parity": Golden-36 KLD/top-1 and parity results, or write "n/a — <reason>" (bare "n/a" is not accepted).');
+    missing.push('Fill in "## Quality and parity": Golden-36 KLD/top-1 and parity results, or write "n/a - <reason>" (bare "n/a" is not accepted).');
   }
 
   const limitsAns = limits ? sectionAnswer(limits.value, { allowNaWithReason: true, minChars: 10 }) : { ok: false };
   if (!limitsAns.ok) {
-    missing.push('Fill in "## Limits": known limitations or remaining work, or write "n/a — <reason>" (bare "n/a" or "none" is not accepted).');
+    missing.push('Fill in "## Limits": known limitations or remaining work, or write "n/a - <reason>" (bare "n/a" or "none" is not accepted).');
   }
 
   if (diffStats && typeof diffStats === 'object') {
