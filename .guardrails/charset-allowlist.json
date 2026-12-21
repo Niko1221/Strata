@@ -20,6 +20,10 @@
  ],
  "ignore": [
   {
+   "path": "docs/lang",
+   "reason": "deliberate non-ASCII: human-language documentation translations (zh-CN and friends); the CJK text is the content itself"
+  },
+  {
    "path": "docs/bench-results",
    "reason": "captured benchmark run output/data, verbatim evidence; progress dots and glyphs are the recorded bytes"
   },
