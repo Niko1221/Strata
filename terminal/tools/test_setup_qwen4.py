@@ -974,11 +974,11 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse(any(qwen4_family.LOOP_MTP_NOTE in s for s in says_off))
 
     def test_gguf_loop_per_backend_in_the_flags_and_the_switch(self):
-        for backend, ready in (("cuda", True), ("metal", True), ("hip", False)):
+        for backend, ready in (("cuda", True), ("metal", True), ("hip", True), ("sycl", False)):
             self.assertEqual(qwen4_family.loop_ready("UD-Q4_K_XL", backend), ready, backend)
             with mock.patch.object(setup, "warn"):
                 self.assertEqual(setup.qwen4_loop_wanted(ns(loop="on"), "UD-Q4_K_XL", backend), ready, backend)
-        for backend in ("cuda", "metal"):
+        for backend in ("cuda", "metal", "hip"):
             args = qwen4_family.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/m/rt", loop="/m/L", backend=backend)
             self.assertEqual(args[args.index("--loop-coda") + 1], "universal")
             self.assertNotIn("--mtp", args)
@@ -1108,11 +1108,11 @@ class LoopComing(unittest.TestCase):
     def test_loop_on_warns_once_and_is_off(self):
         said = []
         with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "UD-Q4_K_XL", "hip"))          # (the GGUF build on an AMD card: the qwen4exp engine's Loop is CUDA and Metal only so far)
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "UD-Q4_K_XL", "hip"))
-            self.assertFalse(setup.qwen4_loop_wanted(ns(), "UD-Q4_K_XL", "hip"))
-        self.assertEqual(said, [qwen4_family.loop_coming_note("UD-Q4_K_XL", "hip")])
-        self.assertIn("UD-Q4_K_XL on an AMD card", said[0])
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "UD-Q4_K_XL", "sycl"))          # (the GGUF build on Intel Arc: Loop is CUDA, HIP, and Metal only so far)
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "UD-Q4_K_XL", "sycl"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(), "UD-Q4_K_XL", "sycl"))
+        self.assertEqual(said, [qwen4_family.loop_coming_note("UD-Q4_K_XL", "sycl")])
+        self.assertIn("UD-Q4_K_XL on an Intel Arc card", said[0])
         with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
             self.assertTrue(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))          # on CUDA it counts since INT #48
 
@@ -1123,8 +1123,8 @@ class LoopComing(unittest.TestCase):
         self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"], "UD-Q4_K_XL on CUDA is ready in this release")
         amd_cards = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]
         self.assertTrue(s.qwen4_fit_row("Compact", 64.0, amd_cards, loop=True)["loop_available"], "Compact on AMD: the standalone host takes the Loop (INT #55)")
-        self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, amd_cards, loop=True)["loop_available"], "UD-Q4_K_XL on AMD: the qwen4exp engine's Loop is CUDA and Metal only")
-        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False}):
+        self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, amd_cards, loop=True)["loop_available"], "UD-Q4_K_XL on AMD: Loop enabled on HIP (#9898)")
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False, ("gguf", "hip"): False}):
             self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"])
             self.assertFalse(s.qwen4_fit_row("Compact", 64.0, amd_cards, loop=True)["loop_available"])
             amd = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]

@@ -135,9 +135,10 @@ def route_ram_gib() -> float | None:
 MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
 #: the picture reader of the main route on these backends always runs on the CPU (Intel Arc stays on the CPU reader by default).
-#: AMD (hip) follows the standard 23.5 GiB / UMA rule (vision_reader.default_mode): GPU (`strata-vision-hip`, with CPU fallback) on >= 23.5 GiB discrete cards
-#: (e.g. R9700 32 GB) and UMA APUs (e.g. Strix Halo), and CPU (`strata-vision`, 0 VRAM) on < 23.5 GiB discrete cards (e.g. RX 7900 XT, RX 6700 XT), with explicit
-#: `--vision gpu|cpu` always honored (#10504).
+#: NVIDIA (cuda) and AMD (hip) follow the standard 23 GB / UMA rule (vision_reader.default_mode): GPU on >= 23 GB discrete cards
+#: (e.g. RTX 3090/4090/5090/PRO 6000, R9700 32 GB) and UMA (Mac, Strix Halo, GB10), and CPU (0 VRAM) on < 23 GB discrete cards
+#: (e.g. RTX 5070 12 GB, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4060 8 GB, RX 7900 XT, RX 6700 XT), with explicit
+#: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
 MAIN_ROUTE_CPU_READER = ("sycl",)
 #: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
 GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
@@ -172,14 +173,16 @@ def main_route_reads_pictures(backend=None, components=None) -> bool:
 
 def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: bool = False) -> str:
     """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each).
-    Intel Arc stays on CPU; AMD (hip) uses GPU on >= 23.5 GiB / UMA and CPU on discrete < 23.5 GiB (#10504)."""
+    Intel Arc stays on CPU; Apple Metal (unified) uses GPU; NVIDIA (cuda) and AMD (hip) follow vision_reader.default_mode:
+    GPU on >= 23 GB discrete cards and UMA (Mac/Strix/GB10), and CPU (0 VRAM) on discrete cards < 23 GB (#10504)."""
     be = str(backend or "cuda").strip().lower()
     if be in MAIN_ROUTE_CPU_READER:
         return "cpu"
-    if be == "hip":
-        from strata_control import vision_reader
-        return vision_reader.default_mode(vram_gb, "amd", unified=unified)
-    return "gpu"
+    if be == "metal":
+        return "gpu"
+    from strata_control import vision_reader
+    make = "amd" if be == "hip" else "nvidia" if be == "cuda" else ""
+    return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 
 def config_pictures(cfg, args=None) -> bool:

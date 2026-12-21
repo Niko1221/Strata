@@ -13466,11 +13466,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mmproj is not None:
         earlier_cfg = cfg_path if cfg_path.is_file() else adopted_cfg
         saved_vision = saved_vision_section(earlier_cfg)
+        asked_vis = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
         use_gpu = (
             backend == "cuda"
-            and getattr(a, "vision", None) != "cpu"
-            and saved_vision is not None
-            and saved_vision.get("gpu") is True
+            and asked_vis != "cpu"
+            and (
+                asked_vis == "gpu"
+                or (saved_vision is not None and saved_vision.get("gpu") is True)
+            )
         )
         cfg["vision"] = {
             "exe": str(reader),
@@ -14319,7 +14322,7 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
-        rkind = qwen4_family.main_reader_kind(be)
+        rkind = qwen4_family.main_reader_kind(be, vram_gb=vram_gib)
         out["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
     return out
 
@@ -14421,11 +14424,13 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         mtp_ok = True
     qwen4_require_sidecar(sidecar_path, mtp_ok)
     vision_ok = bool(prep["vision_ok"])
+    from strata_control import vision_reader
     reader = Path(eng) / VEXE
     reader_cpu_fallback = None
+    asked_vis_raw = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
     vision_gpu = qwen4_family.main_reader_kind(backend, vram_gb=vram_gib, unified=unified) == "gpu"
     if vision_ok and backend == "hip":
-        asked_vis = vision_reader.wanted(getattr(a, "vision", None), vram_gib, "amd", unified=unified)
+        asked_vis = vision_reader.wanted(asked_vis_raw, vram_gib, "amd", unified=unified)
         chosen = vision_reader.choose(eng, asked_vis, windows=WIN, gpu_arch=str(gpu.get("arch") or "") if isinstance(gpu, dict) else "", archs=meta.get("vision_archs") or meta.get("archs"))
         if chosen.mode == "none" or chosen.exe is None:
             warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
@@ -14437,6 +14442,9 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     elif vision_ok and not reader.is_file():
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
         vision_ok = False
+    elif vision_ok and backend == "cuda":
+        asked_vis = vision_reader.wanted(asked_vis_raw, vram_gib, "nvidia", unified=unified)
+        vision_gpu = asked_vis == "gpu"
     ok(f"model prepared: {mp['gguf']}")
     ok(f"tokenizer: {mp['pack'] / 'tokenizer'}")
 
