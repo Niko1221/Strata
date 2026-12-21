@@ -3577,6 +3577,239 @@ static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDevic
     std::printf("[PASS] test_vram_diet_and_tiled_prefill\n");
 }
 
+void test_batch_split_kv_attention_parity() {
+    SplitMix64 rng(20261221ULL);
+    constexpr int B = 4;
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int head_dim = 128;
+    constexpr int max_splits = 64;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::vector<float> h_q(static_cast<size_t>(B) * n_head * head_dim);
+    for (float& v : h_q) v = rng.uniform(-0.5f, 0.5f);
+    DeviceBuf<float> d_q(h_q.size());
+    d_q.upload(h_q);
+
+    const size_t n_ml = static_cast<size_t>(B) * n_head * max_splits;
+    DeviceBuf<float> d_part_o(n_ml * head_dim), d_part_m(n_ml), d_part_l(n_ml);
+    DeviceBuf<float> d_ref(static_cast<size_t>(B) * n_head * head_dim);
+    DeviceBuf<float> d_out(static_cast<size_t>(B) * n_head * head_dim);
+    DeviceBuf<int> d_pos(B);
+    DeviceBuf<size_t> d_base(B);
+
+    struct Case {
+        const char* name;
+        int slot_cap;
+        int sw_win;
+        int kv_cap;
+        std::vector<int> pos;
+    };
+    const std::vector<Case> cases = {
+        {"global_mixed_pos", 640, 0, 0, {1, 130, 513, 600}},
+        {"swa_ring_wrap", 128, 64, 128, {10, 127, 150, 220}},
+    };
+    const int split_counts[] = {1, 2, 7, 16, 32};
+
+    for (const auto& tc : cases) {
+        const size_t total_rows = static_cast<size_t>(B) * tc.slot_cap;
+        std::vector<size_t> h_base(B);
+        for (int r = 0; r < B; ++r) h_base[r] = static_cast<size_t>(r) * tc.slot_cap;
+        d_pos.upload(tc.pos);
+        d_base.upload(h_base);
+
+        // FP16 KV parity
+        {
+            const size_t kv_elems = total_rows * n_kv * head_dim;
+            std::vector<__half> hk(kv_elems), hv(kv_elems);
+            for (size_t i = 0; i < kv_elems; ++i) {
+                hk[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+                hv[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+            }
+            DeviceBuf<__half> d_k(kv_elems), d_v(kv_elems);
+            d_k.upload(hk);
+            d_v.upload(hv);
+            kernels::k_gqa_attention_fp16_batch_w<<<dim3(n_head, B), 256>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_ref.ptr,
+                d_pos.ptr, d_base.ptr, n_head, n_kv, head_dim, tc.sw_win, tc.kv_cap, scale);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_ref = d_ref.download();
+
+            for (int sp : split_counts) {
+                kernels::k_gqa_attention_fp16_batch_split_s1<false><<<dim3(n_kv, B, sp), 256>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr,
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                    d_pos.ptr, d_base.ptr, n_head, n_kv, head_dim, tc.sw_win, tc.kv_cap, scale, sp);
+                kernels::k_gqa_attention_q8_split_s2<<<dim3(n_head, B), 128>>>(
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out.ptr, n_head, head_dim, sp);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto h_out = d_out.download();
+                double max_abs = 0.0;
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_ref[i]) - h_out[i]));
+                }
+                if (max_abs > 1e-4) {
+                    throw std::runtime_error(std::string("FP16 batch split parity failed: ") +
+                                             tc.name + " splits=" + std::to_string(sp) +
+                                             " max_abs=" + std::to_string(max_abs));
+                }
+            }
+        }
+
+        // Q8_0 KV parity
+        {
+            const int nv = n_kv * head_dim;
+            const int stride = kernels::kv8_stride(n_kv, head_dim);
+            const size_t kv_bytes = total_rows * stride;
+            std::vector<int8_t> hk8(kv_bytes), hv8(kv_bytes);
+            for (size_t r = 0; r < total_rows; ++r) {
+                int8_t* kr = hk8.data() + r * stride;
+                int8_t* vr = hv8.data() + r * stride;
+                for (int i = 0; i < nv; ++i) {
+                    kr[i] = static_cast<int8_t>(static_cast<int>(rng.next_u64() % 241ULL) - 120);
+                    vr[i] = static_cast<int8_t>(static_cast<int>(rng.next_u64() % 241ULL) - 120);
+                }
+                auto* ks = reinterpret_cast<__half*>(kr + nv);
+                auto* vs = reinterpret_cast<__half*>(vr + nv);
+                for (int g = 0; g < nv / 32; ++g) {
+                    ks[g] = __float2half_rn(rng.uniform(0.002f, 0.01f));
+                    vs[g] = __float2half_rn(rng.uniform(0.002f, 0.01f));
+                }
+            }
+            DeviceBuf<int8_t> d_k8(kv_bytes), d_v8(kv_bytes);
+            d_k8.upload(hk8);
+            d_v8.upload(hv8);
+            kernels::k_gqa_attention_q8_batch_w<<<dim3(n_head, B), 256>>>(
+                d_q.ptr, d_k8.ptr, d_v8.ptr, d_ref.ptr,
+                d_pos.ptr, d_base.ptr, n_head, n_kv, head_dim, tc.sw_win, tc.kv_cap, scale);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_ref = d_ref.download();
+
+            for (int sp : split_counts) {
+                kernels::k_gqa_attention_q8_batch_split_s1<false><<<dim3(n_kv, B, sp), 256>>>(
+                    d_q.ptr, d_k8.ptr, d_v8.ptr,
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                    d_pos.ptr, d_base.ptr, n_head, n_kv, head_dim, tc.sw_win, tc.kv_cap, scale, sp);
+                kernels::k_gqa_attention_q8_split_s2<<<dim3(n_head, B), 128>>>(
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out.ptr, n_head, head_dim, sp);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto h_out = d_out.download();
+                double max_abs = 0.0;
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_ref[i]) - h_out[i]));
+                }
+                if (max_abs > 1e-4) {
+                    throw std::runtime_error(std::string("Q8_0 batch split parity failed: ") +
+                                             tc.name + " splits=" + std::to_string(sp) +
+                                             " max_abs=" + std::to_string(max_abs));
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] test_batch_split_kv_attention_parity\n");
+}
+
+void test_batch_multislot_sampling_and_isolation(const TempDir& tmp) {
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 4;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 256;
+    spec.sw_win = 16;
+    spec.mat_type = 12; // Q4_K (exercises fused launch_tc16_q4k_multi at B=4)
+    const auto p = tmp.path / "target_batch_q4k.gguf";
+    write_synthetic_target_gguf(p, spec);
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {1, 2, 3, 4, 5, 6},
+        {9, 8, 7, 6, 5, 4, 3, 2, 1},
+        {4, 4, 4, 4, 4, 4, 4},
+        {10, 20, 30, 40, 50},
+    };
+    std::vector<SampleOptions> opts(4);
+    opts[0].temperature = 0.0f;
+    opts[0].seed = 11;
+    opts[1].temperature = 0.8f;
+    opts[1].top_k = 16;
+    opts[1].top_p = 0.9f;
+    opts[1].min_p = 0.05f;
+    opts[1].seed = 123;
+    opts[2].temperature = 0.0f;
+    opts[2].penalty_repeat = 1.5f;
+    opts[2].penalty_freq = 0.3f;
+    opts[2].penalty_present = 0.2f;
+    opts[2].penalty_last_n = 16;
+    opts[2].seed = 77;
+    opts[3].temperature = 0.7f;
+    opts[3].top_k = 32;
+    opts[3].penalty_repeat = 1.3f;
+    opts[3].penalty_last_n = 8;
+    opts[3].seed = 999;
+
+    const int max_new = 8;
+    for (KvMode kv : {KvMode::Fp16, KvMode::Q8_0}) {
+        std::vector<std::vector<int32_t>> ref(4);
+        {
+            GlimmerEngine single(p.string(), "", 1, 512, kv);
+            for (int i = 0; i < 4; ++i) {
+                RunStats st{};
+                ref[i] = single.generate(prompts[i], max_new, opts[i], false, st);
+            }
+        }
+
+        GlimmerEngine batch(p.string(), "", 1, 512, kv,
+                            false, 512, "", true, 0, "", 0, 0, 0, /*max_batch=*/4);
+        CHECK_EQ(batch.max_batch(), 4, "batch.max_batch() mismatch");
+        CHECK_EQ(batch.slot_capacity(), 128, "batch.slot_capacity() mismatch");
+
+        // 1) Mixed greedy + sampled + penalized parity + KV isolation across 4 concurrent slots
+        std::vector<BatchReq> reqs(4);
+        for (int i = 0; i < 4; ++i) {
+            reqs[i].slot = i;
+            reqs[i].prompt_ids = prompts[i];
+            reqs[i].max_tokens = max_new;
+            reqs[i].opts = opts[i];
+            reqs[i].reuse_prefix = false;
+        }
+        const auto res = batch.generate_batch(reqs);
+        CHECK_EQ(res.size(), size_t(4), "batch result count mismatch");
+        for (int i = 0; i < 4; ++i) {
+            CHECK_TRUE(res[i].ids == ref[i],
+                       std::string("batch slot ") + std::to_string(i) + " diverged from single-slot ref (kv=" +
+                           (kv == KvMode::Q8_0 ? "q8_0" : "fp16") + ")");
+        }
+
+        // 2) Multi-turn prefix reuse on slot 0 + cancel/recovery on slot 2
+        std::mt19937_64 r0(11), r2(77);
+        std::vector<int32_t> ph0, ph2;
+        int32_t t0 = 0, t2 = 0;
+        int cached0 = 0, fresh0 = 0, cached2 = 0, fresh2 = 0;
+        double pp0 = 0.0, pp2 = 0.0;
+        std::vector<int32_t> p0_ext = prompts[0];
+        p0_ext.push_back(7);
+        p0_ext.push_back(8);
+        CHECK_TRUE(batch.prefill_slot(0, p0_ext, 4, opts[0], true, r0, ph0, t0, cached0, fresh0, pp0),
+                   "slot 0 prefix-reuse prefill should succeed");
+        CHECK_TRUE(cached0 > 0, "slot 0 prefix reuse expected cached > 0");
+        CHECK_TRUE(cached0 + fresh0 == static_cast<int>(p0_ext.size()), "slot 0 cached+fresh mismatch");
+
+        // Cancel slot 2 on first chunk callback (force multi-chunk check only if kMaxChunk < len; here verify direct false)
+        const bool ok_cancel = batch.prefill_slot(2, prompts[2], 4, opts[0], false, r2, ph2, t2, cached2, fresh2, pp2,
+                                                  [](int /*done*/, int /*total*/, double) { return false; });
+        CHECK_TRUE(!ok_cancel, "prefill_slot should return false when on_chunk cancels");
+        CHECK_TRUE(batch.prefill_slot(2, prompts[2], max_new, opts[2], true, r2, ph2, t2, cached2, fresh2, pp2),
+                   "slot 2 recovery prefill should succeed");
+        CHECK_EQ(cached2, 0, "corrupted slot 2 must not reuse prefix on recovery");
+        CHECK_EQ(t2, ref[2][0], "recovered slot 2 token 0 mismatch");
+    }
+
+    std::printf("[PASS] test_batch_multislot_sampling_and_isolation\n");
+}
+
 } // namespace
 
 int main() {
@@ -3609,6 +3842,8 @@ int main() {
         test_vision_multidim_bounds_check(tmp);
         test_round3_perf_kernels(prop);
         test_vram_diet_and_tiled_prefill(tmp, prop);
+        test_batch_split_kv_attention_parity();
+        test_batch_multislot_sampling_and_isolation(tmp);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;
