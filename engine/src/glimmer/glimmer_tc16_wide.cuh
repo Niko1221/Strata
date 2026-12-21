@@ -446,6 +446,8 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_wide_splitk_s1(
         slot = (slot == 2) ? 0 : (slot + 1);
     }
     reduce_and_store_wide<RM, NTILES, BN>(acc, u.red, dst_y, m0, n_out, T, tid, warp, g, tig);
+#else
+    (void)weights; (void)xq; (void)part; (void)n_in; (void)n_out; (void)T; (void)num_splits;
 #endif
 }
 

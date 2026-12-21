@@ -619,6 +619,10 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
             y[static_cast<size_t>(tk) * n_out + row] = sum;
         }
     }
+#else
+    (void)w0; (void)y0; (void)n0; (void)w1; (void)y1; (void)n1;
+    (void)w2; (void)y2; (void)n2; (void)w3; (void)y3; (void)n3;
+    (void)xq; (void)n_in; (void)T;
 #endif
 }
 
