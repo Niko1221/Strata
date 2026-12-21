@@ -355,7 +355,9 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITI
 # ExpertPool (kNativeTypeQ4s = 150) and Q4sExpertSource (StrataFileReader) share one zstd + S_K + SIMD stack.
 # The q4_lite shape of the CUDA / HIP engines only (STRATA_HAVE_Q4S_BUILD, cmake/strata_geometry.cmake): every other
 # build's strata_kernels_cpu has the sources and libraries it had before.
-if(STRATA_HAVE_Q4S_BUILD)
+# The unified Hy4, Ling and Inkling paths also consume the shared container
+# reader. They do not require a Qwen4-specific tensor geometry.
+if(STRATA_HAVE_Q4S_BUILD OR STRATA_UNIFIED_FAMILIES)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
   if(NOT TARGET strata_zstd_dec)
     enable_language(C)
@@ -384,11 +386,13 @@ else()
     target_link_libraries(strata_kernels_cpu PUBLIC ${STRATA_ZSTD_LIBRARY})
   endif()
 endif()
+target_sources(strata_kernels_cpu PRIVATE src/artifact/strata_reader.cpp)
+endif()
+if(STRATA_HAVE_Q4S_BUILD)
 target_sources(strata_kernels_cpu PRIVATE
   src/q4lite/q4_moe_cpu.cpp
   src/q4lite/q4_moe_cpu_rdna23.cpp
   src/q4lite/q4_file.cpp
-  src/artifact/strata_reader.cpp
 )
 # When STRATA_NATIVE_EXPERTS=ON and STRATA_OWN_CPU_QUANT=ON, strata_quant already provides strata::quant::sk::*.
 # Otherwise supply sk_codecs.cpp here so q4_file.cpp resolves dequant_sk_row without duplicate symbols.
