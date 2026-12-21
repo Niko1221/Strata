@@ -19046,9 +19046,9 @@ int main(int argc, char** argv) {
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
             // main session's stays retained for its own park
 #ifdef STRATA_WITH_LOOP
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key, src.lora)   // never another conversation's K/V
 #else
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.lora)   // never another conversation's K/V
 #endif
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
@@ -28487,9 +28487,9 @@ int main(int argc, char** argv) {
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
 #ifdef STRATA_WITH_LOOP
-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached) &&
+                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached, lora_cached) &&
 #else
-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
+                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, lora_cached) &&
 #endif
                 stages.empty() && o.batch == 0 && !kvg.on &&
                 (!strata::core::qsa_kv_host_lazy() ||
@@ -29057,9 +29057,9 @@ int main(int argc, char** argv) {
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
-                                         loop_key_cached);
+                                         loop_key_cached, lora_cached);
 #else
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live, lora_cached);
 #endif
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.

@@ -763,6 +763,26 @@ int main() {
               "retained K/V without identity does not block exchange");
     }
     {
+        // The retained K/V belongs to the LoRA setting it was captured under: another setting must not reuse it.
+        ConversationCache cache(1u << 20, 2);
+        const std::vector<int32_t> live = {1, 2, 3, 4, 9};
+        std::vector<ConversationKv> retained(1);
+        retained[0].k.resize(64, 0x5a);
+#ifdef STRATA_WITH_LOOP
+        cache.retain(std::move(retained), 5, {}, {1, 2, 3, 4, 5}, 0, false);
+        check(!cache.has_reuse_for(live, 0, true) && cache.has_reuse_for(live, 0, false),
+              "retained K/V from another LoRA setting is not reused");
+        auto r = cache.take_reuse_for(live, 0, true);
+        check(r.unchanged_tokens == 0 && r.kv.empty(), "taking across LoRA settings yields nothing");
+#else
+        cache.retain(std::move(retained), 5, {}, {1, 2, 3, 4, 5}, false);
+        check(!cache.has_reuse_for(live) && cache.has_reuse_for(live, false),
+              "retained K/V from another LoRA setting is not reused");
+        auto r = cache.take_reuse_for(live);
+        check(r.unchanged_tokens == 0 && r.kv.empty(), "taking across LoRA settings yields nothing");
+#endif
+    }
+    {
         int mib = conversation_cache_swap_default_block_mib;
         check(mib == 0 && conversation_cache_swap_block_bytes(mib) == 0,
               "host exchange is disabled by default");

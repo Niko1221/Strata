@@ -127,6 +127,7 @@ struct ConversationKvReuse {
     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
     uint64_t loop_key = 0;
 #endif
+    bool lora = true;   // the LoRA adapter's setting the K/V was captured under (prevents cross-setting K/V reuse)
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -417,17 +418,17 @@ public:
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
 #ifdef STRATA_WITH_LOOP
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
-                uint64_t loop_key = 0) {
+                uint64_t loop_key = 0, bool lora = true) {
 #else
-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}, bool lora = true) {
 #endif
         reuse_ = {};
 #ifdef STRATA_WITH_LOOP
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key, lora};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key, lora});
 #else
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), lora};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, lora});
 #endif
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
@@ -442,14 +443,15 @@ public:
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) {
 #else
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, bool lora = true) {
 #endif
         ConversationKvReuse r = std::exchange(reuse_, {});
 #ifdef STRATA_WITH_LOOP
         if (r.loop_key != loop_key) return {};
 #endif
+        if (r.lora != lora) return {};
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
         int64_t same = 0;
         while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
@@ -463,11 +465,11 @@ public:
     // take_reuse_for can use a positive prefix exactly when the first tokens match.
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
-        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) const {
+        return retained_tokens() > 0 && reuse_.loop_key == loop_key && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
 #else
-    bool has_reuse_for(const std::vector<Token>& live) const {
-        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+    bool has_reuse_for(const std::vector<Token>& live, bool lora = true) const {
+        return retained_tokens() > 0 && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
 #endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
