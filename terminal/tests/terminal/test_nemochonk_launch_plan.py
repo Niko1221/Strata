@@ -355,7 +355,7 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
                  ([{"name": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "vram_gb": 15.9}], "amd", {"backend": "hip"}, True),
                  ([{"name": "AMD Radeon RX 7900 XT", "arch": "gfx1100", "vram_gb": 19.6}], "amd", {"backend": "hip"}, True),
                  ([{"name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}], "amd", {"backend": "hip"}, True),              # Strix Halo
-                 ([{"name": "NVIDIA GB10", "arch": "121", "uma": True}], "nvidia", {"args": []}, True),                         # DGX Spark
+                 ([{"name": "NVIDIA GB10", "arch": "121", "uma": True}], "nvidia", {"args": []}, False),                        # DGX Spark: ncx_arch.hpp drafting_default_on = false
                  ([{"name": "Intel Arc Pro B70", "vram_gb": 31.0}], "intel", {"backend": "sycl"}, True),                        # B70 SYCL Fast Partial-MTP
                  ([{"name": "NVIDIA GeForce RTX 3060", "arch": "86", "vram_gb": 11.8}], "nvidia", {"args": []}, False),         # 12 GB Ampere: below 24 GB default floor
                  ([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], "nvidia", {"args": []}, False),      # Turing: unsupported

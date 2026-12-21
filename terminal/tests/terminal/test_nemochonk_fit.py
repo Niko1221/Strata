@@ -439,7 +439,7 @@ class DraftingDefault(unittest.TestCase):
         self.assertTrue(N.default_drafting("Compact", [RX7900_XT], 128.0, backend="hip"))
         self.assertTrue(N.default_drafting("Ultra", [B70], 128.0, backend="sycl"))
         self.assertTrue(N.default_drafting("Compact", [STRIX_HALO], 128.0, backend="hip", unified=True))
-        self.assertTrue(N.default_drafting("Compact", [GB10], 128.0, backend="cuda", unified=True))
+        self.assertFalse(N.default_drafting("Compact", [GB10], 128.0, backend="cuda", unified=True))  # ncx_arch.hpp drafting_default_on = false
         self.assertTrue(N.default_drafting("Compact", [], 64.0, backend="metal"))
         self.assertFalse(N.default_drafting("Compact", [RTX3060], 128.0))
         self.assertFalse(N.default_drafting("Compact", [RTX2080], 128.0))
