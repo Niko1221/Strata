@@ -439,18 +439,43 @@ _SETTINGS_NEW = ("{%- if model_settings is defined and model_settings is not non
                  "{%- elif ns.reasoning_effort is not none -%}\n"
                  "    {{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + ns.reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}\n"
                  "{%- endif -%}")
+_SYSTEM_BODY_OLD = ('    {%- if msg["role"] == "system" -%}\n'
+                     '    {%- elif msg["role"] == "user" -%}')
+_SYSTEM_BODY_NEW = ('    {%- if msg["role"] == "system" -%}\n'
+                     '        {%- if msg.get("added_tools") -%}\n'
+                     '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                     '        {%- endif -%}\n'
+                     '    {%- elif msg["role"] == "user" -%}')
+_USER_START_OLD = ('    {%- elif msg["role"] == "user" -%}\n'
+                    '        {{- "[INST]" -}}')
+_USER_START_NEW = ('    {%- elif msg["role"] == "user" -%}\n'
+                    '        {%- if msg.get("added_tools") -%}\n'
+                    '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                    '        {%- endif -%}\n'
+                    '        {{- "[INST]" -}}')
+_TOOL_START_OLD = ('    {%- elif msg["role"] == "tool" -%}\n'
+                    '        {{- "[TOOL_RESULTS]" -}}')
+_TOOL_START_NEW = ('    {%- elif msg["role"] == "tool" -%}\n'
+                    '        {%- if msg.get("added_tools") -%}\n'
+                    '            {{- "[AVAILABLE_TOOLS]" + (msg["added_tools"] | tojson) + "[/AVAILABLE_TOOLS]" -}}\n'
+                    '        {%- endif -%}\n'
+                    '        {{- "[TOOL_RESULTS]" -}}')
 #: what `response_format: {"type": "json_object"}` puts in the settings (mistral_common's own constant)
 JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def pinned_template(source: str) -> str | None:
-    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in), or None when `source` is not the pinned
-    template (then nothing is changed).  With no `model_settings` the template renders exactly as before."""
+    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in),
+    and inline `[AVAILABLE_TOOLS]` emitted for mid-conversation `added_tools` (Option B lazy tool loading: zero prefix cache break), or None when
+    `source` is not the pinned template (then nothing is changed).  With no `model_settings` or `added_tools` the template renders exactly as before."""
     import hashlib
     text = str(source or "").replace("\r\n", "\n")
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
         return None
-    return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+    out = text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+    if out.count(_SYSTEM_BODY_OLD) == 1 and out.count(_USER_START_OLD) == 1 and out.count(_TOOL_START_OLD) == 1:
+        out = out.replace(_SYSTEM_BODY_OLD, _SYSTEM_BODY_NEW).replace(_USER_START_OLD, _USER_START_NEW).replace(_TOOL_START_OLD, _TOOL_START_NEW)
+    return out
 
 
 def canonical_tools(tools) -> list | None:
@@ -487,8 +512,10 @@ def _parts_of(content) -> list[dict]:
 def _merge_users(run: list[dict]) -> dict:
     """Consecutive user messages are ONE `[INST]..[/INST]` turn in mistral_common's Tekken v15: their texts are joined with a blank line, a message with no text adds nothing, and a picture ends the
     text run (A [IMG] then B is A[IMG]B, not A[IMG]\\n\\nB).  The text blocks of one message follow each other as they are."""
-    parts, had_text = [], False
+    parts, had_text, added = [], False, []
     for m in run:
+        if m.get("added_tools"):
+            added.extend(m["added_tools"])
         first_text = True
         for p in _parts_of(m.get("content")):
             if p.get("type") in _TEXT_TYPES:
@@ -502,7 +529,10 @@ def _merge_users(run: list[dict]) -> dict:
             else:
                 parts.append(p)
                 had_text = False
-    return {**run[0], "content": parts}
+    out = {**run[0], "content": parts}
+    if added:
+        out["added_tools"] = added
+    return out
 
 
 def _merge_assistants(run: list[dict]) -> dict:
@@ -598,9 +628,51 @@ def canonicalize_calls(messages):
     return out if changed else messages
 
 
+def _rewrite_added_tools(messages):
+    """For NemoChonk lazy tool loading (Option B): replace Qwen's `<tools>...</tools>` wrappers in messages carrying `added_tools`
+    with clean confirmation text (or empty for system `tool_addition` so the hoisted `[SYSTEM_PROMPT]` never changes), and canonicalize
+    `added_tools` into mistral_common's wrapped form so the template emits real `[AVAILABLE_TOOLS]...[ /AVAILABLE_TOOLS]` tokens in place."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        added = m.get("added_tools") if isinstance(m, dict) else None
+        if not added:
+            out.append(m)
+            continue
+        changed = True
+        repls = []
+        for t in added:
+            if not isinstance(t, dict):
+                continue
+            name = (t.get("function") or t).get("name", "")
+            raw = "<tools>\n" + json.dumps(t, ensure_ascii=False) + "\n</tools>"
+            rep = "" if m.get("role") == "system" else (f"Loaded tool: {name}." if name else "")
+            repls.append((raw, rep))
+        content = m.get("content")
+        if isinstance(content, str):
+            for raw, rep in repls:
+                content = content.replace(raw, rep)
+        elif isinstance(content, list):
+            new_parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") in _TEXT_TYPES and isinstance(p.get("text"), str):
+                    txt = p["text"]
+                    for raw, rep in repls:
+                        txt = txt.replace(raw, rep)
+                    if txt or m.get("role") != "system":
+                        new_parts.append({**p, "text": txt})
+                else:
+                    new_parts.append(p)
+            content = new_parts
+        out.append({**m, "content": content, "added_tools": canonical_tools(added)})
+    return out if changed else messages
+
+
 def prepare_messages(messages):
-    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls)."""
-    return canonicalize_calls(merge_turns(messages))
+    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls),
+    and mid-conversation lazy tools converted from Qwen `<tools>` text to wrapped `added_tools`."""
+    return _rewrite_added_tools(canonicalize_calls(merge_turns(messages)))
 
 
 def settings_json(effort: str | None, json_schema) -> str | None:

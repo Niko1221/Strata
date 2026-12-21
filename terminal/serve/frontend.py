@@ -968,6 +968,19 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
+def _collect_tool_references(content, deferred: dict) -> list[dict]:
+    """The deferred tool dicts referenced by `tool_reference` blocks inside a tool_result (in order, deduped)."""
+    if not isinstance(content, list) or not deferred:
+        return []
+    out, seen = [], set()
+    for p in content:
+        name = p.get("tool_name") if isinstance(p, dict) and p.get("type") == "tool_reference" else None
+        if isinstance(name, str) and name in deferred and name not in seen:
+            seen.add(name)
+            out.append(deferred[name])
+    return out
+
+
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
@@ -996,7 +1009,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, added_tools = [], [], [], [], []
         for j, block in enumerate(content or []):
             if not isinstance(block, dict):       # a non-object block is skipped leniently, as _text_of / _check_parts
                 continue                          # do on OpenAI; it used to raise AttributeError here (a generic 400)
@@ -1020,8 +1033,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                                  "without a tool definition" if d is None else f"in a {m.get('role')} message")
                 elif d["name"] not in shown:
                     shown.add(d["name"])
-                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs[d["name"]]), ensure_ascii=False) +
-                             "\n</tools>")
+                    tdef = _anthropic_tool(callable_defs[d["name"]])
+                    added_tools.append(tdef)
+                    added = "<tools>\n" + json.dumps(tdef, ensure_ascii=False) + "\n</tools>"
                     text.append(added)
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
@@ -1031,10 +1045,15 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                raw_content = block.get("content")
+                refs = _collect_tool_references(raw_content, deferred)
+                tmsg = {"role": "tool", "content": _parts_of(_check_parts(
+                    _tool_references(raw_content, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id")})
+                        "_call_id": block.get("tool_use_id")}
+                if refs:
+                    tmsg["added_tools"] = refs
+                messages.append(tmsg)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1042,6 +1061,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
+            if added_tools:
+                out["added_tools"] = added_tools
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
     _order_chat_tool_results(messages)
