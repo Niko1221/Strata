@@ -320,7 +320,10 @@ def _child_present(child: dict, written: float | None = None) -> bool:
 
 def _host_lease_active(name: str) -> bool:
     path, _, _ = _paths(name)
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # Read-write, not read-only: on NFS mounted with local_lock=none the kernel translates flock() into a POSIX
+    # fcntl write lock, and POSIX refuses a write lock on a read-only descriptor with EBADF instead of the
+    # "lease is held" EWOULDBLOCK. The file is owner-only (0600); opening it read-write changes nothing else.
+    descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     try:
         if not _lock_file(descriptor, exclusive=True):
             return True
@@ -336,7 +339,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
     if state is None:
         return False
     state_path, socket_path, _ = _paths(name)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)      # read-write: an exclusive flock on NFS (local_lock=none) needs a write-mode descriptor (EBADF otherwise)
     descriptor = os.open(state_path, flags)
     try:
         if os.fstat(descriptor).st_ino != state_path.lstat().st_ino:
@@ -1252,7 +1255,7 @@ class Host:
         try:
             host = self.args[self.args.index("--host") + 1]
             port = int(self.args[self.args.index("--port") + 1])
-            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+            host = "*********" if host in ("*******", "::", "") else host
         except (ValueError, IndexError, TypeError):
             return False
         end = time.monotonic() + wait
@@ -1466,8 +1469,7 @@ class Host:
                 return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
                         "error": str(exc), "exit_code": 6}
             except (OSError, ValueError):
-                return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
-                        "error": "probe_invalid_ready_file", "exit_code": 6}
+                return {"ok": False, "error": "probe_invalid_ready_file", "exit_code": 6}
             if self.probe_key == (self.child.pid, current["instance_id"]):
                 self.probe_result = result
             return {**self._status(), "verified_now": True}
