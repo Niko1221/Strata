@@ -1,8 +1,8 @@
 # Muse CUDA 13.5 on two Windows GPUs
 
 These are development measurements from 21 December 2026 (Japan time).
-The end-to-end test used a **four-layer synthetic model**. It cannot establish
-the speed, answer quality or stability of the 52-layer 30B model.
+The resident measurements below use the 52-layer model. Later sections
+identify each synthetic fixture and kernel measurement separately.
 
 ## Measured on this machine
 
@@ -33,6 +33,50 @@ See NVIDIA's [multi-GPU guide](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-
 [SLI interop](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/04-special-topics/graphics-interop.html)
 and specifications for the [3080](https://www.nvidia.com/en-us/geforce/graphics-cards/30-series/rtx-3080-3080ti/)
 and [5060 Ti](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/).
+
+## Resident 30B on 21 December
+
+The [raw timings, hashes and protocol inputs](muse-resident-20261221.json)
+come from separate processes using the same recovered Q4_K files. Each
+file passed a complete SHA-256 check before the runs. The native loader
+used a 4 MiB transfer buffer, 1,536 MiB reserve per card and a 512 MiB
+host weight budget. Both cards kept the assigned weights resident.
+QSA and Julietta were off. All four experts ran on every token.
+
+| Engine | File | Layers on 3080 + 5060 Ti | Prefill tok/s | Decode tok/s | Peak process MiB |
+| --- | --- | --- | ---: | ---: | ---: |
+| Installed unified | Dense | 20 + 32 | 18.57 | 14.46 | 1,664 |
+| Installed unified | MoE-4 | 20 + 32 | 18.64 | 14.73 | 1,670 |
+| CUDA candidate | Dense | 19 + 33 | 173.14 | 26.59 | 449 |
+| CUDA candidate | MoE-4 | 19 + 33 | 174.21 | 26.70 | 454 |
+
+The candidate used the Muse frontend built from `f3b0fb255` with existing
+Strata libraries. Both device logs reported 8-row integer MMA. Pseudo-SI
+selected the split. Pseudo-P2P relayed FP32 through two pinned slots.
+The devices recorded 8 and 10 graphs and replayed 393 and 391 times.
+The measured MoE change was 9.34× for prefill and 1.81× for decode
+against the installed build. Placement changed along with the engine.
+The small Dense versus MoE differences could be run-to-run variation.
+
+For each process, the first request used the saved 159-token Japanese
+arithmetic prompt. Both returned token 30 (2) and 200008 (end of turn).
+The four subsequent requests repeated token IDs 15 and 198 for 512 input
+tokens and requested 32 greedy tokens. The table uses the median of the
+last three. The prompt score dump follows the prefill timer. Decode counts
+31 subsequent steps. The generated sequences matched on all four runs.
+The repeated input is a throughput control, not a language quality test.
+
+Within each build, Dense and MoE-4 matched byte for byte over 202,048
+scores at each of the five prompt ends. KL was zero on those rows.
+There were two distinct inputs. The installed arithmetic logits also
+matched the earlier [layer-by-layer run](MUSE_ORACLE.md). The candidate
+had KL 3.54e-6 from that staged baseline. Relative to the independent
+PyTorch arithmetic result, KL was 5.14e-6 for the installed path and
+2.99e-6 for the candidate. All three selected 2. No claim of identical
+scores across engine versions, whole-engine superiority over other
+projects, or reliable memory hardware follows from these checks.
+
+## Synthetic tests
 
 ### Prefill and decode
 

@@ -2,9 +2,13 @@
 
 See [CUDA 13.5 measurements](CUDA_MUSE_135.md) for the two-card prefill, decode, graph and QSA tests.
 
-> Local GGUF verification failed on a repeat read. Do not use or publish the affected files. [Diagnostic results](MUSE_RESEARCH.ja.md)
+> The original copies failed a repeat check. Keep those files out of use.
+> The recovered pair passed separate whole-file SHA-256 checks on 21 December.
+> [See the resident run](CUDA_MUSE_135.md#resident-30b-on-21-december). [Diagnostic results](MUSE_RESEARCH.ja.md)
 
-This source build supports a resident text chat in the desktop app and Terminal. Each turn reuses the loaded weights and reprocesses the supplied history. The short benchmark loads the model separately. The installed build produced an incorrect answer to a simple Japanese arithmetic prompt. The revised CUDA candidate still needs a real-model check.
+This source build supports a resident text chat in the desktop app and Terminal. Each turn reuses the loaded weights and reprocesses the supplied history. The short benchmark loads the model separately. An early build failed the Japanese arithmetic check. The corrected installed
+engine and the CUDA candidate both returned 2 followed by the end-of-turn
+token on the recovered 30B pair.
 
 ## Resident text chat
 
@@ -120,6 +124,8 @@ Confirm redistribution terms for the exact input before publishing. The target i
 
 ## Local model provenance
 
+The table below covers the **original copies on 20 December**. Use the
+[verification commands](#windows-model-reads) for the recovered pair.
 Only the first read matched [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface.co/joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/tree/6f336a8c48a080c430df90e3987da1d4f4e41495). SHA-256 values measured on the test machine follow.
 
 | File | SHA-256 |
@@ -200,6 +206,28 @@ retain their existing readers. The loader rejects short reads and invalid
 ranges. Set STRATA_MUSE_DIRECT_LOAD=0 before startup for the old mapped
 reader on filesystems without unbuffered access. The KV cache and the
 chosen VRAM, RAM and NVMe placement remain separate.
+
+To verify one file at a time before loading it, use a known SHA-256
+from the source or the conversion record. For the recovered Q4_K pair
+the commands below use the same digests as the practical test. The
+historical MoE hash from the earlier conversion is different.
+
+```powershell
+python tools/evolution/muse_digest.py $env:STRATA_MUSE_DENSE --expected 24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7
+if ($LASTEXITCODE) { throw 'Dense verification failed' }
+python tools/evolution/muse_digest.py $env:STRATA_MUSE_MOE4 --expected 1b0eab75402a573023e402fba294f933d89f4032950377987d74ab2260816dd2
+if ($LASTEXITCODE) { throw 'MoE verification failed' }
+```
+
+Windows checks take the two mutexes first and open a single file
+exclusively. They reject existing views and read in aligned 1 MiB
+requests with `FILE_FLAG_NO_BUFFERING`. The last request hashes only
+the file bytes. The default cap is 128 MiB/s. Use `--mib-per-s` to
+adjust it. The command checks RAM and commit headroom while it runs.
+It never falls back to a shared reader. The same reader is used for
+standalone GGUF, QSA and MGJT digests in the comparison tool. A
+matching digest verifies the bytes read during that pass. It cannot
+establish RAM health or guarantee a later read.
 
 The desktop and Terminal launchers hold the Windows mutex
 `Global\Strata.Muse.Launch.v1` while reading the tokenizer and running

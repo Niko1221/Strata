@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from muse_weight_io import model_io
 import statistics
@@ -21,6 +22,9 @@ DENSE_SHA = "24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7"
 
 @model_io()
 def digest(path):
+    if os.name == "nt" and path.suffix.lower() in {".gguf", ".qsa", ".mgjt"}:
+        from muse_digest import digest as bounded_digest
+        return bounded_digest(path)
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 

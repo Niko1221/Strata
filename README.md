@@ -2,18 +2,29 @@
 
 ## Local Windows CUDA build
 
-[CUDA 13.5 and the two-GPU measurements](docs/CUDA_MUSE_135.md) cover
-Muse prefill, Tensor Core arithmetic, CUDA Graphs, QSA and the FP32 relay.
-The prefill and decode timings use a four-layer fixture. The long-context
-QSA tests use synthetic page data. The [Basalt, Maya and Yasakani
-comparison](docs/GREEDY_READBACK.md) measures greedy selection only.
-Full-model performance and practical quality remain unverified.
+[Run Muse-Glimmer 1.5 30B](docs/MUSE_MOE4.md#resident-text-chat) in the
+desktop app or Terminal. The compact Q4_K model keeps all four experts
+active. QSA selects attention pages. The separate Julietta top-3 probe
+changes the first FFN layer and has not matched Dense logits.
 
-[Reproduce the layer comparison with llama.cpp](docs/MUSE_ORACLE.md). The two small CPU fixtures pass. A 30B prompt matched between Dense and MoE-4 at every layer. Two positions missed the independent reference tolerance. Full chat and speed tests remain open.
+[Resident two-GPU tests](docs/CUDA_MUSE_135.md#resident-30b-on-21-december)
+on a 10 GiB RTX 3080 and 16 GiB RTX 5060 Ti measured 174.21 tokens/s
+prefill and 26.70 tokens/s decode for the MoE-4 development runner.
+Dense reached 173.14 and 26.59. Both answered a Japanese arithmetic
+prompt correctly and matched each other on all five recorded prompt
+logit rows. These short runs leave the 3,000 and 250 targets open.
+The [Basalt, Maya and Yasakani comparison](docs/GREEDY_READBACK.md)
+covers greedy selection only.
+
+[Reproduce the layer comparison with llama.cpp](docs/MUSE_ORACLE.md). The two small CPU fixtures pass. A 30B prompt matched between Dense and MoE-4 at every layer. Two positions missed the independent reference tolerance.
 
 [Build one engine](docs/MUSE_MOE4.md#build-one-windows-cuda-engine) for Muse-Glimmer and DeepSeek-V4.1-Flash-1214. Check `strata.exe --families` for `muse-glimmer` and `deepseek41`. For a local DeepSeek pack, use `strata.exe --dsv41 --pack <directory> --pack-info`. This reads the pack description without loading weights.
 
-[Run Muse-Glimmer](docs/MUSE_MOE4.md#resident-text-chat) for resident text chat, completion and benchmarking. The installed build failed a Japanese arithmetic check. Quality on the revised engine remains unverified. The compact 15.99 GB Q4_K model keeps all four experts active. The optional Julietta top-3 checkpoint changes the first layer and has not matched Dense logits. The [earlier comparison](docs/MUSE_RESEARCH.ja.md) predates the embedding, RoPE and normalization fixes. Recheck speed and quality before distributing a new build.
+[Verify both model files](docs/MUSE_MOE4.md#windows-model-reads) before
+loading them. The [earlier comparison](docs/MUSE_RESEARCH.ja.md) used
+different copies and predates the embedding, RoPE and normalization fixes.
+The updated runner is a development build. General quality, hardware
+stability and release readiness remain open.
 
 ### Split a verified compact MoE-4 model
 
