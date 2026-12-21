@@ -406,6 +406,18 @@ class DraftingDefaultNote(unittest.TestCase):
                 mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1030", "gfx1100"]):
             self.assertIsNone(K._lead_card(cfg, amd=True))
         with mock.patch.object(tune_machine, "gpus", return_value=[{"index": 0, "vendor": "amd", "name": "AMD GPU 0"}]), \
+                mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1030", "gfx1031"]):
+            from strata_control import nemochonk_family as F
+            card = K._lead_card(cfg, amd=True)
+            self.assertIsNotNone(card)
+            self.assertIsNone(F.draft_arch(card, "hip"))
+        with mock.patch.object(tune_machine, "gpus", return_value=[{"index": 0, "vendor": "amd", "name": "AMD GPU 0"}]), \
+                mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1100", "gfx1201"]):
+            from strata_control import nemochonk_family as F
+            card = K._lead_card(cfg, amd=True)
+            self.assertIsNotNone(card)
+            self.assertIsNotNone(F.draft_arch(card, "hip"))
+        with mock.patch.object(tune_machine, "gpus", return_value=[{"index": 0, "vendor": "amd", "name": "AMD GPU 0"}]), \
                 mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1100", "gfx1100"]):
             card = K._lead_card(cfg, amd=True)
             self.assertIsNotNone(card)

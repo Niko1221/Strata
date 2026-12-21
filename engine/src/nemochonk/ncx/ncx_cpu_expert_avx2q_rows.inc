@@ -4,7 +4,7 @@
 // the max per-pair magnitude is <= 2 * 12 * 127 = 3048 (E8P <= 2032, S3_K <= 3556, no int16 saturation).
 // Expects: NCX_Q_VNNI (0 or 1), NCX_Q_FN (target attribute or empty), hsum8(), sb_d_inv255().
 
-NCX_Q_FN inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
+NCX_Q_FN static inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
 #if NCX_Q_VNNI
     return _mm256_dpbusd_avx_epi32(acc, u, s);
 #else
@@ -15,7 +15,7 @@ NCX_Q_FN inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
 // Paired 32-element dot products: exact int32 sum of dot(uA, sA) + dot(uB, sB).
 // On plain AVX2 fuses the two vpmaddubsw results in int16 before a single vpmaddwd.
 // Exact for E8P (max |pA+pB| = 2032) and S3_K (max |pA+pB| = 3556), well below 32767.
-NCX_Q_FN inline __m256i q_dpbusd2(__m256i uA, __m256i sA, __m256i uB, __m256i sB) {
+NCX_Q_FN static inline __m256i q_dpbusd2(__m256i uA, __m256i sA, __m256i uB, __m256i sB) {
 #if NCX_Q_VNNI
     return _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), uA, sA), uB, sB);
 #else
@@ -26,7 +26,7 @@ NCX_Q_FN inline __m256i q_dpbusd2(__m256i uA, __m256i sA, __m256i uB, __m256i sB
 }
 
 template <int R>
-NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb,
+NCX_Q_FN static inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb,
                                   const int8_t* xq, const float* d, float* out) {
     const uint64_t* t64 = reinterpret_cast<const uint64_t*>(T.e8p_raw);
     const __m256i bits = _mm256_set1_epi64x((long long)0x8040201008040201ull);
@@ -72,7 +72,7 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
 }
 
 template <int R>
-NCX_Q_FN inline void rows_s3_q_r(const uint8_t* rowp0, size_t rowb, int nsb,
+NCX_Q_FN static inline void rows_s3_q_r(const uint8_t* rowp0, size_t rowb, int nsb,
                                  const int8_t* xq, const float* d, const float* qs, float* out) {
     const __m128i m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4), m15 = _mm_set1_epi8(15);
     __m256 acc[R];
@@ -110,7 +110,7 @@ NCX_Q_FN inline void rows_s3_q_r(const uint8_t* rowp0, size_t rowb, int nsb,
 
 // ReLU^2-sparse row-major MXFP4 int8 kernel: skips all-zero 32-element blocks (nz[c] == 0 or ds == 0) with zero extra RAM.
 template <int R>
-NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sbn,
+NCX_Q_FN static inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sbn,
                                  int r0, int nb, const int8_t* xq, const float* d, const uint8_t* nz, float* out) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i m15 = _mm_set1_epi8(15);
@@ -176,7 +176,7 @@ NCX_Q_FN void rows_dot_q_impl(const Tables& T, int code, const uint8_t* base, in
 }
 
 template <int M>
-NCX_Q_FN inline void row_e8p_qm(const Tables& T, const uint8_t* rowp, int nsb, const QAct* qs, float* const* outs, int row_idx) {
+NCX_Q_FN static inline void row_e8p_qm(const Tables& T, const uint8_t* rowp, int nsb, const QAct* qs, float* const* outs, int row_idx) {
     const uint64_t* t64 = reinterpret_cast<const uint64_t*>(T.e8p_raw);
     const __m256i bits = _mm256_set1_epi64x((long long)0x8040201008040201ull);
     const __m256i shA = _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7, 7);
@@ -214,7 +214,7 @@ NCX_Q_FN inline void row_e8p_qm(const Tables& T, const uint8_t* rowp, int nsb, c
 }
 
 template <int M>
-NCX_Q_FN inline void row_s3_qm(const uint8_t* rowp, int nsb, const QAct* qs, float* const* outs, int row_idx) {
+NCX_Q_FN static inline void row_s3_qm(const uint8_t* rowp, int nsb, const QAct* qs, float* const* outs, int row_idx) {
     const __m128i m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4), m15 = _mm_set1_epi8(15);
     __m256 acc[M];
     float bias[M];
@@ -248,7 +248,7 @@ NCX_Q_FN inline void row_s3_qm(const uint8_t* rowp, int nsb, const QAct* qs, flo
 }
 
 template <int M>
-NCX_Q_FN inline void row_mx_qm(const Tables& T, const uint8_t* wr0, const uint8_t* sr0, int K, const QAct* qs, float* const* outs, int row_idx) {
+NCX_Q_FN static inline void row_mx_qm(const Tables& T, const uint8_t* wr0, const uint8_t* sr0, int K, const QAct* qs, float* const* outs, int row_idx) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i m15 = _mm_set1_epi8(15);
     __m256 acc[M];

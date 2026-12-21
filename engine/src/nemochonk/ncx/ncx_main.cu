@@ -1921,7 +1921,7 @@ void Engine::alloc_row_scratch(size_t T) {
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
 #if !defined(STRATA_USE_HIP)
-    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_f16 && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
+    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_f16 && !acfg.grouped_dp4a && acfg.grouped_prefill && acfg.expert_i8 != 0 && (i8_active || bw_active);
 #else
     const bool skip_xs_ha = false;
 #endif
@@ -2120,7 +2120,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && (n4 == 0 || n4 + (64ull << 20) <= avail);
     // the table of every slab
     std::vector<ncx::ExpDesc> tab(total_experts);
     auto fix_flags = [&](const ncx::Expert& x) {

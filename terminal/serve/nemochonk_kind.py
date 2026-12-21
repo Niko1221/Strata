@@ -302,6 +302,15 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
                         discrete_archs = {a for a in unique_archs if a != "gfx1036"}
                         if len(discrete_archs) == 1:
                             card["gfx"] = next(iter(discrete_archs))
+                        elif len(discrete_archs) > 1:
+                            drafting_vals = {
+                                nemochonk_family.draft_arch({"vendor": "amd", "name": name, "gfx": a}, "hip") is not None
+                                for a in discrete_archs
+                            }
+                            if len(drafting_vals) == 1:
+                                card["gfx"] = sorted(discrete_archs)[0]
+                            elif _GENERIC_AMD_NAME_RE.match(name):
+                                return None
                         elif len(unique_archs) == 1:
                             card["gfx"] = next(iter(unique_archs))
                         elif _GENERIC_AMD_NAME_RE.match(name):
