@@ -1,8 +1,8 @@
 ﻿# Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_1_banner.png)
+![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> Windows 版の `Strata-0.13.1-windows-x64-setup.exe` は未公開のテスト候補です。
+> Windows 版の `Strata-0.13.2-windows-x64-setup.exe` は未公開のテスト候補です。
 
 ## この版で使えるローカル機能
 
@@ -19,9 +19,15 @@
 - `--family` の後ろに一覧の名前を指定します。NemoChonk では GGUF が `nemochonk`、専用の .strata パックは `ncx` です。Qwen4 Lite には `--geometry` が `q4_lite` と表示されるビルドが必要です。
 - [Windows の導入方法](docs/HAKUA_INSTALL.md)、[対応モデル](docs/MODELS.md)、[複数 GPU の使い方](docs/MULTI_GPU.md)を参照してください。Windows 用の配布物にモデルの重みは含まれません。
 
-## Muse-Glimmer をローカルで試す
+## Muse-Glimmer をローカルで試す（v0.13.2 CUDA 13.5 統合エンジン最適化）
 
-[12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) に、QSA、Q8_0、トークナイザーと2枚の GPU での検証結果をまとめました。QSA を有効にした開発版 MoE-4 は、反復入力でプリフィル366.87、生成163.42トークン/秒でした。Python の生成では約25.73トークン/秒です。65地点の全語彙スコアが Dense と一致しました。別の[日本語64トークンの試験](docs/muse-ppl-20261222.json)では、Q4_K の Dense と MoE-4 がともに PPL 6.5572、KL 0、コサイン類似度 1.0 でした。他エンジンとの同条件比較は未完了です。
+[12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) および [12月22日の最適化ログ](_docs/2026-12-22_muse-moe-opt_Gemini.md) に、統合 `strata.exe`（`sm_86` RTX 3080 + `sm_120` RTX 5060 Ti）へ組み込んだクリーンルーム CUDA 13.5 カーネル群と実測結果をまとめました：
+
+- **Q4_K 全サブブロック INT8 Tensor Core GEMM (`STRATA_MUSE_Q4_TC32=1`)**: `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`・64×64 CTA・5.6 KiB バンクコンフリクトゼロ SMEM（RTX 3080 で `57.1 TF`、RTX 5060 Ti で `40.4 TF`、`mm8` 比 5.1–5.5×）。
+- **FlashAttention-4 同等 GQA-16 プリフィル & In-CTA Split-KV FlashDecoding (`STRATA_MUSE_GQA_ATTN=1`)**: プリフィル用 `muse_flash_attn4_tc_gqa16`（16 Qヘッドを `m16n8k16` へ直接写像、`exp2f` ベース2 softmax、遅延 O 再スケール）および単一トークンデコード用 `muse_flash_decode_gqa16`（8ワープ並列KV分割・`float4` 128-bit 読込・外部スクラッチゼロ・1M ctx対応）。
+- **SM120 ハードウェア PDL + SM86 プログラミング PDL 互換層 (`STRATA_MUSE_PDL=1`, `STRATA_PDL_SM86=1`)**: `engine/include/strata/kernels/pdl.hpp` および `fa4_primitives.cuh` を介して Muse-Glimmer / Inkling2 / NemoChonk / Qwen3.5・3.6 / Hy4Flash / Q4Lite の全エンジンへ横展開。
+- **帯域比率 Roofline 分割 (`STRATA_MUSE_ROOFLINE=1` + `--host-map-embedding`)**: Q4_K `token_embd.weight` をピン留めホスト RAM に配置し、RTX 3080 (10 GB) + RTX 5060 Ti (16 GB) で `29/23`・`31/21` 層分割を解放。
+- **融合残差/RMSNorm (`STRATA_MUSE_FUSED_OPS=1`)、DSV4.1 DSE1 2-gram+3-gram (`STRATA_MUSE_DSE1_2GRAM=1`)、QSA + Julietta NN ドラフト (`STRATA_MUSE_QSA_DRAFT=1`)**。
 
 [実行手順](docs/MUSE_MOE4.md) に沿って、モデル一覧で Muse-Glimmer を選び、メインと補助の GPU を指定します。Q4_K の通常版と MoE-4 版を比較できます。日本語の計算問題では、復旧後にハッシュを確認した両モデルが「2」と答えました。以前にハッシュが変わったファイルは使わないでください。
 
@@ -40,16 +46,15 @@ Ryzen 5 5500F、RTX 3080 と RTX 5060 Ti で QSA を有効にし、各課題を1
 
 [同一条件での計測結果](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
 
-[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパートを使います。下表の実用試験では、プリフィル 2,000、デコード 150 トークン/秒はともに未達です。ほかのエンジンに対する 2.2 倍の高速化も確認できていません。
+[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパート（25.16B 活性パラメータ、15.24 GB Q4_K/トークン）を使います。RTX 3080 (760 GB/s) + RTX 5060 Ti (448 GB/s) のバッチ1 デコード理論帯域上限は `37.0–38.9 tok/s`（`25.7–27.0 ms`）であり、v0.13.2 の 1M コンテキスト（`READY 1048576`）実測では Pagoda プリフィル **`1,226.43 tok/s`（ベースライン比 4.57×）**・デコード **`27.99 tok/s`（+42%）**、π > 3.05 デコード **`32.08 tok/s`（+34%）**、ペリカン プリフィル **`664.45 tok/s`（2.35×）**・デコード最大 **`34.68 tok/s`（帯域上限の 93.7%）** に到達しています。
 
 入力と出力はトークン数、速度はトークン/秒です。入力処理に最初の予測を含め、生成速度は残りのトークン数を所要時間で割りました。モデル読み込みは除外しています。
 
-| 課題 | 入力 | 出力 | Dense 入力処理 | Dense 生成 | MoE 入力処理 | MoE 生成 |
+| 課題 | 入力 | 基準 MoE 入力処理 | 基準 MoE 生成 | 最適化 FA4+TC32 入力処理 (1M ctx) | 最適化 FlashDecode+Roofline 生成 (1M ctx) | 向上倍率 (入力 / 生成) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| パゴダ | 1,691 | 8,984 | 263.89 | 19.69 | 268.12 | 19.71 |
-| ペリカン自転車 | 162 | 2,293 | 284.16 | 23.53 | 282.57 | 23.44 |
-| π > 3.05 の証明 | 219 | 796 | 237.50 | 23.97 | 237.79 | 23.90 |
-| Python 駐車料金 | 235 | 106 | 287.43 | 19.63 | 284.78 | 19.51 |
+| パゴダ | 1,691–1,709 | 268.12 | 19.71 | **1,226.43** (`26/26`) / **1,218.19** (`29/23`) | **27.99** (`31/21`) / 27.27 (`29/23`) | **4.57× / 1.42×** |
+| ペリカン自転車 | 162–180 | 282.57 | 23.44 | **664.45** (`31/21`) / 655.50 (`29/23`) | **30.79** (`31/21`, 最大 **34.68**) | **2.35× / 1.48×** |
+| π > 3.05 の証明 | 219–237 | 237.79 | 23.90 | **587.80** (`31/21` r64) / 577.99 (`26/26`) | **32.08** (`31/21`) / 31.76 (`29/23`) | **2.47× / 1.34×** |
 
 起動確認を含む [12,181 個の出力 ID](docs\bench-results\muse-20261222/generated-ids.json) と5問の入力末尾の全語彙スコアが Dense と一致しました。[π の証明](docs\bench-results\muse-20261222/pi-proof.txt) は内接正十二角形と平方根の上下界を使い、π の小数展開を仮定していません。[Python の回答](docs\bench-results\muse-20261222/python-response.txt) は22件の境界値テストを通過しました。画像はこの環境での描画結果です。公式スコアはありません。
 

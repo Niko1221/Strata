@@ -8,10 +8,32 @@ namespace {
 
 /// The sum over a block, in shared memory `sh` (blockDim a power of two).
 __device__ float block_sum(float v, float* sh) {
-    sh[threadIdx.x] = v;
+    const int t = (int) threadIdx.x;
+    sh[t] = v;
     __syncthreads();
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (blockDim.x == 256) {
+        // Exact same binary reduction tree as the 8-step loop (s = 128..1),
+        // cutting block-wide barriers from 9 to 2.
+        if (t < 32) {
+            const float a0 = sh[t] + sh[t + 128];
+            const float a1 = sh[t + 64] + sh[t + 192];
+            const float a2 = sh[t + 32] + sh[t + 160];
+            const float a3 = sh[t + 96] + sh[t + 224];
+            float w = (a0 + a1) + (a2 + a3);
+            w += __shfl_down_sync(0xffffffffu, w, 16);
+            w += __shfl_down_sync(0xffffffffu, w, 8);
+            w += __shfl_down_sync(0xffffffffu, w, 4);
+            w += __shfl_down_sync(0xffffffffu, w, 2);
+            w += __shfl_down_sync(0xffffffffu, w, 1);
+            if (t == 0) sh[0] = w;
+        }
+        __syncthreads();
+        return sh[0];
+    }
+#endif
     for (int s = (int) blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        if (t < s) sh[t] += sh[t + s];
         __syncthreads();
     }
     return sh[0];

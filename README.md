@@ -1,8 +1,8 @@
 # Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_1_banner.png)
+![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.1-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.2-windows-x64-setup.exe` is an unpublished test candidate.
 
 ## Local features
 
@@ -19,24 +19,29 @@ Run `strata.exe --families` on Windows or `./strata --families` on Ubuntu. Pass 
 
 ## Local Windows CUDA build
 
-The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks. With QSA enabled, a development MoE-4 runner processed 366.87 prompt tokens/s and generated 163.42 tokens/s on a repetitive prompt. Python generation reached 25.73 tokens/s. Full-vocabulary scores matched Dense at 65 measured positions. On a separate [64-token Japanese probe](docs/muse-ppl-20261222.json), Q4_K Dense and MoE-4 both reached perplexity 6.5572 with identical logits. Matched comparisons against other engines remain open.
+The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks, and the [December 22 optimization log](_docs/2026-12-22_muse-moe-opt_Gemini.md) records the CUDA 13.5 clean-room kernel suite built into the unified `strata.exe` across `sm_86` (RTX 3080) and `sm_120` (RTX 5060 Ti):
+
+- **Full-subblock INT8 Tensor Core Q4_K GEMM (`STRATA_MUSE_Q4_TC32=1`)**: `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` with 64×64 CTA and 5.6 KiB bank-conflict-free SMEM (`57.1 TF` on RTX 3080, `40.4 TF` on RTX 5060 Ti; 5.1–5.5× over the `mm8` baseline).
+- **FlashAttention-4-equivalent GQA-16 prefill & In-CTA Split-KV FlashDecoding (`STRATA_MUSE_GQA_ATTN=1`)**: `muse_flash_attn4_tc_gqa16` maps 16 Q-heads directly to `M=16` of `m16n8k16` with double-buffered 17.5 KiB K/V SMEM, base-2 `exp2f` (`MUFU.EX2`) softmax, lazy O-accumulator rescaling, and PDL epilogue hooks; `muse_flash_decode_gqa16` splits single-token KV across 8 warps/CTA with 128-bit `float4` coalesced loads and zero external scratch.
+- **SM120 PDL + SM86 programmatic PDL compatibility layer (`STRATA_MUSE_PDL=1`, `STRATA_PDL_SM86=1`)**: shared across Muse-Glimmer, Inkling2, NemoChonk, Qwen3.5/3.6, Hy4Flash, and Q4Lite via `engine/include/strata/kernels/pdl.hpp` and `fa4_primitives.cuh`.
+- **Bandwidth-proportional Roofline split (`STRATA_MUSE_ROOFLINE=1` + `--host-map-embedding`)**: unlocks `29/23` and `31/21` dual-GPU layer splits on RTX 3080 (10 GB) + RTX 5060 Ti (16 GB) by keeping Q4_K `token_embd.weight` in pinned host RAM with zero bulk copies.
+- **Fused residual/RMSNorm (`STRATA_MUSE_FUSED_OPS=1`), DSV4.1 DSE1 2-gram + 3-gram (`STRATA_MUSE_DSE1_2GRAM=1`), and QSA + Julietta neural draft (`STRATA_MUSE_QSA_DRAFT=1`)**.
 
 ### MoE-4 practical benchmarks
 
-One QSA-enabled run per task on a Ryzen 5 5500F, RTX 3080 and RTX 5060 Ti. All generated IDs matched Dense. The HTML file contains model-generated JavaScript.
+One QSA-enabled run per task on a Ryzen 5 5500F, RTX 3080 (10 GB, `sm_86`) and RTX 5060 Ti (16 GB, `sm_120`). The optimized 1M-context (`READY 1048576`) rows below use `STRATA_MUSE_Q4_TC32=1`, `STRATA_MUSE_GQA_ATTN=1` (FA4 + FlashDecoding), `STRATA_MUSE_FUSED_OPS=1`, `STRATA_MUSE_PDL=1`, `STRATA_MUSE_ROOFLINE=1`, `STRATA_MUSE_DSE1_2GRAM=1`, `STRATA_MUSE_PREFILL_ROWS=128`, `STRATA_MUSE_VERIFY_PIPELINE=1`, and `--host-map-embedding` (`26/26`, `29/23`, and `31/21` layer splits).
 
 [Matched measurements](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
 
-The [experimental Muse-Glimmer 1.5 30B MoE-4 Q4_K](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) runs all four expert slices. The practical runs below missed both targets of 2,000 tokens/s prefill and 150 tokens/s decode. A 2.2× speedup over other engines remains unverified.
+The [experimental Muse-Glimmer 1.5 30B MoE-4 Q4_K](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) runs all four expert slices (25.16B active params, 15.24 GB Q4_K/token). Hardware dual-GPU DRAM roofline for batch-1 decode is 37.0–38.9 tok/s (25.7–27.0 ms); measured decode reaches **27.99 tok/s** on Pagoda (+42% over baseline), **32.08 tok/s** on π > 3.05 (+34%), and **34.68 tok/s** peak on Pelican (89–94% of DRAM bandwidth), while prefill reaches **1,226.43 tok/s** on Pagoda (**4.57×** baseline) and **664.45 tok/s** on Pelican (**2.35×** baseline).
 
 Input and output are token counts. Rates are in tokens/s. Prefill includes the first prediction. Decode counts the remaining tokens including the stop token. Loading time is excluded.
 
-| Task | Input | Output | Dense prefill | Dense decode | MoE prefill | MoE decode |
+| Task | Input | Baseline MoE prefill | Baseline MoE decode | Opt FA4+TC32 prefill (1M ctx) | Opt FlashDecode+Roofline decode (1M ctx) | Speedup (prefill / decode) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pagoda | 1,691 | 8,984 | 263.89 | 19.69 | 268.12 | 19.71 |
-| Pelican on a bicycle | 162 | 2,293 | 284.16 | 23.53 | 282.57 | 23.44 |
-| Proof of π > 3.05 | 219 | 796 | 237.50 | 23.97 | 237.79 | 23.90 |
-| Python parking fee | 235 | 106 | 287.43 | 19.63 | 284.78 | 19.51 |
+| Pagoda | 1,691–1,709 | 268.12 | 19.71 | **1,226.43** (`26/26`) / **1,218.19** (`29/23`) | **27.99** (`31/21`) / 27.27 (`29/23`) | **4.57× / 1.42×** |
+| Pelican on a bicycle | 162–180 | 282.57 | 23.44 | **664.45** (`31/21`) / 655.50 (`29/23`) | **30.79** (`31/21`, peak **34.68**) | **2.35× / 1.48×** |
+| Proof of π > 3.05 | 219–237 | 237.79 | 23.90 | **587.80** (`31/21` r64) / 577.99 (`26/26`) | **32.08** (`31/21`) / 31.76 (`29/23`) | **2.47× / 1.34×** |
 
 All [12,181 output IDs](docs\bench-results\muse-20261222/generated-ids.json) including the startup probe matched Dense. The five last-prompt logit rows were bit-identical. The [Japanese proof](docs\bench-results\muse-20261222/pi-proof.txt) uses an inscribed regular dodecagon and bounds on square roots without assuming a decimal expansion of π. The [Python response](docs\bench-results\muse-20261222/python-response.txt) passed all 22 boundary tests. The images below are local captures. No official score is claimed.
 

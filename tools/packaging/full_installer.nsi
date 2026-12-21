@@ -8,7 +8,7 @@ Unicode true
 !endif
 Name "Strata Windows Full Preview"
 OutFile "${OUTPUT_EXE}"
-InstallDir "$LOCALAPPDATA\Programs\Strata-0.13.1"
+InstallDir "$LOCALAPPDATA\Programs\Strata-0.13.2"
 RequestExecutionLevel user
 SetCompressor zlib
 SetCompress off
@@ -22,10 +22,10 @@ Icon "${OWNED_ICON}"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
-VIProductVersion "0.13.1.0"
+VIProductVersion "0.13.2.0"
 VIAddVersionKey /LANG=1033 "ProductName" "Strata Full Preview"
 VIAddVersionKey /LANG=1033 "FileDescription" "Fresh-install GUI, engines and runtimes"
-VIAddVersionKey /LANG=1033 "FileVersion" "0.13.1"
+VIAddVersionKey /LANG=1033 "FileVersion" "0.13.2"
 
 Function .onInit
   ${IfNot} ${RunningX64}

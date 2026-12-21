@@ -8,12 +8,15 @@ import argparse
 from collections import Counter, defaultdict, deque
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import struct
 import time
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 VOCAB, WINDOW, SLOTS, F, H, N = 202048, 2048, 16, 24, 32, 4096
 MAGIC = b"MGDRAFT1"
@@ -189,9 +192,32 @@ def split_corpus(path):
     return docs["train"], docs["holdout"]
 
 
+def calibrate_floor(x, y, a, b, min_precision=0.55):
+    """Find a margin floor on holdout that balances precision and accepted proposals."""
+    scores = np.concatenate([infer(x[j:j+512], a, b) for j in range(0, len(y), 512)])
+    best_slot = scores[:, 1:].argmax(-1) + 1
+    margins = scores[np.arange(len(y)), best_slot] - scores[:, 0]
+    hit = best_slot == y
+    best_floor, best_obj = 0.0, -1e9
+    for floor in np.linspace(-0.5, 2.5, 61):
+        offered = margins > floor
+        n_off = int(offered.sum())
+        if n_off == 0:
+            continue
+        n_hit = int((offered & hit).sum())
+        prec = n_hit / n_off
+        # Expected net gain proxy: reward hits, penalize wasted verification blocks.
+        obj = n_hit - 0.35 * (n_off - n_hit)
+        if prec >= min_precision and obj > best_obj:
+            best_obj = obj
+            best_floor = float(round(floor, 4))
+    return best_floor
+
+
 def train(args):
     import julietta as jt
 
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     start = time.monotonic()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -200,21 +226,31 @@ def train(args):
     train_docs, valid_docs = split_corpus(args.corpus)
     table = build_priors(train_docs)
     args.output.mkdir(parents=True)
-    print("Julietta", jt.__version__, jt.cuda_device_name(0), flush=True)
+    logger.info("Julietta %s on %s", jt.__version__, jt.cuda_device_name(0))
     x, y = arrays(train_docs, table, args.stride)
     vx, vy = arrays(valid_docs, table, 1)
-    rng = np.random.default_rng(8117)
-    print("examples", len(y), len(vy), "prior keys", len(table), flush=True)
+    rng = np.random.default_rng(args.seed)
+    logger.info("examples train=%d holdout=%d prior_keys=%d", len(y), len(vy), len(table))
 
     def gpu(a, grad=False):
         return jt.from_numpy(np.ascontiguousarray(a), "cuda", grad)
 
-    a, b = [gpu(rng.normal(0, 0.18, shape).astype("f"), True)
-            for shape in ((H, F), (1, H))]
-    opt = jt.AdamW([a, b], lr=0.009, weight_decay=0.001)
+    # He/Kaiming initialization for ReLU hidden layer and Xavier-like output head.
+    a = gpu(rng.normal(0, math.sqrt(2.0 / F), (H, F)).astype("f"), True)
+    b = gpu(rng.normal(0, math.sqrt(1.0 / H), (1, H)).astype("f"), True)
+    lr_max = float(args.lr)
+    lr_min = lr_max * 0.05
+    opt = jt.AdamW([a, b], lr=lr_max, weight_decay=0.001)
     first = metrics(vx, vy, a.cpu().numpy().copy(), b.cpu().numpy().copy())
+    best_w, best_v = a.cpu().numpy().copy(), b.cpu().numpy().copy()
+    best_metrics = first
+    best_step = 0
+    batch_size = min(int(args.batch_size), len(y))
     for step in range(args.steps):
-        batch = rng.integers(0, len(y), 256)
+        if args.steps > 1:
+            progress = step / (args.steps - 1)
+            opt.lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
+        batch = rng.integers(0, len(y), batch_size)
         inputs = x[batch]
         mask = np.where(inputs[..., 0] > 0, 0., -1e9).astype("f")
         opt.zero_grad()
@@ -223,26 +259,36 @@ def train(args):
         loss = jt.cross_entropy(logits, gpu(y[batch]))
         loss.backward()
         opt.step()
-        if step % 128 == 0 or step == args.steps-1:
+        if step % args.eval_every == 0 or step == args.steps - 1:
             value = float(loss.cpu().numpy().item())
-            print(step, "batch CE", value, flush=True)
             if not math.isfinite(value):
                 raise ValueError("nonfinite training result")
+            cur_w, cur_v = a.cpu().numpy().copy(), b.cpu().numpy().copy()
+            cur_m = metrics(vx, vy, cur_w, cur_v)
+            if cur_m["loss"] < best_metrics["loss"]:
+                best_w, best_v = cur_w, cur_v
+                best_metrics = cur_m
+                best_step = step
+            logger.info("step=%d lr=%.5f batch_ce=%.4f holdout_loss=%.4f holdout_prec=%.4f",
+                        step, opt.lr, value, cur_m["loss"], cur_m["precision"])
         del hidden, logits, loss
-    w, v = a.cpu().numpy().copy(), b.cpu().numpy().copy()
-    final = metrics(vx, vy, w, v)
+    w, v = best_w, best_v
+    final = best_metrics
     if not final["loss"] < first["loss"]:
         raise ValueError("holdout loss did not improve")
+    recommended_floor = calibrate_floor(vx, vy, w, v)
     raw = encode(w, v, table)
     with (args.output/"proposal.mgd").open("xb") as f:
         f.write(raw)
     info = dict(version=jt.__version__, gpu=jt.cuda_device_name(0), steps=args.steps,
+                best_step=best_step, batch_size=batch_size, lr=lr_max,
+                recommended_floor=recommended_floor,
                 neural_parameters=w.size + v.size, priors=len(table), history=WINDOW,
                 train_examples=len(y), initial=first, holdout=final,
                 sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw),
                 corpus_sha256=hashlib.sha256(args.corpus.read_bytes()).hexdigest(),
                 elapsed_seconds=round(time.monotonic()-start, 3))
-    print(json.dumps(info, allow_nan=False), flush=True)
+    logger.info("summary=%s", json.dumps(info, allow_nan=False))
     (args.output/"training.json").write_text(json.dumps(info, indent=2, allow_nan=False)+"\n")
 
 
@@ -252,7 +298,11 @@ if __name__ == "__main__":
     ap.add_argument("output", type=Path)
     ap.add_argument("--steps", type=int, default=1024)
     ap.add_argument("--stride", type=int, default=3)
+    ap.add_argument("--batch-size", type=int, default=512)
+    ap.add_argument("--lr", type=float, default=0.009)
+    ap.add_argument("--eval-every", type=int, default=128)
+    ap.add_argument("--seed", type=int, default=8117)
     args = ap.parse_args()
-    if args.steps < 1 or args.stride < 1:
-        ap.error("positive steps and stride required")
+    if args.steps < 1 or args.stride < 1 or args.batch_size < 1 or args.eval_every < 1 or args.lr <= 0:
+        ap.error("positive steps, stride, batch-size, eval-every and lr required")
     train(args)

@@ -47,9 +47,10 @@ inline constexpr const char* muse_ngram_backend = "scalar suffix scan";
 class MuseNgramCache {
     static constexpr size_t buckets = 4096, horizon = 8192;
     std::vector<size_t> latest_, previous_;
+    std::vector<size_t> latest2_, previous2_;
     size_t built_ = 2;
 
-    static size_t key(std::span<const int32_t> h, size_t end) {
+    static size_t key3(std::span<const int32_t> h, size_t end) {
 #ifdef STRATA_MUSE_D4Q4_AVAILABLE
         const auto r = muse_dse1_rows(h, end);
         // Both three-gram heads are invariant across longer suffixes.
@@ -62,27 +63,89 @@ class MuseNgramCache {
 #endif
     }
 
+    static size_t key2(std::span<const int32_t> h, size_t end) {
+#ifdef STRATA_MUSE_D4Q4_AVAILABLE
+        const auto r = muse_dse1_rows(h, end);
+        // Both two-gram DSV4.1 DSE1 heads for shorter suffix fallback.
+        return (uint64_t(r.row_ids[0][0]) ^ (uint64_t(r.row_ids[1][0]) >> 4)) & (buckets - 1);
+#else
+        (void)h;
+        (void)end;
+        return 0;
+#endif
+    }
+
+    static bool allow_2gram() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_MUSE_DSE1_2GRAM");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
+
 public:
+    // Pre-populate the DSE1 suffix hash chains for the prompt tokens on a
+    // background CPU thread while the GPU executes prompt prefill, hiding
+    // the initial DSV4.1 n-gram indexing cost behind prefill.
+    void prewarm(std::span<const int32_t> prompt) {
+#ifdef STRATA_MUSE_D4Q4_AVAILABLE
+        const size_t n = prompt.size();
+        if (n < 4) return;
+        latest_.assign(buckets, 0);
+        previous_.assign(horizon, 0);
+        const bool use2 = allow_2gram();
+        if (use2) {
+            latest2_.assign(buckets, 0);
+            previous2_.assign(horizon, 0);
+        }
+        // Any position older than (n - horizon) is never visited by propose().
+        built_ = n > horizon + 2 ? n - horizon - 1 : 2;
+        while (built_ + 1 < n) {
+            const size_t end = ++built_;
+            auto& head = latest_[key3(prompt, end)];
+            previous_[end % horizon] = head;
+            head = end;
+            if (use2) {
+                auto& head2 = latest2_[key2(prompt, end)];
+                previous2_[end % horizon] = head2;
+                head2 = end;
+            }
+        }
+#else
+        (void)prompt;
+#endif
+    }
+
     bool propose(std::span<const int32_t> h, std::span<int64_t> out, size_t minimum = 3) {
-        if (minimum < 3 || minimum > 32) return false;
+        if (minimum < 2 || minimum > 32) return false;
 #ifndef STRATA_MUSE_D4Q4_AVAILABLE
-        return muse_history_proposal(h, out, minimum);
+        return muse_history_proposal(h, out, minimum < 3 ? 3 : minimum);
 #endif
         const size_t n = h.size();
         if (n < 4 || out.size() < 2) return false;
+        const bool use2 = allow_2gram();
         if (latest_.empty() || n <= built_) {
             latest_.assign(buckets, 0);
             previous_.assign(horizon, 0);
+            if (use2) {
+                latest2_.assign(buckets, 0);
+                previous2_.assign(horizon, 0);
+            }
             built_ = 2;
         }
         while (built_ + 1 < n) {
             const size_t end = ++built_;
-            auto& head = latest_[key(h, end)];
+            auto& head = latest_[key3(h, end)];
             previous_[end % horizon] = head;
             head = end;
+            if (use2) {
+                auto& head2 = latest2_[key2(h, end)];
+                previous2_[end % horizon] = head2;
+                head2 = end;
+            }
         }
         size_t best = minimum - 1, period = 0;
-        for (size_t end = latest_[key(h, n)]; end > best && n - end <= horizon;
+        for (size_t end = latest_[key3(h, n)]; end > best && n - end <= horizon;
              end = previous_[end % horizon]) {
             size_t match = 0;
             const size_t limit = std::min<size_t>(32, end);
@@ -91,6 +154,19 @@ public:
             best = match;
             period = n - end;
             if (best == 32) break;
+        }
+        if (!period && use2 && minimum <= 3 && !latest2_.empty()) {
+            size_t best2 = 1;
+            for (size_t end = latest2_[key2(h, n)]; end > best2 && n - end <= horizon;
+                 end = previous2_[end % horizon]) {
+                size_t match = 0;
+                const size_t limit = std::min<size_t>(16, end);
+                while (match < limit && h[n-1-match] == h[end-1-match]) ++match;
+                if (match <= best2) continue;
+                best2 = match;
+                period = n - end;
+                if (best2 >= 2) break;
+            }
         }
         if (!period) return false;
         out[0] = h.back();

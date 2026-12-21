@@ -12,7 +12,19 @@
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(__CUDACC_VER_MAJOR__) && \
     ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 3)) && !defined(__HIP_PLATFORM_AMD__)
 #define INK_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define INK_PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
 #define INK_PDL_COMPILED 1
 #else
 #define INK_PDL_WAIT() ((void)0)
+#define INK_PDL_TRIGGER() ((void)0)
+#endif
+
+// SM86 programmatic PDL compatibility helpers for dual-stream overlap on Ampere (RTX 3080).
+#if defined(__CUDACC__) && !defined(__HIP_PLATFORM_AMD__)
+#include "strata/kernels/pdl.hpp"
+#define INK_PDL_WAIT_COMPAT(sig, epoch) strata::kernels::pdl_wait_compat((sig), (epoch))
+#define INK_PDL_SIGNAL_COMPAT(sig, epoch) strata::kernels::pdl_signal_compat((sig), (epoch))
+#else
+#define INK_PDL_WAIT_COMPAT(sig, epoch) ((void)0)
+#define INK_PDL_SIGNAL_COMPAT(sig, epoch) ((void)0)
 #endif

@@ -16,6 +16,7 @@ struct Scratch {
     int32_t tokens[window+rows];
     Candidate c[slots];
     int lags[48];
+    int match_len[48];
     float x[slots][features], score[slots];
     int count, seen, longest;
     float support;
@@ -23,7 +24,10 @@ struct Scratch {
 
 // Gather matches newest first. Overlaps are causal because each attention
 // position points to a token already in this request's prefix or draft.
-__device__ inline void gather(Scratch& s, const Network& net, int n, int vocabulary) {
+// Optional QSA semantic page keys (`qsa_keys`, 128 floats per 4-token page)
+// inject semantically similar page continuations into Julietta's candidate slots.
+__device__ inline void gather(Scratch& s, const Network& net, int n, int vocabulary,
+                              const float* qsa_keys = nullptr, int qsa_pos = 0, int step = 1) {
     int lane = int(threadIdx.x) & 31;
     const int last = s.tokens[n-1];
     const int start = n > window ? n-window : 0;
@@ -36,6 +40,55 @@ __device__ inline void gather(Scratch& s, const Network& net, int n, int vocabul
         if (ok && rank<48) s.lags[rank] = lag;
         m += __popc(mask);
     }
+    const int seen = m < 48 ? m : 48;
+    __syncwarp();
+    // Compute suffix match lengths across all 32 warp lanes in parallel
+    // (at most 2 iterations for 48 lags instead of 48 sequential scans on lane 0).
+    for (int i = lane; i < seen; i += 32) {
+        const int j = n - 1 - s.lags[i];
+        int length = 1;
+        while (length < 16 && j - length >= start && s.tokens[j - length] == s.tokens[n - 1 - length])
+            ++length;
+        s.match_len[i] = length;
+    }
+    // Optional QSA Indexer semantic page retrieval (step 1 only, using 128-dim QSA page keys).
+    int qsa_top_id[4] = {-1, -1, -1, -1};
+    float qsa_top_sc[4] = {0.35f, 0.35f, 0.35f, 0.35f};
+    if (qsa_keys != nullptr && step == 1 && qsa_pos >= 8) {
+        const int cur_page = (qsa_pos - 1) >> 2;
+        const int first_page = cur_page > 128 ? cur_page - 128 : 0;
+        const float* cur_k = qsa_keys + size_t(cur_page) * 128;
+        float ck[4];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) ck[d] = cur_k[lane + d * 32];
+        const int phase = (qsa_pos - 1) & 3;
+        const int base_pos = qsa_pos - n;
+        for (int p = cur_page - 1; p >= first_page; --p) {
+            const float* pk = qsa_keys + size_t(p) * 128;
+            float dot = 0.f;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) dot = fmaf(ck[d], pk[lane + d * 32], dot);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            if (lane == 0 && dot > qsa_top_sc[3]) {
+                const int global_tok = p * 4 + phase + 1;
+                const int local_idx = global_tok - base_pos;
+                if (local_idx >= 0 && local_idx < n) {
+                    const int cand_id = s.tokens[local_idx];
+                    if (cand_id >= 0 && cand_id < vocabulary) {
+                        int ins = 3;
+                        while (ins > 0 && dot > qsa_top_sc[ins - 1]) {
+                            qsa_top_sc[ins] = qsa_top_sc[ins - 1];
+                            qsa_top_id[ins] = qsa_top_id[ins - 1];
+                            --ins;
+                        }
+                        qsa_top_sc[ins] = dot;
+                        qsa_top_id[ins] = cand_id;
+                    }
+                }
+            }
+        }
+    }
     __syncwarp();
     if (lane) return;
     s.c[0] = Candidate{-1,0,0,0,0,0,0.f};
@@ -47,11 +100,10 @@ __device__ inline void gather(Scratch& s, const Network& net, int n, int vocabul
         for (int j=0; j<3; ++j)
             if (r.id[j]>=0) s.c[count++] = Candidate{r.id[j],0,0,0,0,0,r.p[j]};
     }
-    s.seen = m<48 ? m : 48;
-    for (int i=0; i<s.seen; ++i) {
+    s.seen = seen;
+    for (int i=0; i<seen; ++i) {
         const int lag=s.lags[i], j=n-1-lag, id=s.tokens[j+1];
-        int length=1;
-        while (length<16 && j-length>=start && s.tokens[j-length]==s.tokens[n-1-length]) ++length;
+        const int length = s.match_len[i];
         int k=1;
         while (k<count && s.c[k].id!=id) ++k;
         if (k==count) {
@@ -67,6 +119,19 @@ __device__ inline void gather(Scratch& s, const Network& net, int n, int vocabul
         if (length>c.length) c.length=length;
         if (!c.lag) { c.lag=lag; c.nearest=(i==0); }
         if (length>=2) ++c.pairs;
+    }
+    // Inject QSA semantic-page candidates into remaining/existing slots with semantic prior.
+    for (int qi = 0; qi < 4; ++qi) {
+        const int qid = qsa_top_id[qi];
+        if (qid < 0) continue;
+        int k = 1;
+        while (k < count && s.c[k].id != qid) ++k;
+        if (k == count) {
+            if (count == slots) continue;
+            s.c[count++] = Candidate{qid, 1, 1, 16, 0, 0, fminf(1.f, qsa_top_sc[qi] * 0.6f)};
+        } else {
+            s.c[k].prior = fmaxf(s.c[k].prior, fminf(1.f, qsa_top_sc[qi] * 0.6f));
+        }
     }
     s.count=count;
     s.longest=longest;
@@ -88,7 +153,8 @@ __device__ inline void describe(Scratch& s, int k, int last) {
 // One block per request, one warp per proposed ID. The MLP weights are
 // shared by all slots. A single launch performs up to seven causal steps.
 static __global__ void predict(const Network* net, const int32_t* input, int stride, const int* lengths,
-                               int fixed_length, int vocabulary, Prediction* output, float floor) {
+                               int fixed_length, int vocabulary, Prediction* output, float floor,
+                               const float* qsa_keys = nullptr, int qsa_pos = 0) {
     __shared__ Scratch s;
     __shared__ bool stop;
     const int t=threadIdx.x, lane=t&31, k=t/32;
@@ -104,11 +170,11 @@ static __global__ void predict(const Network* net, const int32_t* input, int str
     __syncthreads();
     for (int step=1; step<rows; ++step) {
         const int end=n+step-1;
-        if (!k) gather(s,*net,end,vocabulary);
-        __syncthreads();
-        if (t<s.count) describe(s,t,s.tokens[end-1]);
+        if (!k) gather(s,*net,end,vocabulary,qsa_keys,qsa_pos,step);
         __syncthreads();
         if (k<s.count) {
+            if (!lane) describe(s,k,s.tokens[end-1]);
+            __syncwarp();
             float y=0.f;
 #pragma unroll
             for (int j=0; j<features; ++j) y=fmaf(net->w[lane][j],s.x[k][j],y);
@@ -139,10 +205,11 @@ static __global__ void predict(const Network* net, const int32_t* input, int str
     }
 }
 inline cudaError_t run(const Network* net, const int32_t* input, int n, int vocabulary, Prediction* output,
-                       float floor=0.f, cudaStream_t stream=nullptr) {
+                       float floor=0.f, cudaStream_t stream=nullptr,
+                       const float* qsa_keys=nullptr, int qsa_pos=0) {
     if (n<1 || n>window || vocabulary<2 || !net || !input || !output || !std::isfinite(floor))
         return cudaErrorInvalidValue;
-    predict<<<1,slots*32,0,stream>>>(net,input,n,nullptr,n,vocabulary,output,floor);
+    predict<<<1,slots*32,0,stream>>>(net,input,n,nullptr,n,vocabulary,output,floor,qsa_keys,qsa_pos);
     return cudaGetLastError();
 }
 } // namespace strata::muse_glimmer::draft

@@ -5,6 +5,8 @@
 #pragma once
 
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/fa4_primitives.cuh"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>

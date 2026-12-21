@@ -8,7 +8,7 @@ SCHEMA_VERSION = 1
 #: Hakua uses the repository VERSION for the app and Terminal. Control and the
 #: native builds share its three numeric components. A preview label belongs to
 #: the product. CONTROL_VERSION stores the numeric build for compatibility checks.
-PRODUCT_VERSION = "0.13.1"
+PRODUCT_VERSION = "0.13.2"
 
 _BUILD_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 

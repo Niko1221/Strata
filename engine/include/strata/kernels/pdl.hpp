@@ -22,9 +22,26 @@
 
 #include "strata/core/dispatch_stats.hpp"
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace strata::kernels {
+
+/// Device-visible release/acquire epoch signal for the SM86 programmatic PDL compatibility layer.
+struct StrataPdlSignal {
+    uint32_t epoch;
+    uint32_t pad[3];
+};
+
+inline bool pdl_sm86_compat_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PDL_SM86");
+        return e && !std::strcmp(e, "1");
+    }();
+    return on;
+}
 
 /// Whether launches on this thread may carry the PDL attribute (set by the verify window's recorder).
 bool& pdl_scope();
@@ -70,6 +87,43 @@ __device__ __forceinline__ void pdl_wait() {
 __device__ __forceinline__ void pdl_trigger() {
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("griddepcontrol.launch_dependents;" :::);
+#endif
+}
+
+/// SM86 programmatic PDL compatibility wait (hardware griddepcontrol.wait on SM90+, acquire+nanosleep on SM80/SM86).
+__device__ __forceinline__ void pdl_wait_compat(const StrataPdlSignal* sig, uint32_t expected_epoch) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    (void) sig; (void) expected_epoch;
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#elif !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (!sig) return;
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        uint32_t cur = 0u;
+        do {
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&sig->epoch) : "memory");
+            if (cur >= expected_epoch) break;
+            __nanosleep(64);
+        } while (true);
+    }
+    __syncthreads();
+#else
+    (void) sig; (void) expected_epoch;
+#endif
+}
+
+/// SM86 programmatic PDL compatibility signal (hardware launch_dependents on SM90+, release store on SM80/SM86).
+__device__ __forceinline__ void pdl_signal_compat(StrataPdlSignal* sig, uint32_t epoch) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    (void) sig; (void) epoch;
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#elif !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (!sig) return;
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&sig->epoch), "r"(epoch) : "memory");
+    }
+#else
+    (void) sig; (void) epoch;
 #endif
 }
 

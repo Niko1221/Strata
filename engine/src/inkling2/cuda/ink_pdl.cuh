@@ -60,9 +60,9 @@ inline bool wanted() {
         return (e != nullptr && *e != '\0') ? (std::atoi(e) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env == 1;
-    int dev = 0, sms = 0;   // the measured card: the 5090 row (160..192 SMs); other cc 12.x cards (5060 Ti, ...) stay off until measured
+    int dev = 0, sms = 0;   // enable on all Blackwell cc 12.x cards (RTX 5090, RTX 5060 Ti, etc.)
     if (device_major() != kDefaultOnMajor || cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    return sms >= 160 && sms <= 192;
+    return sms >= 24;
 }
 
 inline int port_mode() {

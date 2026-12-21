@@ -1,12 +1,12 @@
 ﻿# Hakua / Strata
 
-> La versión de prueba para Windows `Strata-0.13.1-windows-x64-setup.exe` aún no se ha publicado.
+> La versión de prueba para Windows `Strata-0.13.2-windows-x64-setup.exe` aún no se ha publicado.
 
 > **Hakua 0.13.0 se ha publicado como una versión manual de Windows x64 sin firma, y también el paquete todo en uno All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_1_banner.png)
+![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Hola, soy Hakua (はくあ), tu guía con orejas de gato en esta variante de Strata centrada en Windows. ¿Quieres conversar en local o conectar un asistente de programación? Empieza con un modelo que quepa en tu equipo.
 

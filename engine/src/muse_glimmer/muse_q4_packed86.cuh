@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(256) mm_packed(const uint8_t* __restrict__ wei
                                                 const Tile* __restrict__ packed,
                                              float* __restrict__ out, int nb, int n_out,
                                              const uint8_t* second, float* out2) {
-    static_assert(Tiles == 1 || Tiles == 2);
+    static_assert(Tiles == 1 || Tiles == 2 || Tiles == 4);
     const int warp = threadIdx.y, lane = threadIdx.x;
     const int pair = warp & 3, parity = warp >> 2;
     const int group = lane >> 2, sub = lane & 3;
@@ -148,27 +148,28 @@ __global__ void __launch_bounds__(256) mm_packed(const uint8_t* __restrict__ wei
             }
         }
     }
-    __shared__ float scratch[Tiles][2][8][256];
-#pragma unroll
-    for (int tile = 0; tile < Tiles; ++tile) {
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const int i = sub * 32 + (lane ^ s);
-                scratch[tile][r][warp][i]       = acc[tile][r][s][0];
-                scratch[tile][r][warp][i + 128] = acc[tile][r][s][1];
-            }
-        }
-    }
-    __syncthreads();
+    // Stage one 8-token tile at a time so shared memory stays 16 KiB
+    // even for Tiles=2 and Tiles=4, improving SM occupancy on SM86/SM120
+    // while keeping the exact per-tile reduction tree order.
+    __shared__ float scratch[2][8][256];
     const int i = warp * 32 + lane;
     const int token = (warp & 3) * 2 + (warp >> 2);
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
+        if (tile > 0) __syncthreads();
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const auto& sum = scratch[tile][r];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int idx = sub * 32 + (lane ^ s);
+                scratch[r][warp][idx]       = acc[tile][r][s][0];
+                scratch[r][warp][idx + 128] = acc[tile][r][s][1];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const auto& sum = scratch[r];
             const float a = (sum[0][i] + sum[4][i]) + (sum[2][i] + sum[6][i]);
             const float b = (sum[1][i] + sum[5][i]) + (sum[3][i] + sum[7][i]);
             float value = a + b;
@@ -190,14 +191,19 @@ inline bool tensor8_packed86(const void* weights, const void* rows, float* y, in
                              int sm, cudaStream_t stream, const void* second, float* out2,
                              int tiles, void* scratch, size_t scratch_bytes, bool prepared = false) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-    static_assert(Tiles == 1 || Tiles == 2);
+    static_assert(Tiles == 1 || Tiles == 2 || Tiles == 4);
     if (!weights || !rows || !y || (second && !out2) ||
         (sm != 86 && sm != 120) || n_in <= 0 || n_in % 256 || n_out <= 0 || n_out % 8 ||
         ((uintptr_t)weights & 15) || ((uintptr_t)rows & 3) || ((uintptr_t)second & 15) ||
         tiles < 1 || tiles > 16 || (tiles > 1 && n_out / 8 > 65535)) return false;
+    if constexpr (Tiles == 4) {
+        if (tiles % 4 != 0)
+            return tensor8_packed86<Native, 2, Triple>(
+                weights, rows, y, n_in, n_out, sm, stream, second, out2, tiles, scratch, scratch_bytes, prepared);
+    }
     if (n_out % 16 || n_out / 16 > 65535 || tiles % Tiles || n_in / 256 > 65535 ||
         !scratch || ((uintptr_t)scratch & 15) || scratch_bytes < packed86::bytes(n_in, tiles))
-        return tensor8_factor86<false, Native, Tiles>(
+        return tensor8_factor86<false, Native, (Tiles == 4 ? 2 : Tiles)>(
             weights, rows, y, n_in, n_out, sm, stream, second, out2, tiles);
     auto* packed = static_cast<packed86::Tile*>(scratch);
     if (!prepared && Triple && !(tiles & 1)) {

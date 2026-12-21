@@ -41,6 +41,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -414,6 +415,22 @@ struct Serve {
         std::string err;
         const bool greedy = smp.temperature <= 0 && smp.repeat == 1 && smp.freq == 0 && smp.present == 0 &&
                             !std::getenv("STRATA_MUSE_FULL_LOGITS");
+        const char* lookup = std::getenv("STRATA_MUSE_LOOKUP");
+        const char* ngram_overlap_env = std::getenv("STRATA_MUSE_NGRAM_OVERLAP");
+        const bool ngram_overlap = !ngram_overlap_env || std::strcmp(ngram_overlap_env, "0") != 0;
+        MuseNgramCache cache;
+        std::future<void> ngram_prewarm;
+        struct PrewarmJoin {
+            std::future<void>& f;
+            ~PrewarmJoin() {
+                if (f.valid()) f.wait();
+            }
+        } prewarm_guard{ngram_prewarm};
+        if (ngram_overlap && greedy && ids.size() >= 4 && (!lookup || std::strcmp(lookup, "0") != 0)) {
+            ngram_prewarm = std::async(std::launch::async, [&cache, &ids]() {
+                cache.prewarm(ids);
+            });
+        }
         int64_t picked = -1;
         auto next = [&](int64_t id) {
             return greedy ? m.step_top1(id, logits, picked, err) : m.step(id, logits, err);
@@ -454,9 +471,8 @@ struct Serve {
         const bool serial = neural && m.serial_verification();
         size_t memory_offers = 0, memory_delivered = 0, extra_tiles = 0;
         size_t candidate = 0, compared = 0, matches = 0, neural_offers = 0, ngrams = 0;
-        const char* lookup = std::getenv("STRATA_MUSE_LOOKUP");
         const bool fallback = neural && (!lookup || std::strcmp(lookup, "0") != 0);
-        MuseNgramCache cache;
+        if (ngram_prewarm.valid()) ngram_prewarm.get();
         const char* finish = "length";
         const auto d0 = Clock::now();
         for (;;) {
@@ -522,8 +538,14 @@ struct Serve {
                     const size_t tiles = std::min({size_t((max_new-produced-1)/width+1),
                         size_t(ctx-m.position())/width, m.verify_capacity()/width, Runner::kMaxVerifySpan/width});
                     if (tiles > 1) {
+                        const size_t pipe_min = [] {
+                            const char* v = std::getenv("STRATA_MUSE_PIPELINE_MIN");
+                            if (!v || !*v) return size_t(16);
+                            const int n = std::atoi(v);
+                            return (n >= 3 && n <= 32) ? size_t(n) : size_t(16);
+                        }();
                         int64_t longer[Runner::kMaxVerifySpan];
-                        if (cache.propose(hist, {longer, tiles*width}, 16) &&
+                        if (cache.propose(hist, {longer, tiles*width}, pipe_min) &&
                             std::equal(proposal,proposal+width,longer)) {
                             extra_tiles += tiles - 1;
                             width *= tiles;

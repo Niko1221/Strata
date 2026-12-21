@@ -1,26 +1,26 @@
 {
-  "_about": "Hakua 0.13.1 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
-  "tag": "v0.13.1",
-  "product_version": "0.13.1",
-  "control_version": "0.13.1",
-  "engine_version": "0.13.1",
+  "_about": "Hakua 0.13.2 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
+  "tag": "v0.13.2",
+  "product_version": "0.13.2",
+  "control_version": "0.13.2",
+  "engine_version": "0.13.2",
   "planned_families": [
     "ling32"
   ],
   "distribution": "unsigned-manual",
   "windows_qualified": false,
   "additional_assets": [
-    "Strata-All-in-One-v0.13.1-windows-x64-cuda135.zip",
-    "Strata-0.13.1-ubuntu-x86_64-cuda135-flash-next.tar.gz",
-    "Strata-0.13.1-ubuntu-x86_64-cuda135-q4-lite.tar.gz"
+    "Strata-All-in-One-v0.13.2-windows-x64-cuda135.zip",
+    "Strata-0.13.2-ubuntu-x86_64-cuda135-flash-next.tar.gz",
+    "Strata-0.13.2-ubuntu-x86_64-cuda135-q4-lite.tar.gz"
   ],
   "additional_assets_qualified": false,
   "installer_names": [
-    "Strata-0.13.1-windows-x64-setup.exe"
+    "Strata-0.13.2-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.13.1-windows-x64-setup.exe",
-    "Strata-0.13.1-windows-x64-portable.zip",
+    "Strata-0.13.2-windows-x64-setup.exe",
+    "Strata-0.13.2-windows-x64-portable.zip",
     "SHA256SUMS"
   ],
   "upstream": {
@@ -558,8 +558,8 @@
       ]
     }
   ],
-  "terminal_version": "0.13.1",
-  "engine_source_version": "0.13.1",
+  "terminal_version": "0.13.2",
+  "engine_source_version": "0.13.2",
   "status": "unreleased",
   "upstream_patch": {
     "tag": "v0.2.37",

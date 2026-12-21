@@ -25,10 +25,16 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, h
 }  // namespace ncpdl
 #else
 #include <cuda_runtime.h>
+#include <cstdint>
 
 namespace ncpdl {
 
 inline int g_on = 0;  // set once at load by the engine (sm >= 90 && NCX_PDL != 0)
+
+struct CompatSignal {
+    uint32_t epoch;
+    uint32_t pad[3];
+};
 
 __device__ __forceinline__ void wait() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -38,6 +44,40 @@ __device__ __forceinline__ void wait() {
 __device__ __forceinline__ void trigger() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+// SM86 programmatic PDL compatibility layer (dual-stream acquire/release with __nanosleep backoff).
+__device__ __forceinline__ void wait_compat(const CompatSignal* sig, uint32_t expected_epoch) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    (void) sig; (void) expected_epoch;
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (!sig) return;
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        uint32_t cur = 0u;
+        do {
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&sig->epoch) : "memory");
+            if (cur >= expected_epoch) break;
+            __nanosleep(64);
+        } while (true);
+    }
+    __syncthreads();
+#else
+    (void) sig; (void) expected_epoch;
+#endif
+}
+__device__ __forceinline__ void signal_compat(CompatSignal* sig, uint32_t epoch) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    (void) sig; (void) epoch;
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (!sig) return;
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&sig->epoch), "r"(epoch) : "memory");
+    }
+#else
+    (void) sig; (void) epoch;
 #endif
 }
 
