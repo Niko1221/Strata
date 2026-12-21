@@ -1425,6 +1425,12 @@ struct Engine {
     ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
+    // DualGPU: sampling without copying the 262K logits: after the row maxima are known, the entries within `cut` of each row's best
+    static constexpr int CAND_CAP = 512;
+    int32_t* d_cand_cnt = nullptr; int32_t* d_cand_ids = nullptr; float* d_cand_val = nullptr;
+    int h_cand_cnt[8] = {}; std::vector<int32_t> h_cand_ids; std::vector<float> h_cand_val;
+    void row_cands(int n, float cut, bool have_max);
+    void row_vals(int n, const int* ids, float* lg, float* mx);  // after argmax_rows: the logit of ids[i] and the best logit of row i
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
     bool load(const std::string& path, int ctx, int tmax);
@@ -3993,7 +3999,7 @@ void Engine::forward(const int* ids, int T) {
     }
     pmark("start");
     kv_ensure(pos + T);
-    if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
+    if (peer) peer->begin_token(T, CLAMP, st, pos + T);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
@@ -4200,7 +4206,10 @@ void Engine::forward(const int* ids, int T) {
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
-                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                else {
+                    peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                    if (peer->has_cpu()) peer->run_cpu(l.moe_slot, T, d_topk_ids, d_latent, xs, st, CLAMP, d_e8p);  // DualGPU hybrid plan: the experts left in host RAM
+                }
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1))

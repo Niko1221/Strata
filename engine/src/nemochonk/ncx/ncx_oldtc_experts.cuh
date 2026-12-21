@@ -257,10 +257,13 @@ static int g_grouped_h_on = 0;  // arch table grouped_f16 / NCX_GROUPED_F16
 // true when the FP16 grouped path ran (same preconditions as launch_expert_pairs_grouped)
 static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                           ExpertScratch& sc, cudaStream_t st) {
-    if (!g_grouped_h_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     static GroupedScratchH scratch[16];
     static bool attrs[16] = {};
     const int dev = grouped_device();
+    // DualGPU: the peer card named by set_grouped_f16_dev (a Volta / Turing V100 next to an sm_80+ GPU0) runs this path even when GPU0's arch table has it off
+    static const bool peer_no_grouped = std::getenv("NCX_PEER_NO_GROUPED") != nullptr;  // that card then takes the per-pair kernels (no grouped path at all)
+    if (!(g_grouped_h_on || (dev == g_grouped_h_dev && !peer_no_grouped)) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    { static bool said = false; if (!said && dev == g_grouped_h_dev) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active on device %d (FP16 wmma)\n", dev); } }
     auto& g_gsh = scratch[dev];
     bool& g_grouped_h_attr = attrs[dev];
     if (!g_grouped_h_attr) {

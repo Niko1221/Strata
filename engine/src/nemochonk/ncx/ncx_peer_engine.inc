@@ -89,6 +89,13 @@ void Engine::setup_experts_peer() {
         one_card("the experts do not fit the two cards");
         return;
     }
+    peer->pc_set_reserve(reserve0);
+    if (!kv_elastic)  // DualGPU: the part of the KV buffers the context has not reached holds RAM experts in use (promotion cache)
+        for (auto& l : L) if (l.mixer == 2 && l.dsa.kc) {
+            peer->pc_add_region(l.dsa.kc, (size_t)max_ctx * ATT_HD * 2, (size_t)ATT_HD * 2);
+            peer->pc_add_region(l.dsa.vc, (size_t)max_ctx * ATT_HD * 2, (size_t)ATT_HD * 2);
+            peer->pc_add_region(l.dsa.ikc, (size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2);
+        }
     ncx::ExpDesc* d_tab0 = nullptr;
     if (!peer->load_shards(pack, pp, d_tab0, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
     CK(cudaSetDevice(0));

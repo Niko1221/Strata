@@ -308,6 +308,29 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
+// DualGPU: the same draw as ncx_sample from the candidates the GPU kept (every logit within the cut of the row's best)
+static int ncx_sample_cands(const int32_t* ids, const float* vals, int n, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    static thread_local std::vector<int> ord;
+    ord.resize((size_t)n);
+    for (int i = 0; i < n; ++i) ord[(size_t)i] = i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return vals[a] > vals[b] || (vals[a] == vals[b] && ids[a] < ids[b]); });
+    if (top_k > 0) n = std::min(n, top_k);
+    static thread_local std::vector<double> p;
+    p.resize((size_t)n);
+    const double mx = vals[ord[0]];
+    double sum = 0;
+    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((vals[ord[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
+    for (int i = 0; i < n; ++i) p[(size_t)i] /= sum;
+    int keep = n;
+    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return ids[ord[(size_t)i]]; }
+    return ids[ord[0]];
+}
+
 static std::string ncx_pct_decode(const std::string& s) {
     std::string o;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -462,6 +485,27 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         cks.push_back(std::move(c));
     };
 
+    struct VisEnt { uint64_t h, b; std::vector<uint16_t> emb; int gh, gw; uint64_t used; };
+    std::vector<VisEnt> vcache;  // DualGPU: encoded pictures by file bytes (the server writes a new file per request), 32 kept
+    auto ncx_vis_get = [&](const std::string& pth, uint64_t h, uint64_t b) -> const VisEnt* {  // nullptr after printing ERR
+        if (h || b) for (auto& v : vcache) if (v.h == h && v.b == b) { v.used = ++clock; return &v; }
+        std::vector<float> chw;
+        int ih = 0, iw = 0, gh = 0, gw = 0;
+        std::string verr;
+        std::vector<uint16_t> emb;
+        if (!vis || !ncx_load_image_rgb(pth, 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+            std::printf("ERR image_failed %s\n", verr.c_str());
+            return nullptr;
+        }
+        if (!(h || b)) { static VisEnt tmp; tmp = VisEnt{0, 0, std::move(emb), gh, gw, 0}; return &tmp; }  // file not hashed: not cached
+        if (vcache.size() >= 32) {
+            size_t v = 0;
+            for (size_t i = 1; i < vcache.size(); ++i) if (vcache[i].used < vcache[v].used) v = i;
+            vcache.erase(vcache.begin() + (long)v);
+        }
+        vcache.push_back(VisEnt{h, b, std::move(emb), gh, gw, ++clock});
+        return &vcache.back();
+    };
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
@@ -541,6 +585,30 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     req_img_b[k] = 0;
                 }
             }
+            // DualGPU: the server writes one [IMG] per picture (our chat template): each becomes its picture's own layout (rows of [IMG],
+            // [IMG_BREAK], [IMG_END]) before the prefix match, so the tokens are the same as when the full layout is sent. Encoded pictures are
+            // kept by file bytes (vcache, 32), so a later step of the same chat does not encode them again.
+            size_t n10 = 0, n13 = 0;
+            for (int t : ids) { n10 += (t == 10); n13 += (t == 13); }
+            if (n13 == 0 && n10 == image_paths.size()) {
+                std::vector<int> grown;
+                grown.reserve(ids.size() + 4096);
+                size_t k = 0;
+                bool bad = false;
+                for (int t : ids) {
+                    if (t == 10) {
+                        const VisEnt* v = ncx_vis_get(image_paths[k], req_img_h[k], req_img_b[k]);
+                        if (!v) { bad = true; break; }
+                        std::vector<int> lay, er;
+                        ncx_vision_image_tokens(v->gh, v->gw, lay, er);
+                        grown.insert(grown.end(), lay.begin(), lay.end());
+                        ++k;
+                    } else grown.push_back(t);
+                }
+                if (bad) { std::fflush(stdout); continue; }
+                if ((int)grown.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+                ids.swap(grown);
+            }
         }
         if (prefix_cache) {
             for (auto& c : cks) {
@@ -578,18 +646,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             size_t total_new = 0;
             bool bad = false;
             for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                    std::printf("ERR image_failed %s\n", verr.c_str());
-                    bad = true;
-                    break;
-                }
-                const int nt = gh * gw;
+                const VisEnt* v = ncx_vis_get(image_paths[k], req_img_h[k], req_img_b[k]);  // DualGPU: encoded-picture cache
+                if (!v) { bad = true; break; }
+                const int nt = v->gh * v->gw;
                 total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
+                all.insert(all.end(), v->emb.begin(), v->emb.end());
                 new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
             }
             if (bad) { std::fflush(stdout); continue; }
@@ -699,10 +760,24 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             continue;
         }
         // ---- decode ----
+        static const bool gpu_cands = !std::getenv("NCX_SAMPLE_CPU");
+        const float cand_cut = 20.f * std::max(temp, 0.05f);
+        auto sample_row = [&](int r) -> int {  // row r of the logits; its candidates were fetched by row_cands
+            const int cnt = e.h_cand_cnt[r];
+            if (cnt < 1 || cnt > Engine::CAND_CAP) {  // a flat row: the full copy and sort
+                CK(cudaMemcpy(row.data(), e.d_logits + (size_t)r * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            }
+            return ncx_sample_cands(e.h_cand_ids.data() + (size_t)r * Engine::CAND_CAP, e.h_cand_val.data() + (size_t)r * Engine::CAND_CAP, cnt, temp, top_p, min_p, top_k, rng);
+        };
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            if (!gpu_cands) {
+                CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            }
+            e.row_cands(1, cand_cut, false);
+            return sample_row(0);
         };
         int next = pick();
         int gen_cnt = 0;
@@ -712,7 +787,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        static const bool spec_sampled = !std::getenv("NCX_SPEC_GREEDY_ONLY");  // DualGPU: drafts are verified under sampling too (a draft is kept when the model's own draw is that token)
+        if (g_serve_spec && (temp <= 0.f || (spec_sampled && gpu_cands))) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
@@ -733,6 +809,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 }
             }
             S.set_prediction(pred);
+            if (temp > 0.f) { S.sample = sample_row; S.sample_cut = cand_cut; } else S.sample = nullptr;
             S.begin(ids, next);
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
@@ -766,6 +843,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2];
             mtp_emitted = S.st.emitted;
             next = -1;
+            std::fprintf(stderr, "[ncx] spec cost: window ms T1 %.2f T2 %.2f T3 %.2f T4 %.2f T5 %.2f, mtp draft %.2f ms, draft %.0f ms + verify %.0f ms in all (temp %.2f)\n", S.cw[1], S.cw[2], S.cw[3], S.cw[4],
+                         S.cw[5], S.mtp_draft_ms, 1e3 * S.st.t_draft, 1e3 * S.st.t_verify, (double)temp);
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
         }
         while (next >= 0 && gen_cnt < max_new) {

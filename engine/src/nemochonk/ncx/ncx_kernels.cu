@@ -439,10 +439,12 @@ static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
 void set_grouped_f16(bool) {}
+void set_grouped_f16_dev(int) {}
 static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
+void set_grouped_f16_dev(int dev) { g_grouped_h_dev = dev; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
@@ -484,7 +486,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (np <= 0) return;
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
-    if (!g_grouped_dp4a && launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if ((!g_grouped_dp4a || on_grouped_h_dev()) && launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
@@ -1074,6 +1076,21 @@ __global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restr
         top_pos[blockIdx.x * 8 + tid] = si[tid];
         top_val[blockIdx.x * 8 + tid] = sv[tid];
     }
+}
+// DualGPU: sampling candidates of one logits row: every entry >= max - cut, at most cap of them (cnt may exceed cap = overflow, the caller falls back)
+__global__ void k_row_cands(const float* __restrict__ lg, int n, const float* __restrict__ mx, float cut, int cap, int* cnt, int* __restrict__ ids, float* __restrict__ vals) {
+    const float thr = *mx - cut;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = lg[i];
+        if (v >= thr) {
+            const int p = atomicAdd(cnt, 1);
+            if (p < cap) { ids[p] = i; vals[p] = v; }
+        }
+    }
+}
+void launch_row_cands(const float* lg, int n, const float* d_mx, float cut, int cap, int* d_cnt, int* d_ids, float* d_vals, cudaStream_t st) {
+    cudaMemsetAsync(d_cnt, 0, 4, st);
+    k_row_cands<<<128, 256, 0, st>>>(lg, n, d_mx, cut, cap, d_cnt, d_ids, d_vals);
 }
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st) {
     k_top8_softmax<<<rows, 256, 0, st>>>(lg, n, top_pos, top_val, pmax);

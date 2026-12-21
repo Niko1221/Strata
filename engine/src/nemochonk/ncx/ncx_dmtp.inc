@@ -557,6 +557,26 @@ void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
 }
 
+void Engine::row_cands(int n, float cut, bool have_max) {
+    if (!d_cand_cnt) {
+        CK(cudaMalloc(&d_cand_cnt, 8 * 4)); CK(cudaMalloc(&d_cand_ids, (size_t)8 * CAND_CAP * 4)); CK(cudaMalloc(&d_cand_val, (size_t)8 * CAND_CAP * 4));
+        h_cand_ids.resize((size_t)8 * CAND_CAP); h_cand_val.resize((size_t)8 * CAND_CAP);
+    }
+    if (!have_max) for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
+    for (int i = 0; i < n; ++i)
+        ncx::launch_row_cands(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_val + i, cut, CAND_CAP, d_cand_cnt + i, d_cand_ids + (size_t)i * CAND_CAP, d_cand_val + (size_t)i * CAND_CAP, st);
+    CK(cudaMemcpyAsync(h_cand_cnt, d_cand_cnt, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(h_cand_ids.data(), d_cand_ids, (size_t)n * CAND_CAP * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(h_cand_val.data(), d_cand_val, (size_t)n * CAND_CAP * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+}
+
+void Engine::row_vals(int n, const int* ids, float* lg, float* mx) {
+    for (int i = 0; i < n; ++i) CK(cudaMemcpyAsync(lg + i, d_logits + (size_t)i * VOCAB + (size_t)ids[i], 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(mx, d_amax_val, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+}
+
 // greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)
 int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec) {
     Mtp& m = mtp;

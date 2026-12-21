@@ -242,6 +242,8 @@ struct Spec2 {
         double t_draft = 0, t_verify = 0;
     } st;
 
+    float sample_cut = 20.f;
+    std::function<int(int)> sample;  // DualGPU: temperature > 0: the token sampled from row i of the window (rows are asked in order, never past the first rejected draft)
     explicit Spec2(Engine& eng) : e(eng) {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;
@@ -668,8 +670,52 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.logits(0, K + 1);
         e.argmax_rows(K + 1, am);
     }
+    const bool sampling = (bool)S.sample;
+    if (sampling) {  // each row's token is drawn from the model's own distribution, in order; a draft is kept when the draw is that token (exactly plain sampling)
+        e.row_cands(K + 1, S.sample_cut, true);
+        for (int j = 0; j <= K; ++j) {
+            am[j] = S.sample(j);
+            if (j < K && am[j] != chain[(size_t)j]) break;
+        }
+    }
     int n_acc = 0;
-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+    {
+        // lenient acceptance (NCX_SPEC_LENIENT=<logit margin>): a draft within the margin of the row's best token is kept. Guards: after a kept
+        // draft that was not the best token the next NCX_SPEC_LENIENT_COOLDOWN tokens must be the best one, and no lenient draft may complete a
+        // 4-token sequence already written in this answer.
+        static const float len_margin = std::getenv("NCX_SPEC_LENIENT") ? (float)std::atof(std::getenv("NCX_SPEC_LENIENT")) : 0.f;
+        static const int len_cool = std::getenv("NCX_SPEC_LENIENT_COOLDOWN") ? std::atoi(std::getenv("NCX_SPEC_LENIENT_COOLDOWN")) : 2;
+        static std::vector<int> len_hist;
+        static int len_since = 1000;
+        static uint64_t len_kept = 0, len_seen = 0;
+        if (S.st.cycles <= 1) { len_hist.clear(); len_since = 1000; }
+        auto would_repeat = [&](int tok) {
+            const size_t n = 4;
+            if (len_hist.size() < n) return false;
+            const size_t tail = len_hist.size() - (n - 1);
+            for (size_t p = 0; p + n <= len_hist.size(); ++p)
+                if (len_hist[p + n - 1] == tok && std::equal(len_hist.begin() + p, len_hist.begin() + p + n - 1, len_hist.begin() + tail)) return true;
+            return false;
+        };
+        float lg[8] = {}, mx[8] = {};
+        const bool lenient = len_margin > 0.f && K > 0 && src == 2 && !sampling;
+        if (lenient) e.row_vals(K, chain.data(), lg, mx);
+        while (n_acc < K) {
+            const int tok = chain[(size_t)n_acc];
+            const bool best = am[n_acc] == tok;
+            bool keep = best;
+            if (!best && lenient && tok != EOS && len_since >= len_cool && lg[n_acc] >= mx[n_acc] - len_margin && !would_repeat(tok)) keep = true;
+            if (!keep) break;
+            if (lenient) { ++len_seen; if (!best) ++len_kept; }
+            len_since = best ? len_since + 1 : 0;
+            len_hist.push_back(tok);
+            ++n_acc;
+        }
+        len_hist.push_back(am[n_acc]);  // the bonus token of this cycle
+        ++len_since;
+        if (len_hist.size() > 4096) len_hist.erase(len_hist.begin(), len_hist.begin() + 2048);
+        if (lenient && (S.st.cycles % 200) == 0) std::fprintf(stderr, "[ncx] spec lenient: %llu of %llu kept drafts were not the best token\n", (unsigned long long)len_kept, (unsigned long long)len_seen);
+    }
     // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
     // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
     for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }

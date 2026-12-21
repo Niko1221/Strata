@@ -250,6 +250,12 @@ struct GroupedScratch {
 static GroupedScratch g_gs[16];
 static bool g_grouped_attr[16] = {};
 #include "ncx_expert_grouped_dp4a.inc"
+static int g_grouped_h_dev = -1;  // DualGPU: device that runs the FP16 grouped path instead (a Volta / Turing peer card), see ncx_oldtc_experts.cuh
+static bool on_grouped_h_dev() {
+    if (g_grouped_h_dev < 0) return false;
+    int d = 0;
+    return cudaGetDevice(&d) == cudaSuccess && d == g_grouped_h_dev;
+}
 
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
@@ -268,6 +274,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     int gdev = 0;
     cudaGetDevice(&gdev);
     gdev &= 15;
+    if (gdev == g_grouped_h_dev) return false;  // DualGPU: no TF32 / INT8 mma below sm_80 (the peer V100 runs the FP16 grouped path)
     GroupedScratch& gs = g_gs[gdev];
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
 #if defined(STRATA_USE_HIP)
