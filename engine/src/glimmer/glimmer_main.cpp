@@ -59,11 +59,13 @@ private:
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            const bool is_quit = (line == "QUIT");
             {
                 std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(line);
+                q_.push_back(std::move(line));
             }
             cv_.notify_one();
+            if (is_quit) break;
         }
         eof_ = true;
         cv_.notify_all();
@@ -278,6 +280,10 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         else if (k == "top_p") r.smp.top_p = static_cast<float>(std::atof(v.c_str()));
         else if (k == "top_k") r.smp.top_k = std::atoi(v.c_str());
         else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "penalty_repeat") r.smp.penalty_repeat = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "penalty_freq") r.smp.penalty_freq = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "penalty_present") r.smp.penalty_present = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "penalty_last_n") r.smp.penalty_last_n = std::atoi(v.c_str());
         else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
         else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
@@ -524,7 +530,19 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 }
                 std::fflush(stdout);
                 return !control();
-            }, gen_pos0);
+            }, gen_pos0,
+            [&](int done, int total, double elapsed_ms) -> bool {
+                if (control()) return false;
+                if (!emitted_resume && stats.cached_tokens > 0) {
+                    std::printf("RESUME %d\n", stats.cached_tokens);
+                    emitted_resume = true;
+                }
+                const int worked = std::max(0, done - stats.cached_tokens);
+                const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
+                std::printf("PP %d %d %.1f %.1f\n", done, total, elapsed_ms, tok_s);
+                std::fflush(stdout);
+                return !control();
+            });
 
         if (!emitted_resume && stats.cached_tokens > 0) {
             std::printf("RESUME %d\n", stats.cached_tokens);
@@ -533,8 +551,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
         const double prompt_ms = stats.pp_s * 1000.0;
         const double decode_ms = stats.decode_s * 1000.0;
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %d\n",
-                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish, stats.cached_tokens);
+        std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
+                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish,
+                    stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
         std::fflush(stdout);
         if (quit) return 0;
     }
@@ -718,6 +737,10 @@ int main(int argc, char** argv) {
                 if (get_json_num(line, "top_k", v)) opts.top_k = static_cast<int>(v);
                 if (get_json_num(line, "top_p", v)) opts.top_p = static_cast<float>(v);
                 if (get_json_num(line, "min_p", v)) opts.min_p = static_cast<float>(v);
+                if (get_json_num(line, "penalty_repeat", v)) opts.penalty_repeat = static_cast<float>(v);
+                if (get_json_num(line, "penalty_freq", v)) opts.penalty_freq = static_cast<float>(v);
+                if (get_json_num(line, "penalty_present", v)) opts.penalty_present = static_cast<float>(v);
+                if (get_json_num(line, "penalty_last_n", v)) opts.penalty_last_n = static_cast<int>(v);
                 if (get_json_num(line, "seed", v)) opts.seed = static_cast<uint64_t>(v);
                 const bool stream = get_json_bool(line, "stream", false);
                 const bool feedback = get_json_bool(line, "feedback", false);

@@ -436,6 +436,20 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
                          [("reasoning", "saw <tool_call>not a call</tool_call> in docs"),
                           ("content", "Done.")])
 
+    def test_call_in_reasoning_preserves_declared_string(self):
+        tools = [{"name": "emit", "parameters": {"type": "object", "properties": {
+            "flag": {"type": "string"}, "raw": {"type": "string"}}}}]
+        text = (" to=self" + MSG + "thinking"
+                '<atem:function_calls><atem:invoke name="emit">'
+                '<atem:parameter name="flag">true</atem:parameter>'
+                '<atem:parameter name="raw">{"k": 1}</atem:parameter>'
+                '</atem:invoke></atem:function_calls><|eot|>')
+        p = MuseOutputParser(tools=tools)
+        ev = p.feed(text) + p.finish()
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls],
+                         [("emit", {"flag": "true", "raw": '{"k": 1}'})])
+
 
 if __name__ == "__main__":
     unittest.main()

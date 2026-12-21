@@ -18,9 +18,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace strata::glimmer {
 
@@ -414,6 +416,13 @@ struct GlimmerEngine::Impl {
     int h_emb_busy_dev = 0;
     std::vector<float> h_logits;
     std::vector<int32_t> h_ids;
+    int32_t* d_pen_rows = nullptr;
+    int32_t* d_pen_ids = nullptr;
+    int32_t* d_pen_cnts = nullptr;
+    int pen_cap = 0;
+    std::vector<int32_t> h_pen_rows;
+    std::vector<int32_t> h_pen_ids;
+    std::vector<int32_t> h_pen_cnts;
     std::vector<int32_t> cached_prompt;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
@@ -903,6 +912,13 @@ struct GlimmerEngine::Impl {
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
+        if (d_pen_rows || d_pen_ids || d_pen_cnts) {
+            cudaSetDevice(model.num_gpus - 1);
+            if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
+            if (d_pen_ids) { cudaFree(d_pen_ids); d_pen_ids = nullptr; }
+            if (d_pen_cnts) { cudaFree(d_pen_cnts); d_pen_cnts = nullptr; }
+            pen_cap = 0;
+        }
         ev_op0.reset();
         ev_op1.reset();
         ev_tap.reset();
@@ -1644,6 +1660,80 @@ struct GlimmerEngine::Impl {
         kv_mapped_tokens = target_tokens;
     }
 
+    void ensure_pen_buf(int td, int need) {
+        if (need <= pen_cap) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[td].stream));
+        if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
+        if (d_pen_ids) { cudaFree(d_pen_ids); d_pen_ids = nullptr; }
+        if (d_pen_cnts) { cudaFree(d_pen_cnts); d_pen_cnts = nullptr; }
+        const int new_cap = std::max(need, pen_cap > 0 ? pen_cap * 2 : 1024);
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_rows, static_cast<size_t>(new_cap) * sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_ids, static_cast<size_t>(new_cap) * sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_cnts, static_cast<size_t>(new_cap) * sizeof(int32_t)));
+        pen_cap = new_cap;
+    }
+
+    void apply_penalties_gpu(int base_row, int n_rows, const std::vector<int32_t>& hist,
+                             const int32_t* extra_draft, const SampleOptions& opts) {
+        if (!opts.penalties_active() || n_rows <= 0) return;
+        const int vocab = model.cfg.vocab_size;
+        const int last_n = opts.penalty_last_n;
+        auto elem_at = [&](size_t idx) -> int32_t {
+            return (idx < hist.size()) ? hist[idx] : extra_draft[1 + (idx - hist.size())];
+        };
+        size_t win_start = (last_n < 0 || static_cast<size_t>(last_n) >= hist.size())
+                               ? 0
+                               : (hist.size() - static_cast<size_t>(last_n));
+        size_t win_end = hist.size();
+        std::unordered_map<int32_t, int32_t> counts;
+        counts.reserve(std::min<size_t>((win_end - win_start) + static_cast<size_t>(n_rows), 4096u));
+        for (size_t i = win_start; i < win_end; ++i) {
+            const int32_t id = elem_at(i);
+            if (id >= 0 && id < vocab) ++counts[id];
+        }
+        h_pen_rows.clear();
+        h_pen_ids.clear();
+        h_pen_cnts.clear();
+        const size_t est = std::min<size_t>(counts.size() * static_cast<size_t>(n_rows) + static_cast<size_t>(n_rows), 65536u);
+        h_pen_rows.reserve(est);
+        h_pen_ids.reserve(est);
+        h_pen_cnts.reserve(est);
+        for (int r = 0; r < n_rows; ++r) {
+            if (r > 0 && extra_draft != nullptr) {
+                const int32_t push_id = elem_at(win_end++);
+                if (push_id >= 0 && push_id < vocab) ++counts[push_id];
+                if (last_n >= 0 && (win_end - win_start) > static_cast<size_t>(last_n)) {
+                    const int32_t pop_id = elem_at(win_start++);
+                    if (pop_id >= 0 && pop_id < vocab) {
+                        auto it = counts.find(pop_id);
+                        if (it != counts.end()) {
+                            if (--it->second <= 0) counts.erase(it);
+                        }
+                    }
+                }
+            }
+            for (const auto& kv : counts) {
+                h_pen_rows.push_back(base_row + r);
+                h_pen_ids.push_back(kv.first);
+                h_pen_cnts.push_back(kv.second);
+            }
+        }
+        const int n_entries = static_cast<int>(h_pen_ids.size());
+        if (n_entries <= 0) return;
+        const int td = model.num_gpus - 1;
+        auto& w = ws[td];
+        ensure_pen_buf(td, n_entries);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        const size_t bytes = static_cast<size_t>(n_entries) * sizeof(int32_t);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_rows, h_pen_rows.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_ids, h_pen_ids.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_cnts, h_pen_cnts.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        kernels::k_apply_penalties_sparse<<<(n_entries + 255) / 256, 256, 0, w.stream>>>(
+            w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries,
+            opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
+    }
+
     int32_t next_token(int row_idx, const SampleOptions& opts, std::mt19937_64& rng) {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
@@ -2040,7 +2130,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     const std::vector<int32_t>& prompt_ids, int max_tokens,
     const SampleOptions& opts, bool reuse_prefix,
     RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
-    int pos0_override) {
+    int pos0_override,
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -2117,11 +2208,42 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
+        if (on_prefill) {
+            const int td = impl_->model.num_gpus - 1;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (need_taps && impl_->model.draft_device != td) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+            }
+            const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                impl_->cached_prompt.clear();
+                impl_->target_swa_oldest = 0;
+                impl_->draft_kv_oldest = 0;
+                impl_->draft_kv_valid_from = 0;
+                stats.pp_s = now_sec() - t_setup_done;
+                stats.wall_s = now_sec() - t_start;
+                return {};
+            }
+        }
+    }
+
+    const bool pen_on = opts.penalties_active();
+    std::vector<int32_t> pen_hist;
+    if (pen_on) {
+        const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
+        const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+        if (counts_prompt || prompt_ids.empty()) pen_hist = prompt_ids;
+        else pen_hist.push_back(prompt_ids.back());
     }
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     const uint64_t ze_seed = opts.seed ? opts.seed : 42ULL;
     const int last_logit_row = (use_dflash && last_T > 0 && last_T <= Impl::kMaxDraft) ? (last_T - 1) : 0;
+    if (pen_on) {
+        impl_->apply_penalties_gpu(last_logit_row, 1, pen_hist, nullptr, opts);
+    }
     int32_t tok = 0;
     if (impl_->use_ze_spec && opts.temperature > 0.0f) {
         const int td = impl_->model.num_gpus - 1;
@@ -2139,6 +2261,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     } else {
         tok = impl_->next_token(last_logit_row, opts, rng);
     }
+    if (pen_on) pen_hist.push_back(tok);
 
     const double t_pp_done = now_sec();
     stats.pp_s = t_pp_done - t_setup_done;
@@ -2196,6 +2319,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             const double t1 = prof ? now_sec() : 0.0;
             impl_->ensure_kv_mapped(pos + impl_->model.df_cfg.block_size);
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
+            if (pen_on) {
+                impl_->apply_penalties_gpu(0, impl_->model.df_cfg.block_size, pen_hist, draft_ids.data(), opts);
+            }
             int accepted = 0;
             std::vector<int32_t> verified;
             if (opts.temperature <= 0.0f) {
@@ -2212,6 +2338,8 @@ std::vector<int32_t> GlimmerEngine::generate(
                 verified = impl_->verify_tokens_leviathan(
                     impl_->model.df_cfg.block_size, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
             }
+            stats.drafts_offered += (impl_->model.df_cfg.block_size - 1);
+            stats.drafts_accepted += accepted;
             if (from_suffix) suffix_accepted += accepted;
             const double t2 = prof ? now_sec() : 0.0;
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
@@ -2233,6 +2361,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 if (static_cast<int>(generated.size()) < max_tokens) {
                     generated.push_back(t);
                     step_tokens.push_back(t);
+                    if (pen_on) pen_hist.push_back(t);
                 }
                 tok = t;
                 if (t == cfg.eos_id || t == cfg.eot_id) { hit_eos = true; break; }
@@ -2250,8 +2379,12 @@ std::vector<int32_t> GlimmerEngine::generate(
                tok != cfg.eos_id && tok != cfg.eot_id) {
             impl_->forward_target(&tok, 1, pos, true, false);
             ++pos;
+            if (pen_on) {
+                impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
+            }
             tok = impl_->next_token(0, opts, rng);
             generated.push_back(tok);
+            if (pen_on) pen_hist.push_back(tok);
             ++stats.rounds;
             if (on_delta && !on_delta({tok})) break;
         }

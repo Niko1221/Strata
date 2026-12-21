@@ -155,6 +155,16 @@ inline float fp16_bits_to_f32(uint16_t h) {
     return f;
 }
 
+inline uint16_t f32_to_bf16_rne(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+    }
+    const uint32_t round_bias = 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + round_bias) >> 16);
+}
+
 inline void convert_to_f32(uint32_t ggml_type, const uint8_t* src, float* dst, int64_t count) {
     if (ggml_type == 0) { // F32
         std::memcpy(dst, src, static_cast<size_t>(count) * 4);
@@ -264,6 +274,69 @@ public:
         m.bytes = raw.size();
         m.device = dev;
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
+        return m;
+    }
+
+    GpuMatrix load_selector_bf16(const strata::GgufModel& gm, const std::string& name, int dev,
+                                 int expected_in, int expected_out) {
+        size_t shard_idx = 0;
+        const strata::TensorInfo* ti = gm.find(name, &shard_idx);
+        if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
+        if (ti->shape.size() != 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        const int n_in = static_cast<int>(ti->shape[0]);
+        const int n_out = static_cast<int>(ti->shape[1]);
+        if (n_in != expected_in || n_out != expected_out) {
+            throw std::runtime_error("Unexpected shape for " + name + ": [" +
+                                     std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+        }
+        const uint32_t gt = ti->type;
+        const size_t row_bytes = row_byte_size(gt, n_in);
+        if (!gm.in_bounds(*ti, shard_idx)) {
+            throw std::runtime_error("Out-of-bounds GGUF tensor: " + name);
+        }
+        const size_t expected_raw_bytes = row_bytes * static_cast<size_t>(n_out);
+        const size_t min_sel_bytes = static_cast<size_t>(expected_in) *
+                                     static_cast<size_t>(expected_out) * sizeof(uint16_t);
+        if (strata::tensor_payload_bytes(*ti) != expected_raw_bytes) {
+            throw std::runtime_error("Malformed payload size for " + name);
+        }
+
+        std::vector<uint8_t> raw;
+        read_gguf_tensor_bytes(gm, name, raw, &ti);
+        if (raw.size() != expected_raw_bytes) {
+            throw std::runtime_error("Truncated payload for " + name);
+        }
+
+        GpuMatrix m;
+        m.ggml_type = 30;
+        m.n_in = n_in;
+        m.n_out = n_out;
+        m.bytes = min_sel_bytes;
+        m.device = dev;
+
+        if (gt == 30) {
+            if (raw.size() < min_sel_bytes) {
+                throw std::runtime_error("Truncated BF16 selector table: " + name);
+            }
+            m.d_ptr = gpu_alloc_upload(dev, raw.data(), min_sel_bytes);
+            return m;
+        }
+
+        std::vector<uint16_t> bf16(static_cast<size_t>(n_in) * static_cast<size_t>(n_out));
+        std::vector<float> row_f32(static_cast<size_t>(n_in));
+        try {
+            for (int r = 0; r < n_out; ++r) {
+                convert_to_f32(gt, raw.data() + static_cast<size_t>(r) * row_bytes, row_f32.data(), n_in);
+                uint16_t* dst = bf16.data() + static_cast<size_t>(r) * static_cast<size_t>(n_in);
+                for (int c = 0; c < n_in; ++c) dst[c] = f32_to_bf16_rne(row_f32[c]);
+            }
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Unsupported or malformed GGML type " + std::to_string(gt) +
+                                     " for " + name + ": " + e.what());
+        }
+        m.d_ptr = gpu_alloc_upload(dev, bf16.data(), min_sel_bytes);
+        std::fprintf(stderr, "[glimmer] converted %s from ggml_type=%u to BF16 (%dx%d)\n",
+                     name.c_str(), gt, n_in, n_out);
         return m;
     }
 
@@ -446,14 +519,8 @@ public:
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
-        df_sel_pred    = load_mat(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
-        df_sel_succ    = load_mat(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
-        const size_t min_sel_bytes = static_cast<size_t>(df_cfg.selector_rank) *
-                                     static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
-        if (df_sel_pred.ggml_type != 30 || df_sel_succ.ggml_type != 30 ||
-            df_sel_pred.bytes < min_sel_bytes || df_sel_succ.bytes < min_sel_bytes) {
-            throw std::runtime_error("Expected BF16 (type 30) selector_predecessor/selector_successor tables");
-        }
+        df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
+        df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
 
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;

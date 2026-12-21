@@ -15,6 +15,14 @@ struct SampleOptions {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 0;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    int penalty_last_n = 0;
+    bool penalties_active() const {
+        return penalty_last_n != 0 &&
+               (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+    }
 };
 
 struct RunStats {
@@ -22,6 +30,8 @@ struct RunStats {
     int cached_tokens = 0;
     int generated_tokens = 0;
     int rounds = 0;
+    int drafts_accepted = 0;
+    int drafts_offered = 0;
     double setup_s = 0.0;
     double pp_s = 0.0;
     double decode_s = 0.0;
@@ -61,12 +71,14 @@ public:
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
 
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
-    // returning false from on_delta stops generation early.
+    // returning false from on_delta stops generation early. If on_prefill is provided, called after each
+    // prefill chunk with (done, total, elapsed_ms); returning false cancels prefill cleanly.
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
-                                  int pos0_override = -1);
+                                  int pos0_override = -1,
+                                  const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr);
 
 private:
     struct Impl;
