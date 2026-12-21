@@ -1040,7 +1040,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
         const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform; later tiles start higher
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
         // acc: the hi*hi products; cor: the five smaller ones (<= 2^-8 of it). Kept apart and added once at the end: a
         // correction summed into the big accumulator is rounded to ITS ulp at every one of the 48 steps (measured: 8e-7
@@ -1186,7 +1186,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_wmma_f16_r9700_kernel(
         const int64_t b0 = (((int64_t) blockIdx.y * WITER_R97 + it) * 8 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const _Float16* kp = pooled_f16 + (rv ? row : 0) * IDX_DIM + 8 * g;
         sel_f8 acc0[IDX_HEADS], acc1[IDX_HEADS];
 #pragma unroll
@@ -1302,7 +1302,7 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_f16_2s_r9700_kernel(
         const int64_t b0 = (((int64_t) blockIdx.y * WITER_R97 + it) * 4 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const float* kp = pooled + (rv ? row : 0) * IDX_DIM + 8 * g;
         sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
 #pragma unroll
@@ -4450,10 +4450,18 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             static int64_t s_pf16_cap = 0;
             const int64_t need = reach * IDX_DIM;
             if (need > s_pf16_cap) {
-                if (s_pf16) cudaFree(s_pf16);
+                if (s_pf16) {
+                    (void) cudaStreamSynchronize((cudaStream_t) stream);
+                    (void) cudaFree(s_pf16);
+                }
                 s_pf16 = nullptr; s_pf16_cap = 0;
-                if (cudaMalloc((void**) &s_pf16, (size_t) need * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = need;
-                else (void) cudaGetLastError();
+                const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+                if (cudaMalloc((void**) &s_pf16, (size_t) alloc_n * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = alloc_n;
+                else {
+                    (void) cudaGetLastError();
+                    if (alloc_n > need && cudaMalloc((void**) &s_pf16, (size_t) need * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = need;
+                    else (void) cudaGetLastError();
+                }
             }
             if (s_pf16 != nullptr) {
                 const int64_t nv8 = need / 8;
@@ -8909,7 +8917,7 @@ k_qsa_wmma_shortlist_r9700(const _Float16* __restrict__ pooled_f16, const float*
         const int64_t b0 = (((int64_t) blockIdx.y * WITER_R97 + it) * 8 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const _Float16* kp = pooled_f16 + (rv ? row : 0) * IDX_DIM + 8 * g;
         sel_f8 acc0[IDX_HEADS], acc1[IDX_HEADS];
 #pragma unroll
@@ -9010,14 +9018,7 @@ k_qsa_wmma_shortlist_r9700(const _Float16* __restrict__ pooled_f16, const float*
 // STRATA_R9700_Q4 (gfx1201): 2x-BW FP16-score QSA selection (HALVES 257.7 GB -> 128.8 GB HBM traffic at 128K!).
 // All QSA scores are >= 0.0f, so IEEE-754 non-negative FP16 bits (0x0000..0x7bff) are strictly monotonic unsigned ints!
 __device__ __forceinline__ void sel_lds_barrier() {
-#if defined(__GFX12__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
     __syncthreads();
-#endif
 }
 
 __device__ __forceinline__ void w2_bitonic_sort_u32_lds(uint32_t* arr, int n_pow2, int t, int nt) {
@@ -9110,7 +9111,7 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
         const int64_t b0 = (((int64_t) blockIdx.y * WITER_R97 + it) * 8 + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
-        const bool rv = row < hi_nbid && row < max_blocks;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
         const _Float16* kp = pooled_f16 + (rv ? row : 0) * IDX_DIM + 8 * g;
         sel_f8 acc0[IDX_HEADS], acc1[IDX_HEADS];
 #pragma unroll
@@ -9246,8 +9247,8 @@ block_topk_wide_h16_r9700_kernel(const uint16_t* __restrict__ scores, const int3
     int zcnt = 0;
     auto add_pair = [&](uint32_t w) {
         if (w == 0u) { zcnt += 2 * R; return; }
-        const uint32_t b0 = (w & 0xffffu) >> 5;
-        const uint32_t b1 = w >> 21;
+        const uint32_t b0 = min((w & 0x7fffu) >> 5, 995u);
+        const uint32_t b1 = min(((w >> 16) & 0x7fffu) >> 5, 995u);
         if (b0 == b1) {
             if (b0 == 0u) zcnt += 2 * R; else atomicAdd(&my_h[b0], 2 * R);
         } else {
@@ -9256,7 +9257,7 @@ block_topk_wide_h16_r9700_kernel(const uint16_t* __restrict__ scores, const int3
         }
     };
     if (t < lead) {
-        const uint32_t b0 = (uint32_t) sc[t] >> 5;
+        const uint32_t b0 = min(((uint32_t) sc[t] & 0x7fffu) >> 5, 995u);
         if (b0 == 0u) zcnt += R; else atomicAdd(&my_h[b0], R);
     }
     for (int64_t i = t; i < n8; i += 256) {
@@ -9271,12 +9272,12 @@ block_topk_wide_h16_r9700_kernel(const uint16_t* __restrict__ scores, const int3
         }
     }
     if (tail0 + t < nb_valid) {
-        const uint32_t b0 = (uint32_t) sc[tail0 + t] >> 5;
+        const uint32_t b0 = min(((uint32_t) sc[tail0 + t] & 0x7fffu) >> 5, 995u);
         if (b0 == 0u) zcnt += R; else atomicAdd(&my_h[b0], R);
     }
     if (zcnt > 0) atomicAdd(&my_h[0], zcnt);
     if (t == 0 && w_tail > 0 && w_tail < R) {
-        atomicAdd(&S.u.hist[0][sc[n_bid] >> 5], w_tail - R);
+        atomicAdd(&S.u.hist[0][min(((uint32_t) sc[n_bid] & 0x7fffu) >> 5, 995u)], w_tail - R);
     }
     sel_lds_barrier();
 
@@ -9416,13 +9417,18 @@ block_topk_wide_h16_r9700_kernel(const uint16_t* __restrict__ scores, const int3
                 }
                 const int n_win = s_n_gt;
                 int wp2 = 1; while (wp2 < n_win) wp2 <<= 1;
-                for (int i = n_win + t; i < wp2; i += 256) S.u.p2.win[i] = 0xffffffffu;
+                // S.u.p2.win holds 640 entries, while n_win in (512, 640] (e.g. 513 blocks when w_tail < R)
+                // rounds up to wp2 = 1024; sorting win[] in-place overflows LDS by 1,536 B past the CTA's
+                // 16 KiB shared-memory allocation. S.u.p2.cidx (2048 int32 = 8 KiB) is dead here and safely
+                // holds the full wp2 <= 1024 sort array with zero extra LDS.
+                uint32_t* sort_win = reinterpret_cast<uint32_t*>(S.u.p2.cidx);
+                for (int i = t; i < wp2; i += 256) sort_win[i] = (i < n_win) ? S.u.p2.win[i] : 0xffffffffu;
                 sel_lds_barrier();
-                w2_bitonic_sort_u32_lds(S.u.p2.win, wp2, t, 256);
+                w2_bitonic_sort_u32_lds(sort_win, wp2, t, 256);
                 int base_off = 0;
                 for (int blk0 = 0; blk0 < n_win; blk0 += 256) {
                     const int idx = blk0 + t;
-                    const int c0 = idx < n_win ? (int) (S.u.p2.win[idx] & 7u) : 0;
+                    const int c0 = idx < n_win ? (int) (sort_win[idx] & 7u) : 0;
                     int p0 = c0;
 #pragma unroll
                     for (int o = 1; o < 32; o <<= 1) {
@@ -9439,7 +9445,7 @@ block_topk_wide_h16_r9700_kernel(const uint16_t* __restrict__ scores, const int3
                     sel_lds_barrier();
                     base_off = s_sub_above;
                     if (idx < n_win) {
-                        const int32_t b = (int32_t) (S.u.p2.win[idx] >> 3);
+                        const int32_t b = (int32_t) (sort_win[idx] >> 3);
                         for (int c = 0; c < c0; ++c) out[off + c] = b * R + c;
                     }
                     sel_lds_barrier();
@@ -9926,21 +9932,34 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     // STRATA_R9700_Q4 (gfx1201): 2x-BW FP16-score WMMA + 4-CTA/CU FP16 top-k (halves 257 GB -> 128 GB at 128K!).
     // Reuses caller's sel_scores buffer as uint16_t[nq, max_blocks] (half its FP32 size -> 0 extra VRAM!).
     if (!qsa_lsa_exact_mode() && sel_gfx12_device() && strata::core::r9700_pf_fast() &&
+#if defined(_WIN32)
+        // Windows WDDM R9700: default to WMMA LSA path (0 faults across 64K/128K/256K); opt-in via STRATA_R9700_Q4_PF_SEL_H16=1.
+        strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_H16", false) &&
+#else
         strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_H16", true) &&
+#endif
         scratch != nullptr && scratch_bytes >= (uint64_t) nq * (uint64_t) ((reach + 7) & ~7) * sizeof(uint16_t)) {
         const int64_t sc_ld = (reach + 7) & ~7;
         static _Float16* s_h16_pf = nullptr;
         static int64_t s_h16_pf_cap = 0;
         const int64_t conv_blocks = pooled_prep_blocks > reach ? pooled_prep_blocks : reach;
         const int64_t need_f16 = conv_blocks * IDX_DIM;
+        cudaStream_t st = (cudaStream_t) stream;
         if (need_f16 > s_h16_pf_cap) {
-            if (s_h16_pf) (void) cudaFree(s_h16_pf);
+            if (s_h16_pf) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaFree(s_h16_pf);
+            }
             s_h16_pf = nullptr; s_h16_pf_cap = 0;
-            if (cudaMalloc((void**) &s_h16_pf, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = need_f16;
-            else (void) cudaGetLastError();
+            const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
+            if (cudaMalloc((void**) &s_h16_pf, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = alloc_f16;
+            else {
+                (void) cudaGetLastError();
+                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_h16_pf, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = need_f16;
+                else (void) cudaGetLastError();
+            }
         }
         if (s_h16_pf != nullptr) {
-            cudaStream_t st = (cudaStream_t) stream;
             if (pooled_prep_blocks >= 0) {
                 const int64_t nv8 = need_f16 / 8;
                 pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, s_h16_pf, nv8);
@@ -10006,10 +10025,18 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
         static int64_t s_lsa_pf16_cap = 0;
         const int64_t need_f16 = reach * IDX_DIM;
         if (need_f16 > s_lsa_pf16_cap) {
-            if (s_lsa_pf16) (void) cudaFree(s_lsa_pf16);
+            if (s_lsa_pf16) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaFree(s_lsa_pf16);
+            }
             s_lsa_pf16 = nullptr; s_lsa_pf16_cap = 0;
-            if (cudaMalloc((void**) &s_lsa_pf16, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = need_f16;
-            else (void) cudaGetLastError();
+            const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+            if (cudaMalloc((void**) &s_lsa_pf16, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = alloc_f16;
+            else {
+                (void) cudaGetLastError();
+                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_lsa_pf16, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = need_f16;
+                else (void) cudaGetLastError();
+            }
         }
         if (s_lsa_pf16 != nullptr) {
             const int64_t nv8 = need_f16 / 8;
