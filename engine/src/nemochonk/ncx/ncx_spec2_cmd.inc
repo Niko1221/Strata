@@ -13,7 +13,7 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     for (int o = 0; o < Pn; o += e.Tmax) {
         const int T = std::min(e.Tmax, Pn - o);
         e.forward(prompt.data() + o, T);
-        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev);
+        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev, e.d_final_h);
         if (o + T == Pn) e.logits(T - 1, 1);
     }
 }

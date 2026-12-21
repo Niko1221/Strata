@@ -449,8 +449,9 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
 }
 
 // Tail-only batched prefill catch-up for chunk [o, o + T) of a prompt of length Pn.
-// Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + d_final_h[0..T-2]) into mtp_kv_only(..., T).
-static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev) {
+// Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + fin[0..T-2]) into mtp_kv_only(..., T).
+// fin: the chunk's final hidden rows (e.d_final_h; e.d_fin for a chunk that went through a pipelined layer split).
+static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev, const bf16* fin) {
     Engine::Mtp& m = e.mtp;
     const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
     const int c_beg = have_prev ? (o - 1) : o;
@@ -467,18 +468,18 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
             const int N = run_end - run_beg;  // == T when run_end == o + T - 1
             const int c0 = std::min(N, m.scratch_rows);
             CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-            if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
+            if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, fin, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
             mtp_kv_only(e, prompt + o, m.u1, c0);
-            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
+            if (N > c0) mtp_kv_only(e, prompt + o + c0, fin + (size_t)(c0 - 1) * H, N - c0);
         } else {
-            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg);
+            mtp_kv_only(e, prompt + run_beg + 1, fin + (size_t)(run_beg - o) * H, run_end - run_beg);
         }
     } else if (c_end > m.mpos) {
         m.mpos = c_end;
         m.mpos_lo = std::max(m.mpos_lo, c_end);
     }
     if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(m.h_prev, fin + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
         have_prev = true;
     }
 }
@@ -675,6 +676,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
     if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+    if (K > 0 && e.nxt) e.split_commit(n_acc + 1, pos0 + n_acc + 1);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
