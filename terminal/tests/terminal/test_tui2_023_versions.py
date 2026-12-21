@@ -21,11 +21,18 @@ def first(path, pattern):
 
 class VersionBump(unittest.TestCase):
     def test_product_control_and_engine_versions_are_consistent(self):
-        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.13.1")
-        self.assertEqual(strata_cli.version(), "0.8.2")
-        self.assertEqual((ROOT.parent / "VERSION").read_text(encoding="utf-8").strip(), "0.13.1")
-        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.12.7")
-        self.assertIn('set(STRATA_METAL_VERSION "0.12.7-metal"',
+        product = (ROOT.parent / "VERSION").read_text(encoding="utf-8").strip()
+        numeric = product.split("-", 1)[0].split("+", 1)[0]
+        self.assertEqual(strata_cli.PRODUCT_VERSION, product)
+        self.assertEqual(strata_cli.version(), numeric)
+        release = json.loads((ROOT.parent / "docs/data/release.json").read_text(encoding="utf-8"))
+        self.assertEqual(release["tag"], f"v{product}")
+        for key in ("product_version", "terminal_version"):
+            self.assertEqual(release[key], product, key)
+        for key in ("control_version", "engine_version", "engine_source_version"):
+            self.assertEqual(release[key], numeric, key)
+        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), numeric)
+        self.assertIn(f'set(STRATA_METAL_VERSION "{numeric}-metal"',
                       (ROOT.parent / "engine/metal/CMakeLists.txt").read_text(encoding="utf-8"))
 
     def test_app_manifests_share_the_product_version(self):

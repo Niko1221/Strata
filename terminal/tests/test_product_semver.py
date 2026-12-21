@@ -39,3 +39,34 @@ def test_invalid_semver(value):
 ])
 def test_next_prerelease(current, channel, tags, expected):
     assert versioning.next_prerelease(channel, current, tags) == expected
+
+@pytest.mark.parametrize(("label", "numeric"), [
+    ("0.13.1", "0.13.1"),
+    ("1.2.3-rc.1+build.7", "1.2.3"),
+])
+def test_release_numbers_move_together_without_relabelling_history(label, numeric):
+    current = {
+        "distribution": "unsigned-manual", "windows_qualified": True, "status": "released",
+        "upstream": {"tag": "v0.2.36"}, "upstream_patch": {"tag": "v0.2.36.1"},
+        "historical_releases": [{"tag": "v0.12.7"}],
+    }
+    updated = versioning.sync_manual_manifest(current, label)
+    assert updated["product_version"] == updated["terminal_version"] == label
+    assert updated["control_version"] == updated["engine_version"] == updated["engine_source_version"] == numeric
+    assert updated["tag"] == "v" + label
+    assert updated["assets"] == [
+        f"Strata-{label}-windows-x64-setup.exe", f"Strata-{label}-windows-x64-portable.zip", "SHA256SUMS",
+    ]
+    assert updated["installer_names"] == updated["assets"][:1]
+    assert updated["windows_qualified"] is False and updated["status"] == "unreleased"
+    for key in ("upstream", "upstream_patch", "historical_releases"):
+        assert current[key] == updated[key]
+    pinned = dict(updated, windows_qualified=True)
+    assert versioning.sync_manual_manifest(pinned, label) == pinned
+
+
+def test_version_sync_preserves_signed_release_contracts():
+    with pytest.raises(ValueError):
+        versioning.sync_manual_manifest({"distribution": "signed"}, "0.13.1")
+    with pytest.raises(ValueError):
+        versioning.manual_fields("v0.13.1")

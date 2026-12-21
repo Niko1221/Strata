@@ -6,15 +6,23 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      audit_draft:
+        description: Verify the pinned Windows draft without creating a tag or publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   manual_preflight:
-    if: github.repository == 'zapabob/Strata' && ((github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') || (github.ref == 'refs/tags/v0.12.7' && github.event_name == 'push' && github.event.created && !github.event.deleted))
+    if: github.repository == 'zapabob/Strata' && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      manual: ${{ steps.route.outputs.manual }}
+      tag: ${{ steps.route.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,77 +35,129 @@ jobs:
           python -B tools/release/test_manual_windows_gate.py -v
           python -B -m unittest discover -s tools/release -p test_updater_gate.py
           python -B tools/release_manifest.py --check
+      - name: Select the contract declared by this commit
+        id: route
+        env:
+          AUDIT_DRAFT: ${{ inputs.audit_draft }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=docs/data/release.json
+          if jq -e '.distribution == "unsigned-manual"' "$file" >/dev/null; then
+            python -B tools/bump_hakua_product_version.py --check
+            echo 'manual=true' >> "$GITHUB_OUTPUT"
+            tag=$(jq -er .tag "$file")
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              test "$tag" = "$GITHUB_REF_NAME"
+            fi
+            if [[ "$GITHUB_REF_TYPE" == tag || $AUDIT_DRAFT == true ]]; then
+              python -B tools/release/manual_windows_gate.py --manifest "$file" --tag "$tag"
+            else
+              python -B tools/release/manual_windows_gate.py --manifest "$file" --candidate
+            fi
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            test "$AUDIT_DRAFT" != true
+            echo 'manual=false' >> "$GITHUB_OUTPUT"
+          fi
 
-  publish_manual:
+  verify_manual:
     needs: manual_preflight
-    if: github.repository == 'zapabob/Strata' && github.ref == 'refs/tags/v0.12.7' && github.event_name == 'push' && github.event.created && !github.event.deleted
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency: release-windows-0127
+    if: needs.manual_preflight.outputs.manual == 'true' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.audit_draft))
+    # Draft listing needs push access. No checkout or repository code in this job.
     permissions:
       contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      release_id: ${{ steps.proof.outputs.release_id }}
+      snapshot: ${{ steps.proof.outputs.snapshot }}
     steps:
-      - name: Verify pinned manual Windows draft and publish by release ID
+      - name: Verify the exact Windows draft or published release
+        id: proof
         env:
           GH_TOKEN: ${{ github.token }}
+          tag: ${{ needs.manual_preflight.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
-          tag=v0.12.7
-          check_tag() {
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$(gh api "$api/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          }
-          check_tag
-          for f in release.json hakua-v0.12.7.SHA256SUMS; do
+          fi
+          manifest=release.json
+          pin="hakua-$tag.SHA256SUMS"
+          for f in "$manifest" "$pin"; do
             gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/$f?ref=$GITHUB_SHA" > "$f"
           done
-          python3 - <<'PY'
-          import json, pathlib, re, sys
-          m = json.loads(pathlib.Path('release.json').read_text())
-          names = ['Strata-0.12.7-windows-x64-setup.exe', 'Strata-0.12.7-windows-x64-portable.zip']
-          if (m['tag'], m['product_version'], m['distribution'], m['installer_names']) != ('v0.12.7','0.12.7','unsigned-manual',[names[0]]):
-              sys.exit('Wrong manual release contract')
-          if sorted(m['assets']) != sorted(names + ['SHA256SUMS']) or m['windows_qualified'] is not True:
-              sys.exit('Missing qualification or incorrect assets')
-          lines = pathlib.Path('hakua-v0.12.7.SHA256SUMS').read_bytes().decode('ascii').splitlines()
-          if len(lines) != 2 or not all(any(re.fullmatch('[0-9a-f]{64}  ' + re.escape(n), line) for line in lines) for n in names):
-              sys.exit('Invalid checksum file')
-          PY
           gh api --paginate --slurp "$api/releases?per_page=100" | jq -er --arg tag "$tag" --arg sha "$GITHUB_SHA" '
-            flatten | map(select(.tag_name==$tag and (.prerelease==false) and .target_commitish==$sha)) |
+            flatten | map(select(.tag_name==$tag and .prerelease==false and .target_commitish==$sha)) |
             if length==1 then .[0].id else error("expected one pinned release") end' > id
-          endpoint="$api/releases/$(cat id)"
-          verify() {
-            gh api "$endpoint" > meta
-            jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --argjson draft "$1" --slurpfile m release.json '
-              .draft==$draft and .tag_name==$tag and .target_commitish==$sha and (.prerelease==false) and
-              ([.assets[].name]|sort)==($m[0].assets|sort) and all(.assets[]; .size>0 and .state=="uploaded")' meta >/dev/null
-            jq -Sc '[.assets[]|{id,name,size,digest}]|sort_by(.name)' meta > snapshot
-          }
-          draft=$(gh api "$endpoint" --jq .draft)
-          [[ "$draft" == true || "$draft" == false ]]
-          verify "$draft"
-          cp snapshot original
+          id=$(cat id)
+          [[ $id =~ ^[0-9]+$ ]]
+          endpoint="$api/releases/$id"
+          gh api "$endpoint" > meta
+          draft=$(jq -r .draft meta)
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then test "$draft" = true; fi
+          if [[ $GITHUB_EVENT_NAME == release ]]; then test "$draft" = false; fi
+          jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --slurpfile m "$manifest" '
+            .tag_name==$tag and .target_commitish==$sha and .prerelease==false and
+            ([.assets[].name]|sort)==($m[0].assets|sort) and
+            all(.assets[]; .size>0 and .state=="uploaded" and (.id|type=="number"))' meta >/dev/null
           mkdir files
-          while read -r id name; do
-            gh api -H 'Accept: application/octet-stream' "$api/releases/assets/$id" > "files/$name"
+          while read -r asset name; do
+            gh api -H 'Accept: application/octet-stream' "$api/releases/assets/$asset" > "files/$name"
           done < <(jq -r '.assets[]|[.id,.name]|@tsv' meta)
-          cmp hakua-v0.12.7.SHA256SUMS files/SHA256SUMS
-          (cd files && sha256sum --strict -c SHA256SUMS && unzip -tq Strata-0.12.7-windows-x64-portable.zip)
-          check_tag
-          verify "$draft"
-          cmp original snapshot
-          if [[ "$draft" == true ]]; then
+          cmp "$pin" files/SHA256SUMS
+          (cd files && sha256sum --strict --check SHA256SUMS)
+          unzip -tq "files/Strata-${tag#v}-windows-x64-portable.zip"
+          snapshot=$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' meta | sha256sum | cut -d' ' -f1)
+          gh api "$endpoint" > after
+          jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --argjson draft "$draft" '
+            .draft==$draft and .tag_name==$tag and .target_commitish==$sha and .prerelease==false' after >/dev/null
+          test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' after | sha256sum | cut -d' ' -f1)" = "$snapshot"
+          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  publish_manual:
+    needs: verify_manual
+    if: github.repository == 'zapabob/Strata' && github.ref_type == 'tag' && github.event_name == 'push' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: release-windows-${{ github.ref_name }}
+    permissions:
+      contents: write
+    steps:
+      - name: Publish only the previously verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.verify_manual.outputs.release_id }}
+          SNAPSHOT: ${{ needs.verify_manual.outputs.snapshot }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_ID =~ ^[0-9]+$ && $SNAPSHOT =~ ^[0-9a-f]{64}$ ]]
+          api="repos/$GITHUB_REPOSITORY"
+          endpoint="$api/releases/$RELEASE_ID"
+          verify() {
+            test "$(gh api "$api/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+            gh api "$endpoint" > meta
+            jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
+              .tag_name==$tag and .target_commitish==$sha and .prerelease==false' meta >/dev/null
+            test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' meta | sha256sum | cut -d' ' -f1)" = "$SNAPSHOT"
+          }
+          verify
+          if [[ $(jq -r .draft meta) == true ]]; then
             gh api -X PATCH "$endpoint" -F draft=false --silent
           fi
-          verify false
-          cmp original snapshot
-          check_tag
+          verify
+          jq -e '.draft==false' meta >/dev/null
           jq -r .html_url meta
 
   verify:
-    if: github.repository == 'zapabob/Strata' && github.ref_type == 'tag' && github.ref != 'refs/tags/v0.12.7'
+    needs: manual_preflight
+    if: needs.manual_preflight.outputs.manual == 'false' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

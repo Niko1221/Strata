@@ -58,3 +58,10 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 tools/image/gate/data/** -text
+
+# The publisher compares the exact LF checksum file in the release commit.
+docs/data/hakua-v*.SHA256SUMS text eol=lf
+
+# Keep the teacher passage and the generated benchmark files byte-for-byte reproducible.
+docs/muse-ppl-ja-20261222.txt -text
+docs/bench-results/muse-20261222/** -text

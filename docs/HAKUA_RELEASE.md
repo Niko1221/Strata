@@ -3,6 +3,21 @@
 Current upstream documentation reference (app and Terminal 0.2.36, Control 0.1.87, engines 0.1.87).
 These are upstream versions, not Hakua build or installer versions.
 
+The app, Terminal, Control and native engines use the release number in `VERSION`.
+The Metal CLI keeps the backend suffix `-metal`. The candidate uses the
+unsigned Windows download path. Its installer and portable ZIP have not
+been qualified for publication. The signed updater uses a separate check.
+
+The [tag workflow](../.github/workflows/hakua-tag.yml) supports a read-only
+preflight on the main branch. The optional `audit_draft` input checks the
+draft against the full commit ID before creating a tag. Leave this input
+off when checking a candidate without frozen assets. Publication requires
+a newly created version tag, a qualified manifest and a matching verified
+draft. A manual dispatch cannot publish the release.
+
+See the [Windows release log](../_docs/2026-12-22_hakua-0131-release_Codex.md)
+for commands, results and remaining work.
+
 ## 0.12.1 Windows
 
 [Hakua 0.12.1](https://github.com/zapabob/Strata/releases/tag/v0.12.1) restores

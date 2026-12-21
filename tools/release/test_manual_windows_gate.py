@@ -86,5 +86,64 @@ class Manual(unittest.TestCase):
                 gate.inspect_path(Path('stage'), directory=mode == stat.S_IFDIR)
 
 
+class ReleaseContract(unittest.TestCase):
+    def setUp(self):
+        self.tag = 'v0.13.1'
+        self.payloads = ('Strata-0.13.1-windows-x64-setup.exe', 'Strata-0.13.1-windows-x64-portable.zip')
+        self.manifest = dict(tag=self.tag, product_version='0.13.1', distribution='unsigned-manual',
+                             installer_names=[self.payloads[0]], assets=[*self.payloads, 'SHA256SUMS'],
+                             windows_qualified=True)
+        self.files = dict(zip(self.payloads, (b'new installer', b'new archive'), strict=True))
+        receipt = ''.join(f'{digest(v)}  {k}\n' for k, v in self.files.items()).encode('ascii')
+        self.files['SHA256SUMS'] = receipt
+        self.pin = digest(receipt)
+
+    def test_exact_manifest_and_staged_bytes(self):
+        names = gate.contract(self.manifest, self.tag)
+        self.assertEqual(names, self.payloads)
+        self.assertEqual(gate.validate_receipt(self.files['SHA256SUMS'], names), self.pin)
+        gate.verify_set(self.files, lambda n: io.BytesIO(self.files[n]), self.pin, names)
+        with self.assertRaises(ValueError):
+            gate.verify_set(self.files, lambda n: io.BytesIO(self.files[n]), self.pin)
+        with self.assertRaises(ValueError):
+            gate.verify_set(self.files, lambda n: io.BytesIO(self.files[n]+b'!'), self.pin, names)
+
+    def test_candidate_check_does_not_qualify(self):
+        candidate = dict(self.manifest, windows_qualified=False)
+        self.assertEqual(gate.contract(candidate, self.tag, candidate=True), self.payloads)
+        with self.assertRaisesRegex(ValueError, 'not qualified'):
+            gate.contract(candidate, self.tag)
+        for value in ('false', 1, 'true', None):
+            with self.assertRaises(ValueError):
+                gate.contract(dict(self.manifest, windows_qualified=value), self.tag, candidate=True)
+
+    def test_wrong_tag_wrong_version_and_signed_lane(self):
+        for field, value in [('distribution','signed'), ('product_version','0.13.0'),
+                             ('tag', 'v0.13.0'), ('installer_names',[self.payloads[1]]),
+                             ('assets', [*self.payloads,'SHA256SUMS','latest.json']),
+                             ('assets', dict.fromkeys(self.manifest['assets'])),
+                             ('assets', [*self.payloads, None]),
+                             ('assets', [*self.payloads, 'SHA256SUMS', self.payloads[0]])]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.contract(dict(self.manifest, **{field:value}), self.tag)
+        for value in ('v0.13.0', 'v0.013.1', 'v0.13.1a', '../v0.13.1', 'v0.13.1\n', None):
+            with self.subTest(tag=value), self.assertRaises(ValueError):
+                gate.contract(self.manifest, value)
+
+    def test_frozen_checksums_have_exactly_two_named_lf_rows(self):
+        data = self.files['SHA256SUMS']
+        rows = data.splitlines(keepends=True)
+        reverse = rows[1] + rows[0]
+        self.assertEqual(gate.validate_receipt(reverse,self.payloads), digest(reverse))
+        for invalid in (rows[0]*2, data+b'\n', data.rstrip(), data.replace(b'\n',b'\r\n'),
+                        data.replace(b'  ',b' *'), data.replace(b'0.13.1',b'0.12.7')):
+            with self.subTest(data=invalid), self.assertRaises(ValueError):
+                gate.validate_receipt(invalid,self.payloads)
+
+    def test_no_duplicate_manifest_keys(self):
+        with self.assertRaisesRegex(ValueError,'duplicate'):
+            gate.load_manifest(SimpleNamespace(read_text=lambda **kwargs:'{"tag":"v0.13.0","tag":"v0.13.1"}'))
+
+
 if __name__ == '__main__':
     unittest.main()

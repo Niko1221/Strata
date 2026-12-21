@@ -4,7 +4,7 @@
 
 ## Windows build and upstream changes
 
-Hakua keeps its own app, Control and engine versions. The three-way merge
+Hakua uses one version for the app, Terminal, Control and native engines. The three-way merge
 uses [Strata v0.2.36.1](https://github.com/Niko1221/Strata/releases/tag/v0.2.36.1)
 and its [v0.2.36 app and Terminal](https://github.com/Niko1221/Strata/releases/tag/v0.2.36).
 Find model packs and hardware requirements in the [model list](docs/MODELS.md),

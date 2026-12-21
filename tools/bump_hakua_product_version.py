@@ -4,11 +4,12 @@
 Canonical source: repository-root ``VERSION`` (one line, Semantic Versioning
 2.0.0, for example ``0.4.1-beta.1``).
 
-Engine build numbers stay in CMakeLists.txt (and Metal STRATA_VERSION).
-CONTROL_VERSION owns the Control package version. Neither is rewritten here.
+The app, Terminal, Control and native engines share one release number.
+Control and CMake use its three numeric components. The Metal runtime
+keeps its existing backend suffix. Upstream and historical records stay pinned.
 
 Usage:
-  py -3 tools/bump_hakua_product_version.py                 # use VERSION as-is; sync others
+  py -3 tools/bump_hakua_product_version.py                 # inspect current versions
   py -3 tools/bump_hakua_product_version.py --set 0.4.1-beta.1
   py -3 tools/bump_hakua_product_version.py --next-prerelease beta
   py -3 tools/bump_hakua_product_version.py --check         # exit 1 on product mismatches
@@ -170,15 +171,52 @@ def cmake_engine() -> str:
 
 def metal_engine() -> str:
     text = (ROOT / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
-    m = re.search(r'STRATA_VERSION="([^"]+)"', text)
+    m = re.search(r'^set\(STRATA_METAL_VERSION "([^"]+)"', text, re.M)
     if not m:
         raise SystemExit("Metal STRATA_VERSION missing")
     return m.group(1)
 
 
+def numeric_version(version: str) -> str:
+    match = PRODUCT_RE.fullmatch(version)
+    if not match:
+        raise ValueError(f"invalid SemVer: {version!r}")
+    return ".".join(match.group(i) for i in (1, 2, 3))
+
+
+def manual_fields(version: str) -> dict:
+    numeric = numeric_version(version)
+    setup = f"Strata-{version}-windows-x64-setup.exe"
+    return dict(tag=f"v{version}", product_version=version, terminal_version=version,
+                control_version=numeric, engine_version=numeric, engine_source_version=numeric,
+                installer_names=[setup], assets=[setup, f"Strata-{version}-windows-x64-portable.zip", "SHA256SUMS"])
+
+
+def sync_manual_manifest(data: dict, version: str) -> dict:
+    if data.get("distribution") != "unsigned-manual":
+        raise ValueError("expected the Hakua manual Windows contract")
+    fields = manual_fields(version)
+    if all(data.get(key) == value for key, value in fields.items()):
+        return data
+    # Prior qualification never carries across a source version or asset change.
+    return {**data, **fields, "status": "unreleased", "windows_qualified": False,
+            "_about": f"Hakua {version} unsigned Windows x64 test candidate. Upstream and historical records are independent."}
+
+
 def sync(version: str) -> None:
     previous = read_version()
+    numeric = numeric_version(version)
+    manifest_path = ROOT / "docs/data/release.json"
+    current = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = sync_manual_manifest(current, version)
     write_version(version)
+    (ROOT / "CONTROL_VERSION").write_text(numeric + "\n", encoding="utf-8", newline="\n")
+    replace_once(ROOT / "engine/CMakeLists.txt", r"^project\(strata VERSION [0-9.]+ ",
+                 f"project(strata VERSION {numeric} ", re.M)
+    replace_once(ROOT / "engine/metal/CMakeLists.txt", r'^set\(STRATA_METAL_VERSION "[^"]+"',
+                 f'set(STRATA_METAL_VERSION "{numeric}-metal"', re.M)
+    if manifest != current:
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     for rel in (
         "app/desktop/package.json",
         "app/desktop/package-lock.json",
@@ -197,7 +235,9 @@ def sync(version: str) -> None:
     for name in sorted(path.name for path in ROOT.glob("README*.md")):
         path = ROOT / name
         text = path.read_text(encoding="utf-8")
-        path.write_text(text.replace(previous, version), encoding="utf-8", newline="\n")
+        text = text.replace(f"Strata-{previous}-windows-x64-setup.exe", f"Strata-{version}-windows-x64-setup.exe")
+        text = text.replace(f"Strata-{previous}-windows-x64-portable.zip", f"Strata-{version}-windows-x64-portable.zip")
+        path.write_text(text, encoding="utf-8", newline="\n")
         patch_fork_readme(ROOT / name, version)
     patch_agents(ROOT / "AGENTS.md", version, cmake_engine(), metal_engine())
     folder = f"Strata-{version}"
@@ -216,6 +256,7 @@ def sync(version: str) -> None:
         nsi_text,
         count=1,
     )
+    nsi_text = re.sub(r'^VIProductVersion "[^"]+"', f'VIProductVersion "{numeric}.0"', nsi_text, count=1, flags=re.M)
     nsi.write_text(nsi_text, encoding="utf-8", newline="\n")
     # Full-package CPU fixture pins the product id in folder / component names.
     fixture = ROOT / "terminal" / "tests" / "test_full_windows.py"
@@ -223,7 +264,7 @@ def sync(version: str) -> None:
     fx = re.sub(r"0\.3\.2-preview\.\d{8}\.\d+", version, fx)
     fixture.write_text(fx, encoding="utf-8", newline="\n")
     print(f"synced product version -> {version}")
-    print("note: update tests/terminal/test_tui2_023_versions.py expectations if PRODUCT_VERSION asserts fail")
+    print("Control and native engine version", numeric)
 
 
 def collect() -> dict[str, str]:
@@ -271,6 +312,10 @@ def collect() -> dict[str, str]:
         "README.md[fork]": readme.group(1) if readme else "",
         "full_windows.programs_folder": fw.programs_folder(),
         "full_installer.nsi[FileVersion]": m_nsi.group(1) if m_nsi else "",
+        "CONTROL_VERSION": (ROOT / "CONTROL_VERSION").read_text(encoding="utf-8").strip(),
+        "desktop/locked root": json.loads((ROOT / "app/desktop/package-lock.json").read_text(encoding="utf-8"))["packages"][""]["version"],
+        "host/locked root": json.loads((ROOT / "app/host/package-lock.json").read_text(encoding="utf-8"))["packages"][""]["version"],
+        "full_installer.nsi[VIProductVersion]": re.search(r'^VIProductVersion "([^"]+)"', nsi, re.M).group(1),
         "engine(CMake)": cmake_engine(),
         "engine(Metal)": metal_engine(),
     }
@@ -285,6 +330,8 @@ def check() -> int:
         "Cargo.toml",
         "Cargo.lock/strata-desktop",
         "desktop/package.json",
+        "desktop/locked root",
+        "host/locked root",
         "desktop/package-lock.json",
         "host/package.json",
         "host/package-lock.json",
@@ -299,13 +346,24 @@ def check() -> int:
     folder = f"Strata-{product}"
     if rows["full_windows.programs_folder"] != folder:
         mismatches.append(("full_windows.programs_folder", rows["full_windows.programs_folder"], folder))
-    if product not in rows["AGENTS.md[banner]"]:
-        mismatches.append(("AGENTS.md[banner]", rows["AGENTS.md[banner]"], product))
+    core = numeric_version(product)
+    banner = f"Hakua product version {product}, engine {core} (Metal source {core}-metal)"
+    if not rows["AGENTS.md[banner]"].startswith(banner):
+        mismatches.append(("AGENTS.md[banner]", rows["AGENTS.md[banner]"], banner))
+    for key, expected in (("CONTROL_VERSION",core), ("engine(CMake)",core), ("engine(Metal)",f"{core}-metal"),
+                          ("full_installer.nsi[VIProductVersion]",f"{core}.0")):
+        if rows[key] != expected:
+            mismatches.append((key, rows[key], expected))
+    release = json.loads((ROOT / "docs/data/release.json").read_text(encoding="utf-8"))
+    if release.get("distribution") == "unsigned-manual":
+        for key, expected in manual_fields(product).items():
+            if release.get(key) != expected:
+                mismatches.append(("release.json " + key, release.get(key), expected))
     for key, got, want in mismatches:
         print(f"MISMATCH {key}: got {got!r} want {want!r}")
     if not mismatches:
         print("OK product sources match", product)
-        print("engine (separate):", rows["engine(CMake)"], rows["engine(Metal)"])
+        print("Control and native release", core, "Metal runtime", rows["engine(Metal)"])
     return 1 if mismatches else 0
 
 

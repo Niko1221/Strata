@@ -10,24 +10,44 @@
 
 [CmdletBinding()]
 param(
-    # Folder with the freshly built engine executables (*.exe, recursive).
-    [string]$EngineBuildDir = 'C:\Users\downl\AppData\Local\Temp\opencode\h0127-build',
-    [string]$Installer     = 'D:\strata-0127\release\Strata-0.12.7-windows-x64-setup.exe',
-    [string]$PortableZip   = 'D:\strata-0127\release\Strata-0.12.7-windows-x64-portable.zip',
-    # Where cudart/cublas/cublasLt are looked for (the build folder is tried first).
-    [string]$CudaDllDir    = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin',
-    [string]$OutputDir     = 'D:\strata-0127\allinone',
-    # Release label for the ZIP name and INSTALL.md; the engine component folder
-    # version is its own value (engine/CMakeLists.txt project version).
-    [string]$Version       = '0.12.7a',
-    [string]$EngineVersion = '0.1.82',
-    [string]$CudaVersion   = '13.5',
+    [string]$EngineBuildDir,
+    [string]$Installer,
+    [string]$PortableZip,
+    [string]$CudaDllDir,
+    [string]$OutputDir,
+    [string]$Version,
+    [string]$EngineVersion,
+    [string]$CudaVersion = '13.5',
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$declared = (Get-Content -LiteralPath "$root\VERSION" -Raw).Trim()
+$manifest = Get-Content -LiteralPath "$root\docs\data\release.json" -Raw | ConvertFrom-Json
+if (!$Version) { $Version = $declared }
+if (!$EngineVersion) { $EngineVersion = $manifest.engine_version }
+if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
+    $Version -cne $declared -or $Version -cne $EngineVersion -or
+    $manifest.tag -cne "v$Version" -or $manifest.product_version -cne $Version -or
+    $manifest.control_version -cne $Version -or $manifest.terminal_version -cne $Version -or
+    $manifest.engine_version -cne $Version -or $manifest.engine_source_version -cne $Version) {
+    throw 'Use a single stable version for Hakua, Control, Terminal and every engine.'
+}
+$releaseDir = Join-Path (Split-Path -Parent $root) "output\release-$Version"
+if (!$OutputDir) { $OutputDir = Join-Path $releaseDir 'allinone' }
+if (!$EngineBuildDir) { $EngineBuildDir = Join-Path $releaseDir 'engines' }
+if (!$Installer) { $Installer = Join-Path $releaseDir "Strata-$Version-windows-x64-setup.exe" }
+if (!$PortableZip) { $PortableZip = Join-Path $releaseDir "Strata-$Version-windows-x64-portable.zip" }
+if (!$CudaDllDir) { $CudaDllDir = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA\v$CudaVersion\bin" }
+if ((Split-Path -Leaf $Installer) -cne "Strata-$Version-windows-x64-setup.exe" -or
+    (Split-Path -Leaf $PortableZip) -cne "Strata-$Version-windows-x64-portable.zip") {
+    throw 'Installer and portable ZIP must match the current version.'
+}
 
 $CudaDllNames = @('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
-$ZipName = "Strata-All-Engines-v$Version-windows-x64-cuda135.zip"
+if ($CudaVersion -notmatch '^[0-9]+\.[0-9]+$') { throw 'Expected CUDA major.minor' }
+$CudaLabel = $CudaVersion.Replace('.', '')
+$ZipName = "Strata-All-Engines-v$Version-windows-x64-cuda$CudaLabel.zip"
 $ZipPath = [System.IO.Path]::Combine($OutputDir, $ZipName)
 
 function Format-Size([long]$Bytes) {
@@ -62,15 +82,15 @@ function Get-ExeVersion([string]$Exe) {
 
 $engineExes = @()
 if (Test-Path -LiteralPath $EngineBuildDir) {
-    # CMake's compiler-identification helpers are not engines.
+    # Only collect engine programs from the prepared component directory.
     $engineExes = @(Get-ChildItem -LiteralPath $EngineBuildDir -Recurse -File -Filter *.exe |
-        Where-Object { $_.FullName -notmatch '\\CMakeFiles\\' } | Sort-Object Name)
+        Where-Object { $_.FullName -notmatch '\\CMakeFiles\\' -and $_.Name -cmatch '^strata(?:-[a-z0-9][a-z0-9.-]*)?\.exe$' } | Sort-Object Name)
 }
 
 $cudaDlls = @()
 $missingCudaDlls = @()
 foreach ($dll in $CudaDllNames) {
-    $found = @((Join-Path $EngineBuildDir $dll), (Join-Path $CudaDllDir $dll)) |
+    $found = @((Join-Path $EngineBuildDir $dll), (Join-Path $CudaDllDir "x64\$dll"), (Join-Path $CudaDllDir $dll)) |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($found) { $cudaDlls += Get-Item -LiteralPath $found } else { $missingCudaDlls += $dll }
 }
@@ -132,11 +152,10 @@ if ($engineNames.Count) {
 }
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-$staging = Join-Path $OutputDir ".staging-$Version"
-if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+$stageId = [Guid]::NewGuid().ToString('N')
+$staging = Join-Path $OutputDir ".staging-$Version-$stageId"
 New-Item -ItemType Directory -Path $staging | Out-Null
-$partialZip = "$ZipPath.partial"
-if (Test-Path -LiteralPath $partialZip) { Remove-Item -LiteralPath $partialZip -Force }
+$partialZip = "$ZipPath.$stageId.partial"
 
 try {
     # 1. Engines: one folder per executable, the CUDA DLLs beside it, a BUILD.json.
@@ -156,6 +175,9 @@ try {
             cuda     = $CudaVersion
             sha256   = Get-Sha256 $stagedExe
             files    = $files
+        }
+        if ($build.version -cne $EngineVersion) {
+            throw "Engine $($exe.Name) reported $($build.version), expected $EngineVersion."
         }
         $build | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $engineDir 'BUILD.json') -Encoding utf8
         Write-Output "engine $($exe.BaseName): $($files.Count) file(s), version $($build.version)"
@@ -250,6 +272,13 @@ Packed @@DATE@@ by `tools/packaging/all_in_one_release.ps1`.
     [System.IO.File]::Move($partialZip, $ZipPath)
     Write-Output "Wrote $ZipPath ($(Format-Size (Get-Item -LiteralPath $ZipPath).Length))"
 } finally {
-    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    if (Test-Path -LiteralPath $staging) {
+        $dir = Get-Item -LiteralPath $staging -Force
+        if ($dir.Parent.FullName -ne (Get-Item -LiteralPath $OutputDir -Force).FullName -or
+            $dir.Name -cne ".staging-$Version-$stageId" -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Refusing to clean a different staging path.'
+        }
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+    }
     if (Test-Path -LiteralPath $partialZip) { Remove-Item -LiteralPath $partialZip -Force }
 }

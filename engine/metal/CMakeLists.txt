@@ -252,7 +252,7 @@ add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.
-set(STRATA_METAL_VERSION "0.12.7-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
+set(STRATA_METAL_VERSION "0.13.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
 set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8, 16, 32, or 64")
 target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="${STRATA_METAL_VERSION}")
 if(STRATA_WINDOW_MAX_T STREQUAL "16" OR STRATA_WINDOW_MAX_T STREQUAL "32" OR STRATA_WINDOW_MAX_T STREQUAL "64")
