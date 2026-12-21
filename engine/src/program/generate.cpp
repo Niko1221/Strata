@@ -21474,7 +21474,8 @@ int main(int argc, char** argv) {
             if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
             // (the read restores and asks the slot's own MTP drafter: with STRATA_BATCH_DF2 there are none, slot_mtp is empty)
             if (batch_df2 || slot_mtp.size() != (size_t) o.batch) return false;
-            if (o.batch > 0 && batch_mtp && stages.empty() && o.batch_groups <= 1 &&
+            // The ring scheduler can substitute suffix drafts for a slot's pair.
+            if (o.batch > 0 && batch_mtp && !kqp_ring_batch_mtp && stages.empty() && o.batch_groups <= 1 &&
                 shared_kv_arenas.empty() && !slot_kv_elastic) return true;
             if (!(o.batch > 0 && o.batch_groups > 1 && !stages.empty() && piped_mtp && ver.deferred_commit_on())) return false;
             return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();
@@ -23820,7 +23821,7 @@ int main(int argc, char** argv) {
                     err = "batch MTP: a live slot has no draft";
                     return false;
                 }
-                if (linear_on) {
+                if (linear_on && !q.rd_on) {
                     const auto source = batch_df2 ? linear::Source::df2
                                       : batch_mtp ? linear::Source::mtp : linear::Source::none;
                     // Batch MTP produces just one token even when the slot has room for a whole block.
@@ -24604,7 +24605,8 @@ int main(int argc, char** argv) {
                 // Do not emit a known prompt row or count it against max_new. Only the last row's
                 // prediction belongs to the reply; it uses the usual EOS, limit and draft handling below.
                 int emit = 0;
-                if (sl.rd_on) {
+                const bool reading = sl.rd_on;
+                if (reading) {
                     ++sl.rd_w;
                     const bool more = sl.rd_at + keep[b] <= sl.rd.size();
                     emit = more ? keep[b] : keep[b] - 1;
@@ -24624,6 +24626,12 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata batch: slot %d read %lld tokens in %lld MTP windows (%.1f ms)\n",
                                      b, (long long) sl.rd_n, (long long) sl.rd_w, sl.rd_ms);
                     }
+                }
+                if (linear_on && !sl.rd_on) {
+                    auto& meter = linear_slots[(size_t) b];
+                    meter.start(sl.req_gen, linear_source, b);
+                    // The last prompt row predicts the first reply token without a proposal.
+                    meter.totals.observe(reading ? 1 : nrow[t], keep[b] - emit);
                 }
                 for (int j = emit; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];

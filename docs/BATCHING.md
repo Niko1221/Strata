@@ -58,7 +58,8 @@ clients on one GPU (a RX R9700 run too).
 back to the main session and then into the slot again. Look for `slot_read=1` in `INFO` and `reads its
 conversation's next turn in its own windows` in the engine log. The first prompt still takes the usual path.
 
-This needs fixed slot KV (streaming with `--kv-resident` works), not the shared pool or elastic slots.
+This needs ordinary batch MTP and fixed slot KV (streaming with `--kv-resident` works).
+The KQP ring scheduler, shared pool and elastic KV slots use the usual admission.
 Pictures, pinned prefixes, logprobs and turns longer than `STRATA_SLOT_READ_MAX` new tokens (default 1024)
 use the usual admission. The slot reads at most two tokens per window. If that is slower than copying the
 history and reading in chunks, lower the limit or unset `STRATA_SLOT_READ`.
