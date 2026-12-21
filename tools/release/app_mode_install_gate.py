@@ -313,21 +313,57 @@ def setup_parses(S, args: list) -> str | None:
         sys.argv = saved
 
 
+# Independent release expectations: an omitted size must fail the gate, too.
+MAC_DS_OFFERED = ("IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "UD-IQ1_S", "UD-IQ1_M", "ISTA-DAS-Coder")
+MAC_DS_UNAVAILABLE = ("IQ2_XXS-1214", "IST-DAS-1.75bpw", "UD-Q8_K_XL")
+
+
+def _check_mac_deepseek(s, hw, models, families, reader):
+    """Check the advertised sizes and reader before exercising both sides of the install boundary."""
+    if "deepseek41" not in families or set(s.sizes_of(models, "deepseek41")) != set(MAC_DS_OFFERED + MAC_DS_UNAVAILABLE):
+        line("plans", False, f"Mac DeepSeek ({reader}): the release size inventory changed")
+    rows = [row for row in s.model_table(hw) if row["family"] == "deepseek41"]
+    if len(rows) != 1 or rows[0].get("available") is False:
+        line("plans", False, f"Mac DeepSeek ({reader}): missing, duplicated or unavailable family")
+        return
+    sizes = rows[0].get("sizes", [])
+    if sorted(row["model"] for row in sizes) != sorted(MAC_DS_OFFERED):
+        line("plans", False, f"Mac DeepSeek ({reader}): unexpected advertised sizes {[row['model'] for row in sizes]}")
+    pictures = reader != "text"
+    for row in sizes:
+        if row.get("images") is not pictures or row.get("images_reader") != ("none" if reader == "text" else "gpu"):
+            line("plans", False, f"Mac DeepSeek ({reader}): incorrect reader for {row['model']}")
+
+
 def stage_plans(S, root: Path) -> None:
     import strata_mcp as M
-    from strata_control import qwen4_family
+    from strata_control import dsv41_engine, qwen4_family
     refusals_seen: dict = {}
     planned: set = set()
     failed: dict = {}
     plans = parsed = 0
-    for pname, hw in PROFILES.items():
-        with tempfile.TemporaryDirectory(prefix="gate-plan-") as tmp:
+    mac_plans = mac_refusals = 0
+    profiles = [(name, hw, "text" if name == "mac-64gb" else None) for name, hw in PROFILES.items()]
+    profiles.extend(("mac-64gb", PROFILES["mac-64gb"], state) for state in ("vision", "missing"))
+    for pname, hw, reader in profiles:
+        with tempfile.TemporaryDirectory(prefix="gate-plan-") as tmp, contextlib.ExitStack() as stack:
             s = M.Strata(Path(tmp), root)
             t = M.Tools(s)
+            if reader:
+                # Test the real marker probe with tiny fixtures, independent of the build host's installed engine.
+                probe = Path(tmp) / "metal-marker.bin"
+                if reader != "missing":
+                    probe.write_bytes(b"STRATA_DS4_METAL_VISION_V1" if reader == "vision" else b"text only")
+                stack.enter_context(mock.patch.object(s, "dsv41_engine_exe", return_value=None if reader == "missing" else probe))
             with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=5000.0), contextlib.redirect_stdout(io.StringIO()):
                 models, families, contexts, _src = s.tables()
                 schema = next(d for d in t.defs() if d["name"] == "strata_install")["inputSchema"]
+                if reader:
+                    _check_mac_deepseek(s, hw, models, families, reader)
                 for family in families:
+                    mac_ds = bool(reader) and family == "deepseek41"
+                    if reader in ("vision", "missing") and not mac_ds:
+                        continue  # all other families were already exercised on this same Mac
                     for model in s.sizes_of(models, family):
                         md = s.own_size(family, model) or models.get(model) or {}
                         dims = app_settings(family, md, qwen4_family)
@@ -337,20 +373,43 @@ def stage_plans(S, root: Path) -> None:
                             cases += [(f"{dim}={v}", {**app_default, dim: v}) for v in values]
                         if md.get("qwen4"):
                             cases += [("pictures yes, MTP off, kv fp16", {**app_default, "mtp": "off", "kv": "fp16"})]
+                        if mac_ds and reader == "text" and model in MAC_DS_OFFERED:
+                            # Keep every original request as a negative control and also plan the text-only settings.
+                            cases += [(f"text / {label}", {**a, "vision": "no"}) for label, a in cases
+                                      if a.get("vision") == "yes" and not label.startswith("vision=")]
                         for label, args in cases:
-                            where = f"{pname} / {family} {model} / {label}"
                             if pname == "mac-64gb" and ("kv" in label or "low_ram" in label or "backend" in label or "drafter" in label):
                                 continue                              # the Mac's plan drops these (setup says so); the app does not offer them there
+                            refusal = None
+                            if mac_ds:
+                                label = f"{reader} / {label}"
+                                if model in MAC_DS_UNAVAILABLE:
+                                    refusal = f"{model} is not offered on a Mac: DeepSeek runs there as " + " or ".join(MAC_DS_OFFERED)
+                                elif reader == "text" and args.get("vision") in ("yes", "gpu", "cpu"):
+                                    refusal = dsv41_engine.MAC_TEXT_LINE + " Use vision=no."
+                            schema_ok = False
                             try:
                                 call = {"family": family, "model": model, **args}
                                 M.check_schema(schema, dict(call))
+                                schema_ok = True
                                 plan, argv = t.install_plan(call["family"], call["model"], call.get("context"), call.get("vision"), call.get("kv"), call.get("gpu"), None, call.get("backend"),
                                                             call.get("low_ram"), None, None, None, call.get("drafter"), call.get("mtp"), None, call.get("tier"), call.get("ple"), call.get("effort"),
                                                             call.get("loop"))
+                                if refusal:
+                                    failed.setdefault((family, model, "unexpectedly accepted unsupported Mac request"), []).append(label)
+                                elif mac_ds:
+                                    expected = "no" if reader == "text" else args.get("vision", "yes")
+                                    words = [argv[i + 1] for i, word in enumerate(argv) if word == "--vision"]
+                                    if plan.get("images") != expected or words != [expected]:
+                                        failed.setdefault((family, model, f"expected --vision {expected} in plan and argv"), []).append(label)
+                                    mac_plans += 1
                                 plans += 1
                                 planned.add((pname, family))
                             except M.ToolError as e:
-                                if any(re.search(p, str(e)) for p in LEGIT_PLAN_REFUSALS.get(pname, ())):
+                                if schema_ok and ((mac_ds and refusal is not None and str(e) == refusal) or
+                                                  (not mac_ds and any(re.search(p, str(e)) for p in LEGIT_PLAN_REFUSALS.get(pname, ())))):
+                                    if mac_ds:
+                                        mac_refusals += 1
                                     refusals_seen[str(e)[:70]] = refusals_seen.get(str(e)[:70], 0) + 1
                                     continue
                                 failed.setdefault((family, model, f"ToolError: {str(e)[:150]}"), []).append(f"{pname} / {label}")
@@ -362,6 +421,10 @@ def stage_plans(S, root: Path) -> None:
                             parsed += 1
                             if problem:
                                 failed.setdefault((family, model, f"setup does not take the plan's arguments: {problem}"), []).append(f"{pname} / {label}: {' '.join(argv[:14])}")
+    # Each offered size: 11 text-only and 2 x 14 picture-capable requests, plus 12 refusals.
+    # Each unavailable size: all 14 requests refused in all three reader states.
+    line("plans", mac_plans >= 195 and mac_refusals >= 186,
+         f"Mac DeepSeek: {mac_plans} supported plans, {mac_refusals} expected refusals across three reader states")
     for family in INTEL_ARC_FAMILIES:
         if ("intel-arc-16gb", family) not in planned:
             line("plans", False, f"intel-arc-16gb / {family}: no size could be planned on an Intel Arc card (the app's Arc route is gone or refuses everything)")
