@@ -178,6 +178,7 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/batch_df2_policy.hpp"
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
@@ -20185,8 +20186,16 @@ int main(int argc, char** argv) {
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : (strata::core::r9700_q4_active() ? 0.0 : 0.35)); }();
+        const bool batch_df2_adapt = strata::program::batch_df2_policy::env_flag_on(std::getenv("STRATA_BATCH_DF2_ADAPT"));
+        const bool batch_df2_bucket = strata::program::batch_df2_policy::env_flag_on(std::getenv("STRATA_BATCH_DF2_BUCKET"));
+        const bool batch_df2_uniform = batch_df2_bucket &&
+                                       strata::program::batch_df2_policy::env_flag_on(std::getenv("STRATA_BATCH_DF2_UNIFORM"));
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        if (batch_df2 && (batch_df2_bucket || batch_df2_uniform || batch_df2_adapt)) {
+            std::fprintf(stderr, "strata batch: DF2 policy: bucket=%d uniform=%d df2_conf=%.2f adapt=%d\n",
+                         (int) batch_df2_bucket, (int) batch_df2_uniform, df2_conf, (int) batch_df2_adapt);
+        }
         // STRATA_DF2_MAX_ACTIVE_SLOTS=<N> / STRATA_DF2_BATCH_AUTO=1 (opt-in, #8956): back off batch DFlash2 drafting
         // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
         // speed while avoiding extra verify rows, MoE expert fan-out, and per-slot D2H tap copies at high concurrency.
@@ -21162,10 +21171,16 @@ int main(int argc, char** argv) {
                     ++bt_df2_backoff_windows;
                 } else if (!skv_no_drafts) {
                 const int spare = std::max(0, win_cap - nact);
+                const double eff_df2_conf = strata::program::batch_df2_policy::resolve_adaptive_df2_conf(
+                    df2_conf, nact, batch_df2_adapt);
+                const bool use_bucket = batch_df2_bucket && nact >= 3;
+                const int share_uniform = nact > 0 ? (spare / nact) : 0;
+                const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
+                int slot_raw_want[64] = {}, slot_room_cap[64] = {}, slot_df2_max[64] = {};
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    const int share = spare / nact + (k < spare % nact ? 1 : 0);
+                    const int share = use_bucket ? share_uniform : (spare / nact + (k < spare % nact ? 1 : 0));
                     const int room_cap = (int) std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
                         std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
@@ -21182,20 +21197,27 @@ int main(int argc, char** argv) {
                         sfx_tok = pr.tok;
                     }
                     // 2) Compute DFlash2 draft budget for comparison (0 if this slot skipped taps during earlier backoff)
-                    const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
                     const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
-                        spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
+                        use_bucket ? share_uniform * nact : spare, nact, k,
+                        (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
                     int df2_want = df2_max;
-                    if (q.draft_ready && df2_conf > 0.0) {
+                    if (q.draft_ready && eff_df2_conf > 0.0) {
                         double chain = 1.0;
                         int keep_n = 0;
-                        while (keep_n < df2_want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                        while (keep_n < df2_want && (chain *= (double) q.dprob[(size_t) keep_n]) >= eff_df2_conf) ++keep_n;
                         df2_want = keep_n;
                     }
+                    if (b >= 0 && b < 64) {
+                        slot_raw_want[b] = df2_want;
+                        slot_room_cap[b] = room_cap;
+                        slot_df2_max[b] = df2_max;
+                    }
                     // Pick Suffix only when first-token gate (or long skip/shadow deferral) and DraftPolicy approve
-                    const int df2_snapped = q.draft_ready ? snap_df2_extra(df2_want, df2_max) : df2_want;
+                    const int df2_snapped = use_bucket
+                        ? strata::program::batch_df2_policy::bucket_df2_extra(df2_want, nact)
+                        : (q.draft_ready ? snap_df2_extra(df2_want, df2_max) : df2_want);
                     bool take_sfx = false;
                     int sfx_pick_extra = 0;
                     if (sfx_n >= 2 && sfx_m >= 3 && sfx_tok != nullptr) {
@@ -21207,10 +21229,14 @@ int main(int argc, char** argv) {
                             batch_sfx_policy.set_context(q.p);
                             const int t_df2 = 1 + (q.draft_ready ? df2_snapped : std::min(df2_max, (int) strata::core::Dflash2Drafter::kDrafts));
                             // Probe only up to a width we can actually observe after row snapping.
-                            const int lookup_k = snap_slot_extra(sfx_n, max_sfx);
+                            const int lookup_k = use_bucket
+                                ? strata::program::batch_df2_policy::bucket_df2_extra(std::min(sfx_n, max_sfx), nact)
+                                : snap_slot_extra(sfx_n, max_sfx);
                             const strata::spec::DraftPolicy::Pick pk = batch_sfx_policy.choose(t_df2, lookup_k, sfx_m);
                             if (pk.lookup && pk.t >= 2) {
-                                sfx_pick_extra = snap_slot_extra(std::min(sfx_n, pk.t - 1), max_sfx);
+                                sfx_pick_extra = use_bucket
+                                    ? strata::program::batch_df2_policy::bucket_df2_extra(std::min({sfx_n, pk.t - 1, max_sfx}), nact)
+                                    : snap_slot_extra(std::min(sfx_n, pk.t - 1), max_sfx);
                                 take_sfx = sfx_pick_extra >= 1;
                             }
                         }
@@ -21246,14 +21272,40 @@ int main(int argc, char** argv) {
                     d.clear_deferred();
                     for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
                     q.draft_ready = true;
-                    if (df2_conf > 0.0) {
+                    if (eff_df2_conf > 0.0) {
                         double chain = 1.0;
                         int keep_n = 0;
-                        while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
+                        const int lim = use_bucket ? slot_df2_max[b] : df2_extra[b];
+                        while (keep_n < lim && (chain *= (double) q.dprob[(size_t) keep_n]) >= eff_df2_conf) ++keep_n;
+                        slot_raw_want[b] = keep_n;
+                        df2_extra[b] = use_bucket
+                            ? strata::program::batch_df2_policy::bucket_df2_extra(keep_n, nact)
+                            : snap_df2_extra(keep_n, df2_extra[b]);
                     }
                 }
 #endif
+                if (use_bucket && batch_df2_uniform && nact >= 3) {
+                    int w_want[64] = {}, w_room[64] = {}, w_max[64] = {}, w_out[64] = {};
+                    bool w_elig[64] = {};
+                    for (int k = 0; k < nact; ++k) {
+                        const int b = act_ids[k];
+                        const BSlot& q = bs[(size_t) b];
+                        w_want[k] = b >= 0 && b < 64 ? slot_raw_want[b] : 0;
+                        w_room[k] = b >= 0 && b < 64 ? slot_room_cap[b] : 0;
+                        w_max[k] = b >= 0 && b < 64 ? slot_df2_max[b] : 0;
+                        w_out[k] = b >= 0 && b < 64 ? df2_extra[b] : 0;
+                        w_elig[k] = b >= 0 && b < 64 && q.draft_ready && !q.df2_skipped && !used_sfx[b] &&
+                                    (int) q.draft.size() >= (int) strata::core::Dflash2Drafter::kDrafts;
+                    }
+                    const int uniform_cap = std::max(0, std::min({share_uniform, configured,
+                                                                  (int) strata::core::Dflash2Drafter::kDrafts, df2_cap}));
+                    (void) strata::program::batch_df2_policy::harmonize_uniform_window_extra(
+                        w_want, w_elig, w_room, w_max, nact, uniform_cap, w_out);
+                    for (int k = 0; k < nact; ++k) {
+                        const int b = act_ids[k];
+                        if (b >= 0 && b < 64 && w_elig[k]) df2_extra[b] = w_out[k];
+                    }
+                }
                 }
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!

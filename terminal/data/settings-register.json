@@ -2641,6 +2641,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_DF2_ADAPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20189,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Enable concurrency-adaptive batch DFlash2 confidence threshold (0.25 at nact<=2, base at 3..6, 0.37 at nact>=7; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_DF2_BUCKET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20190,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Enable downward-only batch DFlash2 draft-length ladder bucketing for nact>=3 ({0,1,3,5,7} at 3..5, {0,2,4,6} at >=6; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_DF2_CONF",
    "backends": [
     "cuda-hip"
@@ -2736,6 +2792,34 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] tunable with a built-in default 99 (src/program/generate.cpp:14212)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_DF2_UNIFORM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20192,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Harmonize eligible draft_ready slots at nact>=3 to one uniform ladder width using rounded-nearest mean (requires STRATA_BATCH_DF2_BUCKET=1; default off).",
    "retire_after": "",
    "retired_in": ""
   },
