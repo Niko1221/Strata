@@ -1693,10 +1693,10 @@ static bool test_mxfp4_tc_grouped_parity() {
     return true;
 #endif
     if (!nc_device_has_bf16_tc(0) && nc_device_sm_version(0) != 75) {
-        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (requires sm_75 or sm_80+)\n", nc_device_sm_version(0));
         return true;
     }
-    const int T = 61, L = 768, I = 768;
+    const int T = 61, L = 768, I = 768;  // Exercise a partial final WMMA tile.
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -1754,7 +1754,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
     nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_ref, (int)hgrp_ref.size(), d_toks, d_wts, d_inter, d_acc_ref, L, I, clamp_s, nullptr, false);
     nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
-    cudaDeviceSynchronize();
+    const cudaError_t parity_status = cudaDeviceSynchronize();
     cudaFree(d_grp_ref);
 
     std::vector<float> ref((size_t)T * L), tc((size_t)T * L);
@@ -1770,7 +1770,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaEvent_t ev0, ev1, ev2;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
     // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
-    const int G_sat = 64, L_sat = 3072, I_sat = 1024;
+    const int G_sat = 64, T_sat = 32, L_sat = 3072, I_sat = 1024;
     std::vector<uint8_t> hw1p_s(I_sat * L_sat / 2, 0x35), hw1s_s(I_sat * L_sat / 32, 127);
     std::vector<uint8_t> hw2p_s(L_sat * I_sat / 2, 0x35), hw2s_s(L_sat * I_sat / 32, 127);
     uint8_t *dw1p_s, *dw1s_s, *dw2p_s, *dw2s_s;
@@ -1780,26 +1780,27 @@ static bool test_mxfp4_tc_grouped_parity() {
     GpuExpertGroup *d_grp_tc_s, *d_grp_ref_s;
     cudaMalloc(&dw1p_s, hw1p_s.size()); cudaMalloc(&dw1s_s, hw1s_s.size());
     cudaMalloc(&dw2p_s, hw2p_s.size()); cudaMalloc(&dw2s_s, hw2s_s.size());
-    cudaMalloc(&d_lat_s, (size_t)T * L_sat * 2);
-    cudaMalloc(&d_inter_s, (size_t)G_sat * T * I_sat * 2);
-    cudaMalloc(&d_acc_s, (size_t)T * L_sat * 4);
-    cudaMalloc(&d_toks_s, (size_t)G_sat * T * 4);
-    cudaMalloc(&d_wts_s, (size_t)G_sat * T * 4);
-    std::vector<int32_t> h_toks_s(G_sat * T);
-    for (int i = 0; i < G_sat * T; ++i) h_toks_s[i] = i % T;
-    std::vector<float> h_wts_s(G_sat * T, 0.125f);
+    cudaMalloc(&d_lat_s, (size_t)T_sat * L_sat * 2);
+    cudaMalloc(&d_inter_s, (size_t)G_sat * T_sat * I_sat * 2);
+    cudaMalloc(&d_acc_s, (size_t)T_sat * L_sat * 4);
+    cudaMalloc(&d_toks_s, (size_t)G_sat * T_sat * 4);
+    cudaMalloc(&d_wts_s, (size_t)G_sat * T_sat * 4);
+    std::vector<int32_t> h_toks_s(G_sat * T_sat);
+    for (int i = 0; i < G_sat * T_sat; ++i) h_toks_s[i] = i % T_sat;
+    std::vector<float> h_wts_s(G_sat * T_sat, 0.125f);
     cudaMemcpy(dw1p_s, hw1p_s.data(), hw1p_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw1s_s, hw1s_s.data(), hw1s_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw2p_s, hw2p_s.data(), hw2p_s.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dw2s_s, hw2s_s.data(), hw2s_s.size(), cudaMemcpyHostToDevice);
-    cudaMemset(d_lat_s, 0x3C, (size_t)T * L_sat * 2);
+    cudaMemset(d_acc_s, 0, (size_t)T_sat * L_sat * sizeof(float));
+    cudaMemset(d_lat_s, 0x3C, (size_t)T_sat * L_sat * 2);
     cudaMemcpy(d_toks_s, h_toks_s.data(), h_toks_s.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_wts_s, h_wts_s.data(), h_wts_s.size() * 4, cudaMemcpyHostToDevice);
     std::vector<GpuExpertGroup> v_tc_s, v_ref_s;
     for (int g = 0; g < G_sat; ++g) {
-        v_tc_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T, T});
-        for (int off = 0; off < T; off += 8)
-            v_ref_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T + off, 8});
+        v_tc_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T_sat, T_sat});
+        for (int off = 0; off < T_sat; off += 8)
+            v_ref_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T_sat + off, std::min(8, T_sat - off)});
     }
     cudaMalloc(&d_grp_tc_s, v_tc_s.size() * sizeof(GpuExpertGroup));
     cudaMalloc(&d_grp_ref_s, v_ref_s.size() * sizeof(GpuExpertGroup));
@@ -1807,7 +1808,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMemcpy(d_grp_ref_s, v_ref_s.data(), v_ref_s.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
     nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_ref_s, (int)v_ref_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, false);
     nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_tc_s, (int)v_tc_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, true);
-    cudaDeviceSynchronize();
+    const cudaError_t warmup_status = cudaDeviceSynchronize();
     cudaEventRecord(ev0);
     for (int it = 0; it < 5; ++it)
         nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_ref_s, (int)v_ref_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, false);
@@ -1815,7 +1816,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     for (int it = 0; it < 5; ++it)
         nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_tc_s, (int)v_tc_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, true);
     cudaEventRecord(ev2);
-    cudaEventSynchronize(ev2);
+    const cudaError_t timing_status = cudaEventSynchronize(ev2);
     float ref_ms = 0.0f, tc_ms = 0.0f;
     cudaEventElapsedTime(&ref_ms, ev0, ev1);
     cudaEventElapsedTime(&tc_ms, ev1, ev2);
@@ -1823,13 +1824,14 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaFree(dw1p_s); cudaFree(dw1s_s); cudaFree(dw2p_s); cudaFree(dw2s_s);
     cudaFree(d_lat_s); cudaFree(d_inter_s); cudaFree(d_acc_s); cudaFree(d_toks_s); cudaFree(d_wts_s);
     cudaFree(d_grp_tc_s); cudaFree(d_grp_ref_s);
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f | 64x32-tok (L=3072,I=1024): ref=%.3fms tc=%.3fms (%.2fx)\n",
-                T, L, I, cos_sim, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
+    const bool ok = parity_status == cudaSuccess && warmup_status == cudaSuccess && timing_status == cudaSuccess && cos_sim > 0.999;
+    std::printf("[%s] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f | %dx%d-tok (L=%d,I=%d): ref=%.3fms tc=%.3fms (%.2fx)\n",
+                ok ? "PASS/CHECK" : "FAIL", T, L, I, cos_sim, G_sat, T_sat, L_sat, I_sat, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
 
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.999;
+    return ok;
 }
 
 static bool test_mmproj_gguf() {

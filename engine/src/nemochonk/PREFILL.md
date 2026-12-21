@@ -12,4 +12,5 @@ Staging trades VRAM and PCIe bandwidth for less CPU work. It can slow short
 prompts on narrow links. Measure both prefill and decode on the target system.
 
 Run `nc_unit_test` on Turing to compare a 61-token group, including a partial
-last tile, against the non-WMMA kernels.
+last tile, against the non-WMMA kernels. The separate timing check uses
+64 groups of 32 tokens each.
