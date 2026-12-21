@@ -9,6 +9,7 @@
 #endif
 #endif
 
+#include "glimmer_ampere_sm86.cuh"
 #include "glimmer_bitplane_head.cuh"
 #include "glimmer_cond_loop.cuh"
 #include "glimmer_cpu_ffn.hpp"
@@ -245,6 +246,82 @@ struct PinnedBuf {
     T* get() const { return ptr; }
     size_t count() const { return count_; }
     explicit operator bool() const { return ptr != nullptr; }
+};
+
+// Zero-copy host-mapped memory buffer for spilled global NoPE KV layers (0 bytes VRAM).
+// Respects safe OS/cgroup pin ceilings: uses cudaHostAllocMapped within pin_remaining,
+// and cleanly falls back to page-aligned pageable RAM + cudaHostRegisterMapped beyond the ceiling.
+struct HostMappedBuf {
+    void* host_ptr = nullptr;
+    void* dev_ptr = nullptr;
+    size_t bytes = 0;
+    bool is_pinned = false;
+    bool is_registered = false;
+    std::vector<uint8_t> pageable_backing;
+
+    HostMappedBuf() = default;
+    ~HostMappedBuf() { reset(); }
+    HostMappedBuf(const HostMappedBuf&) = delete;
+    HostMappedBuf& operator=(const HostMappedBuf&) = delete;
+
+    bool alloc(int dev, size_t nbytes, size_t& pin_remaining) {
+        reset();
+        if (nbytes == 0) return true;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        if (pin_remaining >= nbytes) {
+            void* hp = nullptr;
+            if (cudaHostAlloc(&hp, nbytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && hp) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp) {
+                    host_ptr = hp;
+                    dev_ptr = dp;
+                    bytes = nbytes;
+                    is_pinned = true;
+                    pin_remaining -= nbytes;
+                    return true;
+                }
+                (void)cudaGetLastError();
+                cudaFreeHost(hp);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        // Safe pageable RAM fallback + zero-copy mapping (respects Windows WDDM pin ceiling & Linux cgroup).
+        pageable_backing.resize(nbytes + 4096u);
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(pageable_backing.data());
+        const uintptr_t aligned = (raw + 4095u) & ~uintptr_t{4095u};
+        void* hp = reinterpret_cast<void*>(aligned);
+        if (cudaHostRegister(hp, nbytes, cudaHostRegisterMapped) == cudaSuccess) {
+            void* dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp) {
+                host_ptr = hp;
+                dev_ptr = dp;
+                bytes = nbytes;
+                is_registered = true;
+                return true;
+            }
+            (void)cudaGetLastError();
+            (void)cudaHostUnregister(hp);
+        } else {
+            (void)cudaGetLastError();
+        }
+        pageable_backing.clear();
+        return false;
+    }
+
+    void reset() {
+        if (is_pinned && host_ptr) {
+            cudaFreeHost(host_ptr);
+        } else if (is_registered && host_ptr) {
+            cudaHostUnregister(host_ptr);
+        }
+        host_ptr = nullptr;
+        dev_ptr = nullptr;
+        bytes = 0;
+        is_pinned = false;
+        is_registered = false;
+        pageable_backing.clear();
+    }
 };
 
 struct CudaEventGuard {
@@ -619,6 +696,7 @@ struct DeviceWorkspace {
     PinnedBuf<float> h_ffn_y[2];
     std::vector<float> cpu_ffn_act_mid;
     CpuFfnActBuf cpu_ffn_x_act;
+    CpuFfnActBuf cpu_ffn_a_act;
 
     // DFlash-2 tap & scratch buffers (only on draft / tail device when draft enabled)
     float* tap_stage = nullptr; // [max_t, H] staging on GPU0 for stall-free cross-device tap copies
@@ -669,6 +747,11 @@ struct DeviceWorkspace {
     std::vector<__half*> df_cache_k;
     std::vector<__half*> df_cache_v;
 
+    // Zero-copy host-mapped global KV allocations (0 VRAM bytes)
+    std::vector<std::unique_ptr<HostMappedBuf>> host_kv_bufs;
+    size_t host_kv_bytes = 0;
+    size_t host_kv_pinned_bytes = 0;
+
     size_t alloc_bytes = 0;
 
     template <typename T>
@@ -681,6 +764,17 @@ struct DeviceWorkspace {
         alloc_bytes += bytes;
         ptrs_.push_back(p);
         return p;
+    }
+
+    template <typename T>
+    T* alloc_host_mapped_kv(size_t nbytes, size_t& pin_remaining) {
+        auto buf = std::make_unique<HostMappedBuf>();
+        if (!buf->alloc(dev, nbytes, pin_remaining)) return nullptr;
+        T* dp = static_cast<T*>(buf->dev_ptr);
+        host_kv_bytes += nbytes;
+        if (buf->is_pinned) host_kv_pinned_bytes += nbytes;
+        host_kv_bufs.push_back(std::move(buf));
+        return dp;
     }
 
     ~DeviceWorkspace() { free_all(); }
@@ -709,6 +803,9 @@ struct DeviceWorkspace {
         for (auto& b : vmm_v) b.release();
         vmm_k.clear();
         vmm_v.clear();
+        host_kv_bufs.clear();
+        host_kv_bytes = 0;
+        host_kv_pinned_bytes = 0;
         for (void* p : ptrs_) cudaFree(p);
         ptrs_.clear();
         if (lt) { cublasLtDestroy(lt); lt = nullptr; }
@@ -896,12 +993,10 @@ struct GlimmerEngine::Impl {
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
-    const bool tap_pinned = (std::getenv("GLIMMER_TAP_PINNED") != nullptr &&
-                             std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
-    const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
-                                       std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
-    const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
-                                   std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
+    bool tap_pinned = false;           // Auto-enabled on dual-GPU without P2P (zero user env vars!)
+    bool enable_kv_flash_fp32 = false; // Auto-enabled on Turing/Volta/Pascal (sm < 8.0)
+    bool enable_sm61_dp4a = false;     // Auto-enabled on Pascal (sm_61) / Volta (sm_70)
+    int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; rest host-mapped
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
         return enable_sm61_dp4a && ((w.sm_major == 6 && w.sm_minor >= 1) || w.sm_major >= 7);
     }
@@ -1290,6 +1385,17 @@ struct GlimmerEngine::Impl {
 #endif
         const HostRamBudget host_ram = probe_host_ram_budget();
         preq.host_ram_available_bytes = host_ram.usable_budget_bytes;
+        preq.host_pin_ceiling_bytes = host_ram.safe_pin_ceiling_bytes;
+        if (const char* e = std::getenv("GLIMMER_KV_RESIDENT"); e && *e) {
+            preq.kv_resident_override = std::clamp(std::atoi(e), 0, kGlimmerGlobalLayers);
+        }
+        uint64_t vram_cap_override_bytes = 0ull;
+        if (const char* e = std::getenv("GLIMMER_VRAM_GIB"); e && *e) {
+            const double cap_gib = std::atof(e);
+            if (cap_gib >= 4.0) {
+                vram_cap_override_bytes = static_cast<uint64_t>(cap_gib * static_cast<double>(kGiB));
+            }
+        }
 
         for (int d = 0; d < opts.gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -1304,15 +1410,33 @@ struct GlimmerEngine::Impl {
                 preq.is_uma = (prop.integrated != 0);
             }
             const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0);
-            const uint64_t eff_total = std::min<uint64_t>(
+            uint64_t eff_total = std::min<uint64_t>(
                 static_cast<uint64_t>(total_b),
                 static_cast<uint64_t>(free_b) + res_b);
+            if (vram_cap_override_bytes > 0) {
+                eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
+            }
             preq.vram_bytes[d] = (eff_total > 0) ? eff_total : static_cast<uint64_t>(total_b);
+        }
+
+        // Auto-enable pre-Ampere (Turing / Volta / Pascal) optimal paths out of the box (zero env vars).
+        if (const char* e = std::getenv("GLIMMER_KV_FLASH_FP32"); e && *e) {
+            enable_kv_flash_fp32 = (std::atoi(e) != 0);
+        } else {
+            enable_kv_flash_fp32 = (preq.sm_major < 8);
+        }
+        if (const char* e = std::getenv("GLIMMER_SM61_DP4A"); e && *e) {
+            enable_sm61_dp4a = (std::atoi(e) != 0);
+        } else {
+            // Auto-ON on Pascal (sm_61) and Volta (sm_70) which lack INT8 Tensor Cores (sm_75+ uses tc16).
+            enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1) ||
+                               (preq.sm_major == 7 && preq.sm_minor < 5);
         }
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+        kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
         // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
         if (opts.kv_mode != KvMode::Auto) {
@@ -1336,8 +1460,13 @@ struct GlimmerEngine::Impl {
         } else if (const char* e = std::getenv("GLIMMER_PREFILL_CHUNK"); e && *e) {
             kMaxChunk = std::clamp(std::atoi(e), 64, 8192);
         } else {
-            const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
+            const uint64_t total_usable = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
+            const bool tight_vram = (!preq.is_uma && total_usable <= 13ull * kGiB);
+            const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16 && !tight_vram) ? 256 : 64;
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
+            if (parallel_slots == 1 && tight_vram && plan.total_cpu_ffn_bytes > 0 && kMaxChunk > 128) {
+                kMaxChunk = 128; // Saves ~180 MiB activation scratch on 12 GB spilled cards
+            }
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -1605,6 +1734,12 @@ struct GlimmerEngine::Impl {
                 p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
                          (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
             }
+            if (const char* e = std::getenv("GLIMMER_TAP_PINNED"); e && *e) {
+                tap_pinned = (std::atoi(e) != 0);
+            } else {
+                // Auto-enable pinned host bounce on non-P2P dual-GPU topologies (avoids ~150ms PCIe cudaMemcpyDefault stalls).
+                tap_pinned = !p2p_ok;
+            }
             ev_tap[0].create(0, cudaEventDisableTiming);
             ev_tap[1].create(1, cudaEventDisableTiming);
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
@@ -1782,6 +1917,9 @@ struct GlimmerEngine::Impl {
             // Allocate KV caches: either Paged Multi-Request pools (parallel_slots > 1) or Solo pools (C1).
             const size_t global_row_bytes = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
             const size_t swa_row_bytes    = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+            int can_map_host_kv = 0;
+            (void)cudaDeviceGetAttribute(&can_map_host_kv, cudaDevAttrCanMapHostMemory, d);
+            size_t host_kv_pin_rem = static_cast<size_t>(plan.pinned_kv_budget_bytes);
 
             if (paged_batch_active) {
                 w.batch_swa_k.assign(static_cast<size_t>(cfg.n_layers), nullptr);
@@ -1805,13 +1943,20 @@ struct GlimmerEngine::Impl {
                 w.d_prefill_slot_pos = w.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                 w.d_batch_argmax     = w.alloc<int32_t>(64);
 
-                // Size global physical page pool to fill remaining safe VRAM cleanly
-                // (preserving BitplaneHead + 1.5 GiB headroom when planner enabled it and min shared KV fits).
+                // Size global physical page pool cleanly across VRAM (layers 0..kv_resident-1)
+                // and zero-copy host-mapped RAM (layers kv_resident..n_global-1).
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                if (vram_cap_override_bytes > 0) {
+                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes;
+                    const uint64_t sim_free = (vram_cap_override_bytes > used_so_far)
+                                                  ? (vram_cap_override_bytes - used_so_far)
+                                                  : 0ull;
+                    free_b = std::min<size_t>(free_b, static_cast<size_t>(sim_free));
+                }
+                const uint64_t bytes_per_page_1layer = 2ull * 64ull * static_cast<uint64_t>(global_row_bytes);
                 const uint64_t bytes_per_page_all =
-                    static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
-                    static_cast<uint64_t>(global_row_bytes);
+                    static_cast<uint64_t>(std::max(1, n_global_layers)) * bytes_per_page_1layer;
                 uint64_t reserve_b = std::min<uint64_t>(
                     plan.vram_safety_reserve_bytes,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
@@ -1832,11 +1977,41 @@ struct GlimmerEngine::Impl {
                 const uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
                 const int64_t max_needed_pages =
                     static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
-                const int64_t avail_pages = static_cast<int64_t>(avail_for_pages / bytes_per_page_all);
+                const int64_t min_target_pages =
+                    std::min<int64_t>(max_needed_pages,
+                                      std::max<int64_t>(max_pages_per_slot, static_cast<int64_t>(parallel_slots) * 64));
+
+                int res_global = std::clamp(kv_resident_layers, 0, n_global_layers);
+                if (!can_map_host_kv) res_global = n_global_layers;
+                // Automatically spill more global layers to host-mapped RAM if VRAM cannot hold min_target_pages.
+                if (can_map_host_kv && res_global > 0) {
+                    const uint64_t vram_bpp = static_cast<uint64_t>(res_global) * bytes_per_page_1layer;
+                    if (static_cast<int64_t>(avail_for_pages / vram_bpp) < min_target_pages) {
+                        const uint64_t fit_layers =
+                            avail_for_pages / std::max<uint64_t>(1ull, static_cast<uint64_t>(min_target_pages) * bytes_per_page_1layer);
+                        res_global = std::min<int>(res_global, static_cast<int>(fit_layers));
+                    }
+                }
+                kv_resident_layers = res_global;
+
+                int64_t avail_pages = max_needed_pages;
+                if (res_global > 0) {
+                    const uint64_t vram_bpp = static_cast<uint64_t>(res_global) * bytes_per_page_1layer;
+                    avail_pages = std::min<int64_t>(avail_pages, static_cast<int64_t>(avail_for_pages / vram_bpp));
+                }
+                if (res_global < n_global_layers) {
+                    const uint64_t host_bpp = static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer;
+                    const uint64_t host_cap =
+                        (host_ram.usable_budget_bytes > plan.pinned_soft_reserve_bytes)
+                            ? (host_ram.usable_budget_bytes - plan.pinned_soft_reserve_bytes)
+                            : 0ull;
+                    const int64_t host_pages = static_cast<int64_t>(host_cap / std::max<uint64_t>(1ull, host_bpp));
+                    avail_pages = std::min<int64_t>(avail_pages, host_pages);
+                }
                 total_phys_pages = std::min(max_needed_pages, avail_pages);
                 if (total_phys_pages < parallel_slots) {
                     throw std::runtime_error(
-                        "Insufficient free VRAM for paged global KV pool (need at least " +
+                        "Insufficient free VRAM/RAM for paged global KV pool (need at least " +
                         std::to_string(parallel_slots) + " pages, available " +
                         std::to_string(avail_pages) + "; try --kv nvfp4 or --kv q4_1 or --kv-swa q8_0)");
                 }
@@ -1845,12 +2020,23 @@ struct GlimmerEngine::Impl {
                 w.paged_global_v.assign(static_cast<size_t>(n_global_layers), nullptr);
                 const size_t pool_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
                 for (int g = 0; g < n_global_layers; ++g) {
-                    w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
-                    w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+                    if (g < res_global) {
+                        w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+                        w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+                    } else {
+                        uint8_t* hk = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
+                        uint8_t* hv = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
+                        if (!hk || !hv) {
+                            throw std::runtime_error("Host-mapped paged global KV allocation failed on global layer " +
+                                                     std::to_string(g));
+                        }
+                        w.paged_global_k[static_cast<size_t>(g)] = hk;
+                        w.paged_global_v[static_cast<size_t>(g)] = hv;
+                    }
                 }
                 tiered_kv.configure(
-                    static_cast<uint64_t>(total_phys_pages) * bytes_per_page_all,
-                    plan.global_kv_ram_tier1_bytes,
+                    static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(res_global) * bytes_per_page_1layer,
+                    static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer,
                     plan.global_kv_ssd_tier2_bytes,
                     opts.kv_spill_dir.empty() ? std::string() : (opts.kv_spill_dir + "/glimmer_kv_manifest.bin"));
             } else {
@@ -1864,11 +2050,27 @@ struct GlimmerEngine::Impl {
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
                     const bool is_full = (cfg.sw_pattern[l] == 0);
+                    const int g_idx = global_layer_idx[static_cast<size_t>(l)];
+                    const bool spill_to_host = is_full && (g_idx >= kv_resident_layers) && (can_map_host_kv != 0);
                     const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
                     const size_t rb = is_full ? global_row_bytes : swa_row_bytes;
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
                     const size_t total_bytes = static_cast<size_t>(cap) * rb;
-                    if (elastic && is_full) {
+                    if (spill_to_host) {
+                        void* pk = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
+                        void* pv = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
+                        if (!pk || !pv) {
+                            throw std::runtime_error("Host-mapped global KV allocation failed on layer " +
+                                                     std::to_string(l));
+                        }
+                        if (lkv == KvMode::Fp16) {
+                            w.cache_k[l] = static_cast<__half*>(pk);
+                            w.cache_v[l] = static_cast<__half*>(pv);
+                        } else {
+                            w.cache_k8[l] = static_cast<int8_t*>(pk);
+                            w.cache_v8[l] = static_cast<int8_t*>(pv);
+                        }
+                    } else if (elastic && is_full) {
                         const size_t init_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * rb;
                         if (!w.vmm_k[l].init(d, total_bytes, init_bytes) ||
                             !w.vmm_v[l].init(d, total_bytes, init_bytes)) {
@@ -2009,9 +2211,12 @@ struct GlimmerEngine::Impl {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
         }
         std::fprintf(stderr,
-                     "[glimmer] ready: arch=%s kv_global=%s kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
+                     "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
                      "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld\n",
-                     rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(), rt_info.swa_kv_name.c_str(),
+                     rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
+                     kv_resident_layers, n_global_layers,
+                     static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
+                     rt_info.swa_kv_name.c_str(),
                      rt_info.max_context, rt_info.batch_slots, kMaxChunk, rt_info.swa_ring_cap,
                      rt_info.dflash_loaded ? 1 : 0, rt_info.host_selector_active ? 1 : 0,
                      rt_info.draft_ring_cap, rt_info.suffix_enabled ? 1 : 0,
@@ -2483,6 +2688,10 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
             if (allow_tc16(w)) {
+                if (w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
+                    amp86::launch_amp86_tc(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
+                    return;
+                }
                 if (qt == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
                     tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
                                                  K, N, T, w.stream)) {
@@ -2493,7 +2702,13 @@ struct GlimmerEngine::Impl {
                     tc16::launch_tc16_q8_0_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, K, N, T, w.stream)) {
                     return;
                 }
-                if (glimmer_tc16_dispatch(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, tc16_bm_mode, w.stream)) {
+                const int eff_bm = (tc16_bm_mode != 0)
+                                       ? tc16_bm_mode
+                                       : ((w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
+                                           T <= 16 && N >= 4096 && N < 16384)
+                                              ? 32
+                                              : 0);
+                if (glimmer_tc16_dispatch(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, eff_bm, w.stream)) {
                     maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                     return;
                 }
@@ -2901,7 +3116,33 @@ struct GlimmerEngine::Impl {
         p.accumulate_y = false;
         cpu_ffn_prepare_x(p, w.cpu_ffn_x_act);
         p.x_act = &w.cpu_ffn_x_act;
-        p.a_act = nullptr; // Phase 2 quantizes act_mid safely per worker after barrier
+        // Pre-size shared act_mid quant buffer so Phase 1 workers quantize their own 256-elem groups in L1 before barrier!
+        w.cpu_ffn_a_act.T = T;
+        w.cpu_ffn_a_act.K = hf.cpu_ff;
+        w.cpu_ffn_a_act.f32 = nullptr;
+        const bool need_q80_down = (hf.down_qtype == kQTypeQ4_0 || hf.down_qtype == kQTypeQ4_1 ||
+                                    hf.down_qtype == kQTypeQ5_0 || hf.down_qtype == kQTypeQ5_1 ||
+                                    hf.down_qtype == kQTypeQ8_0 || hf.down_qtype == kQTypeIQ4_NL ||
+                                    hf.down_qtype == kQTypeMXFP4 || hf.down_qtype == kQTypeNVFP4 ||
+                                    hf.down_qtype == kQTypeQ2_0);
+        const bool need_q8k_down = (hf.down_qtype == kQTypeQ2_K || hf.down_qtype == kQTypeQ3_K ||
+                                    hf.down_qtype == kQTypeQ4_K || hf.down_qtype == kQTypeQ5_K ||
+                                    hf.down_qtype == kQTypeQ6_K || hf.down_qtype == kQTypeIQ2_XXS ||
+                                    hf.down_qtype == kQTypeIQ2_XS || hf.down_qtype == kQTypeIQ3_XXS ||
+                                    hf.down_qtype == kQTypeIQ1_S || hf.down_qtype == kQTypeIQ3_S ||
+                                    hf.down_qtype == kQTypeIQ2_S || hf.down_qtype == kQTypeIQ4_XS ||
+                                    hf.down_qtype == kQTypeIQ1_M);
+        w.cpu_ffn_a_act.has_q80 = need_q80_down;
+        w.cpu_ffn_a_act.has_q8k = need_q8k_down;
+        if (need_q80_down) {
+            const size_t need_q80 = static_cast<size_t>(T) * static_cast<size_t>(hf.cpu_ff / 32);
+            if (w.cpu_ffn_a_act.q80.size() < need_q80) w.cpu_ffn_a_act.q80.resize(need_q80);
+        }
+        if (need_q8k_down) {
+            const size_t need_q8k = static_cast<size_t>(T) * static_cast<size_t>(hf.cpu_ff / 256);
+            if (w.cpu_ffn_a_act.q8k.size() < need_q8k) w.cpu_ffn_a_act.q8k.resize(need_q8k);
+        }
+        p.a_act = &w.cpu_ffn_a_act;
         p.barrier_fn = &HostFfnPool::barrier_trampoline;
         p.barrier_ctx = host_ffn_pool.get();
 
@@ -3746,6 +3987,7 @@ struct GlimmerEngine::Impl {
             if (cfg.sw_pattern[l] != 0) continue;
             const int d = model.layers[l].device;
             auto& w = ws[d];
+            if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue; // host-mapped global layer
             const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             if (!w.vmm_k[l].ensure_mapped(need_bytes) || !w.vmm_v[l].ensure_mapped(need_bytes)) {
                 throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
@@ -4153,20 +4395,36 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
-
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
-            if (dn_quant) {
-                kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
+            bool df_ffn_fused = false;
+            if (gu_quant && dn_quant && allow_tc16(w) && M >= 4 && M <= 16 &&
+                dl.wffn_gate.qtype == 12 && dl.wffn_up.qtype == 12 &&
+                dl.wffn_gate.n_out == I && dl.wffn_up.n_out == I &&
+                tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
+                    dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr, w.q8_1, w.ffn_act,
+                    dl.wffn_gate.n_in, I, M, w.stream)) {
+                const size_t ffn_q8_bytes = static_cast<size_t>(M) * (static_cast<size_t>(I) >> 5) * 36u;
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
-            } else {
-                kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, M * I);
+                df_ffn_fused = true;
+            }
+            if (!df_ffn_fused) {
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+
+                if (dn_quant) {
+                    kernels::launch_swiglu_quant_q8_1(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, M * I);
+                }
             }
             project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
 
@@ -4325,9 +4583,9 @@ struct GlimmerEngine::Impl {
                 auto* pk = static_cast<uint8_t*>(w.paged_global_k[static_cast<size_t>(g)]);
                 auto* pv = static_cast<uint8_t*>(w.paged_global_v[static_cast<size_t>(g)]);
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pk + dst_off, pk + src_off, page_bytes,
-                                                   cudaMemcpyDeviceToDevice, w.stream));
+                                                   cudaMemcpyDefault, w.stream));
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pv + dst_off, pv + src_off, page_bytes,
-                                                   cudaMemcpyDeviceToDevice, w.stream));
+                                                   cudaMemcpyDefault, w.stream));
             }
         }
     }

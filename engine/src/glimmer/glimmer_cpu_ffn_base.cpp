@@ -1196,22 +1196,51 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
     const size_t d_rb = p.down.row_bytes ? p.down.row_bytes : cpu_ffn_row_bytes(p.down.qtype, n_ff_host);
     if (g_rb == 0 || u_rb == 0 || d_rb == 0) return;
 
-    // Use caller-provided pre-quantized X if available, else quantize locally into worker scratch.
-    CpuFfnActBuf local_x;
+    // Use caller-provided pre-quantized X if available, else quantize locally into reusable worker scratch.
+    thread_local CpuFfnActBuf local_x;
     const CpuFfnActBuf* x_act = p.x_act;
     if (!x_act || x_act->T != p.T || x_act->K != p.n_embd) {
         cpu_ffn_prepare_x(p, local_x);
         x_act = &local_x;
     }
 
-    // Phase 1: shard gate/up rows [0, n_ff_host) across workers; tile tokens up to kCpuFfnTileT.
-    const int gu_r0 = static_cast<int>((static_cast<int64_t>(n_ff_host) * worker_id) / n_workers);
-    const int gu_r1 = static_cast<int>((static_cast<int64_t>(n_ff_host) * (worker_id + 1)) / n_workers);
+    const bool need_d_q80 = cpu_ffn_uses_q80(p.down.qtype);
+    const bool need_d_q8k = cpu_ffn_uses_q8k(p.down.qtype);
+    // When caller provides a pre-allocated shared p.a_act with f32 == nullptr and group_dim == 256,
+    // shard Phase 1 on 256-elem group boundaries so every worker quantizes its own L1-hot slice
+    // directly into p.a_act BEFORE the single barrier (eliminating N_workers x redundant quantization!).
+    const bool parallel_quant_a =
+        (p.a_act != nullptr && p.a_act->f32 == nullptr &&
+         p.a_act->T == p.T && p.a_act->K == n_ff_host &&
+         p.group_dim == 256 &&
+         (!need_d_q80 || (p.a_act->has_q80 && p.a_act->q80.size() >= static_cast<size_t>(p.T) * (n_ff_host / 32))) &&
+         (!need_d_q8k || (p.a_act->has_q8k && p.a_act->q8k.size() >= static_cast<size_t>(p.T) * (n_ff_host / 256))));
+
+    int gu_r0 = 0;
+    int gu_r1 = 0;
+    if (parallel_quant_a) {
+        const int g0 = (p.c_groups * worker_id) / n_workers;
+        const int g1 = (p.c_groups * (worker_id + 1)) / n_workers;
+        gu_r0 = g0 * 256;
+        gu_r1 = g1 * 256;
+    } else {
+        gu_r0 = static_cast<int>((static_cast<int64_t>(n_ff_host) * worker_id) / n_workers);
+        gu_r1 = static_cast<int>((static_cast<int64_t>(n_ff_host) * (worker_id + 1)) / n_workers);
+    }
     const int gu_rows = gu_r1 - gu_r0;
 
     if (gu_rows > 0) {
-        std::vector<float> tmp_g(static_cast<size_t>(kCpuFfnTileT) * n_ff_host);
-        std::vector<float> tmp_u(static_cast<size_t>(kCpuFfnTileT) * n_ff_host);
+        thread_local std::vector<float> tmp_g;
+        thread_local std::vector<float> tmp_u;
+        const size_t need_tmp = static_cast<size_t>(kCpuFfnTileT) * static_cast<size_t>(n_ff_host);
+        if (tmp_g.size() < need_tmp) tmp_g.resize(need_tmp);
+        if (tmp_u.size() < need_tmp) tmp_u.resize(need_tmp);
+
+        const int nb32_all = n_ff_host / 32;
+        const int nsb_all  = n_ff_host / 256;
+        const int sb_lo    = gu_r0 / 256;
+        const int sb_hi    = gu_r1 / 256;
+
         for (int t0 = 0; t0 < p.T; t0 += kCpuFfnTileT) {
             const int nt = std::min(kCpuFfnTileT, p.T - t0);
             cpu_ffn_dot_rows_tile(p.gate.qtype, p.gate.data, g_rb, p.n_embd,
@@ -1219,28 +1248,88 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
             cpu_ffn_dot_rows_tile(p.up.qtype, p.up.data, u_rb, p.n_embd,
                                   gu_r0, gu_r1, *x_act, t0, nt, tmp_u.data(), n_ff_host, p.simd_override);
             for (int ti = 0; ti < nt; ++ti) {
-                float* mid_row = p.act_mid + static_cast<size_t>(t0 + ti) * n_ff_host;
+                const int tok = t0 + ti;
+                float* mid_row = p.act_mid + static_cast<size_t>(tok) * n_ff_host;
                 const float* gr = tmp_g.data() + static_cast<size_t>(ti) * n_ff_host;
                 const float* ur = tmp_u.data() + static_cast<size_t>(ti) * n_ff_host;
                 for (int r = gu_r0; r < gu_r1; ++r) {
                     mid_row[r] = silu_f32(gr[r]) * ur[r];
                 }
+                if (parallel_quant_a) {
+                    if (need_d_q80) {
+                        ActQ8_0Block* dst = p.a_act->q80.data() + static_cast<size_t>(tok) * nb32_all;
+                        for (int b = sb_lo * 8; b < sb_hi * 8; ++b) {
+                            const float* xb = mid_row + b * 32;
+                            float amax = 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                const float av = std::fabs(xb[j]);
+                                if (av > amax) amax = av;
+                            }
+                            const float d = amax / 127.0f;
+                            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                            dst[b].d = d;
+                            int32_t s0 = 0, s1 = 0;
+                            for (int j = 0; j < 16; ++j) {
+                                const int q = round_clamp_i8(xb[j] * id);
+                                dst[b].qs[j] = static_cast<int8_t>(q);
+                                s0 += q;
+                            }
+                            for (int j = 16; j < 32; ++j) {
+                                const int q = round_clamp_i8(xb[j] * id);
+                                dst[b].qs[j] = static_cast<int8_t>(q);
+                                s1 += q;
+                            }
+                            dst[b].s16[0] = static_cast<int16_t>(s0);
+                            dst[b].s16[1] = static_cast<int16_t>(s1);
+                            dst[b].s = s0 + s1;
+                        }
+                    }
+                    if (need_d_q8k) {
+                        ActQ8_KBlock* dst = p.a_act->q8k.data() + static_cast<size_t>(tok) * nsb_all;
+                        for (int sb = sb_lo; sb < sb_hi; ++sb) {
+                            const float* xb = mid_row + sb * 256;
+                            float amax = 0.0f;
+                            for (int j = 0; j < 256; ++j) {
+                                const float av = std::fabs(xb[j]);
+                                if (av > amax) amax = av;
+                            }
+                            const float d = amax / 127.0f;
+                            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                            dst[sb].d = d;
+                            for (int g = 0; g < 16; ++g) {
+                                int32_t bs = 0;
+                                for (int j = 0; j < 16; ++j) {
+                                    const int q = round_clamp_i8(xb[g * 16 + j] * id);
+                                    dst[sb].qs[g * 16 + j] = static_cast<int8_t>(q);
+                                    bs += q;
+                                }
+                                dst[sb].bsums[g] = static_cast<int16_t>(bs);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Single barrier between (gate/up + SiLU) and down!
+    // Single barrier between (gate/up + SiLU [+ parallel act_mid quant]) and down!
     if (p.barrier_fn && n_workers > 1) {
         p.barrier_fn(p.barrier_ctx, 0);
     }
 
-    // Phase 2: shard down rows [0, n_embd) across workers; reuse caller a_act or quantize locally.
-    CpuFfnActBuf local_a;
+    // Phase 2: shard down rows [0, n_embd) across workers; reuse caller/parallel a_act or quantize locally.
+    thread_local CpuFfnActBuf local_a;
+    CpuFfnActBuf f32_view;
     const CpuFfnActBuf* a_act = p.a_act;
-    const bool need_d_q80 = cpu_ffn_uses_q80(p.down.qtype);
-    const bool need_d_q8k = cpu_ffn_uses_q8k(p.down.qtype);
-    if (!a_act || a_act->T != p.T || a_act->K != n_ff_host ||
-        (need_d_q80 && !a_act->has_q80) || (need_d_q8k && !a_act->has_q8k)) {
+    if (parallel_quant_a) {
+        if (!need_d_q80 && !need_d_q8k) {
+            f32_view.T = p.T;
+            f32_view.K = n_ff_host;
+            f32_view.f32 = p.act_mid;
+            a_act = &f32_view;
+        }
+    } else if (!a_act || a_act->T != p.T || a_act->K != n_ff_host ||
+               (need_d_q80 && !a_act->has_q80) || (need_d_q8k && !a_act->has_q8k)) {
         cpu_ffn_quantize_acts(p.act_mid, p.T, n_ff_host, need_d_q80, need_d_q8k, local_a, p.simd_override);
         a_act = &local_a;
     }
@@ -1257,7 +1346,9 @@ void cpu_ffn_slice_worker(const CpuFfnSliceParams& p, int worker_id, int n_worke
                                       p.n_embd, p.simd_override);
             }
         } else {
-            std::vector<float> tmp_y(static_cast<size_t>(kCpuFfnTileT) * p.n_embd);
+            thread_local std::vector<float> tmp_y;
+            const size_t need_y = static_cast<size_t>(kCpuFfnTileT) * static_cast<size_t>(p.n_embd);
+            if (tmp_y.size() < need_y) tmp_y.resize(need_y);
             for (int t0 = 0; t0 < p.T; t0 += kCpuFfnTileT) {
                 const int nt = std::min(kCpuFfnTileT, p.T - t0);
                 cpu_ffn_dot_rows_tile(p.down.qtype, p.down.data, d_rb, n_ff_host,
@@ -1303,8 +1394,18 @@ bool cpu_attention_prefix_partial(const float* q_head, const CpuKvSliceView& kv,
     const auto* k_base = static_cast<const uint8_t*>(kv.k_data);
     const auto* v_base = static_cast<const uint8_t*>(kv.v_data);
 
-    std::vector<float> k_tmp(static_cast<size_t>(kv.head_dim));
-    std::vector<float> v_tmp(static_cast<size_t>(kv.head_dim));
+    float k_stack[256];
+    float v_stack[256];
+    thread_local std::vector<float> k_heap;
+    thread_local std::vector<float> v_heap;
+    float* k_tmp = k_stack;
+    float* v_tmp = v_stack;
+    if (kv.head_dim > 256) {
+        if (k_heap.size() < static_cast<size_t>(kv.head_dim)) k_heap.resize(static_cast<size_t>(kv.head_dim));
+        if (v_heap.size() < static_cast<size_t>(kv.head_dim)) v_heap.resize(static_cast<size_t>(kv.head_dim));
+        k_tmp = k_heap.data();
+        v_tmp = v_heap.data();
+    }
 
     for (int tok = lo; tok < hi; ++tok) {
         const int log_page = tok / kv.page_size;
@@ -1314,9 +1415,9 @@ bool cpu_attention_prefix_partial(const float* q_head, const CpuKvSliceView& kv,
 
         const size_t slot_off = (static_cast<size_t>(page_off) * kv.n_kv_heads + kv_head_idx) * vec_bytes;
         dequant_kv_vec(kv.kv_qtype, k_base + static_cast<size_t>(phys) * k_pb + slot_off,
-                       k_tmp.data(), kv.head_dim);
+                       k_tmp, kv.head_dim);
         dequant_kv_vec(kv.kv_qtype, v_base + static_cast<size_t>(phys) * v_pb + slot_off,
-                       v_tmp.data(), kv.head_dim);
+                       v_tmp, kv.head_dim);
 
         float dot = 0.0f;
         for (int d = 0; d < kv.head_dim; ++d) dot += q_head[d] * k_tmp[d];

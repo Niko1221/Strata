@@ -886,13 +886,16 @@ inline void dot_row_iq1_m_t(const uint8_t* w, int nsb, const CpuFfnActBuf& act, 
                 const __m256i p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wu, aq);
                 const int32_t i0 = hsum_i32_128(_mm256_castsi256_si128(p)) - 128 * ab.bsums[ib * 2 + 0];
                 const int32_t i1 = hsum_i32_128(_mm256_extracti128_si256(p, 1)) - 128 * ab.bsums[ib * 2 + 1];
-                int32_t as[4] = {};
-                const int8_t* aq8 = ab.qs + ib * 32;
-                for (int l = 0; l < 4; ++l) {
-                    for (int j = 0; j < 8; ++j) as[l] += aq8[l * 8 + j];
-                }
-                acc[t] += ab.d * (dl1 * (static_cast<float>(i0) + del[0] * as[0] + del[1] * as[1]) +
-                                  dl2 * (static_cast<float>(i1) + del[2] * as[2] + del[3] * as[3]));
+                const __m256i q4 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(1), aq);
+                const __m256i q8 = _mm256_hadd_epi32(q4, q4);
+                const __m128i lo8 = _mm256_castsi256_si128(q8);
+                const __m128i hi8 = _mm256_extracti128_si256(q8, 1);
+                const int32_t as0 = _mm_cvtsi128_si32(lo8);
+                const int32_t as1 = _mm_extract_epi32(lo8, 1);
+                const int32_t as2 = _mm_cvtsi128_si32(hi8);
+                const int32_t as3 = _mm_extract_epi32(hi8, 1);
+                acc[t] += ab.d * (dl1 * (static_cast<float>(i0) + del[0] * as0 + del[1] * as1) +
+                                  dl2 * (static_cast<float>(i1) + del[2] * as2 + del[3] * as3));
             }
             qs += 4; qh += 2;
         }
