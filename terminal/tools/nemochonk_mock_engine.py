@@ -35,6 +35,8 @@ PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"
 #: NEMOCHONK_MOCK_NCX_IMAGES=1: the mock is the ncx engine with its picture reader (INFO engine=ncx-serve-0 ... images=1): `image=<path>` keys, and like ncx_serve.inc it answers
 #: `ERR image_token_count N placeholders vs M image tokens` unless the prompt holds one [IMG] (10) per merged-grid cell of the pictures (sizes: serve/nemochonk_images.py, the engine's rule)
 NCX_IMAGES = os.environ.get("NEMOCHONK_MOCK_NCX_IMAGES") == "1"
+#: NEMOCHONK_MOCK_COMMUNITY_IMAGES=1: the mock is the community engine with images=1 (INFO engine=strata-nemochonk-serve-0 ... images=1); expects one [IMG] (10) per picture (unexpanded).
+COMMUNITY_IMAGES = os.environ.get("NEMOCHONK_MOCK_COMMUNITY_IMAGES") == "1"
 VOCAB = 262144
 BLOCKS = 44
 
@@ -91,6 +93,8 @@ def main(argv=None) -> int:
     if NCX_IMAGES:
         say(f"INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 expert_slots=6468 experts=14336 "
             f"expert_cache_mib=26000 mtp=0 images=1 prefix_cache=1")
+    elif COMMUNITY_IMAGES:
+        say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp} images=1")
     else:
         say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
     say(f"READY {ctx} stop")
@@ -142,7 +146,7 @@ def main(argv=None) -> int:
         for tok in parts[1:]:
             k, eq, v = tok.partition("=")
             if eq:
-                if k == "image" and NCX_IMAGES:
+                if k == "image" and (NCX_IMAGES or COMMUNITY_IMAGES):
                     images.append(v.replace("%20", " ").replace("%25", "%"))
                 elif k == "prefill" and v not in ("0", ""):
                     prefill_only = True
@@ -165,7 +169,7 @@ def main(argv=None) -> int:
         if len(ids) > ctx:
             say("ERR prompt_exceeds_ctx")
             continue
-        if images:
+        if images and NCX_IMAGES:
             sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
             from serve import nemochonk_images
             try:
@@ -175,6 +179,10 @@ def main(argv=None) -> int:
                 continue
             if ids.count(10) != cells:
                 say(f"ERR image_token_count {ids.count(10)} placeholders vs {cells} image tokens")
+                continue
+        elif images and COMMUNITY_IMAGES:
+            if ids.count(10) != len(images):
+                say(f"ERR image_token_count {ids.count(10)} placeholders vs {len(images)} image tokens")
                 continue
         if prefill_only:
             max_new = 0

@@ -6085,14 +6085,17 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
+        src_msgs = nemochonk_dialect.coalesce_adjacent_text(messages) if getattr(self, "nemochonk", False) else messages
+        marked, marked_tools, changed = mark_think_literals(src_msgs, tools, self.literals)
+        if getattr(self, "nemochonk", False):                # a tool's, schema's, or tool-result JSON KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
             changed = changed or keys_changed
             if kwargs.get("json_schema") is not None:
                 schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
                 if schema_changed:
                     kwargs, changed = {**kwargs, "json_schema": schema}, True
+            marked, tool_keys_changed = nemochonk_dialect.mark_tool_json_keys(marked, self.literals, mark_json_literals)
+            changed = changed or tool_keys_changed
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:

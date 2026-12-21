@@ -151,9 +151,12 @@ def data_url(b: bytes) -> str:
 class ServeWithTheNcxEngine(unittest.TestCase):
     """serve/server.py + the mock in its ncx-pictures mode: 200s, and the GEN line holds the full layout."""
 
-    def harness(self, td, scripts, ncx=True):
+    def harness(self, td, scripts, ncx=True, env_extra=None):
         from serve.test_nemochonk_serve_e2e import Harness
-        return Harness(Path(td), scripts, env={"NEMOCHONK_MOCK_NCX_IMAGES": "1"} if ncx else {"NEMOCHONK_MOCK_NCX_IMAGES": "0"})
+        env = {"NEMOCHONK_MOCK_NCX_IMAGES": "1" if ncx else "0"}
+        if env_extra:
+            env.update(env_extra)
+        return Harness(Path(td), scripts, env=env)
 
     @staticmethod
     def blocks(ids):
@@ -170,6 +173,12 @@ class ServeWithTheNcxEngine(unittest.TestCase):
                     out.append((len(rows), rows[0]))
                     rows = []
         return out
+
+    def assert_no_image_leak(self, text: str, *urls: str):
+        self.assertNotIn("data:image/png;base64,", text)
+        for u in urls:
+            token = u.split(",", 1)[1][:24] if "," in u else u
+            self.assertNotIn(token, text)
 
     def test_openai_chat_one_two_and_earlier_turn_pictures(self):
         from serve.test_nemochonk_serve_e2e import post_json
@@ -220,6 +229,179 @@ class ServeWithTheNcxEngine(unittest.TestCase):
         self.assertEqual(got[0], got[1])
         self.assertNotIn(IMG, got[0])                                             # the typed [IMG] is text
 
+    def test_tool_and_assistant_images_across_chat_responses_and_anthropic(self):
+        from serve.test_nemochonk_serve_e2e import post_json
+        small, mid, wide = data_url(png(64, 64)), data_url(png(448, 448)), data_url(png(1000, 300))
+        b64_mid = base64.b64encode(png(448, 448)).decode("ascii")
+        call_msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_image", "arguments": "{}"}}]}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["Done.</s>"] * 16) as h:
+            # E01 + E04: Chat tool image + user image order & prompt_tokens
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "u"}, {"type": "image_url", "image_url": {"url": small}}]},
+                call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "t"}, {"type": "image_url", "image_url": {"url": mid}}]},
+            ], "temperature": 0})
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3), (16, 16)])
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 2)
+            self.assertEqual(r["usage"]["prompt_tokens"], len(ids))
+            self.assertIn("[TOOL_RESULTS][IMG]", text)
+            self.assert_no_image_leak(text, small, mid)
+
+            # E02 + E07 + E08: Responses function_call_output, 2-turn & 3-turn replay + new image B
+            inp1 = [
+                {"role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {"type": "function_call", "call_id": "rc1", "name": "read_image", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "rc1", "output": [
+                    {"type": "input_text", "text": "loaded"}, {"type": "input_image", "image_url": small}]},
+            ]
+            r1 = post_json(f"{h.base}/v1/responses", {"model": "nemochonk", "input": inp1, "temperature": 0})
+            self.assertEqual(r1["status"], "completed")
+            self.assertEqual(self.blocks(h.gens()[-1][2]), [(3, 3)])
+            inp2 = inp1 + [{"role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+                           {"role": "user", "content": [{"type": "input_text", "text": "again"}]}]
+            r2 = post_json(f"{h.base}/v1/responses", {"model": "nemochonk", "input": inp2, "temperature": 0})
+            self.assertEqual(r2["status"], "completed")
+            self.assertEqual(self.blocks(h.gens()[-1][2]), [(3, 3)])
+            inp3 = inp2 + [{"role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+                           {"type": "function_call", "call_id": "rc2", "name": "read_image", "arguments": "{}"},
+                           {"type": "function_call_output", "call_id": "rc2", "output": [{"type": "input_image", "image_url": mid}]}]
+            r3 = post_json(f"{h.base}/v1/responses", {"model": "nemochonk", "input": inp3, "temperature": 0})
+            self.assertEqual(r3["status"], "completed")
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3), (16, 16)])
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 2)
+            self.assert_no_image_leak(text, small, mid)
+
+            # E03: Anthropic tool_result base64 image
+            ra = post_json(f"{h.base}/v1/messages", {"model": "nemochonk", "max_tokens": 64, "temperature": 0, "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "read_image", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": [
+                    {"type": "text", "text": "img"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_mid}}]}]},
+            ]})
+            self.assertEqual(ra["content"][-1]["text"], "Done.")
+            _, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(16, 16)])
+            self.assertNotIn(b64_mid[:24], text)
+
+            # E09: out-of-order parallel tool results reordered to call order (small, mid, wide -> 661 IMG tokens)
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "three"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "p1", "type": "function", "function": {"name": "read_image", "arguments": "{}"}},
+                    {"id": "p2", "type": "function", "function": {"name": "read_image", "arguments": "{}"}},
+                    {"id": "p3", "type": "function", "function": {"name": "read_image", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "p3", "content": [{"type": "image_url", "image_url": {"url": wide}}]},
+                {"role": "tool", "tool_call_id": "p1", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+                {"role": "tool", "tool_call_id": "p2", "content": [{"type": "image_url", "image_url": {"url": mid}}]},
+            ], "temperature": 0})
+            _, _, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3), (16, 16), (11, 36)])
+            self.assertEqual(ids.count(IMG), 9 + 256 + 396)
+
+            # E05 + E06: single and consecutive assistant images
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "show"},
+                {"role": "assistant", "content": "A"},
+                {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+                {"role": "assistant", "content": "B"},
+                {"role": "user", "content": "ok"},
+            ], "temperature": 0})
+            _, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3)])
+            self.assertIn("A[IMG]", text)
+            self.assertIn("[IMG_END]B</s>", text)
+
+            # E10 + E18: reasoning levels low/high/max/none + strata_prefix ignored cleanly with image
+            for effort in ("low", "high", "max", "none"):
+                post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                    {"role": "user", "content": "q"}, call_msg,
+                    {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+                ], "reasoning_effort": effort, "strata_prefix": {"messages": 2}, "temperature": 0})
+                head, _, ids = h.gens()[-1]
+                self.assertEqual(self.blocks(ids), [(3, 3)], effort)
+                self.assertFalse(any(w.startswith("pin=") for w in head), head)
+
+    def test_literals_split_parts_corrupted_tool_image_no_vision_and_community_mode(self):
+        from serve.test_nemochonk_serve_e2e import post_error, post_json
+        small = data_url(png(64, 64))
+        bad = "data:image/png;base64,NOT_A_VALID_PNG"
+        call_msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_image", "arguments": "{}"}}]}
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["ok</s>"] * 8) as h:
+            # E11 + E19: literal [IMG]/[IMG_BREAK]/[IMG_END] and split "[IM"+"G]" alongside one real 64x64 image -> exact 9/2/1 control ids
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "check"}, call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "Literal [IMG] [IMG_BREAK] [IMG_END] and "},
+                    {"type": "text", "text": "[IM"}, {"type": "text", "text": "G]"},
+                    {"type": "image_url", "image_url": {"url": small}},
+                ]},
+            ], "temperature": 0})
+            _, _, ids = h.gens()[-1]
+            self.assertEqual((ids.count(IMG), ids.count(BRK), ids.count(END)), (9, 2, 1))
+
+            # E12: image-free tool result containing literals -> 0 control tokens
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "check"}, call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": "Only text [IMG] [IMG_BREAK] [IMG_END]."},
+            ], "temperature": 0})
+            _, _, ids = h.gens()[-1]
+            self.assertEqual((ids.count(IMG), ids.count(BRK), ids.count(END)), (0, 0, 0))
+
+            # E14: corrupted + valid tool image -> one omitted note + one valid 3x3 grid
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "mix"}, call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "image_url", "image_url": {"url": bad}},
+                    {"type": "image_url", "image_url": {"url": small}},
+                ]},
+            ], "temperature": 0})
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3)])
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 1)
+            self.assertIn("[image omitted:", text)
+
+        # E13 + E15: no-vision engine omits tool image (200, no image=) and keeps 400 on user image
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["ok</s>"] * 2, ncx=False) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "no vis"}, call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+            ], "temperature": 0})
+            self.assertEqual(r["choices"][0]["message"]["content"], "ok")
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 0)
+            self.assertEqual(ids.count(IMG), 0)
+            self.assertIn("[image omitted:", text)
+            code, _ = post_error(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": small}}]}], "temperature": 0})
+            self.assertEqual(code, 400)
+
+        # E17: community vision engine (expands_in_serve=False) receives exactly one [IMG] per tool image, unexpanded
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["ok</s>"], ncx=False, env_extra={"NEMOCHONK_MOCK_COMMUNITY_IMAGES": "1"}) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [
+                {"role": "user", "content": "comm"}, call_msg,
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+            ], "temperature": 0})
+            self.assertEqual(r["choices"][0]["message"]["content"], "ok")
+            head, _, ids = h.gens()[-1]
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 1)
+            self.assertEqual((ids.count(IMG), ids.count(BRK), ids.count(END)), (1, 0, 0))
+
+        # E16: custom (unpinned) template omitting tool [IMG] still fails with 400 mismatch
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            h = self.harness(td, ["ok</s>"], ncx=True)
+            tmpl = h.tok_dir / "chat_template.jinja"
+            tmpl.write_text(tmpl.read_text(encoding="utf-8").replace("[SYSTEM_PROMPT]", "[SYSTEM_PROMPT] "), encoding="utf-8")
+            with h:
+                code, err = post_error(f"{h.base}/v1/chat/completions", {"messages": [
+                    {"role": "user", "content": "custom"}, call_msg,
+                    {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": small}}]},
+                ], "temperature": 0})
+                self.assertEqual(code, 400)
+                self.assertIn("do not match", str(err))
 
     def test_expands_in_serve_covers_ncx_and_ncsy(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
