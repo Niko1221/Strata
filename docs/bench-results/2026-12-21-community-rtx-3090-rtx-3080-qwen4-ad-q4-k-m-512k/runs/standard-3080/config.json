@@ -1,0 +1,46 @@
+{
+  "engine_options": {
+    "--pack": "ad",
+    "--native": "trunk40.gguf",
+    "--native-dense-gguf": "trunk40.gguf",
+    "--ple-gguf": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+    "--expert-profile": "expert-profile-40x256.bin",
+    "--expert-cache": "auto",
+    "--prefill": "4096",
+    "--vram-reserve-mib": "512",
+    "--kv": "int8",
+    "--kv-resident": "262144",
+    "--rope-scaling": "yarn",
+    "--rope-scale": "2",
+    "--max-context": "524288",
+    "--mtp": "mtp-rt-blk40",
+    "--mtp-draft-vocab": "draft_vocab.bin",
+    "--draft": "auto",
+    "--draft-model": "qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "--draft-tap": "block-input",
+    "--spec": "6",
+    "--draft-conf": "0.35",
+    "--draft-rule": "learn",
+    "--draft-mtp-spec": "4",
+    "--pool-cores": "11-19,30-38",
+    "--host-core": "last"
+  },
+  "other_engine_options": {
+    "--pack": "ad",
+    "--native": "trunk40.gguf",
+    "--native-dense-gguf": "trunk40.gguf",
+    "--ple-gguf": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+    "--rope-scaling": "yarn",
+    "--rope-scale": "2",
+    "--max-context": "524288"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 524288,
+  "source": "effective engine arguments of the profile"
+}

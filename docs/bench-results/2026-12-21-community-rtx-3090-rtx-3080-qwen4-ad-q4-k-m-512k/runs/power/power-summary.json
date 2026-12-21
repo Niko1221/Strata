@@ -1,0 +1,26 @@
+{
+  "3090": {
+    "samples": 374,
+    "busy_samples": 124,
+    "power_mean_w": 284.0,
+    "power_max_w": 320.6,
+    "power_p95_w": 319.1,
+    "temp_mean_c": 48.8,
+    "temp_max_c": 59.0,
+    "util_mean_pct": 95.9,
+    "sm_clock_mean_mhz": 1800.0,
+    "mem_used_max_mib": 23575.0
+  },
+  "3080": {
+    "samples": 389,
+    "busy_samples": 147,
+    "power_mean_w": 254.3,
+    "power_max_w": 317.6,
+    "power_p95_w": 314.7,
+    "temp_mean_c": 54.7,
+    "temp_max_c": 66.0,
+    "util_mean_pct": 96.8,
+    "sm_clock_mean_mhz": 1899.0,
+    "mem_used_max_mib": 19507.0
+  }
+}

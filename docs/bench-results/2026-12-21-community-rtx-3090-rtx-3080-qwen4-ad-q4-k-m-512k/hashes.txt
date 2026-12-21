@@ -1,0 +1,39 @@
+sha256 of every artifact used by the run (measured on the box, 2026-12-21)
+
+UPLOAD PROVENANCE / OPEN QUESTION
+  upstream repo   AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+  revision used   dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd
+                  (HEAD on 2026-12-12 06:44 UTC, when the files were fetched;
+                   the Q4_K_M shards have not changed upstream since 2026-12-08)
+  PLE shard       matches the Hub's LFS sha256 exactly  -> 4efe6316660dd33f...
+  trunk shard     Hub LFS oid is 0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82
+                  (same byte size 24,496,398,624), first 4 KiB identical to the Hub blob
+                  (sha256 8878ce9ba7b908dea8fd4647b55dedeed13c5acfdf97bbf61ebffcbda02ea228),
+                  but the local full-file hash is 783b5d4598a9ee4f... — i.e. the bytes differ
+                  somewhere after the header, and the copy is NOT hub-verified.
+  why unresolved  the files were fetched with a third-party downloader (no huggingface_hub
+                  manifest check); hf-mirror ignores HTTP Range requests, so byte-range
+                  comparison needs a full 24.5 GB re-download, which has not been done.
+  what is verified the file loads, hashes are stable across re-reads (recomputed 2026-12-21,
+                  58 s), GGUF header/metadata parse, and the whole benchmark series is
+                  self-consistent on this copy.
+  recommendation  before quoting these numbers as "the released AD Q4_K_M", re-download
+                  shard1 through `hf download` (or `curl -L` with a manifest check) and re-run
+                  the 3090 standard suite; expect numbers in the same band if the difference is
+                  metadata-only.
+
+artifact hashes
+
+783b5d4598a9ee4f171f9a5d72396ec992c4f76d076c804d22f149a438d9aace  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf            24,496,398,624 B  (trunk, originally ...-00001-of-00002.gguf)
+4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf  14,080,315,584 B  (PLE table)
+c6d81e7ab18abf4a053dcb1c31c49e2c8d3bdfa702b8b25a558edaed4a05a4f0  trunk40.gguf                                       23,581,236,544 B  (trunk after PLE strip; identical to trunk40-ad.gguf)
+5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b  qwen4-35b-a3b-dflash2.q4_0-selq4.pack                222,655,488 B  (DFlash2 drafter, Q4_0)
+1a5c664e05796ecb46cf2dccf53f0c8b7725862798f740b88df5fae4ee9b067b  mtp-rt-blk40/experts.bin                             855,638,016 B  (native Q8_0/Q8_0)
+e2a8a5de2682c9b7f7f293745cd06058debab3c2e9807b6413d1a04ba646450d  mtp-rt-blk40/dense.bin                                67,713,024 B  (26 tensors)
+b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91  mtp-rt-blk40/draft_vocab.bin                             425,196 B  (106,299 tokens)
+
+not hashed: packs/ad/dense.bin (776,098,304 B, 901 tensors), expert-profile-40x256.bin (81,944 B)
+
+power / temperature
+  runs/power/pw_3090.csv, runs/power/pw_3080.csv   raw 0.5 s nvidia-smi samples
+  runs/power/power-summary.json                    busy-window means, peaks, SM clocks
