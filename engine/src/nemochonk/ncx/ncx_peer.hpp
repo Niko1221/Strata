@@ -68,6 +68,10 @@ public:
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
 
+    // Layer-major peer-pool prefill keeps partial sums in FP32 across expert groups.
+    void combine_accum(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, float* d_z_acc,
+                       bool first_group, cudaStream_t st0);
+
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must

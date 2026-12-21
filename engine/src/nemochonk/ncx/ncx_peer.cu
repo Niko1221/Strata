@@ -51,6 +51,21 @@ __global__ void k_combine_peer(const float* __restrict__ y0, const float* __rest
     }
 }
 
+__global__ void k_combine_peer_accum(const float* __restrict__ yp, const int32_t* __restrict__ ids,
+                                     const float* __restrict__ wts, const uint8_t* __restrict__ own1, int K10,
+                                     float* __restrict__ z_acc, bool first_group) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        const size_t i = (size_t)t * 768 + j;
+        float acc = first_group ? 0.f : z_acc[i];
+        for (int k = 0; k < K10; ++k) {
+            const size_t p = (size_t)t * K10 + k;
+            if (own1[ids[p]]) acc = fmaf(yp[p * 768 + j], wts[p], acc);
+        }
+        z_acc[i] = acc;
+    }
+}
+
 // ---- direct mode: mailbox in pinned host memory, flags polled inside kernels ----
 struct Mailbox {
     uint32_t in_flag;  uint32_t pad0[31];   // written by the primary: call number whose inputs are ready
@@ -587,6 +602,14 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
     launch_expert_prep(d_lat0, T, xs0, st0);
     set_expert_rows(T);
     launch_expert_pairs(d_tab0_ + (size_t)slot * n_exp_, d_ids0, nullptr, T * 10, 10, clamp, d_e8p0, xs0, st0);
+}
+
+void PeerExperts::combine_accum(int slot, int T, const int32_t* d_ids0, const float* d_wts0, float* d_z_acc,
+                                bool first_group, cudaStream_t st0) {
+    PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
+    k_combine_peer_accum<<<T, 256, 0, st0>>>(d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_acc, first_group);
+    PCK_FATAL(cudaEventRecord(ev_merge_, st0));
+    merge_recorded_ = true;
 }
 
 void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
