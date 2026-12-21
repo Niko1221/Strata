@@ -17,7 +17,7 @@
 #include "muse_glimmer_cuda.hpp"
 #include "placement.hpp"
 #include "muse_split.hpp"
-#include "muse_history.hpp"
+#include "muse_dse1.hpp"
 #include "muse_index.hpp"
 
 #include "strata/quant/dequant.hpp"
@@ -838,6 +838,17 @@ int main(int argc, char** argv) {
               "unseen suffixes stay on scalar decoding");
         check(muse_history_proposal(copied,draft) && draft[0]==3 && draft[1]==4 && draft[7]==0,
               "a nonoverlapping suffix copies its continuation");
+#ifdef STRATA_MUSE_D4Q4_AVAILABLE
+        // Independent signed multiply/XOR and remainder using the DSE1
+        // layer 1/14 metadata. This sequence crosses the int64 sign bit.
+        const int32_t ids[] = {2, 0, 200023, 202047};
+        const auto dse = muse_dse1_rows(ids, 4);
+        const int64_t expected[][3] = {{-15748452, 118685338, 254259555}, {13216596, 131232980, 258702548}};
+        check(dse.nl == 2 && dse.cols == 3 &&
+              std::equal(expected[0], expected[0]+3, dse.row_ids[0]) &&
+              std::equal(expected[1], expected[1]+3, dse.row_ids[1]),
+              "DSV4.1-1214 via Qwen4 C bridge uses signed DSE1 rows for Muse");
+#endif
         MuseNgramCache cache;
         std::vector<int32_t> stream;
         int64_t indexed[8]{}, scalar[8]{};

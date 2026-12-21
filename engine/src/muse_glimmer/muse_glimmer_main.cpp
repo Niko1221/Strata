@@ -18,7 +18,7 @@
 // forward.hpp. CUDA can batch prompt rows. Each GEN starts a fresh KV history.
 
 #include "forward.hpp"
-#include "muse_history.hpp"
+#include "muse_dse1.hpp"
 #include "direct_read.hpp"
 #include "muse_io_guard.hpp"
 #include "muse_file_guard.hpp"
@@ -505,7 +505,7 @@ struct Serve {
         }
         if (attempts) std::fprintf(stderr, "Muse Julietta draft: %zu attempts, %zu accepted for verification\n",
                                     attempts,neural_offers);
-        if (ngrams) std::fprintf(stderr, "Muse n-gram: %zu continuations offered to target verification\n", ngrams);
+        if (ngrams) std::fprintf(stderr, "Muse n-gram (%s): %zu continuations offered to target verification\n", muse_ngram_backend, ngrams);
         if (serial) std::fprintf(stderr, "Muse Julietta Q8_0 target: %zu checked, %zu matched, %zu rejected\n",
                                  compared, matches, compared - matches);
         if (calls && !serial) std::fprintf(stderr, "Muse history verification: %zu batches, %zu predictions delivered\n",

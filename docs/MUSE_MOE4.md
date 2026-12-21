@@ -70,6 +70,14 @@ this Q8 model. Strict VRAM-only mode is unsuitable on this pair.
 
 ### Token proposals
 
+The full checkout uses the [Qwen4 C bridge](../tools/ds4_to_qwen4_engram/d4q4_qwen4_ngram.h)
+and its `d4q4_hash_dse1_at` function. The DSE1 coefficients come
+from DeepSeek V4.1 Flash 1214 layers 1 and 14, head zero of each
+order. Two trigram row IDs select a local cache bucket. Muse keeps
+its own vocabulary. No DeepSeek embeddings are read and no foreign
+token ID is emitted. Engine-only exports without the bridge use the
+scalar suffix scan.
+
 If Julietta declines a greedy proposal, a per-request n-gram index
 looks up a matching suffix of 3 to 32 committed tokens in the last
 8,192 positions. Every hash hit is checked against the token IDs.
