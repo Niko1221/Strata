@@ -76,6 +76,9 @@ static void stop_conditions() {
     const auto match = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, 1);
     assert(match.keep == 2 && match.pending == -1 && expected == rng);
     rng.seed(11);
+    const auto match_eot = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, 99, 1);
+    assert(match_eot.keep == 2 && match_eot.pending == -1 && expected == rng);
+    rng.seed(11);
     const auto miss = verify_prefix({0, 0, 0}, scores, 2, s, {0}, rng, 1);
     assert(miss.keep == 1 && miss.pending == 1 && expected == rng);
     const auto ignored = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, -1);
@@ -112,6 +115,29 @@ static void rewind() {
     assert(span.end == 0 && span.written == 0);
 }
 
+static void top_k_disabled_full_vocab() {
+    Sampling s;
+    s.temperature = 1.0f;
+    s.top_k = 0;
+    s.top_p = 1.0f;
+    s.min_p = 0.0f;
+    constexpr int vocab = 128;
+    std::vector<float> logits(vocab, 0.0f);
+    // Slight slope so indices 0..63 are ranked ahead of 64..127, while all remain eligible.
+    for (int i = 0; i < vocab; ++i) logits[i] = -0.001f * static_cast<float>(i);
+    std::mt19937_64 rng(42);
+    int above_64 = 0;
+    constexpr int trials = 2000;
+    for (int i = 0; i < trials; ++i) {
+        auto copy = logits;
+        const int id = sample(copy, s, {}, rng);
+        assert(id >= 0 && id < vocab);
+        if (id >= 64) ++above_64;
+    }
+    assert(above_64 > 700);
+    std::printf("top_k=0 full-vocab test: %d/%d draws >= 64 (vocab=%d)\n", above_64, trials, vocab);
+}
+
 int main() {
     for (int window : {-1, 0, 1, 3, 64}) {
         Sampling s;
@@ -128,6 +154,7 @@ int main() {
     }
     distribution();
     stop_conditions();
+    top_k_disabled_full_vocab();
     rewind();
-    std::puts("Muse target sampling, penalties, EOS, rollback and draft ring checks passed");
+    std::puts("Muse target sampling, penalties, EOS/EOT, top_k=0, rollback and draft ring checks passed");
 }

@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_model.hpp - GGUF model & metadata loader for Muse-Glimmer 1.5 (+ DFlash-2)
 
+#include "glimmer_config.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"

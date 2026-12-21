@@ -1,15 +1,17 @@
 #pragma once
 
-#include "glimmer_engine.hpp"
+#include <cstddef>
 #include <cstdio>
 
 namespace strata::glimmer {
 
-// The serve protocol ends DONE with accepted drafts, offered drafts and reused tokens.
-inline void print_done(long long produced, int prompt_tokens, const char* finish, const RunStats& stats, double prompt_ms) {
-    std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
-                produced, prompt_tokens, prompt_ms, stats.decode_s * 1000.0,
-                finish, stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+// Emit the full 16-field DONE record consumed by serve.server.StrataEngine._parse_done.
+inline void emit_done16(long long produced, size_t prompt_n, double pp_ms, double dec_ms,
+                        const char* finish, int drafts_acc, int drafts_off, int cached_n,
+                        int fresh_n) {
+    std::printf("DONE %lld %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",
+                produced, prompt_n, pp_ms, dec_ms, finish,
+                drafts_acc, drafts_off, cached_n, fresh_n);
 }
 
 } // namespace strata::glimmer

@@ -51,8 +51,13 @@ static void boundaries() {
         if (save) std::memcpy(host, &live, sizeof(live));
         else std::memcpy(&live, host, sizeof(live));
     };
-    assert(available(2048, 1, window));
-    assert(!available(2047, 1, window));
+    assert(available(0, 0, window));
+    assert(available(10, 0, window));
+    assert(available(window - 1, 0, window));
+    assert(available(window, 1, window));
+    assert(!available(window - 1, 1, window));
+    assert(available(window + 5, 6, window));
+    assert(!available(window + 4, 6, window));
     live = 2048;
     cp.capture(2048, 0, ring, chunk, false, sizeof(live), transfer);
     live = 4096;
@@ -103,9 +108,35 @@ static void turns() {
     }
 }
 
+// Verify that a speculative mismatch followed by a single-token pending EOS
+// preserves the high-water physical write position for ring-wrap reuse checks.
+static void spec_eos_high_water() {
+    int pos = 2200;
+    int written = pos;
+    int oldest = 0;
+    // 16-row speculative verification writes [2200, 2216), keeps 1 anchor, emits pending EOS.
+    const int verify_end = pos + 16;
+    written = std::max(written, verify_end);
+    pos += 1;  // keep anchor
+    // Ordinary anchor forward advances s.pos to 2202, must NOT shrink written from 2216.
+    pos += 1;
+    written = std::max(written, pos);
+    assert(written == 2216);
+    oldest = std::max(oldest, written - ring);
+    assert(oldest == 41);
+    // Divergent follow-up matching 2074 requires row 27 (overwritten); 2075 requires row 28.
+    assert(available(2074, 27, window));   // what buggy oldest=27 would wrongly accept
+    assert(!available(2074, oldest, window));
+    assert(!available(2075, oldest, window));
+    assert(!available(2087, oldest, window));
+    assert(available(2088, oldest, window));
+    assert(available(2089, oldest, window));
+}
+
 int main() {
     pictures();
     boundaries();
+    spec_eos_high_water();
     turns();
     std::cout << "Muse prefix tests passed\n";
 }

@@ -1,5 +1,6 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
+#include "glimmer_engine.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -416,14 +416,6 @@ bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std
     }
     if (out.empty()) { err = "had no ids"; return false; }
     return true;
-}
-
-void emit_done16(long long produced, size_t prompt_n, double pp_ms, double dec_ms,
-                 const char* finish, int drafts_acc, int drafts_off, int cached_n,
-                 int fresh_n) {
-    std::printf("DONE %lld %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",
-                produced, prompt_n, pp_ms, dec_ms, finish,
-                drafts_acc, drafts_off, cached_n, fresh_n);
 }
 
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
@@ -1136,9 +1128,6 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 prep_ms = req_elapsed_ms();
             }
             bool emitted_resume = false;
-#ifdef STRATA_GLIMMER_HIP
-            r.smp.ignore_eos = r.ignore_eos;
-#endif
             engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
                 [&](const std::vector<int32_t>& delta) -> bool {
                     if (control()) return false;
@@ -1408,6 +1397,9 @@ void print_usage() {
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N]\n"
               << "                 [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1]\n"
+#ifdef STRATA_GLIMMER_HIP
+              << "                 [--tier-hot N] [--tier-slots N] [--chunk N] [--draft-tokens N]\n"
+#endif
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }

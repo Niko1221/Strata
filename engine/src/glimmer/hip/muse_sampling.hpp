@@ -14,11 +14,11 @@ namespace strata::museglimmer {
 using strata::qwen35::Sampling;
 
 /// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
-/// top-k / min-p / top-p over the first 64 candidates, drawn with the request's seed.
+/// top-k / min-p / top-p (retaining the full vocabulary when top_k <= 0), drawn with the request's seed.
 inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     strata::qwen35::apply_penalties(lg, s, hist);
     if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : (int) lg.size(), (int) lg.size()));
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
@@ -56,7 +56,7 @@ struct VerifiedPrefix {
 
 inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* scores, int vocab,
                                     const Sampling& sampling, const std::vector<int32_t>& history,
-                                    std::mt19937_64& rng, int eos) {
+                                    std::mt19937_64& rng, int eos, int eot = -1) {
     VerifiedPrefix result;
     std::vector<int32_t> hist;
     if (sampling.last_n != 0) {
@@ -76,7 +76,7 @@ inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* sc
             break;
         }
         ++result.keep;
-        if (id == eos) break;
+        if ((eos >= 0 && id == eos) || (eot >= 0 && id == eot)) break;
         if (sampling.last_n != 0) hist.push_back(id);
     }
     return result;

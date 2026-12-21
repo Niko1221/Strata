@@ -38,14 +38,14 @@ struct MuseGraphs {
             auto dot = [&](const Tensor& w, float* out) {
                 const int ni = (int)w.shape[0], no = (int)w.shape[1];
                 k_muse_q4_wave<1><<<(no + 3) / 4, 128, 0, capture>>>(
-                    w.d, w.row_bytes, ni, g_xq, g_dxq, out, no, 1);
+                    w.d, w.row_bytes, ni, s.xq, s.dxq, out, no, 1);
             };
             const int n = (int)m.n_embd, ff = (int)m.n_ff;
-            k_quant_x<<<n / 32, 32, 0, capture>>>(s.h, g_xq, g_dxq, n);
+            k_quant_x<<<n / 32, 32, 0, capture>>>(s.h, s.xq, s.dxq, n);
             dot(gate, s.fg);
             dot(up, s.fu);
             k_swiglu<<<(ff + 255) / 256, 256, 0, capture>>>(s.fg, s.fu, s.fh, ff);
-            k_quant_x<<<ff / 32, 32, 0, capture>>>(s.fh, g_xq, g_dxq, ff);
+            k_quant_x<<<ff / 32, 32, 0, capture>>>(s.fh, s.xq, s.dxq, ff);
             dot(down, s.y);
             bool ok = hipGetLastError() == hipSuccess;
             ok = hipStreamEndCapture(capture, &raw) == hipSuccess && raw && ok;

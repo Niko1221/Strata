@@ -11,39 +11,54 @@ namespace strata::glimmer {
 using namespace strata::museglimmer;
 using Clock = std::chrono::steady_clock;
 
+static cudaError_t query_mem_info(size_t* free_b, size_t* total_b) {
+#ifdef __HIP_PLATFORM_AMD__
+    return hipMemGetInfo(free_b, total_b);
+#else
+    return cudaMemGetInfo(free_b, total_b);
+#endif
+}
+
 // Commit the anchor and only the longest draft prefix matching the target.
 // forward_batch leaves the residuals for all rows in xb. Rejecting a suffix
 // rewinds both rings logically. Their extra rows protect the accepted window.
 struct Verify {
-    int limit, proposed = 0, accepted = 0, written = 0, pending = -1;
-    float* rows = nullptr;
+    int limit = 0, proposed = 0, accepted = 0, written = 0, pending = -1;
+    DevBuf rows_buf;
     std::vector<float> scores;
 
+    Verify() = default;
+    Verify(const Verify&) = delete;
+    Verify& operator=(const Verify&) = delete;
+    ~Verify() = default;
+
     void init(const Model& m, int n) {
+        rows_buf.reset();
         limit = n;
         scores.resize((size_t)(limit + 1) * m.n_vocab);
-        rows = dalloc(scores.size());
+        rows_buf = dalloc_buf(scores.size());
     }
 
-    std::vector<int> step(const Model& m, State& s, int anchor, int remaining,
+    std::vector<int> step(const Model& m, State& s, DFlash& draft, int anchor, int remaining,
                           std::mt19937_64& rng, const Sampling& sampling = {},
-                          const std::vector<int32_t>& history = {}, int eos = -1) {
+                          const std::vector<int32_t>& history = {}, int eos = -1, int eot = -1) {
         const int pos = s.pos;
-        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
+        auto ids = draft.propose(anchor, pos, std::min(limit, remaining - 1));
         proposed += (int)ids.size();
         ids.insert(ids.begin(), anchor);
         const int n = (int)ids.size(), vocab = (int)m.n_vocab, width = (int)m.n_embd;
+        float* rows = rows_buf.as<float>();
         forward_batch(m, s, ids.data(), n, false);
         k_rms<<<n, kThreads>>>(s.xb, m.F("output_norm.weight"), s.hb, width, m.eps);
-        gemm_rows(m.W("output.weight"), s.hb, rows, n);
+        gemm_rows(s, m.W("output.weight"), s.hb, rows, n);
         k_scale<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.softcap);
         CK(cudaMemcpy(scores.data(), rows, (size_t)n*vocab*sizeof(float), cudaMemcpyDeviceToHost));
-        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos);
+        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos, eot);
         const int keep = result.keep;
         pending = result.pending;
         written = pos + n;
-        g_dflash->span.end = pos + keep;
+        draft.span.end = pos + keep;
         CK(cudaMemcpy(s.logits, rows + (size_t)(keep-1)*vocab, vocab*sizeof(float), cudaMemcpyDeviceToDevice));
         s.pos = pos + keep;
         accepted += keep - 1;
@@ -59,12 +74,16 @@ struct GlimmerEngine::Impl {
     DFlashConfig dc;
     GlimmerVision vision;
     std::string projector;
-    std::unique_ptr<DFlash> draft;
     Verify verify;
+    std::unique_ptr<DFlash> draft;
     size_t bytes = 0;
     std::vector<int32_t> cached;
     int oldest = 0;
     int duty = 100;
+
+    ~Impl() {
+        s.dflash = nullptr;
+    }
 
     void position(int pos, int count) {
         if (pos < 0 || count < 0 || pos > s.ctx - count || (pos && pos != s.pos))
@@ -114,7 +133,7 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
     }
     std::string err;
     size_t before, after, total;
-    CK(cudaMemGetInfo(&before, &total));
+    CK(query_mem_info(&before, &total));
     if (!load(path, m, err, hip.hot_layers, hip.slots)) throw std::runtime_error(err);
     auto& c = p.cfg;
     c.n_layers = m.n_layers;
@@ -129,7 +148,9 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
     c.rope_base = m.rope_base;
     c.logit_softcap = m.softcap;
     c.logit_scale = m.logit_scale;
+    if (m.bos >= 0) c.bos_id = m.bos;
     if (m.eos >= 0) c.eos_id = m.eos;
+    if (m.eot >= 0) c.eot_id = m.eot;
     for (int i = 0; i < c.n_layers; ++i) c.sw_pattern.push_back(m.is_swa(i));
     p.s.ctx = ctx;
     p.s.kv16 = kv == KvMode::Fp16;
@@ -142,22 +163,25 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
         p.projector = projector;
     }
     if (!assistant.empty()) {
-        p.draft = std::make_unique<DFlash>(m, assistant);
+        p.draft = std::make_unique<DFlash>(m, p.s, assistant);
         p.verify.init(m, hip.draft_tokens);
         p.dc.enabled = true;
         p.dc.target_layers = {2, 14, 26, 38, 50};
-        g_dflash = p.draft.get();
+        p.s.dflash = p.draft.get();
     }
-    CK(cudaMemGetInfo(&after, &total));
+    CK(query_mem_info(&after, &total));
     p.bytes = before > after ? before - after : 0;
 }
 
-GlimmerEngine::~GlimmerEngine() { g_dflash = nullptr; }
+GlimmerEngine::~GlimmerEngine() = default;
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->dc; }
 size_t GlimmerEngine::device_bytes(int dev) const { return dev == 0 ? impl_->bytes : 0; }
 bool GlimmerEngine::has_mmproj() const { return impl_->vision.loaded(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->projector; }
+int GlimmerEngine::vision_image_size() const { return impl_->vision.loaded() ? impl_->vision.image_size() : 0; }
+int GlimmerEngine::vision_patch_size() const { return impl_->vision.loaded() ? impl_->vision.patch_size() : 0; }
+int GlimmerEngine::vision_merge_size() const { return impl_->vision.loaded() ? impl_->vision.merge_size() : 0; }
 
 int GlimmerEngine::max_batch() const { return 1; }
 int GlimmerEngine::slot_capacity() const { return impl_->s.ctx; }
@@ -215,7 +239,8 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& path, int pos, in
         return false;
     }
     try { ingest_embeddings(image.emb.data(), image.n_tokens, pos, on_chunk); }
-    catch (const std::exception& e) { err = e.what(); return false; }
+    catch (const CudaError&) { throw; }
+    catch (const std::exception& e) { invalidate_cache(); err = e.what(); return false; }
     n = image.n_tokens;
     return true;
 }
@@ -266,8 +291,29 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     sampling.present = opts.penalty_present;
     sampling.last_n = opts.penalty_last_n;
     std::vector<int32_t> history;
-    if (opts.penalties_active()) history = penalty_prompt_override ? *penalty_prompt_override : ids;
-    std::mt19937_64 rng(opts.seed);
+    if (opts.penalties_active()) {
+        if (opts.pen_from >= 0) {
+            const std::vector<int32_t>& src =
+                (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+                    ? *penalty_prompt_override
+                    : ids;
+            if (static_cast<size_t>(opts.pen_from) > src.size()) {
+                throw std::invalid_argument("pen_from exceeds prompt length");
+            }
+            history.assign(src.begin() + opts.pen_from, src.end());
+        } else {
+            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
+            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+            if (counts_prompt) {
+                history = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+                    ? *penalty_prompt_override
+                    : ids;
+            } else if (!ids.empty()) {
+                history.push_back(ids.back());
+            }
+        }
+    }
+    std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     std::vector<float> logits(m.n_vocab);
     std::vector<int32_t> result;
     const int ring = *std::max_element(s.ring.begin(), s.ring.end());
@@ -283,17 +329,21 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
             id = sample(logits, sampling, history, rng);
         }
         ++stats.rounds;
+        const bool anchor_stop = !opts.ignore_eos && (id == p.cfg.eos_id || id == p.cfg.eot_id);
         std::vector<int32_t> block;
-        if (p.draft) {
+        if (p.draft && !anchor_stop) {
             if (opts.penalties_active()) history.push_back(id);
-            block = p.verify.step(m, s, id, limit - int(result.size()), rng, sampling, history, opts.ignore_eos ? -1 : p.cfg.eos_id);
+            block = p.verify.step(m, s, *p.draft, id, limit - int(result.size()), rng, sampling, history,
+                                  opts.ignore_eos ? -1 : p.cfg.eos_id,
+                                  opts.ignore_eos ? -1 : p.cfg.eot_id);
             if (opts.penalties_active()) history.pop_back();
             pending = p.verify.pending;
             written = std::max(written, p.verify.written);
         } else {
             forward(m, s, id);
             block.push_back(id);
-            written = s.pos;
+            pending = -1;
+            written = std::max(written, s.pos);
         }
         auto stop = std::find_if(block.begin(), block.end(), [&](int token) {
             return !opts.ignore_eos && (token == p.cfg.eos_id || token == p.cfg.eot_id);

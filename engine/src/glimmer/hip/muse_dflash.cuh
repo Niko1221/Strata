@@ -127,47 +127,59 @@ __global__ void top16(const float* scores, const Candidate* parts, Candidate* ou
 
 struct DFlash {
     const Model& target;
+    const State& state;
     strata::GgufFile file;
     std::map<std::string, Tensor> weights;
     Tensor fuse[df::Layers];
-    const uint16_t *predecessor, *successor;
-    std::vector<void*> allocations;
-    float *context, *partial, *x, *h, *y, *dyn, *q, *k, *v, *att, *gate, *up, *ff, *logits, *condition;
-    __half *kc[df::Layers], *vc[df::Layers];
-    df::Candidate *parts, *top;
-    int capacity;
+    const uint16_t *predecessor = nullptr, *successor = nullptr;
+    std::vector<DevBuf> allocations;
+    float *context = nullptr, *partial = nullptr, *x = nullptr, *h = nullptr, *y = nullptr, *dyn = nullptr;
+    float *q = nullptr, *k = nullptr, *v = nullptr, *att = nullptr, *gate = nullptr, *up = nullptr, *ff = nullptr;
+    float *logits = nullptr, *condition = nullptr;
+    __half *kc[df::Layers] = {}, *vc[df::Layers] = {};
+    df::Candidate *parts = nullptr, *top = nullptr;
+    int capacity = 0;
     strata::museglimmer::DraftSpan span;
     size_t bytes = 0;
 
     template<class T> T* alloc(size_t n) {
-        T* p = nullptr;
-        CK(cudaMalloc(&p, sizeof(T) * n));
-        allocations.push_back(p);
+        DevBuf buf = dev_alloc_bytes(sizeof(T) * n, false);
+        T* p = buf.as<T>();
+        allocations.push_back(std::move(buf));
         bytes += sizeof(T) * n;
         return p;
     }
     DFlash(const DFlash&) = delete;
     DFlash& operator=(const DFlash&) = delete;
-    ~DFlash() {
-        for (auto p : allocations) cudaFree(p);
-    }
+    ~DFlash() = default;
 
     [[noreturn]] static void fail(const std::string& msg) {
-        std::fprintf(stderr, "strata-muse: DFlash-2: %s\n", msg.c_str());
-        std::exit(1);
+        throw std::runtime_error("strata-muse: DFlash-2: " + msg);
     }
 
     const uint8_t* load(const std::string& name, int type, std::vector<uint64_t> shape, bool host = false) {
         const auto* ti = file.find(name);
         if (!ti || ti->shape != shape || ti->type != (uint32_t) type)
             fail("missing or incompatible tensor " + name);
+        const uint64_t file_sz = file.file_size();
+        const uint64_t data_off = file.data_start();
+        if (file_sz < data_off)
+            fail("corrupt GGUF data offset for " + name);
+        const uint64_t payload = file_sz - data_off;
+        const uint64_t size = strata::tensor_payload_bytes(*ti);
+        if (size == 0 || ti->offset > payload || size > payload - ti->offset)
+            fail("tensor payload out of bounds for " + name);
+        size_t rb = 0;
+        if (shape.size() >= 2) {
+            rb = row_bytes_of(type, (int64_t) shape[0]);
+            if (!check_tensor_geometry(size, rb, shape))
+                fail("invalid row geometry or payload size for " + name);
+        }
         const uint8_t* src = file.tensor_data(*ti);
         if (host) return src;
-        const size_t size = strata::tensor_payload_bytes(*ti);
-        auto* d = alloc<uint8_t>(size);
-        CK(cudaMemcpy(d, src, size, cudaMemcpyHostToDevice));
-        weights[name] = Tensor{d, nullptr, type, std::vector<int64_t>(shape.begin(), shape.end()),
-                               row_bytes_of(type, shape[0])};
+        auto* d = alloc<uint8_t>((size_t) size);
+        CK(cudaMemcpy(d, src, (size_t) size, cudaMemcpyHostToDevice));
+        weights[name] = Tensor{d, nullptr, type, std::vector<int64_t>(shape.begin(), shape.end()), rb};
         return d;
     }
     const float* norm(const std::string& name) const {
@@ -178,14 +190,17 @@ struct DFlash {
         if (w.type == T_BF16 && w.shape[0] == df::N && n == df::Block) {
             const int out = (int) w.shape[1];
             df::project_bf16<<<out / 4, 128>>>((const uint16_t*) w.d, input, output, out);
-        } else gemm_rows(w, input, output, n);
+            CK(cudaGetLastError());
+        } else gemm_rows(state, w, input, output, n);
     }
 
-    DFlash(const Model& m, const std::string& path) : target(m), file(path), capacity((int) g_xqb_rows) {
+    DFlash(const Model& m, const State& st, const std::string& path)
+        : target(m), state(st), file(path), capacity((int) st.xqb_rows) {
         using namespace df;
         static_assert(kThreads == D, "one thread per attention head element");
         if (capacity < Block || capacity > 65535 || m.n_embd != N || m.n_ff != F ||
-            m.n_vocab != Vocab || m.n_layers != 52)
+            m.n_vocab != Vocab || m.n_layers != 52 || m.n_head != H || m.head_dim != D ||
+            m.n_head_kv <= 0 || m.n_head % m.n_head_kv != 0)
             fail("requires Muse Glimmer 1.5 30B and batch capacity 16..65535");
         const auto* arch = file.get("general.architecture");
         if (!arch || arch->s != "dflash") fail("expected dflash GGUF");
@@ -284,7 +299,7 @@ struct DFlash {
         const int part = (layer - 1) / 12;
         if (n < 1 || n > capacity || pos < 0 || pos != span.end)
             fail("noncontiguous target positions or invalid batch");
-        gemm_rows(fuse[part], residual, part ? partial : context, n);
+        gemm_rows(state, fuse[part], residual, part ? partial : context, n);
         if (part) k_add<<<n * N / 256, 256>>>(context, partial, n * N);
         if (part != Layers - 1) return;
         k_rms<<<n, kThreads>>>(context, norm("enc.output_norm.weight"), context, N, Eps);
@@ -345,7 +360,7 @@ struct DFlash {
         }
         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
         project("selector_hidden.weight", h, condition);
-        gemm_rows(target.W("output.weight"), h + N, logits, count);
+        gemm_rows(state, target.W("output.weight"), h + N, logits, count);
         // On gfx1030, applying the target scale and softcap here slowed all four
         // code and prose cases in docs/bench-results/glimmer-hip-gfx1030-128k.
         top16<true><<<dim3(Chunks, count), 256>>>(logits, nullptr, parts);
@@ -380,5 +395,3 @@ struct DFlash {
         return ids;
     }
 };
-
-DFlash* g_dflash = nullptr;

@@ -1,6 +1,11 @@
 // src/museglimmer/muse_impl.cuh - the Muse Glimmer 30B load, state and one-token forward that the exactness reference
 // (muse_ref.cu) and the serve engine (muse_engine.cu) share.  Included by one translation unit each.
 #pragma once
+#include "../glimmer_config.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#define STRATA_USE_HIP
+#endif
+#include "../nc_iq_tables.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "muse_tier.hpp"
@@ -9,12 +14,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -23,9 +30,9 @@
     do {                                                                       \
         const cudaError_t e_ = (x);                                            \
         if (e_ != cudaSuccess) {                                               \
-            std::fprintf(stderr, "strata-muse: %s:%d: %s\n", __FILE__, __LINE__,  \
-                         cudaGetErrorString(e_));                              \
-            std::exit(1);                                                      \
+            throw strata::glimmer::CudaError(                                  \
+                std::string("strata-muse: ") + __FILE__ + ":" +                \
+                std::to_string(__LINE__) + ": " + cudaGetErrorString(e_));     \
         }                                                                      \
     } while (0)
 
@@ -37,13 +44,80 @@ namespace {
 
 enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
 
-int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
+struct DevBuf {
+    void* p = nullptr;
+    DevBuf() = default;
+    explicit DevBuf(void* ptr) noexcept : p(ptr) {}
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    DevBuf(DevBuf&& o) noexcept : p(o.p) { o.p = nullptr; }
+    DevBuf& operator=(DevBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            p = o.p;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    ~DevBuf() { reset(); }
+    void reset() noexcept {
+        if (p) {
+            (void)cudaFree(p);
+            p = nullptr;
+        }
+    }
+    void* get() const noexcept { return p; }
+    template <typename T> T* as() const noexcept { return static_cast<T*>(p); }
+    void* release() noexcept {
+        void* out = p;
+        p = nullptr;
+        return out;
+    }
+};
 
-void dump3(const char* tag, int l, const float* d) {
-    if (!g_dump) return;
-    float v[3];
-    cudaMemcpy(v, d, sizeof v, cudaMemcpyDeviceToHost);
-    std::fprintf(stderr, "muse-ref: %s l=%d %.6f %.6f %.6f\n", tag, l, v[0], v[1], v[2]);
+struct HostBuf {
+    void* p = nullptr;
+    HostBuf() = default;
+    explicit HostBuf(void* ptr) noexcept : p(ptr) {}
+    HostBuf(const HostBuf&) = delete;
+    HostBuf& operator=(const HostBuf&) = delete;
+    HostBuf(HostBuf&& o) noexcept : p(o.p) { o.p = nullptr; }
+    HostBuf& operator=(HostBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            p = o.p;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    ~HostBuf() { reset(); }
+    void reset() noexcept {
+        if (p) {
+            (void)cudaFreeHost(p);
+            p = nullptr;
+        }
+    }
+    void* get() const noexcept { return p; }
+    template <typename T> T* as() const noexcept { return static_cast<T*>(p); }
+    void* release() noexcept {
+        void* out = p;
+        p = nullptr;
+        return out;
+    }
+};
+
+DevBuf dev_alloc_bytes(size_t bytes, bool zero = false) {
+    void* raw = nullptr;
+    CK(cudaMalloc(&raw, bytes));
+    DevBuf buf(raw);
+    if (zero && bytes > 0) CK(cudaMemset(buf.get(), 0, bytes));
+    return buf;
+}
+
+HostBuf host_alloc_bytes(size_t bytes, unsigned int flags) {
+    void* raw = nullptr;
+    CK(cudaHostAlloc(&raw, bytes, flags));
+    return HostBuf(raw);
 }
 
 __device__ __forceinline__ float h2f(uint16_t h) {
@@ -67,7 +141,7 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
     }
 }
 
-__device__ __align__(16) int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+using strata::nemochonk::iq::c_kvalues_iq4nl;
 
 /// The 32 values of chunk `c` of one row (`row` = the row's first byte).
 template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
@@ -134,8 +208,8 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
         const float dl = d * (float) (ls - 32);
         for (int j = 0; j < 16; ++j) {
-            out[j] = dl * (float) kvalues_iq4nl[qs[j] & 0xf];
-            out[j + 16] = dl * (float) kvalues_iq4nl[qs[j] >> 4];
+            out[j] = dl * (float) c_kvalues_iq4nl[qs[j] & 0xf];
+            out[j + 16] = dl * (float) c_kvalues_iq4nl[qs[j] >> 4];
         }
     }
 }
@@ -209,13 +283,22 @@ __global__ void k_gemm(const uint8_t* W, size_t row_bytes, int n_in, const float
 __global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n) {
     const int c = blockIdx.x;
     float amax = 0.f;
-    for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[(size_t) c * 32 + i]));
-    for (int s = 16; s; s >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+    int nonfinite = 0;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        const float v = x[(size_t) c * 32 + i];
+        if (!isfinite(v)) nonfinite = 1;
+        else amax = fmaxf(amax, fabsf(v));
+    }
+    for (int s = 16; s; s >>= 1) {
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+        nonfinite |= __shfl_down_sync(0xffffffffu, nonfinite, s);
+    }
     amax = __shfl_sync(0xffffffffu, amax, 0);
-    const float d = amax / 127.f;
+    nonfinite = __shfl_sync(0xffffffffu, nonfinite, 0);
+    const float d = nonfinite ? NAN : (amax / 127.f);
     if (threadIdx.x == 0) dx[c] = d;
     for (int i = threadIdx.x; i < 32; i += blockDim.x)
-        q[(size_t) c * 32 + i] = (int8_t) (d > 0.f ? lrintf(x[(size_t) c * 32 + i] * (127.f / amax)) : 0.f);
+        q[(size_t) c * 32 + i] = (int8_t) ((!nonfinite && d > 0.f) ? lrintf(x[(size_t) c * 32 + i] * (127.f / amax)) : 0.f);
 }
 
 /// y[o] = W[o] . x for IQ4_XS, the int8 dot (dp4a): one warp per row, eight rows a block, so every lane walks
@@ -244,8 +327,8 @@ __global__ void k_gemv_iq4(const uint8_t* W, size_t row_bytes, int n_in, const i
         int8_t wv[32];
         for (int j = 0; j < 16; ++j) {
             const uint8_t qb = (uint8_t) (qw[j >> 2] >> (8 * (j & 3)));
-            wv[j] = kvalues_iq4nl[qb & 0xf];
-            wv[j + 16] = kvalues_iq4nl[qb >> 4];
+            wv[j] = c_kvalues_iq4nl[qb & 0xf];
+            wv[j + 16] = c_kvalues_iq4nl[qb >> 4];
         }
         const uint32_t* ww = (const uint32_t*) wv;
         const uint32_t* xw = (const uint32_t*) (xq + (size_t) c * 32);
@@ -537,11 +620,15 @@ __global__ void k_append8(int8_t* kc, int8_t* vc, const float* k, const float* v
         src = half ? v : k;
         cell += (size_t) pos * kv8_stride(HKV, D);
         const float x = src[(size_t) g * 32 + lane];
-        float ax = fabsf(x);
+        int nonfinite = !isfinite(x);
+        float ax = nonfinite ? 0.f : fabsf(x);
 #pragma unroll
-        for (int o = 16; o; o >>= 1) ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
-        const float d = fmaxf(ax, 1e-8f) / 127.f;
-        cell[g * 32 + lane] = (int8_t) lrintf(x / d);
+        for (int o = 16; o; o >>= 1) {
+            ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
+            nonfinite |= __shfl_xor_sync(0xffffffffu, nonfinite, o);
+        }
+        const float d = nonfinite ? NAN : (fmaxf(ax, 1e-8f) / 127.f);
+        cell[g * 32 + lane] = nonfinite ? (int8_t) 0 : (int8_t) lrintf(x / d);
         if (lane == 0) ((__half*) (cell + nv))[g] = __float2half(d);
     }
 }
@@ -556,11 +643,15 @@ __global__ void k_append8_b(int8_t* kc, int8_t* vc, const float* k, const float*
         cell = (half ? vc : kc) + (size_t) (ring ? pos % ring : pos) * kv8_stride(HKV, D);
         src = (half ? v : k) + (size_t) t * nv;
         const float x = src[(size_t) g * 32 + lane];
-        float ax = fabsf(x);
+        int nonfinite = !isfinite(x);
+        float ax = nonfinite ? 0.f : fabsf(x);
 #pragma unroll
-        for (int o = 16; o; o >>= 1) ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
-        const float d = fmaxf(ax, 1e-8f) / 127.f;
-        cell[g * 32 + lane] = (int8_t) lrintf(x / d);
+        for (int o = 16; o; o >>= 1) {
+            ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
+            nonfinite |= __shfl_xor_sync(0xffffffffu, nonfinite, o);
+        }
+        const float d = nonfinite ? NAN : (fmaxf(ax, 1e-8f) / 127.f);
+        cell[g * 32 + lane] = nonfinite ? (int8_t) 0 : (int8_t) lrintf(x / d);
         if (lane == 0) ((__half*) (cell + nv))[g] = __float2half(d);
     }
 }
@@ -790,11 +881,15 @@ __global__ void k_append4(uint8_t* kc, uint8_t* vc, const float* k, const float*
         cell = (half ? vc : kc) + (size_t) pos * kv4_stride(HKV, D);
         src = half ? v : k;
         const float x = src[(size_t) g * 32 + lane];
-        float ax = fabsf(x);
+        int nonfinite = !isfinite(x);
+        float ax = nonfinite ? 0.f : fabsf(x);
 #pragma unroll
-        for (int o = 16; o; o >>= 1) ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
-        const float d = fmaxf(ax, 1e-8f) / 7.f;
-        const int q = min(15, max(0, (int) lrintf(x / d) + 8));
+        for (int o = 16; o; o >>= 1) {
+            ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
+            nonfinite |= __shfl_xor_sync(0xffffffffu, nonfinite, o);
+        }
+        const float d = nonfinite ? NAN : (fmaxf(ax, 1e-8f) / 7.f);
+        const int q = nonfinite ? 8 : min(15, max(0, (int) lrintf(x / d) + 8));
         const int hi = __shfl_down_sync(0xffffffffu, q, 1);   // the pair's odd value
         if ((lane & 1) == 0) cell[g * 16 + lane / 2] = (uint8_t) (q | (hi << 4));
         if (lane == 0) ((__half*) (cell + nv / 2))[g] = __float2half(d);
@@ -812,11 +907,15 @@ __global__ void k_append4_b(uint8_t* kc, uint8_t* vc, const float* k, const floa
         cell = (half ? vc : kc) + (size_t) (ring ? pos % ring : pos) * kv4_stride(HKV, D);
         src = (half ? v : k) + (size_t) t * nv;
         const float x = src[(size_t) g * 32 + lane];
-        float ax = fabsf(x);
+        int nonfinite = !isfinite(x);
+        float ax = nonfinite ? 0.f : fabsf(x);
 #pragma unroll
-        for (int o = 16; o; o >>= 1) ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
-        const float d = fmaxf(ax, 1e-8f) / 7.f;
-        const int q = min(15, max(0, (int) lrintf(x / d) + 8));
+        for (int o = 16; o; o >>= 1) {
+            ax = fmaxf(ax, __shfl_xor_sync(0xffffffffu, ax, o));
+            nonfinite |= __shfl_xor_sync(0xffffffffu, nonfinite, o);
+        }
+        const float d = nonfinite ? NAN : (fmaxf(ax, 1e-8f) / 7.f);
+        const int q = nonfinite ? 8 : min(15, max(0, (int) lrintf(x / d) + 8));
         const int hi = __shfl_down_sync(0xffffffffu, q, 1);   // the pair's odd value
         if ((lane & 1) == 0) cell[g * 16 + lane / 2] = (uint8_t) (q | (hi << 4));
         if (lane == 0) ((__half*) (cell + nv / 2))[g] = __float2half(d);
@@ -942,54 +1041,56 @@ struct Tensor {
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (n <= 0 || !strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || n % be != 0) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
 struct Model;
+struct Scratch {
+    int iq4rp = 0;
+    int8_t* xq = nullptr;     // int8 activation scratch of the dp4a gemv (n_ff values)
+    float* dxq = nullptr;
+    int8_t* xqb = nullptr;    // batched form: xqb_rows rows of n_ff, with their 32-value scales
+    float* dxqb = nullptr;
+    size_t xqb_rows = 0;
+};
 
 template <int T> void gemv_t(const uint8_t* w, size_t row_bytes, int64_t n_in, int64_t n_out, const float* x,
                              float* y) {
     k_gemv<T><<<(int) n_out, kThreads>>>(w, row_bytes, (int) n_in, x, y, (int) n_out);
 }
 
-int g_iq4rp = 0;   // weights in the row-split IQ4_XS layout (qs of the whole row first, 16-byte aligned)
-int8_t* g_xq = nullptr;   // the int8 activation scratch of the dp4a gemv (n_ff values)
-float* g_dxq = nullptr;
-int8_t* g_xqb = nullptr;  // the batched form: g_xqb_rows rows of n_ff, with their 32-value scales
-float* g_dxqb = nullptr;
-size_t g_xqb_rows = 0;
-
 #include "muse_q4_hip.cuh"
 
-bool can_gemv_q(const Tensor& w) { return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && g_xq; }
+bool can_gemv_q(const Scratch& sc, const Tensor& w) {
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && sc.xq;
+}
 
-/// A projection whose activation is already in g_xq/g_dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
+/// A projection whose activation is already in sc.xq/sc.dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
 /// the two FFN input projections share one quantization without changing the generic-type fallback.
-void gemv_rows_q(const Tensor& w, float* y) {
-    if (w.type == T_Q4_K) return muse_q4_hip(w, g_xq, g_dxq, y, 1);
+void gemv_rows_q(const Scratch& sc, const Tensor& w, float* y) {
+    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xq, sc.dxq, y, 1);
     const int n_in = (int) w.shape[0];
     if (w.type == T_IQ4_XS)
-        k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
-                                                                                      g_dxq, y, (int) w.shape[1],
-                                                                                      g_iq4rp);
+        k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, sc.xq,
+                                                                                      sc.dxq, y, (int) w.shape[1],
+                                                                                      sc.iq4rp);
     else
-        k_gemv_q6<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
-                                                                                     g_dxq, y, (int) w.shape[1]);
+        k_gemv_q6<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, sc.xq,
+                                                                                     sc.dxq, y, (int) w.shape[1]);
     CK(cudaGetLastError());
 }
 
-void gemv_rows(const Tensor& w, const float* x, float* y) {
-    if (can_gemv_q(w)) {
+void gemv_rows(const Scratch& sc, const Tensor& w, const float* x, float* y) {
+    if (can_gemv_q(sc, w)) {
         const int n_in = (int) w.shape[0];
-        k_quant_x<<<n_in / 32, 32>>>(x, g_xq, g_dxq, n_in);
-        gemv_rows_q(w, y);
+        k_quant_x<<<n_in / 32, 32>>>(x, sc.xq, sc.dxq, n_in);
+        gemv_rows_q(sc, w, y);
         return;
     }
-    if (w.type == T_IQ4_XS && g_iq4rp) {
+    if (w.type == T_IQ4_XS && sc.iq4rp) {
         // the generic kernels read the standard 136-byte block layout: a repacked tensor would decode as garbage
-        std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a scratch\n");
-        std::exit(1);
+        throw std::runtime_error("strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a scratch");
     }
     switch (w.type) {
     case T_F32: gemv_t<T_F32>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -1001,8 +1102,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     default:
-        std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        throw std::runtime_error("strata-muse: no kernel for ggml type " + std::to_string(w.type));
     }
     CK(cudaGetLastError());
 }
@@ -1024,8 +1124,8 @@ __device__ __forceinline__ void iq4_deq_i(const uint8_t* row, int n_in, int c, i
     }
     for (int j = 0; j < 16; ++j) {
         const uint8_t qb = (uint8_t) (qw[j >> 2] >> (8 * (j & 3)));
-        wv[j] = kvalues_iq4nl[qb & 0xf];
-        wv[j + 16] = kvalues_iq4nl[qb >> 4];
+        wv[j] = c_kvalues_iq4nl[qb & 0xf];
+        wv[j + 16] = c_kvalues_iq4nl[qb >> 4];
     }
 }
 
@@ -1053,12 +1153,21 @@ __device__ __forceinline__ void q6_deq_i(const uint8_t* row, int c, int8_t* wv, 
 __global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n) {
     const size_t c = blockIdx.x;
     float amax = 0.f;
-    for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[c * 32 + i]));
-    for (int s = 16; s; s >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+    int nonfinite = 0;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        const float v = x[c * 32 + i];
+        if (!isfinite(v)) nonfinite = 1;
+        else amax = fmaxf(amax, fabsf(v));
+    }
+    for (int s = 16; s; s >>= 1) {
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+        nonfinite |= __shfl_down_sync(0xffffffffu, nonfinite, s);
+    }
     amax = __shfl_sync(0xffffffffu, amax, 0);
-    if (threadIdx.x == 0) dx[c] = amax / 127.f;
+    nonfinite = __shfl_sync(0xffffffffu, nonfinite, 0);
+    if (threadIdx.x == 0) dx[c] = nonfinite ? NAN : (amax / 127.f);
     for (int i = threadIdx.x; i < 32; i += blockDim.x)
-        q[c * 32 + i] = (int8_t) (amax > 0.f ? lrintf(x[c * 32 + i] * (127.f / amax)) : 0.f);
+        q[c * 32 + i] = (int8_t) ((!nonfinite && amax > 0.f) ? lrintf(x[c * 32 + i] * (127.f / amax)) : 0.f);
 }
 
 constexpr int kGemmRows = 32;   // output rows a block of the batched dp4a gemm covers
@@ -1150,34 +1259,33 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
     }
 }
 
-bool can_gemm_q(const Tensor& w, int nt) {
-    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows;
+bool can_gemm_q(const Scratch& sc, const Tensor& w, int nt) {
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && nt >= 1 && sc.xqb && (size_t) nt <= sc.xqb_rows;
 }
 
-/// The batched form of gemv_rows_q: g_xqb/g_dxqb already contain all nt rows of the activation.
-void gemm_rows_q(const Tensor& w, float* y, int nt) {
-    if (w.type == T_Q4_K) return muse_q4_hip(w, g_xqb, g_dxqb, y, nt);
+/// The batched form of gemv_rows_q: sc.xqb/sc.dxqb already contain all nt rows of the activation.
+void gemm_rows_q(const Scratch& sc, const Tensor& w, float* y, int nt) {
+    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xqb, sc.dxqb, y, nt);
     const int n_in = (int) w.shape[0];
     const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
     if (w.type == T_IQ4_XS)
-        k_gemm_iq4<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt, g_iq4rp);
+        k_gemm_iq4<<<grid, 256>>>(w.d, w.row_bytes, n_in, sc.xqb, sc.dxqb, y, (int) w.shape[1], nt, sc.iq4rp);
     else
-        k_gemm_q6<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt);
+        k_gemm_q6<<<grid, 256>>>(w.d, w.row_bytes, n_in, sc.xqb, sc.dxqb, y, (int) w.shape[1], nt);
     CK(cudaGetLastError());
 }
 
 /// y[t][o] = W[o] . x[t] for nt tokens (x [nt][n_in], y [nt][n_out]); the same dot as a gemv per row.
-void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
-    if (can_gemm_q(w, nt)) {
+void gemm_rows(const Scratch& sc, const Tensor& w, const float* x, float* y, int nt) {
+    if (can_gemm_q(sc, w, nt)) {
         const int n_in = (int) w.shape[0];
-        k_quant_xb<<<nt * (n_in / 32), 32>>>(x, g_xqb, g_dxqb, n_in);
-        gemm_rows_q(w, y, nt);
+        k_quant_xb<<<nt * (n_in / 32), 32>>>(x, sc.xqb, sc.dxqb, n_in);
+        gemm_rows_q(sc, w, y, nt);
         return;
     }
     const dim3 grid((nt + kGemvT - 1) / kGemvT, (int) ((w.shape[1] + kGemvR - 1) / kGemvR));
-    if (w.type == T_IQ4_XS && g_iq4rp) {
-        std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a batched scratch\n");
-        std::exit(1);
+    if (w.type == T_IQ4_XS && sc.iq4rp) {
+        throw std::runtime_error("strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a batched scratch");
     }
     auto go = [&](auto tag) {
         constexpr int T = decltype(tag)::value;
@@ -1193,21 +1301,21 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_Q6_K: go(std::integral_constant<int, T_Q6_K>{}); break;
     case T_IQ4_XS: go(std::integral_constant<int, T_IQ4_XS>{}); break;
     default:
-        std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        throw std::runtime_error("strata-muse: no kernel for ggml type " + std::to_string(w.type));
     }
     CK(cudaGetLastError());
 }
 
 /// y = W x.  A tiered tensor's bytes are copied from pinned host memory into the model's scratch first (the same
 /// quantized bytes the resident copy would hold, so the numbers do not change).
-void gemv(const Model& m, const Tensor& w, const float* x, float* y);
+void gemv(const Model& m, const Scratch& sc, const Tensor& w, const float* x, float* y);
 
 /// A 1-D tensor as f32 on the device (F32 as is, BF16/F16 widened at load).
 struct Model {
     int64_t n_embd = 0, n_layers = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_ff = 0, n_vocab = 0;
-    int64_t n_rot = 128, swa = 2048, mtp = 0, eos = -1;
-    float eps = 1e-5f, post_eps = 1e-8f, rope_base = 500000.f, logit_scale = 1.f, softcap = 0.f;
+    int64_t n_rot = 128, swa = 2048, mtp = 0, bos = -1, eos = -1, eot = -1;
+    float eps = 1e-5f, rope_base = 500000.f, logit_scale = 1.f, softcap = 0.f;
+    int iq4rp = 0;
     std::vector<char> swa_layer;   // the pack's attention.sliding_window_pattern; empty => every 4th layer full
     std::map<std::string, Tensor> t;
     std::map<std::string, float*> f32;
@@ -1223,6 +1331,34 @@ struct Model {
     cudaEvent_t sready[kSlotsMax] = {}, sfree[kSlotsMax] = {};
     uint64_t tiered_bytes = 0;                  // what one token streams out of host memory
 
+    Model() = default;
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+    ~Model() { reset(); }
+
+    void reset() {
+        for (auto& kv : t) {
+            if (kv.second.h) (void)cudaFreeHost(const_cast<uint8_t*>(kv.second.h));
+            else if (kv.second.d) (void)cudaFree(const_cast<uint8_t*>(kv.second.d));
+        }
+        t.clear();
+        for (auto& kv : f32) {
+            if (kv.second) (void)cudaFree(kv.second);
+        }
+        f32.clear();
+        for (int i = 0; i < kSlotsMax; ++i) {
+            if (sbuf[i]) { (void)cudaFree(sbuf[i]); sbuf[i] = nullptr; }
+            if (sready[i]) { (void)cudaEventDestroy(sready[i]); sready[i] = nullptr; }
+            if (sfree[i]) { (void)cudaEventDestroy(sfree[i]); sfree[i] = nullptr; }
+        }
+        if (cstream) { (void)cudaStreamDestroy(cstream); cstream = nullptr; }
+        off.clear();
+        scratch_bytes = 0;
+        tiered_bytes = 0;
+        iq4rp = 0;
+        swa_layer.clear();
+    }
+
     // Muse's full-attention layers are NoPE. The SWA mask controls both
     // position encoding and the KV window, in prefill as well as decode.
     bool is_swa(int64_t l) const {
@@ -1231,25 +1367,19 @@ struct Model {
 
     const Tensor& W(const std::string& n) const {
         auto it = t.find(n);
-        if (it == t.end()) {
-            std::fprintf(stderr, "muse-ref: missing tensor %s\n", n.c_str());
-            std::exit(1);
-        }
+        if (it == t.end()) throw std::runtime_error("muse-ref: missing tensor " + n);
         return it->second;
     }
     const float* F(const std::string& n) const {
         auto it = f32.find(n);
-        if (it == f32.end()) {
-            std::fprintf(stderr, "muse-ref: missing vector %s\n", n.c_str());
-            std::exit(1);
-        }
+        if (it == f32.end()) throw std::runtime_error("muse-ref: missing vector " + n);
         return it->second;
     }
 };
 
-void gemv(const Model& m, const Tensor& w, const float* x, float* y) {
+void gemv(const Model& m, const Scratch& sc, const Tensor& w, const float* x, float* y) {
     if (!w.h) {
-        gemv_rows(w, x, y);
+        gemv_rows(sc, w, x, y);
         return;
     }
     // the pipelined path (forward's FFN) uses the slot ring; this is the one-off fallback
@@ -1258,10 +1388,8 @@ void gemv(const Model& m, const Tensor& w, const float* x, float* y) {
     CK(cudaStreamSynchronize(m.cstream));
     Tensor r = w;
     r.d = m.sbuf[0];
-    gemv_rows(r, x, y);
+    gemv_rows(sc, r, x, y);
 }
-
-static const int8_t kvalues_iq4nl_host[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 uint16_t f2h_host(float f) {
     __half h = __float2half(f);
@@ -1279,18 +1407,70 @@ float h2f_host(uint16_t h) {
     return r;
 }
 
-int64_t meta_u(const strata::GgufFile& f, const std::string& k, bool& ok) {
-    const strata::MetaValue* v = f.get(k);
-    if (!v || !v->is_num()) {
-        ok = false;
-        return 0;
+bool read_meta_int(const strata::MetaValue& mv, const std::string& key,
+                   int64_t lo, int64_t hi, int64_t& out, std::string& err) {
+    if (!strata::meta_is_int_type(mv.type)) {
+        err = "GGUF metadata key '" + key + "' must be an integer";
+        return false;
     }
-    return (int64_t) v->u;
+    int64_t val = 0;
+    if (mv.type == strata::MetaType::U64) {
+        if (mv.u > static_cast<uint64_t>(INT64_MAX)) {
+            err = "GGUF metadata key '" + key + "' overflows int64";
+            return false;
+        }
+        val = static_cast<int64_t>(mv.u);
+    } else {
+        val = static_cast<int64_t>(mv.u);
+    }
+    if (val < lo || val > hi) {
+        err = "GGUF metadata key '" + key + "' out of range: " + std::to_string(val);
+        return false;
+    }
+    out = val;
+    return true;
 }
+
+bool meta_req_int(const strata::GgufFile& f, const std::string& key,
+                  int64_t lo, int64_t hi, int64_t& out, std::string& err) {
+    const strata::MetaValue* v = f.get(key);
+    if (!v) {
+        err = "missing required GGUF metadata key '" + key + "'";
+        return false;
+    }
+    if (v->type == strata::MetaType::ARRAY) {
+        if (v->items.empty()) {
+            err = "GGUF metadata array key '" + key + "' is empty";
+            return false;
+        }
+        return read_meta_int(v->items[0], key, lo, hi, out, err);
+    }
+    return read_meta_int(*v, key, lo, hi, out, err);
+}
+
+bool meta_opt_int(const strata::GgufFile& f, const std::string& key,
+                  int64_t def, int64_t lo, int64_t hi, int64_t& out, std::string& err) {
+    const strata::MetaValue* v = f.get(key);
+    if (!v) {
+        out = def;
+        return true;
+    }
+    if (v->type == strata::MetaType::ARRAY) {
+        if (v->items.empty()) {
+            err = "GGUF metadata array key '" + key + "' is empty";
+            return false;
+        }
+        return read_meta_int(v->items[0], key, lo, hi, out, err);
+    }
+    return read_meta_int(*v, key, lo, hi, out, err);
+}
+
+std::string L(int64_t l, const char* s);
 
 /// The FFN tensors of the selected cold layers go to pinned host memory (tiering); a negative hot_ffn keeps all resident.
 bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1, int slots = 4) {
     const auto t0 = std::chrono::steady_clock::now();
+    m.reset();
     m.kSlots = std::max(2, std::min(slots, Model::kSlotsMax));
     const strata::GgufModel gm = strata::GgufModel::open(path);
     const strata::GgufFile& f0 = gm.shard(0);
@@ -1298,20 +1478,21 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = strata::check_architecture_muse_glimmer(f0);
         return false;
     }
-    bool ok = true;
     const std::string p = "muse-glimmer.";
-    m.n_layers = meta_u(f0, p + "block_count", ok);
-    m.n_embd = meta_u(f0, p + "embedding_length", ok);
-    m.n_ff = meta_u(f0, p + "feed_forward_length", ok);
-    m.n_head = meta_u(f0, p + "attention.head_count", ok);
-    m.n_head_kv = meta_u(f0, p + "attention.head_count_kv", ok);
-    m.head_dim = meta_u(f0, p + "attention.key_length", ok);
-    m.n_rot = meta_u(f0, p + "rope.dimension_count", ok);
-    if (!ok) {
-        ok = true;
-        m.n_rot = m.head_dim;
+    if (!meta_req_int(f0, p + "block_count", 1, 1024, m.n_layers, err) ||
+        !meta_req_int(f0, p + "embedding_length", 32, 1 << 20, m.n_embd, err) ||
+        !meta_req_int(f0, p + "feed_forward_length", 32, 1 << 22, m.n_ff, err) ||
+        !meta_req_int(f0, p + "attention.head_count", 1, 1024, m.n_head, err) ||
+        !meta_req_int(f0, p + "attention.head_count_kv", 1, 1024, m.n_head_kv, err) ||
+        !meta_req_int(f0, p + "attention.key_length", 1, 1024, m.head_dim, err) ||
+        !meta_opt_int(f0, p + "rope.dimension_count", m.head_dim, 1, m.head_dim, m.n_rot, err) ||
+        !meta_req_int(f0, p + "attention.sliding_window", 0, INT32_MAX, m.swa, err) ||
+        !meta_opt_int(f0, p + "nextn_predict_layers", 0, 0, INT32_MAX, m.mtp, err) ||
+        !meta_opt_int(f0, "tokenizer.ggml.bos_token_id", -1, 0, INT32_MAX, m.bos, err) ||
+        !meta_opt_int(f0, "tokenizer.ggml.eos_token_id", -1, 0, INT32_MAX, m.eos, err) ||
+        !meta_opt_int(f0, "tokenizer.ggml.eot_token_id", -1, 0, INT32_MAX, m.eot, err)) {
+        return false;
     }
-    m.swa = meta_u(f0, p + "attention.sliding_window", ok);
     if (const strata::MetaValue* pat = f0.get(p + "attention.sliding_window_pattern"); pat && pat->count > 0) {
         m.swa_layer.clear();
         for (size_t i = 0; i < pat->items.size(); ++i) m.swa_layer.push_back(pat->items[i].num() != 0 ? 1 : 0);
@@ -1321,10 +1502,8 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     if (const strata::MetaValue* v = f0.get(p + "rope.freq_base_swa")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "logit_scale")) m.logit_scale = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "final_logit_softcapping")) m.softcap = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "nextn_predict_layers")) m.mtp = (int64_t) v->u;
-    if (const strata::MetaValue* v = f0.get("tokenizer.ggml.eos_token_id")) m.eos = (int64_t) v->u;
-    if (!ok || m.n_layers <= 0 || m.n_embd <= 0 || m.n_head <= 0 || m.head_dim <= 0) {
-        err = "muse-glimmer metadata incomplete";
+    if (m.n_embd % 32 != 0 || m.n_ff % 32 != 0) {
+        err = "muse-glimmer metadata dimensions invalid or unaligned";
         return false;
     }
     // the kernels' shape assumptions, checked once here so a malformed file is an error and not a silent wrong answer
@@ -1336,79 +1515,135 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = "attention.key_length " + std::to_string(m.head_dim) + ": the kernels take a multiple of 32 in 32..128";
         return false;
     }
-    if (m.n_head_kv <= 0 || m.n_rot <= 0 || m.n_rot > m.head_dim) {
+    if (m.n_head_kv <= 0 || m.n_head % m.n_head_kv != 0 || m.n_rot <= 0 || m.n_rot > m.head_dim) {
         err = "attention head / rope metadata is inconsistent";
+        return false;
+    }
+    if (m.n_head > INT32_MAX / m.head_dim || m.n_head_kv > INT32_MAX / m.head_dim) {
+        err = "attention dimensions overflow int32";
+        return false;
+    }
+    int64_t value_len = m.head_dim;
+    if (!meta_opt_int(f0, p + "attention.value_length", m.head_dim, 1, 1024, value_len, err)) {
+        return false;
+    }
+    if (value_len != m.head_dim) {
+        err = "attention.value_length differs from attention.key_length; this engine requires equal Q/K/V head widths";
         return false;
     }
     const strata::MetaValue* tok = f0.get("tokenizer.ggml.tokens");
     m.n_vocab = tok ? (int64_t) tok->count : 0;
-    if (m.n_vocab <= 0) {
-        err = "missing tokenizer.ggml.tokens";
+    if (m.n_vocab <= 0 || m.n_vocab > INT32_MAX) {
+        err = "missing or invalid tokenizer.ggml.tokens";
         return false;
     }
     const char* spread = std::getenv("MUSE_INTERLEAVE");
     m.tier = MuseTier(m.n_layers, hot_ffn, spread && !std::strcmp(spread, "1"));
     size_t count = 0;
     uint64_t bytes = 0;
-    CK(cudaMalloc(&g_xq, (size_t) m.n_ff));
-    CK(cudaMalloc(&g_dxq, (size_t) (m.n_ff / 32) * 4));
+    std::map<std::string, uint64_t> vec_lens;
     std::map<int64_t, size_t> blob_bytes;   // per tiered layer, its FFN blob's size so far
+    auto fail_load = [&](const std::string& msg) -> bool {
+        m.reset();
+        err = msg;
+        return false;
+    };
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
         for (const strata::TensorInfo& ti : f.tensors()) {
             if (ti.name.rfind("blk." + std::to_string(m.n_layers) + ".", 0) == 0) continue;   // no MTP block in 30B
+            if (!gm.in_bounds(ti, s)) {
+                return fail_load(ti.name + ": tensor payload exceeds GGUF file bounds or has zero size");
+            }
             const uint64_t nb = strata::tensor_payload_bytes(ti);
+            if (nb == 0) {
+                return fail_load(ti.name + ": zero tensor payload size");
+            }
             const uint8_t* src = f.tensor_data(ti);
-            bool one_d = true;
+            bool one_d = !ti.shape.empty();
             for (size_t i = 1; i < ti.shape.size(); ++i)
                 if (ti.shape[i] != 1) one_d = false;
             if (one_d) {
-                std::vector<float> h(ti.elements());
+                uint64_t ne = 1;
+                for (uint64_t dim : ti.shape) {
+                    if (dim == 0 || dim > (uint64_t) INT64_MAX / ne)
+                        return fail_load(ti.name + ": invalid 1-D tensor shape");
+                    ne *= dim;
+                }
+                const uint64_t elem_bytes = (ti.type == T_F32) ? 4u : ((ti.type == T_BF16 || ti.type == T_F16) ? 2u : 0u);
+                if (elem_bytes == 0) {
+                    return fail_load(ti.name + ": a 1-D tensor of type " + ti.type_name());
+                }
+                if (ne > UINT64_MAX / elem_bytes || nb != ne * elem_bytes) {
+                    return fail_load(ti.name + ": 1-D tensor payload size mismatch");
+                }
+                std::vector<float> h((size_t) ne);
                 if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
                 else if (ti.type == T_BF16)
                     for (size_t i = 0; i < h.size(); ++i) {
                         const uint32_t u = (uint32_t) (src[2 * i] | (src[2 * i + 1] << 8)) << 16;
                         std::memcpy(&h[i], &u, 4);
                     }
-                else if (ti.type == T_F16)
+                else
                     for (size_t i = 0; i < h.size(); ++i) h[i] = h2f_host((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-                else {
-                    err = ti.name + ": a 1-D tensor of type " + ti.type_name();
-                    return false;
-                }
-                float* d = nullptr;
-                CK(cudaMalloc(&d, h.size() * 4));
-                CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
-                m.f32[ti.name] = d;
+                DevBuf db = dev_alloc_bytes(h.size() * 4, false);
+                CK(cudaMemcpy(db.get(), h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+                auto ins = m.f32.emplace(ti.name, nullptr);
+                if (!ins.second) return fail_load(ti.name + ": duplicate 1-D tensor");
+                ins.first->second = static_cast<float*>(db.release());
+                vec_lens[ti.name] = ne;
                 bytes += h.size() * 4;
                 ++count;
                 continue;
+            }
+            if (ti.shape.size() < 2) {
+                return fail_load(ti.name + ": expected 2-D matrix");
+            }
+            for (size_t d = 2; d < ti.shape.size(); ++d) {
+                if (ti.shape[d] != 1) return fail_load(ti.name + ": trailing dimension != 1");
+            }
+            if (ti.shape[0] == 0 || ti.shape[1] == 0 ||
+                ti.shape[0] > (uint64_t) INT32_MAX || ti.shape[1] > (uint64_t) INT32_MAX) {
+                return fail_load(ti.name + ": matrix dimension out of range");
             }
             Tensor w;
             w.type = (int) ti.type;
             for (uint64_t dim : ti.shape) w.shape.push_back((int64_t) dim);
             w.row_bytes = row_bytes_of(w.type, w.shape[0]);
             if (w.row_bytes == 0) {
-                err = ti.name + ": no row geometry for type " + ti.type_name();
-                return false;
+                return fail_load(ti.name + ": no row geometry or unaligned width for type " + ti.type_name());
+            }
+            switch (w.type) {   // the projections' kernels (gemv and gemm) read exactly these types
+            case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
+            case T_IQ4_XS:
+                break;
+            default:
+                return fail_load(ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel");
+            }
+            if (ti.name == "token_embd.weight" && w.type == T_F32) {
+                return fail_load(std::string("token_embd.weight: type ") + ti.type_name() + " has no row reader");
+            }
+            if ((uint64_t) w.shape[1] > UINT64_MAX / w.row_bytes ||
+                nb != (uint64_t) w.row_bytes * (uint64_t) w.shape[1]) {
+                return fail_load(ti.name + ": tensor payload size does not match row geometry");
             }
             if ((w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && w.shape[0] > m.n_ff) {
-                err = ti.name + ": input width " + std::to_string((long long) w.shape[0]) +
-                      " exceeds the dp4a scratch (" + std::to_string((long long) m.n_ff) + ")";
-                return false;
+                return fail_load(ti.name + ": input width " + std::to_string((long long) w.shape[0]) +
+                                 " exceeds the dp4a scratch (" + std::to_string((long long) m.n_ff) + ")");
             }
-            if (ti.name == "output.weight" && w.shape[1] > m.n_vocab) {
-                err = "output.weight has more rows than the vocabulary";
-                return false;
+            if (ti.name == "output.weight" && w.shape[1] != m.n_vocab) {
+                return fail_load("output.weight row count does not match vocabulary size");
+            }
+            if (ti.name == "token_embd.weight" && (w.shape[0] != m.n_embd || w.shape[1] != m.n_vocab)) {
+                return fail_load("token_embd.weight shape does not match [n_embd, vocab_size]");
             }
             uint8_t* d = nullptr;
             // the row-split IQ4_XS repack: qs of every chunk first (chunk c at 16*c, so a uint4 load), the 8-byte
             // headers after them; rows padded to 16 bytes.  Costs nothing on FF rows, 0.45% on N rows.
             std::vector<uint8_t> repacked;
-            if (w.type == T_IQ4_XS && g_iq4rp && ti.name != "token_embd.weight") {
+            if (w.type == T_IQ4_XS && m.iq4rp && ti.name != "token_embd.weight") {
                 if (w.shape[0] % 256 != 0) {
-                    err = ti.name + ": its input width is not a multiple of 256, so the row-split layout has no row count";
-                    return false;
+                    return fail_load(ti.name + ": its input width is not a multiple of 256, so the row-split layout has no row count");
                 }
                 const size_t bpr = (size_t) row_bytes_of(w.type, w.shape[0]) / 136;
                 const size_t nrows = ti.elements() / (256 * bpr);
@@ -1435,35 +1670,92 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             // Only the selected row is fetched over PCIe. Keep output.weight on the GPU.
             if (ti.name == "token_embd.weight" && std::getenv("MUSE_HOST_EMBED") &&
                 std::strcmp(std::getenv("MUSE_HOST_EMBED"), "1") == 0) {
-                void *host = nullptr, *device = nullptr;
-                CK(cudaHostAlloc(&host, nb, cudaHostAllocMapped));
-                std::memcpy(host, src, nb);
-                CK(cudaHostGetDevicePointer(&device, host, 0));
-                w.d = static_cast<const uint8_t*>(device);
-                w.h = static_cast<const uint8_t*>(host);
+                HostBuf hb = host_alloc_bytes(nb, cudaHostAllocMapped);
+                std::memcpy(hb.get(), src, nb);
+                void* device = nullptr;
+                CK(cudaHostGetDevicePointer(&device, hb.get(), 0));
+                w.h = nullptr;
+                w.d = nullptr;
+                auto ins = m.t.emplace(ti.name, w);
+                if (!ins.second) return fail_load(ti.name + ": duplicate matrix tensor");
+                ins.first->second.h = static_cast<const uint8_t*>(hb.release());
+                ins.first->second.d = static_cast<const uint8_t*>(device);
                 std::fprintf(stderr, "strata-muse: %zu MiB host embedding\n", (size_t) nb >> 20);
             } else if (cold) {
                 const uint8_t* hp = repacked.empty() ? src : repacked.data();
                 const size_t hn = repacked.empty() ? (size_t) nb : repacked.size();
-                void* h = nullptr;
-                CK(cudaHostAlloc(&h, hn, cudaHostAllocDefault));
-                std::memcpy(h, hp, hn);
-                w.h = (const uint8_t*) h;
+                HostBuf hb = host_alloc_bytes(hn, cudaHostAllocDefault);
+                std::memcpy(hb.get(), hp, hn);
                 const int64_t l = std::atol(ti.name.c_str() + 4);
                 m.off[ti.name] = blob_bytes[l];
                 blob_bytes[l] += hn;
                 m.scratch_bytes = std::max(m.scratch_bytes, blob_bytes[l]);
                 m.tiered_bytes += hn;
+                auto ins = m.t.emplace(ti.name, w);
+                if (!ins.second) return fail_load(ti.name + ": duplicate matrix tensor");
+                ins.first->second.h = static_cast<const uint8_t*>(hb.release());
             } else {
                 const uint8_t* up = repacked.empty() ? src : repacked.data();
                 const size_t un = repacked.empty() ? nb : repacked.size();
-                CK(cudaMalloc(&d, un));
-                CK(cudaMemcpy(d, up, un, cudaMemcpyHostToDevice));
-                w.d = d;
+                DevBuf db = dev_alloc_bytes(un, false);
+                CK(cudaMemcpy(db.get(), up, un, cudaMemcpyHostToDevice));
+                auto ins = m.t.emplace(ti.name, w);
+                if (!ins.second) return fail_load(ti.name + ": duplicate matrix tensor");
+                ins.first->second.d = static_cast<const uint8_t*>(db.release());
                 bytes += un;
             }
-            m.t[ti.name] = w;
+            (void) d;
             ++count;
+        }
+    }
+    auto require_vec = [&](const std::string& name, int64_t expected_len) -> bool {
+        auto it = vec_lens.find(name);
+        if (it == vec_lens.end()) {
+            return fail_load("missing required 1-D tensor " + name);
+        }
+        if ((int64_t) it->second != expected_len) {
+            return fail_load(name + ": expected length " + std::to_string(expected_len) +
+                             ", got " + std::to_string((long long) it->second));
+        }
+        return true;
+    };
+    auto require_mat = [&](const std::string& name, int64_t expected_in, int64_t expected_out) -> bool {
+        auto it = m.t.find(name);
+        if (it == m.t.end()) {
+            return fail_load("missing required matrix " + name);
+        }
+        const Tensor& w = it->second;
+        if (w.shape.size() < 2 || w.shape[0] != expected_in || w.shape[1] != expected_out) {
+            return fail_load(name + ": expected shape [" + std::to_string(expected_in) + ", " +
+                             std::to_string(expected_out) + "], got [" +
+                             (w.shape.size() > 0 ? std::to_string(w.shape[0]) : "?") + ", " +
+                             (w.shape.size() > 1 ? std::to_string(w.shape[1]) : "?") + "]");
+        }
+        return true;
+    };
+    const int64_t q_dim = m.n_head * m.head_dim;
+    const int64_t kv_dim = m.n_head_kv * m.head_dim;
+    if (!require_mat("token_embd.weight", m.n_embd, m.n_vocab) ||
+        !require_mat("output.weight", m.n_embd, m.n_vocab) ||
+        !require_vec("output_norm.weight", m.n_embd)) {
+        return false;
+    }
+    for (int64_t l = 0; l < m.n_layers; ++l) {
+        if (!require_vec(L(l, "attn_norm.weight"), m.n_embd) ||
+            !require_vec(L(l, "post_attention_norm.weight"), m.n_embd) ||
+            !require_vec(L(l, "ffn_norm.weight"), m.n_embd) ||
+            !require_vec(L(l, "post_ffw_norm.weight"), m.n_embd) ||
+            !require_vec(L(l, "attn_q_norm.weight"), m.head_dim) ||
+            !require_vec(L(l, "attn_k_norm.weight"), m.head_dim) ||
+            !require_mat(L(l, "attn_q.weight"), m.n_embd, q_dim) ||
+            !require_mat(L(l, "attn_k.weight"), m.n_embd, kv_dim) ||
+            !require_mat(L(l, "attn_v.weight"), m.n_embd, kv_dim) ||
+            !require_mat(L(l, "attn_gate.weight"), m.n_embd, q_dim) ||
+            !require_mat(L(l, "attn_output.weight"), q_dim, m.n_embd) ||
+            !require_mat(L(l, "ffn_gate.weight"), m.n_embd, m.n_ff) ||
+            !require_mat(L(l, "ffn_up.weight"), m.n_embd, m.n_ff) ||
+            !require_mat(L(l, "ffn_down.weight"), m.n_ff, m.n_embd)) {
+            return false;
         }
     }
     if (m.scratch_bytes > 0) {
@@ -1485,90 +1777,131 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     return true;
 }
 
-std::string L(int64_t l, const char* s);
 #include "muse_graph.cuh"
 
-struct State {
+struct DFlash;
+
+struct State : Scratch {
 #ifdef __HIPCC__
     std::shared_ptr<MuseGraphs> graphs;
 #endif
+    DFlash* dflash = nullptr;
     int ctx = 4096, pos = 0;
     bool kv16 = false;   // the K / V caches are half width (the serve engine's default; the reference keeps f32)
     bool kv8 = false;    // int8 with an fp16 scale per 32 values: a quarter of f32, for the long contexts
     bool kv4 = false;    // 4-bit with an fp16 scale per 32: an eighth, for the longest
-    float *x, *h, *y, *q, *k, *v, *gate, *att, *fg, *fu, *fh, *logits;
+    float *x = nullptr, *h = nullptr, *y = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;
+    float *gate = nullptr, *att = nullptr, *fg = nullptr, *fu = nullptr, *fh = nullptr, *logits = nullptr;
     // the batched-prefill workspace, batch rows of each (unused, one row deep, when the engine prefills per token)
     int batch = 1;
-    float *xb, *hb, *yb, *qb, *kb, *vb, *gateb, *attb, *fgb, *fub, *fhb;
+    float *xb = nullptr, *hb = nullptr, *yb = nullptr, *qb = nullptr, *kb = nullptr, *vb = nullptr;
+    float *gateb = nullptr, *attb = nullptr, *fgb = nullptr, *fub = nullptr, *fhb = nullptr;
     std::vector<void*> kc, vc;
     std::vector<int> ring;   // cells per layer (a sliding-window layer keeps its window only); 0 = all ctx positions
+    std::vector<DevBuf> owned;
+    bool btime = false;
+
+    State() = default;
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+    ~State() { reset(); }
+
+    void reset() {
+#ifdef __HIPCC__
+        graphs.reset();
+#endif
+        dflash = nullptr;
+        x = h = y = q = k = v = nullptr;
+        gate = att = fg = fu = fh = logits = nullptr;
+        xb = hb = yb = qb = kb = vb = nullptr;
+        gateb = attb = fgb = fub = fhb = nullptr;
+        xq = xqb = nullptr;
+        dxq = dxqb = nullptr;
+        xqb_rows = 0;
+        btime = false;
+        kc.clear();
+        vc.clear();
+        ring.clear();
+        owned.clear();
+    }
 };
 
-float* dalloc(size_t n) {
-    float* p = nullptr;
-    CK(cudaMalloc(&p, n * 4));
-    CK(cudaMemset(p, 0, n * 4));
-    return p;
+DevBuf dalloc_buf(size_t n) {
+    return dev_alloc_bytes(n * 4, true);
 }
 
 void init_state(const Model& m, State& s, int batch = 1) {
+    s.reset();
+    s.iq4rp = m.iq4rp;
+    s.btime = std::getenv("MUSE_BTIME") != nullptr;
     const int N = (int) m.n_embd, FF = (int) m.n_ff, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim;
 #ifdef __HIPCC__
     const char* graphs = std::getenv("MUSE_HIP_GRAPH");
-    if (graphs && !std::strcmp(graphs, "1") && !g_dump && !std::getenv("MUSE_BTIME"))
+    if (graphs && !std::strcmp(graphs, "1") && !s.btime)
         s.graphs = std::make_shared<MuseGraphs>(m.n_layers);
 #endif
     s.batch = std::max(1, batch);
+    if (m.swa < 0 || m.swa > INT32_MAX) {
+        throw std::runtime_error("strata-muse: invalid sliding_window metadata");
+    }
     const size_t B = (size_t) s.batch;
-    s.x = dalloc(N);
-    s.h = dalloc(N);
-    s.y = dalloc(N);
-    s.q = dalloc((size_t) H * D);
-    s.k = dalloc((size_t) HKV * D);
-    s.v = dalloc((size_t) HKV * D);
-    s.gate = dalloc((size_t) H * D);
-    s.att = dalloc((size_t) H * D);
-    s.fg = dalloc(FF);
-    s.fu = dalloc(FF);
-    s.fh = dalloc(FF);
-    s.logits = dalloc((size_t) m.n_vocab);
-    s.xb = dalloc(B * N);
-    s.hb = dalloc(B * N);
-    s.yb = dalloc(B * N);
-    s.qb = dalloc(B * (size_t) H * D);
-    s.kb = dalloc(B * (size_t) HKV * D);
-    s.vb = dalloc(B * (size_t) HKV * D);
-    s.gateb = dalloc(B * (size_t) H * D);
-    s.attb = dalloc(B * (size_t) H * D);
-    s.fgb = dalloc(B * FF);
-    s.fub = dalloc(B * FF);
-    s.fhb = dalloc(B * FF);
-    CK(cudaMalloc(&g_xqb, B * (size_t) m.n_ff));
-    CK(cudaMalloc(&g_dxqb, B * (size_t) (m.n_ff / 32) * 4));
-    g_xqb_rows = B;
+    s.owned.reserve((size_t) m.n_layers * 2 + 27);
+    auto take = [&](DevBuf buf) -> void* {
+        void* raw = buf.get();
+        s.owned.push_back(std::move(buf));
+        return raw;
+    };
+    auto dallocf = [&](size_t n) -> float* { return static_cast<float*>(take(dalloc_buf(n))); };
+    s.x = dallocf(N);
+    s.h = dallocf(N);
+    s.y = dallocf(N);
+    s.q = dallocf((size_t) H * D);
+    s.k = dallocf((size_t) HKV * D);
+    s.v = dallocf((size_t) HKV * D);
+    s.gate = dallocf((size_t) H * D);
+    s.att = dallocf((size_t) H * D);
+    s.fg = dallocf(FF);
+    s.fu = dallocf(FF);
+    s.fh = dallocf(FF);
+    s.logits = dallocf((size_t) m.n_vocab);
+    s.xb = dallocf(B * N);
+    s.hb = dallocf(B * N);
+    s.yb = dallocf(B * N);
+    s.qb = dallocf(B * (size_t) H * D);
+    s.kb = dallocf(B * (size_t) HKV * D);
+    s.vb = dallocf(B * (size_t) HKV * D);
+    s.gateb = dallocf(B * (size_t) H * D);
+    s.attb = dallocf(B * (size_t) H * D);
+    s.fgb = dallocf(B * FF);
+    s.fub = dallocf(B * FF);
+    s.fhb = dallocf(B * FF);
+    s.xq = static_cast<int8_t*>(take(dev_alloc_bytes((size_t) m.n_ff, false)));
+    s.dxq = static_cast<float*>(take(dev_alloc_bytes((size_t) (m.n_ff / 32) * 4, false)));
+    s.xqb = static_cast<int8_t*>(take(dev_alloc_bytes(B * (size_t) m.n_ff, false)));
+    s.dxqb = static_cast<float*>(take(dev_alloc_bytes(B * (size_t) (m.n_ff / 32) * 4, false)));
+    s.xqb_rows = B;
+    s.kc.reserve((size_t) m.n_layers);
+    s.vc.reserve((size_t) m.n_layers);
+    s.ring.reserve((size_t) m.n_layers);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         const bool full = !m.is_swa(l);
-        const int ring = full || m.swa <= 0 ? 0 : (int) std::min<int64_t>(s.ctx, m.swa + s.batch - 1);
-        void* k = nullptr;
-        void* v = nullptr;
+        const int64_t ring64 = full || m.swa <= 0 ? 0 : std::min<int64_t>(s.ctx, m.swa + (int64_t) s.batch - 1);
+        const int ring = (int) ring64;
         const size_t cells = (size_t) HKV * (size_t) (ring ? ring : s.ctx) * D;
+        DevBuf kb, vb;
         if (s.kv4 || s.kv8) {
             const size_t nb = (size_t) (ring ? ring : s.ctx) * (s.kv4 ? kv4_stride(HKV, D) : kv8_stride(HKV, D));
-            CK(cudaMalloc(&k, nb));
-            CK(cudaMalloc(&v, nb));
-            CK(cudaMemset(k, 0, nb));
-            CK(cudaMemset(v, 0, nb));
+            kb = dev_alloc_bytes(nb, true);
+            vb = dev_alloc_bytes(nb, true);
         } else if (s.kv16) {
-            CK(cudaMalloc(&k, cells * 2));
-            CK(cudaMalloc(&v, cells * 2));
-            CK(cudaMemset(k, 0, cells * 2));
-            CK(cudaMemset(v, 0, cells * 2));
+            kb = dev_alloc_bytes(cells * 2, true);
+            vb = dev_alloc_bytes(cells * 2, true);
         } else {
-            k = dalloc(cells);
-            v = dalloc(cells);
+            kb = dalloc_buf(cells);
+            vb = dalloc_buf(cells);
         }
-        s.kc.push_back(k);
-        s.vc.push_back(v);
+        s.kc.push_back(take(std::move(kb)));
+        s.vc.push_back(take(std::move(vb)));
         s.ring.push_back(ring);
     }
     // the attention row is read in tiles of kTile scores, so only one tile of shared memory is ever needed
@@ -1585,6 +1918,9 @@ void init_state(const Model& m, State& s, int batch = 1) {
 std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; }
 
 void embed(const Model& m, int tok, float* dst) {
+    if (tok < 0 || tok >= m.n_vocab) {
+        throw std::invalid_argument("muse-ref: token id out of embedding bounds");
+    }
     const Tensor& e = m.W("token_embd.weight");
     const int N = (int) m.n_embd;
     switch (e.type) {
@@ -1596,8 +1932,7 @@ void embed(const Model& m, int tok, float* dst) {
     case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     default:
-        std::fprintf(stderr, "muse-ref: token_embd type %d has no row reader\n", e.type);
-        std::exit(1);
+        throw std::runtime_error("muse-ref: token_embd type " + std::to_string(e.type) + " has no row reader");
     }
     CK(cudaGetLastError());
 }
@@ -1624,15 +1959,9 @@ __global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, flo
     if (acc == 0xdeadbeefu && lane == 0) y[rowi] = 1.f;
 }
 
-int g_btime = -1;   // MUSE_BTIME=1: the engine reports its sections
 #if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
 #include "muse_dflash.cuh"
 #endif
-
-static inline bool btime_on() {
-    if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
-    return g_btime > 0;
-}
 
 /// One token through the model at position s.pos; the token's logits in s.logits (skipped, with want_logits false,
 /// for prompt rows whose logits nothing reads).
@@ -1662,46 +1991,67 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         CK(cudaEventRecord(m.sready[sl], m.cstream));
     };
     for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
-    const bool bt = btime_on();
-    cudaEvent_t ev[5];
+    struct DTime {
+        cudaEvent_t ev[5] = {};
+        bool on = false;
+        explicit DTime(bool enable) : on(enable) {
+            if (!on) return;
+            for (auto& e : ev) {
+                if (cudaEventCreate(&e) != cudaSuccess) {
+                    e = nullptr;
+                    destroy();
+                    on = false;
+                    return;
+                }
+            }
+        }
+        void destroy() noexcept {
+            for (auto& e : ev) {
+                if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+            }
+        }
+        ~DTime() { destroy(); }
+        void record(int i) {
+            if (on && ev[i] && cudaEventRecord(ev[i]) != cudaSuccess) on = false;
+        }
+        float elapsed(int i, int j) const {
+            float ms = 0;
+            if (on && ev[i] && ev[j] && cudaEventElapsedTime(&ms, ev[i], ev[j]) == cudaSuccess) return ms;
+            return 0;
+        }
+    };
+    DTime dtime(s.btime);
+    const bool bt = dtime.on;
     double tacc[4] = {0, 0, 0, 0};
-    if (bt) for (auto& e : ev) cudaEventCreate(&e);
     auto seg = [&](int i, int j, int k) {
-        if (!bt) return;
-        float ms = 0;
-        if (cudaEventElapsedTime(&ms, ev[i], ev[j]) == cudaSuccess) tacc[k] += ms;
+        if (dtime.on) tacc[k] += dtime.elapsed(i, j);
     };
     embed(m, tok, s.x);
     k_rms<<<1, kThreads>>>(s.x, nullptr, s.x, N, m.eps);   // the embedding norm
-    dump3("embd_norm", -1, s.x);
     for (int64_t l = 0; l < m.n_layers; ++l) {
-        const bool btl = bt && l == m.n_layers - 1;   // one layer's sections stand for all (read after the sync)
-        if (btl) cudaEventRecord(ev[0]);
+        const bool btl = dtime.on && l == m.n_layers - 1;   // one layer's sections stand for all (read after the sync)
+        if (btl) dtime.record(0);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "attn_norm.weight")), s.h, N, m.eps);
-        dump3("attn_norm", (int) l, s.h);
         Tensor wq = m.W(L(l, "attn_q.weight")), wk = m.W(L(l, "attn_k.weight"));
         Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
-        const int nq = can_gemv_q(wq) + can_gemv_q(wk) + can_gemv_q(wv) + can_gemv_q(wg);
+        const int nq = can_gemv_q(s, wq) + can_gemv_q(s, wk) + can_gemv_q(s, wv) + can_gemv_q(s, wg);
         if (nq >= 2) {
-            k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
+            k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N);
             auto proj = [&](const Tensor& w, float* y) {
-                if (can_gemv_q(w)) gemv_rows_q(w, y);
-                else gemv(m, w, s.h, y);
+                if (can_gemv_q(s, w)) gemv_rows_q(s, w, y);
+                else gemv(m, s, w, s.h, y);
             };
             proj(wq, s.q);
             proj(wk, s.k);
             proj(wv, s.v);
             proj(wg, s.gate);
         } else {
-            gemv(m, wq, s.h, s.q);
-            gemv(m, wk, s.h, s.k);
-            gemv(m, wv, s.h, s.v);
-            gemv(m, wg, s.h, s.gate);
+            gemv(m, s, wq, s.h, s.q);
+            gemv(m, s, wk, s.h, s.k);
+            gemv(m, s, wv, s.h, s.v);
+            gemv(m, s, wg, s.h, s.gate);
         }
-        if (btl) cudaEventRecord(ev[1]);
-        dump3("Qcur", (int) l, s.q);
-        dump3("Kcur", (int) l, s.k);
-        dump3("Vcur", (int) l, s.v);
+        if (btl) dtime.record(1);
         k_qk_norm<<<H, kThreads>>>(s.q, m.F(L(l, "attn_q_norm.weight")), D, m.eps);
         k_qk_norm<<<HKV, kThreads>>>(s.k, m.F(L(l, "attn_k_norm.weight")), D, m.eps);
         const bool windowed = m.is_swa(l);
@@ -1709,8 +2059,6 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             k_rope<<<H, kThreads>>>(s.q, D, (int) m.n_rot, s.pos, m.rope_base);
             k_rope<<<HKV, kThreads>>>(s.k, D, (int) m.n_rot, s.pos, m.rope_base);
         }
-        dump3("Qcur_rope", (int) l, s.q);
-        dump3("Kcur_rope", (int) l, s.k);
         const int ring = s.ring[(size_t) l];
         if (s.kv4)
             k_append4<<<HKV * D / 32, 32>>>((uint8_t*) s.kc[l], (uint8_t*) s.vc[l], s.k, s.v, ring ? s.pos % ring : s.pos,
@@ -1742,14 +2090,11 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         else
             k_attn<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const float*) s.kc[l], (const float*) s.vc[l],
                                               s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
-        dump3("attn_raw", (int) l, s.att);
-        if (btl) cudaEventRecord(ev[2]);
-        gemv(m, m.W(L(l, "attn_output.weight")), s.att, s.y);
-        dump3("attn_out", (int) l, s.y);
-        k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_attention_norm.weight")), s.y, N, m.post_eps);
+        if (btl) dtime.record(2);
+        gemv(m, s, m.W(L(l, "attn_output.weight")), s.att, s.y);
+        k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_attention_norm.weight")), s.y, N, m.eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
-        dump3("ffn_inp", (int) l, s.x);
-        if (btl) cudaEventRecord(ev[3]);
+        if (btl) dtime.record(3);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "ffn_norm.weight")), s.h, N, m.eps);
 #ifdef STRATA_MUSE_CPU_FFN
         if (cpu && m.tier.cold(l)) {
@@ -1758,8 +2103,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             const auto& down = m.W(L(l, "ffn_down.weight"));
             if (gate.type != T_Q4_K || up.type != T_Q4_K || down.type != T_Q4_K ||
                 !gate.h || !up.h || !down.h || N % 256 || FF % 256) {
-                std::fprintf(stderr, "MUSE_CPU_FFN requires block-aligned Q4_K weights\n");
-                std::exit(1);
+                throw std::runtime_error("MUSE_CPU_FFN requires block-aligned Q4_K weights");
             }
             std::vector<float> x(N), y(N);
             CK(cudaMemcpy(x.data(), s.h, N*sizeof(float), cudaMemcpyDeviceToHost));
@@ -1781,32 +2125,31 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             }
             auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
                 if (!tiered) {
-                    if (quantized) gemv_rows_q(w, y);
-                    else gemv_rows(w, x, y);
+                    if (quantized) gemv_rows_q(s, w, y);
+                    else gemv_rows(s, w, x, y);
                     return;
                 }
                 const std::string n = L(l, name);
                 Tensor r = w;
                 r.d = m.sbuf[sl] + off_of(n);
-                if (quantized) gemv_rows_q(r, y);
-                else gemv_rows(r, x, y);
+                if (quantized) gemv_rows_q(s, r, y);
+                else gemv_rows(s, r, x, y);
             };
             Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
-            const bool pair_q = can_gemv_q(wfg) && can_gemv_q(wfu);
-            if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
+            const bool pair_q = can_gemv_q(s, wfg) && can_gemv_q(s, wfu);
+            if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N);
             gv("ffn_gate.weight", wfg, s.h, s.fg, pair_q);
             gv("ffn_up.weight", wfu, s.h, s.fu, pair_q);
             k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
             gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fh, s.y, false);
             if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
         }
-        k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
+        k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
-        dump3("l_out", (int) l, s.x);
 #if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
-        if (g_dflash) g_dflash->tap((int) l, s.x, s.pos, 1);
+        if (s.dflash) s.dflash->tap((int) l, s.x, s.pos, 1);
 #endif
-        if (btl) cudaEventRecord(ev[4]);
+        if (btl) dtime.record(4);
         CK(cudaGetLastError());
     }
 #ifdef __HIPCC__
@@ -1814,12 +2157,12 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
 #endif
     if (want_logits) {
         k_rms<<<1, kThreads>>>(s.x, m.F("output_norm.weight"), s.h, N, m.eps);
-        gemv(m, m.W("output.weight"), s.h, s.logits);
+        gemv(m, s, m.W("output.weight"), s.h, s.logits);
         k_scale<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.softcap);
     }
     CK(cudaDeviceSynchronize());
-    if (bt) {
+    if (bt && dtime.on) {
         seg(0, 1, 0);
         seg(1, 2, 1);
         seg(2, 3, 2);
@@ -1831,20 +2174,38 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
 }
 
 struct BTime {
-    cudaEvent_t e[4];
-    BTime() {
-        if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
-        if (g_btime) for (auto& x : e) cudaEventCreate(&x);
+    cudaEvent_t e[4] = {};
+    bool on = false;
+    explicit BTime(bool enable) : on(enable) {
+        if (!on) return;
+        for (auto& x : e) {
+            if (cudaEventCreate(&x) != cudaSuccess) {
+                x = nullptr;
+                destroy();
+                on = false;
+                return;
+            }
+        }
     }
-    void mark(int i) { if (g_btime) cudaEventRecord(e[i]); }
+    void destroy() noexcept {
+        for (auto& x : e) {
+            if (x) { (void)cudaEventDestroy(x); x = nullptr; }
+        }
+    }
+    ~BTime() { destroy(); }
+    void mark(int i) {
+        if (on && e[i] && cudaEventRecord(e[i]) != cudaSuccess) on = false;
+    }
     void report(int n) {
-        if (!g_btime) return;
-        cudaEventSynchronize(e[3]);
+        if (!on || !e[0] || !e[1] || !e[2] || !e[3]) return;
+        if (cudaEventSynchronize(e[3]) != cudaSuccess) return;
         float a = 0, b = 0, c = 0, t = 0;
-        cudaEventElapsedTime(&a, e[0], e[1]);
-        cudaEventElapsedTime(&b, e[1], e[2]);
-        cudaEventElapsedTime(&c, e[2], e[3]);
-        cudaEventElapsedTime(&t, e[0], e[3]);
+        if (cudaEventElapsedTime(&a, e[0], e[1]) != cudaSuccess ||
+            cudaEventElapsedTime(&b, e[1], e[2]) != cudaSuccess ||
+            cudaEventElapsedTime(&c, e[2], e[3]) != cudaSuccess ||
+            cudaEventElapsedTime(&t, e[0], e[3]) != cudaSuccess) {
+            return;
+        }
         std::fprintf(stderr, "muse-ref: batch %d rows: %.1f ms total, last layer attn %.2f, ffn %.2f, rest %.2f\n", n,
                      t, a, b, c);
     }
@@ -1856,8 +2217,8 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
                    const float **image_rows = nullptr) {
     if (n <= 0) return;
     if (n > s.batch) {
-        std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
-        std::exit(1);
+        throw std::invalid_argument("muse-ref: forward_batch of " + std::to_string(n) +
+                                    " rows into a " + std::to_string(s.batch) + "-row workspace");
     }
     const int N = (int) m.n_embd, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim,
               FF = (int) m.n_ff;
@@ -1877,13 +2238,19 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         CK(cudaEventRecord(m.sready[sl], m.cstream));
     };
     for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
-    BTime bt;
+    BTime bt(s.btime);
     bt.mark(0);
-    // Muse normalizes both token embeddings and projected pixels at the input.
+    // Match CUDA's projector contract: normalize token embeddings, but leave
+    // projected image embeddings unnormalized as they enter the residual stream.
     for (int t = 0; t < n;) {
         if (toks[t] != -1 || !image_rows) {
-            embed(m, toks[t], s.xb + (size_t) t * N);
-            ++t;
+            const int begin = t;
+            while (t < n && (toks[t] != -1 || !image_rows)) {
+                embed(m, toks[t], s.xb + (size_t) t * N);
+                ++t;
+            }
+            k_rms<<<t - begin, kThreads>>>(s.xb + (size_t) begin * N, nullptr,
+                                           s.xb + (size_t) begin * N, N, m.eps);
             continue;
         }
         const int begin = t;
@@ -1892,27 +2259,26 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         CK(cudaMemcpy(s.xb + (size_t) begin * N, *image_rows, count * sizeof(float), cudaMemcpyHostToDevice));
         *image_rows += count;
     }
-    k_rms<<<n, kThreads>>>(s.xb, nullptr, s.xb, N, m.eps);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "attn_norm.weight")), s.hb, N, m.eps);
         Tensor wq = m.W(L(l, "attn_q.weight")), wk = m.W(L(l, "attn_k.weight"));
         Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
-        const int nq = can_gemm_q(wq, n) + can_gemm_q(wk, n) + can_gemm_q(wv, n) + can_gemm_q(wg, n);
+        const int nq = can_gemm_q(s, wq, n) + can_gemm_q(s, wk, n) + can_gemm_q(s, wv, n) + can_gemm_q(s, wg, n);
         if (nq >= 2) {
-            k_quant_xb<<<n * (N / 32), 32>>>(s.hb, g_xqb, g_dxqb, N);
+            k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N);
             auto proj = [&](const Tensor& w, float* y) {
-                if (can_gemm_q(w, n)) gemm_rows_q(w, y, n);
-                else gemm_rows(w, s.hb, y, n);
+                if (can_gemm_q(s, w, n)) gemm_rows_q(s, w, y, n);
+                else gemm_rows(s, w, s.hb, y, n);
             };
             proj(wq, s.qb);
             proj(wk, s.kb);
             proj(wv, s.vb);
             proj(wg, s.gateb);
         } else {
-            gemm_rows(wq, s.hb, s.qb, n);
-            gemm_rows(wk, s.hb, s.kb, n);
-            gemm_rows(wv, s.hb, s.vb, n);
-            gemm_rows(wg, s.hb, s.gateb, n);
+            gemm_rows(s, wq, s.hb, s.qb, n);
+            gemm_rows(s, wk, s.hb, s.kb, n);
+            gemm_rows(s, wv, s.hb, s.vb, n);
+            gemm_rows(s, wg, s.hb, s.gateb, n);
         }
         k_qk_norm_b<<<dim3(H, n), kThreads>>>(s.qb, m.F(L(l, "attn_q_norm.weight")), D, H, m.eps);
         k_qk_norm_b<<<dim3(HKV, n), kThreads>>>(s.kb, m.F(L(l, "attn_k_norm.weight")), D, HKV, m.eps);
@@ -1954,8 +2320,8 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
             k_attn_b<float><<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const float*) s.kc[l],
                                                                 (const float*) s.vc[l], s.gateb, s.attb, H, HKV, D,
                                                                 pos0, swa, ring, 1.0f / sqrtf((float) D));
-        gemm_rows(m.W(L(l, "attn_output.weight")), s.attb, s.yb, n);
-        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_attention_norm.weight")), s.yb, N, m.post_eps);
+        gemm_rows(s, m.W(L(l, "attn_output.weight")), s.attb, s.yb, n);
+        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_attention_norm.weight")), s.yb, N, m.eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
         if (l + 1 == m.n_layers) bt.mark(1);
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "ffn_norm.weight")), s.hb, N, m.eps);
@@ -1967,29 +2333,29 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         }
         auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
             if (!tiered) {
-                if (quantized) gemm_rows_q(w, y, n);
-                else gemm_rows(w, x, y, n);
+                if (quantized) gemm_rows_q(s, w, y, n);
+                else gemm_rows(s, w, x, y, n);
                 return;
             }
             const std::string fn = L(l, name);
             Tensor r = w;
             r.d = m.sbuf[sl] + off_of(fn);
-            if (quantized) gemm_rows_q(r, y, n);
-            else gemm_rows(r, x, y, n);
+            if (quantized) gemm_rows_q(s, r, y, n);
+            else gemm_rows(s, r, x, y, n);
         };
         Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
-        const bool pair_q = can_gemm_q(wfg, n) && can_gemm_q(wfu, n);
-        if (pair_q) k_quant_xb<<<n * (N / 32), 32>>>(s.hb, g_xqb, g_dxqb, N);
+        const bool pair_q = can_gemm_q(s, wfg, n) && can_gemm_q(s, wfu, n);
+        if (pair_q) k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N);
         gv("ffn_gate.weight", wfg, s.hb, s.fgb, pair_q);
         gv("ffn_up.weight", wfu, s.hb, s.fub, pair_q);
         k_swiglu<<<(n * FF + B - 1) / B, B>>>(s.fgb, s.fub, s.fhb, n * FF);
         gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fhb, s.yb, false);
         if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
-        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
+        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
         if (l + 1 == m.n_layers) bt.mark(2);
 #if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
-        if (g_dflash) g_dflash->tap((int) l, s.xb, pos0, n);
+        if (s.dflash) s.dflash->tap((int) l, s.xb, pos0, n);
 #endif
         CK(cudaGetLastError());
     }
@@ -1997,7 +2363,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
     bt.report(n);
     if (want_logits) {
         k_rms<<<1, kThreads>>>(s.xb + (size_t) (n - 1) * N, m.F("output_norm.weight"), s.hb, N, m.eps);
-        gemv_rows(m.W("output.weight"), s.hb, s.logits);
+        gemv_rows(s, m.W("output.weight"), s.hb, s.logits);
         k_scale<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.softcap);
     }

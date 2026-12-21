@@ -2,6 +2,7 @@
 
 #include "glimmer_model.hpp"
 #include "glimmer_engine.hpp"
+#include "glimmer_model.hpp"
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
