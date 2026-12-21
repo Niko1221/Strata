@@ -47,11 +47,14 @@ The serve protocol (the Terminal serve integration documents the client side):
     READY <ctx> stop
     PP <done> <total> <ms> <tok/s>      the prompt, chunk by chunk
     T <id> ...                          the tokens of a request
-    DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> 0 0 0
+    DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <accepted> <proposed> <reuse>
 
-`PP`'s second field is the absolute prompt length, not the fresh tokens in this chunk. `DONE`
-uses the short nine-field form; the Flash-Next/Qwen engine's longer record is not implied. The
-Terminal integration parses these as its Muse dialect.
+`PP`'s second field is the absolute prompt length, not the fresh tokens in this chunk. `DONE`'s
+trailing three fields are the speculative and cache numbers: `<accepted>` and `<proposed>` count
+DFlash verification (both 0 without a drafter) and `<reuse>` counts the prompt tokens taken from the
+cached previous turn, measured independently of DFlash. The finish word is `nonfinite` when a logits
+row was not finite: generation stops there and the cached history is dropped, so no later turn can
+trust it. The Terminal integration parses these as its Muse dialect.
 
 ## Streaming the cold FFNs
 
@@ -140,7 +143,8 @@ the independent tool/rewind regression below. The parity matrix covers the windo
 remainders and chunk boundaries; ring wraparound at positions at or beyond `swa + chunk - 1` is
 exercised only by the benchmark depths.
 
-The pack's weight types must be among F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
+The pack's weight types must be among F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS
+and IQ4_XS.
 Any other GGUF type (a mixed UD pack carries IQ3_S `ffn_down` tensors, for example) is refused at
 load with the tensor's name and type instead of stopping the engine on its first reply.
 
@@ -282,14 +286,17 @@ rows in the forward, the content-hash cache, and the tiled GPU projector in CUDA
 
 Not done: the image is ingested at the head of the sequence, not at an in-prompt marker, so placement
 is not yet a quality gate; `--image` refuses `--dflash` because the drafter's tap history is
-token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from #10054/#9818;
-HTTP vision end-to-end confirmation on :8090.
+token-based; multi-image requests; the EXIF fast-orientation and CPU-reader ports from @yidinghan's
+#10054 and @MarrasFederico's #9818; HTTP vision end-to-end confirmation on :8090.
 
 ### One binary, two engines
 
 `strata` links the glimmer subtree as the static library `strata_glimmer`; `strata-glimmer` is a thin
 main over the same objects, and `strata --glimmer` dispatches to the subtree's CLI. The default stays
-the muse-glimmer engine, and no second copy of the implementation exists. Both engines in that binary
+the muse-glimmer engine, and no second copy of the implementation exists. The subtree merge carries
+two reviewed fixes: an SWA ring clamp and the BF16 selector conversion (the Q4_0 selector codebooks
+dequantize to BF16 at load), both answering @dlaszlo's SWA wraparound and Q4_0 selector-codebook
+reproductions on #10460, reported before our fix commits. Both engines in that binary
 carry the CUDA projector. On the IQ2_XS pack `strata --glimmer` and the default dispatch produced the
 same eight greedy tokens. Flags (`--prefill simt|tc`, KV split, `--mmproj`) still select paths inside
 the muse engine; retiring the duplicate waits on the remaining kernel ports.
@@ -322,7 +329,7 @@ weights used in their stored layout. No model code is generated per pack, and no
 at load beyond the optional IQ4_XS row repack (a layout copy of the same bytes for the decode dots).
 
 Weight types the runtime can execute today: F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
-IQ4_XS. Q2_K/Q3_K were added for small drafters and their block readers are checked bit-for-bit
+IQ2_XS, IQ4_XS. Q2_K/Q3_K were added for small drafters and their block readers are checked bit-for-bit
 against `strata::quant::dequant_row`.
 
 What that means for smaller packs: the engine can run any of those types, but there is no weight

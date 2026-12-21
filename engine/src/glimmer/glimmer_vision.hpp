@@ -33,7 +33,7 @@ public:
     int proj_dim() const { return proj_dim_; }
     int image_size() const { return image_size_; }
 
-    // Encode a PNG/JPEG/BMP/WebP image file into [n_tokens, proj_dim] float32 embeddings.
+    // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings (WebP is not decoded).
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
 
 private:

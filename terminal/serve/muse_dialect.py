@@ -357,14 +357,15 @@ class MuseDialect:
                 self.buf = self.buf[i + len(MSG):]
                 k = head.rfind("to=")
                 self.recipient = head[k + 3:].strip().strip("\"'") if k >= 0 else ""
-                if k > 0:                                    # prose before the header stays text (only the reply's own opener goes)
-                    lead = head[:k]
-                    if lead.startswith(_START):
-                        lead = lead[len(_START):]
-                    elif lead.lstrip().startswith("assistant"):
-                        lead = lead.lstrip()[len("assistant"):]
-                    if lead.strip():
-                        out.append(("content", lead))
+                # prose before the header stays text (only the reply's own opener goes); a headerless
+                # `<|message|>` has no `to=` at all, so its whole head is prose
+                lead = head[:k] if k >= 0 else head
+                if lead.startswith(_START):
+                    lead = lead[len(_START):]
+                elif lead.lstrip().startswith("assistant"):
+                    lead = lead.lstrip()[len("assistant"):]
+                if lead.strip():
+                    out.append(("content", lead))
                 self.state = ("reasoning" if self.recipient == "self" else
                               "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
                 return True
@@ -429,8 +430,10 @@ class MuseDialect:
                 return self._pass(out, "content", (EOM, EOT))
             if i < 0:
                 return False
-            if i:
+            if i:                                          # prose before the wrapper is content, as written
+                out.append(("content", self.buf[:i]))
                 self.buf = self.buf[i:]
+                return True
             j = self._close_outside(CALLS_CLOSE)
             if j < 0:
                 return False

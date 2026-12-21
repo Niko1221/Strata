@@ -115,9 +115,9 @@ class DialectTest(unittest.TestCase):
 
     def test_a_half_written_call_is_never_emitted_without_its_close(self):
         d = D.MuseDialect()
-        body = CALL[CALL.index(CALLS := "<atem:function_calls>"):CALL.index("</atem:function_calls>")]
         self.assertEqual(d.feed_channels(CALL[:CALL.index("</atem:function_calls>")]), [])
-        self.assertEqual(d.feed_channels("", final=True), [("content", body)])
+        self.assertEqual(d.feed_channels(CALL[CALL.index("</atem:function_calls>"):]),
+                         [("content", CALL_XML)])
 
 
 XML_CALL = ('<tool_call>\n<function=bash>\n<arguments>{"command": "ls -la /"}</arguments>\n'
