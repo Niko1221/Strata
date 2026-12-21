@@ -2,6 +2,7 @@
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -512,28 +513,63 @@ int main() {
         ConversationSpill sp;
         size_t adopted = 0;
         auto start = [&] { return sp.open(dir, 64 << 20, err, nullptr, &id, &adopted) && sp.persistent(); };
-        auto a = split_img({1, 2, 3}, 5);
-        auto b = split_img({7, 8}, 9);
+        const auto a = split_img({1, 2, 3}, 5), b = split_img({7, 8, 9}, 9);   // (equal sizes: b's stages fit a's slots)
         check(start() && sp.put(a, id, err) && sp.put(b, id, err), "write the parked and live split histories");
         const auto folder = sp.dir();
         sp.close();
         check(start() && adopted == 2, "adopt both complete histories");
         SavedConversation back;
-        auto resume = [&](const SavedConversation& s) {
+        auto entry_of = [&](const SavedConversation& s) {   // the first prompt after the restart: one token more
             auto prompt = s.live.ids;
             prompt.push_back(42);
-            const auto m = sp.best(prompt, {}, s.cvec);
-            return m.tokens == (int64_t) s.live.ids.size() && sp.take_serial(m.serial, id, {}, back, err) &&
-                   back.live.gdn == s.live.gdn && back.stage_images.size() == 1 &&
-                   back.stage_images[0].live.gdn == s.stage_images[0].live.gdn;
+            return sp.best(prompt, {}, s.cvec);
         };
-        check(resume(a) && resume(b), "resume every stage after restart");
+        const SessionReadLimits open;
+        const std::vector<SessionReadLimits> later(1);
+        bool ram_short = false;
+        auto resume = [&](const SavedConversation& s, const SessionReadLimits& first, const std::vector<SessionReadLimits>& rest) {
+            const auto m = entry_of(s);
+            return m.tokens == (int64_t) s.live.ids.size() && sp.take_serial(m.serial, id, first, back, err, &ram_short, &rest) &&
+                   back.live.gdn == s.live.gdn && back.stage_images.size() == 1 &&
+                   back.stage_images[0].live.gdn == s.stage_images[0].live.gdn && back.stage_images[0].layer_lo == 20 &&
+                   back.checkpoints.size() == 1 && back.stage_images[0].checkpoints.size() == 1;
+        };
+        check(!sp.take_serial(entry_of(a).serial, id, open, back, err) && entry_of(a).tokens == 3,
+              "a split read without per-stage limits is refused and kept");
+        SessionReadLimits refuse;
+        refuse.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+        check(!resume(a, refuse, later) && ram_short && entry_of(a).tokens == 3, "RAM refusal for the group keeps it");
+        check(!resume(a, open, std::vector<SessionReadLimits>(1, refuse)) && ram_short && entry_of(a).tokens == 3,
+              "RAM refusal on the second stage keeps it");
+        check(resume(a, open, later) && resume(b, open, later), "resume every stage after restart");
         sp.close();
         fs::remove(folder / "conv-1.s1.session", ec);
-        check(start() && adopted == 1 && !fs::exists(folder / "conv-1.session") && resume(b),
+        check(start() && adopted == 1 && !fs::exists(folder / "conv-1.session") && resume(b, open, later),
               "skip an incomplete group and keep its intact neighbour");
+        const auto c = split_img({4, 5, 6}, 3);
+        check(sp.put(c, id, err), "write a third history");
         sp.close();
-        check(sp.open(dir, 64 << 20, err, nullptr, &other, &adopted) && !adopted, "a different layout cannot resume");
+        fs::copy_file(folder / "conv-2.s1.session", folder / "conv-3.s1.session", fs::copy_options::overwrite_existing, ec);
+        check(start() && adopted == 2 && !resume(c, open, later) && !ram_short && entry_of(c).tokens == 0 && resume(b, open, later),
+              "a stage taken from another history is refused and dropped");
+        auto files = [&] { return std::distance(fs::directory_iterator(folder), fs::directory_iterator{}); };
+        const auto bytes = sp.bytes();
+        const auto count = files();
+        auto bad = split_img({1, 2}, 1);
+        bad.stage_images[0].layer_lo = 21;
+        check(!sp.put(bad, id, err) && sp.bytes() == bytes && files() == count, "inconsistent stage boundaries are not written");
+        for (int at = 1; at <= 3; ++at) {   // stage 0, stage 1, the index
+            int n = 0;
+            SessionWriteOptions opt;
+            opt.fault = [&](const char* step) { return std::string(step) == "rename" && ++n == at ? EIO : 0; };
+            check(!sp.put(split_img({50, 51}, 7), id, err, nullptr, opt) && sp.bytes() == bytes && files() == count,
+                  "a failed stage or index write leaves nothing and gives its budget back");
+        }
+        const auto b2 = split_img({7, 8, 9, 10}, 11);
+        const size_t held = sp.size();
+        check(sp.put(b2, id, err) && sp.size() == held && resume(b2, open, later), "a longer history replaces its prefix once published");
+        sp.close();
+        check(sp.open(dir, 64 << 20, err, nullptr, &other, &adopted) && !adopted, "another stage layout adopts nothing");
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

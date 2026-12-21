@@ -473,7 +473,8 @@ public:
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
     /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
-    /// failed): the file is intact and reads back once RAM allows.
+    /// failed): the file is intact and reads back once RAM allows.  A layer split's entry needs `later`: one set of read
+    /// limits per later stage, on that stage's device.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error, bool* ram_short = nullptr, const std::vector<SessionReadLimits>* later = nullptr) {
         Entry split;
@@ -484,7 +485,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
-            if (later && later->size() != entries_[i].parts() - 1) {
+            if ((later ? later->size() : 0) != entries_[i].parts() - 1) {
                 error = "wrong number of spill stages";
                 return false;
             }
@@ -512,9 +513,8 @@ public:
             } else if (limits.admit && !limits.admit(session_read_peak_bytes(split.bytes), error)) {
                 st.error = SessionError::memory;
             } else {
-                const SessionReadLimits unbounded;
                 for (size_t k = 0; k < split.parts(); ++k) {
-                    const auto& bound = k == 0 ? limits : (later ? (*later)[k - 1] : unbounded);
+                    const auto& bound = k == 0 ? limits : (*later)[k - 1];
                     SavedConversation part;
                     ok = session_file_read(split.part_file(k).string(), part_id(split, id, k), part, read, error, bound, &st);
                     if (!ok) break;
@@ -1003,12 +1003,12 @@ private:
                     if (!entries_[i].peer && superseded_by(entries_[i], image)) drop_locked(i);
                 return true;
             }
-        } catch (const std::bad_alloc&) {
-            error = "out of memory writing a split entry";
+        } catch (...) {   // (the reservation and every stage file go with any failure)
+            error = "a split entry could not be written";
         }
+        remove_files(e);   // (outside the lock: no index names them yet)
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, 0);
-        remove_files(e);
         return false;
     }
     void drop_locked(size_t i) {

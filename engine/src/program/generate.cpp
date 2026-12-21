@@ -1433,6 +1433,7 @@ struct Options {
     /// start those of the current model and settings are adopted and indexed, the folders of other fingerprints are removed.  No time
     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
     /// replaces it.  Off by default (a per-process folder, removed at the end).
+    /// A layer split writes its conversations only with this flag (at idle and at a graceful stop), one session file per stage.
     bool conversation_spill_persist = false;
     /// --conversation-spill-idle-s N (with --conversation-spill-persist): after N seconds without a request the live
     /// conversation and then the parked ones the SSD tier lacks are written (one per wait), so a restart finds them; a graceful
@@ -18443,13 +18444,13 @@ int main(int argc, char** argv) {
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
-        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
-        // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
-        // session SAVE / RESTORE's.
+        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A layer split only
+        // with --conversation-spill-persist, and only at idle and at a graceful stop (one session file per stage).  The file format,
+        // its identity and its read limits are the session SAVE / RESTORE's.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
-        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
+        if (conversations.enabled() && (stages.empty() || o.conversation_spill_persist) && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
                 root = o.conversation_spill_dir;
@@ -18480,11 +18481,23 @@ int main(int argc, char** argv) {
                 try {
                     std::string e;
                     strata::core::SessionFileIdentity id;
-                    if (session_identity(id, e, {})) { persist_id = id; spill_id = id; }
+                    if (session_identity(id, e, {})) {
+                        if (!stages.empty()) {   // a split's entries: these stage boundaries and the draft on this stage only
+                            strata::core::SessionIdentityBuilder layout(id.config);
+                            layout.u64("stages", 1 + stages.size());
+                            layout.i64("first_hi", ss.layer_hi);
+                            for (const auto& st : stages) { layout.i64("lo", st->ss.layer_lo); layout.i64("hi", st->ss.layer_hi); }
+                            layout.i64("draft", !use_mtp ? -1 : mtp_first ? 0 : (int64_t) stages.size());
+                            id.config = layout.digest();
+                        }
+                        persist_id = id;
+                        spill_id = id;
+                    }
                     else std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-persist: the model cannot be fingerprinted (%s); "
                                               "a folder of this process is used\n", e.c_str());
                 } catch (...) {}
             }
+            if (cap > 0 && !stages.empty() && !persist_id) { why = "a layer split needs the model's fingerprint"; cap = 0; }
             if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
@@ -18499,10 +18512,10 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
-        // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
-        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || !img.stage_images.empty()) return false;
+        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage (a split: only `at_rest`, the
+        // idle and stop writes), the cost rule says it pays - and the model's identity is known (fingerprinted once, here).
+        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why, bool at_rest = false) -> bool {
+            if (!spill.enabled() || (!img.stage_images.empty() && !(at_rest && spill.persistent()))) return false;
             const int64_t tokens = (int64_t) img.live.ids.size();
             const uint64_t bytes = (uint64_t) img.bytes();
             {
@@ -18565,6 +18578,10 @@ int main(int argc, char** argv) {
             bool ok = strata::core::conversation_checkpoint_join(img.live.gdn.data());
             for (const auto& c : img.checkpoints)
                 ok = strata::core::conversation_checkpoint_join(c.gdn.data()) && ok;
+            for (const auto& st : img.stage_images) {   // every stage's copies, before any stage is written
+                ok = strata::core::conversation_checkpoint_join(st.live.gdn.data()) && ok;
+                for (const auto& c : st.checkpoints) ok = strata::core::conversation_checkpoint_join(c.gdn.data()) && ok;
+            }
             ok = strata::core::conversation_park_join() && ok;
             return ok;
         };
@@ -18636,10 +18653,10 @@ int main(int argc, char** argv) {
         std::function<bool(const char*)> spill_persist_one;
         // --conversation-spill-persist: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written here at once
         // instead of being dropped; true when it is on the SSD tier
-        std::function<bool(const strata::core::SavedConversation&)> spill_direct;
+        std::function<bool(const strata::core::SavedConversation&, bool)> spill_direct;   // (true: an idle or stop write)
         if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
-            spill_direct = [&](const strata::core::SavedConversation& img) -> bool {
-                if (!spill_ready(img, "direct")) return false;
+            spill_direct = [&](const strata::core::SavedConversation& img, bool at_rest) -> bool {
+                if (!spill_ready(img, "direct", at_rest)) return false;
                 if (!spill_join(img)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skipping direct spill after failed async copy\n");
                     return false;
@@ -18658,7 +18675,7 @@ int main(int argc, char** argv) {
                     if (img == nullptr || !conversations.wants((int64_t) img->live.ids.size())) continue;
                     const uint64_t key = spill_key(*img);
                     if (spill_held_key(key) || spill_failed.count(key)) continue;   // present on SSD, or tried and failed/refused
-                    if (!spill_ready(*img, why)) { spill_failed.insert(key); continue; }
+                    if (!spill_ready(*img, why, true)) { spill_failed.insert(key); continue; }
                     if (!spill_join(*img)) {
                         std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
                         spill_failed.insert(key);
@@ -18803,8 +18820,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
-                // (never spilled, and a spilled one is deleted with its index file)
-                if (spill.enabled()) {
+                // (never spilled, and a spilled one is deleted with its index file).  A persistent tier keeps it until put()
+                // publishes the longer one, so a failed or late write never leaves neither.
+                if (spill.enabled() && !spill.persistent()) {
 #ifdef STRATA_WITH_LOOP
                     const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks);
 #else
@@ -18903,6 +18921,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             bool disk_only = src.to_disk && spill_direct;   // the snapshot goes straight to the persistent SSD tier, not into RAM
+            const bool can_direct = spill_direct && (n_st == 0 || src.to_disk);   // (a split goes there only at idle or stop)
             if (src.to_disk && !disk_only) return true;      // (no persistent SSD tier: nothing to write it to)
             if (src.to_disk) {   // the cost rule before the capture: a short conversation is read again faster than written and read back
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -18915,7 +18934,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (!disk_only && !conversations.make_room(estimate, held)) {
-                if (!spill_direct) {
+                if (!can_direct) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                                  estimate >> 20);
                     return true;
@@ -19004,7 +19023,7 @@ int main(int argc, char** argv) {
                 }
                 // physical RAM is short for parking, but the snapshot can still go to the persistent SSD tier: it is held
                 // only for the write, so it needs only a small floor (512 MiB), not the parking floor
-                if (!fits && !disk_only && spill_direct) {
+                if (!fits && !disk_only && can_direct) {
                     const int64_t disk_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                     mem = strata::core::sample_host_memory();
                     if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
@@ -19087,7 +19106,7 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 if (disk_only) {   // write it to the persistent SSD tier now, then free it (not parked in RAM)
-                    const bool ok = spill_direct(image);   // (when it is not written, spill_ready or spill_write said why)
+                    const bool ok = spill_direct(image, src.to_disk);   // (when it is not written, spill_ready or spill_write said why)
                     std::fprintf(stderr, "strata serve: conversation cache: %zu tokens%s %s the SSD tier in %.1f ms (not parked in RAM)\n",
                                  src.ids.size(), src.what.c_str(), ok ? "written to" : "not written to",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -19170,6 +19189,7 @@ int main(int argc, char** argv) {
             spill_live = [&](const char* why, std::optional<Clock::time_point> deadline) -> bool {
                 if (deadline && Clock::now() >= *deadline) return false;
                 if (!conversations.enabled() || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return false;
+                if (batch_direct_slot) return false;   // (`live` names a slot's tokens, not `ss`'s state: park_slot writes it)
 #ifdef STRATA_WITH_LOOP
                 const uint64_t key = spill_key_of(live, live_imgs, cvec_cached, loop_key_cached);
 #else
@@ -23175,9 +23195,10 @@ int main(int argc, char** argv) {
         // Parking is an optimization like a checkpoint (#3350): a skip and a failed snapshot (a host or device
         // allocation that ran out) are logged and the slot is overwritten as before.  Nothing here ends the request
         // or the engine.
-        auto park_slot = [&](int b) {
+        auto park_slot = [&](int b, bool to_disk = false) {   // to_disk: a graceful stop writes a completed slot to the SSD tier
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || sl.active || !sl.cached || sl.tainted || sl.img || sl.ids.empty()) return;
+            if (to_disk && (!spill_direct || sl.partial || sl.co_pending)) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
@@ -23232,7 +23253,7 @@ int main(int argc, char** argv) {
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b)};
+                           " from slot " + std::to_string(b), to_disk};
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
@@ -27943,7 +27964,7 @@ int main(int argc, char** argv) {
                 bs[(size_t) direct_slot].pad_ready = false;
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -28019,9 +28040,18 @@ int main(int argc, char** argv) {
                             }
                         }
                         bool ram_short = false;
-                        if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
+                        const uint64_t context = (uint64_t) o.max_context, max_checks = (uint64_t) std::max(o.prompt_cache, 1);
+                        bool ready = strata::core::conversation_session_read_limits(limits, active_ss(0), g,
+                            use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, context, max_checks, why);
+                        std::vector<strata::core::SessionReadLimits> later(stages.size());   // each later stage on its own card
+                        for (size_t k = 0; ready && k < stages.size(); ++k) {
+                            const strata::core::OnDevice on(stages[k]->dev);
+                            ready = strata::core::conversation_session_read_limits(later[k], active_ss(k + 1), g,
+                                use_mtp && !mtp_first && k + 1 == stages.size() ? &active_mtp().kv_state() : nullptr,
+                                context, max_checks, why);
+                            later[k].admit = limits.admit;
+                        }
+                        if (ready && spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short, &later))
                             from_ssd = true;
                         else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
@@ -36134,6 +36164,7 @@ int main(int argc, char** argv) {
             const auto deadline = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kStopWriteS));
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(deadline);
             if (idle_ok && spill_live && Clock::now() < deadline) (void) spill_live("stop", deadline);
+            for (size_t b = 0; idle_ok && b < bs.size() && Clock::now() < deadline; ++b) park_slot((int) b, true);
             size_t n = 0;
             while (idle_ok && Clock::now() < deadline && spill_persist_one("stop")) ++n;
             std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s%s\n",
