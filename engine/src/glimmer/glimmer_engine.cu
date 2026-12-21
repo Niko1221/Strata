@@ -307,6 +307,8 @@ struct GlimmerEngine::Impl {
         const char* e = std::getenv("GLIMMER_KV_SPLITS_T16");
         return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 32;
     }();
+    const bool use_fast_exp2 = (std::getenv("GLIMMER_FAST_EXP2") != nullptr &&
+                                std::atoi(std::getenv("GLIMMER_FAST_EXP2")) != 0);
     const bool use_suffix = (std::getenv("GLIMMER_SUFFIX") != nullptr &&
                              std::atoi(std::getenv("GLIMMER_SUFFIX")) != 0);
     const bool use_ze_spec = []() {
@@ -951,12 +953,19 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16; // fixed per CUDA Graph (T=1, T=16)
-                    const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
-                    kernels::k_gqa_attention_q8_split_s1<<<g1, 256, 0, w.stream>>>(
-                        w.q, w.cache_k8[l], w.cache_v8[l],
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 16) : kv_splits_t16); // fixed per CUDA Graph (T=1, T=16)
+                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                    if (use_fast_exp2) {
+                        kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    } else {
+                        kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    }
                     kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         cfg.n_head, cfg.head_dim, splits);
@@ -977,11 +986,17 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
-                    const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
-                    kernels::k_gqa_attention_kvq_split_s1<true><<<g1, 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 16) : kv_splits_t16);
+                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                    if (use_fast_exp2) {
+                        kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    } else {
+                        kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    }
                     kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         cfg.n_head, cfg.head_dim, splits);
@@ -1001,11 +1016,17 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
-                    const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
-                    kernels::k_gqa_attention_kvq_split_s1<false><<<g1, 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 16) : kv_splits_t16);
+                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                    if (use_fast_exp2) {
+                        kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    } else {
+                        kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    }
                     kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         cfg.n_head, cfg.head_dim, splits);
@@ -1043,12 +1064,19 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
-                    const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
-                    kernels::k_gqa_attention_fp16_split_s1<<<g1, 256, 0, w.stream>>>(
-                        w.q, w.cache_k[l], w.cache_v[l],
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 16) : kv_splits_t16);
+                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                    if (use_fast_exp2) {
+                        kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    } else {
+                        kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    }
                     kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         cfg.n_head, cfg.head_dim, splits);
@@ -1394,11 +1422,12 @@ struct GlimmerEngine::Impl {
         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
 
         auto draft_propose_body = [&]() {
+            const dim3 conv_grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(M));
             for (int l = 0; l < dc.n_layers; ++l) {
                 const auto& dl = model.df_layers[l];
                 kernels::launch_rmsnorm(w.df_x, dl.attn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps, w.stream);
                 project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
-                kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
+                kernels::k_dflash_conv<<<conv_grid, 256, 0, w.stream>>>(
                     w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr, w.df_prep, M, H, 0);
 
                 if (dl.wq.ggml_type == 12 && dl.wk.ggml_type == 12 && dl.wv.ggml_type == 12 && M >= 4 && M <= 16) {
@@ -1428,19 +1457,39 @@ struct GlimmerEngine::Impl {
                     w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
                     dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dsw, false);
 
-                kernels::k_gqa_attention_fp16_w<<<dim3(dc.n_head, M), 256, 0, w.stream>>>(
-                    w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
-                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, false, attn_scale);
+                if (use_kv_split && w.kv_part_o != nullptr &&
+                    dc.n_head == 32 && dc.n_kv == 8 && dc.head_dim == 128 && M <= kMaxDraft) {
+                    constexpr int kDfSplits = 8;
+                    const dim3 df_g1(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>((M + 1) / 2), kDfSplits);
+                    if (use_fast_exp2) {
+                        kernels::k_gqa4_attention_fp16_split_s1<true><<<df_g1, 256, 0, w.stream>>>(
+                            w.q, w.df_cache_k[l], w.df_cache_v[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, attn_scale, kDfSplits);
+                    } else {
+                        kernels::k_gqa4_attention_fp16_split_s1<false><<<df_g1, 256, 0, w.stream>>>(
+                            w.q, w.df_cache_k[l], w.df_cache_v[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, attn_scale, kDfSplits);
+                    }
+                    kernels::k_gqa_attention_q8_split_s2<<<dim3(dc.n_head, M), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        dc.n_head, dc.head_dim, kDfSplits);
+                } else {
+                    kernels::k_gqa_attention_fp16_w<<<dim3(dc.n_head, M), 256, 0, w.stream>>>(
+                        w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
+                        w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, false, attn_scale);
+                }
 
                 project(w, dl.wo, w.attn_out, w.branch, M, false);
-                kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
+                kernels::k_dflash_conv<<<conv_grid, 256, 0, w.stream>>>(
                     w.branch, w.df_delta, dl.attn_conv_base.d_ptr, w.df_prep, M, H, 1);
                 kernels::k_add<<<(M * H + 255) / 256, 256, 0, w.stream>>>(w.df_x, w.df_prep, M * H);
 
                 // FFN
                 kernels::launch_rmsnorm(w.df_x, dl.ffn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps, w.stream);
                 project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, M, false);
-                kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
+                kernels::k_dflash_conv<<<conv_grid, 256, 0, w.stream>>>(
                     w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr, w.df_prep, M, H, 0);
 
                 project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, false);
@@ -1448,7 +1497,7 @@ struct GlimmerEngine::Impl {
                 kernels::k_swiglu<<<(M * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, M * I);
                 project(w, dl.wffn_down, w.ffn_act, w.branch, M, false);
 
-                kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
+                kernels::k_dflash_conv<<<conv_grid, 256, 0, w.stream>>>(
                     w.branch, w.df_delta, dl.ffn_conv_base.d_ptr, w.df_prep, M, H, 1);
                 kernels::k_add<<<(M * H + 255) / 256, 256, 0, w.stream>>>(w.df_x, w.df_prep, M * H);
             }
