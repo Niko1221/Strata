@@ -88,11 +88,10 @@ class Which(unittest.TestCase):
                 args = r.setup_args()
             self.assertEqual(value(args, "--family"), FAM, plat)
             self.assertEqual(value(args, "--model"), "Balanced", plat)
+            self.assertEqual(value(args, "--ple"), "q8", plat)            # a Mac's setup reads --ple too (install_qwen4_metal's ple_asked)
             if plat == "darwin":
-                self.assertIsNone(value(args, "--ple"), plat)
                 self.assertIsNone(value(args, "--loop"), plat)
             else:
-                self.assertEqual(value(args, "--ple"), "q8", plat)
                 self.assertEqual(value(args, "--loop"), "on", plat)
             self.assertEqual(value(args, "--mtp"), "off", plat)
             for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
