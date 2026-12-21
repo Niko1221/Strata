@@ -39,10 +39,11 @@ def run(port, key, case, temp=0, limit=40):
     opts = {}
     history = common if case.startswith('turn') else [
         dict(role='system', content='You are a helpful assistant.')]
-    if case.startswith('swa'):
+    planted = {'swa1': 'two', 'swa3': 'three'}
+    if case in planted:
         # A shared tail long enough to cross the 2048+127 cell ring.
         history = []
-        content = ' one' * 1980 + (' two' if case == 'swa1' else ' three') + ' four' * 210
+        content = ' one' * 1980 + ' ' + planted[case] + ' four' * 210
         content += ' Repeat only the word between one and four.'
         limit = 8
     elif case in ('red', 'blue', 'recall'):
@@ -97,6 +98,8 @@ def run(port, key, case, temp=0, limit=40):
             raise RuntimeError('incomplete stream')
     wanted = dict(red=['red','circle'], blue=['blue','square'], recall=['red'], ready=['ready'])
     ok = first is not None and all(w in answer.lower() for w in wanted.get(case, []))
+    if case in planted:
+        ok = answer.strip().lower() == planted[case]
     if case == 'tool':
         ok = name == 'get_weather' and json.loads(args)['city'] == 'Seattle'
     digest = hashlib.sha256(json.dumps([reasoning, answer, name, args]).encode()).hexdigest()
