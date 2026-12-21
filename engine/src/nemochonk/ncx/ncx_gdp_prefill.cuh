@@ -5,6 +5,9 @@
 // Portable across CUDA (sm_70..sm_120) and HIP (RDNA2..RDNA4).
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
+#if !defined(STRATA_USE_HIP)
+#include <cuda_fp16.h>
+#endif
 
 namespace ncx {
 namespace gdppp {
@@ -296,13 +299,37 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], const uint32_t (
 #endif
 }
 
-__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+using Wy16 = __nv_bfloat16;
+__device__ __forceinline__ Wy16 f2wy(float x) { return f2bf_u(x); }
+__device__ __forceinline__ float wy2f(Wy16 x) { return bf2f_u(x); }
+__device__ __forceinline__ uint16_t wy_bits(Wy16 x) { return __bfloat16_as_ushort(x); }
+#else
+using Wy16 = __half;
+__device__ __forceinline__ Wy16 f2wy(float x) { return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f)); }
+__device__ __forceinline__ float wy2f(Wy16 x) { return __half2float(x); }
+__device__ __forceinline__ uint16_t wy_bits(Wy16 x) { return __half_as_ushort(x); }
+#endif
+
+__device__ __forceinline__ void mma_m16n8k16_wy(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    // Turing sm_75: 2x m16n8k8.f16 has identical fragment layout (k=0..7 via a[0..1],b0; k=8..15 via a[2..3],b1)
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
 #endif
@@ -324,7 +351,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     uint8_t* __restrict__ ws_base,
     int t_base, int T, int H, float decay_lower_bound) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const int ch = blockIdx.x;
     const int h = blockIdx.y;
     const int t0 = t_base + ch * 16;
@@ -338,19 +365,19 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     const int c = lane & 3;
 
     uint8_t* cws = ws_base + ((size_t)ch * H + h) * WY_CHUNK_BYTES;
-    __nv_bfloat16* ws_W    = reinterpret_cast<__nv_bfloat16*>(cws + WY_W_OFF);
-    __nv_bfloat16* ws_Kend = reinterpret_cast<__nv_bfloat16*>(cws + WY_KEND_OFF);
-    __nv_bfloat16* ws_Qeff = reinterpret_cast<__nv_bfloat16*>(cws + WY_QEFF_OFF);
-    __nv_bfloat16* ws_U0   = reinterpret_cast<__nv_bfloat16*>(cws + WY_U0_OFF);
-    __nv_bfloat16* ws_O0   = reinterpret_cast<__nv_bfloat16*>(cws + WY_O0_OFF);
+    Wy16* ws_W    = reinterpret_cast<Wy16*>(cws + WY_W_OFF);
+    Wy16* ws_Kend = reinterpret_cast<Wy16*>(cws + WY_KEND_OFF);
+    Wy16* ws_Qeff = reinterpret_cast<Wy16*>(cws + WY_QEFF_OFF);
+    Wy16* ws_U0   = reinterpret_cast<Wy16*>(cws + WY_U0_OFF);
+    Wy16* ws_O0   = reinterpret_cast<Wy16*>(cws + WY_O0_OFF);
     float* ws_gtot         = reinterpret_cast<float*>(cws + WY_GTOT_OFF);
 
     __shared__ float sG[64][49];
     __shared__ union {
-        __nv_bfloat16 sKQ[64][136];
+        Wy16 sKQ[64][136];
         float sW[48][129];
     } sh;
-    __shared__ __nv_bfloat16 sQ_save[16][128];
+    __shared__ Wy16 sQ_save[16][128];
     __shared__ float s_beta[48];
     __shared__ float s_kinv[48];
     __shared__ float s_gp[16];
@@ -397,15 +424,15 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
                 const float4 kv = ld_bf16x4(row + K_OFF + (h * 3 + u) * 128 + lane * 4);
                 const float kinv = rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
                 const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw = kv.w * kinv;
-                sh.sKQ[idx][lane * 4 + 0] = f2bf_u(kx);
-                sh.sKQ[idx][lane * 4 + 1] = f2bf_u(ky);
-                sh.sKQ[idx][lane * 4 + 2] = f2bf_u(kz);
-                sh.sKQ[idx][lane * 4 + 3] = f2bf_u(kw);
+                sh.sKQ[idx][lane * 4 + 0] = f2wy(kx);
+                sh.sKQ[idx][lane * 4 + 1] = f2wy(ky);
+                sh.sKQ[idx][lane * 4 + 2] = f2wy(kz);
+                sh.sKQ[idx][lane * 4 + 3] = f2wy(kw);
                 const float ge = s_ge[tl];
-                ws_Kend[idx * 128 + lane * 4 + 0] = f2bf_u(kx * ge);
-                ws_Kend[idx * 128 + lane * 4 + 1] = f2bf_u(ky * ge);
-                ws_Kend[idx * 128 + lane * 4 + 2] = f2bf_u(kz * ge);
-                ws_Kend[idx * 128 + lane * 4 + 3] = f2bf_u(kw * ge);
+                ws_Kend[idx * 128 + lane * 4 + 0] = f2wy(kx * ge);
+                ws_Kend[idx * 128 + lane * 4 + 1] = f2wy(ky * ge);
+                ws_Kend[idx * 128 + lane * 4 + 2] = f2wy(kz * ge);
+                ws_Kend[idx * 128 + lane * 4 + 3] = f2wy(kw * ge);
                 if (lane == 0) {
                     s_kinv[idx] = kinv;
                     s_beta[idx] = sigmoid_f(bf2f_u(row[B_OFF + h * 3 + u]));
@@ -421,8 +448,8 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
                 const __nv_bfloat16* row = fused + (size_t)(t0 + ql) * FUSED_STRIDE;
                 const float4 qv = ld_bf16x4(row + Q_OFF + h * 128 + lane * 4);
                 const float qinv = rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
-                const __nv_bfloat16 b0 = f2bf_u(qv.x * qinv), b1 = f2bf_u(qv.y * qinv);
-                const __nv_bfloat16 b2 = f2bf_u(qv.z * qinv), b3 = f2bf_u(qv.w * qinv);
+                const Wy16 b0 = f2wy(qv.x * qinv), b1 = f2wy(qv.y * qinv);
+                const Wy16 b2 = f2wy(qv.z * qinv), b3 = f2wy(qv.w * qinv);
                 sh.sKQ[idx][lane * 4 + 0] = b0; sh.sKQ[idx][lane * 4 + 1] = b1;
                 sh.sKQ[idx][lane * 4 + 2] = b2; sh.sKQ[idx][lane * 4 + 3] = b3;
                 sQ_save[ql][lane * 4 + 0] = b0; sQ_save[ql][lane * 4 + 1] = b1;
@@ -455,7 +482,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
             a[3] = *reinterpret_cast<const uint32_t*>(&sh.sKQ[m0 + r + 8][k0 + 2 * c + 8]);
             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh.sKQ[n0 + r][k0 + 2 * c]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh.sKQ[n0 + r][k0 + 2 * c + 8]);
-            mma_m16n8k16_bf16(acc, a, b0, b1);
+            mma_m16n8k16_wy(acc, a, b0, b1);
         }
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
@@ -482,14 +509,14 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
             float v = s_beta[i] * bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + V_OFF + (h * 3 + u) * 64 + dv]);
             for (int j = 0; j < i; ++j) v = fmaf(-sG[i][j], sh.sW[j][dv], v);
             sh.sW[i][dv] = v;
-            ws_U0[i * 64 + dv] = f2bf_u(v);
+            ws_U0[i * 64 + dv] = f2wy(v);
         }
-        for (int i = mc; i < 48; ++i) ws_U0[i * 64 + dv] = f2bf_u(0.f);
+        for (int i = mc; i < 48; ++i) ws_U0[i * 64 + dv] = f2wy(0.f);
         for (int q = 0; q < tc; ++q) {
             float o = 0.f;
             const int jend = 3 * (q + 1);
             for (int j = 0; j < jend; ++j) o = fmaf(sG[48 + q][j], sh.sW[j][dv], o);
-            ws_O0[q * 64 + dv] = f2bf_u(o);
+            ws_O0[q * 64 + dv] = f2wy(o);
         }
     }
     __syncthreads();
@@ -504,16 +531,16 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
             float w = s_beta[i] * s_gp[tl] * kn;
             for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
             sh.sW[i][dk] = w;
-            ws_W[i * 128 + dk] = f2bf_u(w);
+            ws_W[i * 128 + dk] = f2wy(w);
         }
-        for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
+        for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2wy(0.f);
         for (int q = 0; q < tc; ++q) {
-            float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
+            float qe = s_gp[q] * wy2f(sQ_save[q][dk]);
             const int jend = 3 * (q + 1);
             for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
-            ws_Qeff[q * 128 + dk] = f2bf_u(qe);
+            ws_Qeff[q * 128 + dk] = f2wy(qe);
         }
-        for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
+        for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2wy(0.f);
     }
     if (tid == 0) *ws_gtot = s_gp[tc - 1];
 #else
@@ -529,7 +556,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ out,
     int t_base, int T, int sub_chunks, int H) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
@@ -538,9 +565,9 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
     const int r = lane >> 2;
     const int c = lane & 3;
 
-    __shared__ __align__(16) __nv_bfloat16 sMat[64][136];  // W[48,128] + Q_eff[16,128], then K_end[48,128] (17.4 KiB)
-    __shared__ __align__(16) __nv_bfloat16 sS[8][136];     // BF16 mirror of S[dv0..dv0+7][0..127] (2.1 KiB)
-    __shared__ __align__(16) __nv_bfloat16 sU[8][56];      // U[8,48] padded to 56 (0.9 KiB)
+    __shared__ __align__(16) Wy16 sMat[64][136];  // W[48,128] + Q_eff[16,128], then K_end[48,128] (17.4 KiB)
+    __shared__ __align__(16) Wy16 sS[8][136];     // FP16/BF16 mirror of S[dv0..dv0+7][0..127] (2.1 KiB)
+    __shared__ __align__(16) Wy16 sU[8][56];      // U[8,48] padded to 56 (0.9 KiB)
 
     float* head_state = ssm_state + (size_t)h * 64 * 128;
     float st_acc[2][4];
@@ -553,10 +580,10 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         st_acc[t][1] = head_state[(size_t)(dv0 + dvc1) * 128 + dk0];
         st_acc[t][2] = head_state[(size_t)(dv0 + dvc0) * 128 + dk1];
         st_acc[t][3] = head_state[(size_t)(dv0 + dvc1) * 128 + dk1];
-        sS[dvc0][dk0] = f2bf_u(st_acc[t][0]);
-        sS[dvc1][dk0] = f2bf_u(st_acc[t][1]);
-        sS[dvc0][dk1] = f2bf_u(st_acc[t][2]);
-        sS[dvc1][dk1] = f2bf_u(st_acc[t][3]);
+        sS[dvc0][dk0] = f2wy(st_acc[t][0]);
+        sS[dvc1][dk0] = f2wy(st_acc[t][1]);
+        sS[dvc0][dk1] = f2wy(st_acc[t][2]);
+        sS[dvc1][dk1] = f2wy(st_acc[t][3]);
     }
     __syncthreads();
 
@@ -565,21 +592,21 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         const int tc = min(16, T - t0);
         const int mc = tc * 3;
         const uint8_t* cws = ws_base + ((size_t)ch * H + h) * WY_CHUNK_BYTES;
-        const __nv_bfloat16* ws_W    = reinterpret_cast<const __nv_bfloat16*>(cws + WY_W_OFF);
-        const __nv_bfloat16* ws_Kend = reinterpret_cast<const __nv_bfloat16*>(cws + WY_KEND_OFF);
-        const __nv_bfloat16* ws_Qeff = reinterpret_cast<const __nv_bfloat16*>(cws + WY_QEFF_OFF);
-        const __nv_bfloat16* ws_U0   = reinterpret_cast<const __nv_bfloat16*>(cws + WY_U0_OFF);
-        const __nv_bfloat16* ws_O0   = reinterpret_cast<const __nv_bfloat16*>(cws + WY_O0_OFF);
+        const Wy16* ws_W    = reinterpret_cast<const Wy16*>(cws + WY_W_OFF);
+        const Wy16* ws_Kend = reinterpret_cast<const Wy16*>(cws + WY_KEND_OFF);
+        const Wy16* ws_Qeff = reinterpret_cast<const Wy16*>(cws + WY_QEFF_OFF);
+        const Wy16* ws_U0   = reinterpret_cast<const Wy16*>(cws + WY_U0_OFF);
+        const Wy16* ws_O0   = reinterpret_cast<const Wy16*>(cws + WY_O0_OFF);
         const float g_tot            = *reinterpret_cast<const float*>(cws + WY_GTOT_OFF);
 
-        // 1. Coalesced 8-bf16 (uint4) copy of W[48,128] + Q_eff[16,128] -> sMat[0..63] (16 rows/warp, 1 uint4/lane for 2 rows)
+        // 1. Coalesced 8-elem copy of W[48,128] + Q_eff[16,128] -> sMat[0..63]
         for (int row = wid; row < 64; row += 4) {
-            const __nv_bfloat16* src = (row < 48) ? (ws_W + row * 128 + lane * 4) : (ws_Qeff + (row - 48) * 128 + lane * 4);
+            const Wy16* src = (row < 48) ? (ws_W + row * 128 + lane * 4) : (ws_Qeff + (row - 48) * 128 + lane * 4);
             *reinterpret_cast<uint2*>(&sMat[row][lane * 4]) = *reinterpret_cast<const uint2*>(src);
         }
         __syncthreads();
 
-        // 2. 4-warp symmetric BF16 m16n8k16 projection (8 MMAs/warp!): Warps 0..2 compute W @ S^T, Warp 3 computes Q_eff @ S^T
+        // 2. 4-warp symmetric projection: Warps 0..2 compute W @ S^T, Warp 3 computes Q_eff @ S^T
         const int m0 = wid * 16;
         float d0[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -591,28 +618,28 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
             a[3] = *reinterpret_cast<const uint32_t*>(&sMat[m0 + r + 8][k0 + 2 * c + 8]);
             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sS[r][k0 + 2 * c]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sS[r][k0 + 2 * c + 8]);
-            mma_m16n8k16_bf16(d0, a, b0, b1);
+            mma_m16n8k16_wy(d0, a, b0, b1);
         }
 
         if (wid == 3) {
             const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
             if (r < tc) {
                 const size_t ob = ((size_t)(t0 + r) * H + h) * 64 + dv0;
-                out[ob + dvc0] = f2bf_u(bf2f_u(ws_O0[r * 64 + dv0 + dvc0]) + d0[0]);
-                out[ob + dvc1] = f2bf_u(bf2f_u(ws_O0[r * 64 + dv0 + dvc1]) + d0[1]);
+                out[ob + dvc0] = f2bf_u(wy2f(ws_O0[r * 64 + dv0 + dvc0]) + d0[0]);
+                out[ob + dvc1] = f2bf_u(wy2f(ws_O0[r * 64 + dv0 + dvc1]) + d0[1]);
             }
             if (r + 8 < tc) {
                 const size_t ob = ((size_t)(t0 + r + 8) * H + h) * 64 + dv0;
-                out[ob + dvc0] = f2bf_u(bf2f_u(ws_O0[(r + 8) * 64 + dv0 + dvc0]) + d0[2]);
-                out[ob + dvc1] = f2bf_u(bf2f_u(ws_O0[(r + 8) * 64 + dv0 + dvc1]) + d0[3]);
+                out[ob + dvc0] = f2bf_u(wy2f(ws_O0[(r + 8) * 64 + dv0 + dvc0]) + d0[2]);
+                out[ob + dvc1] = f2bf_u(wy2f(ws_O0[(r + 8) * 64 + dv0 + dvc1]) + d0[3]);
             }
         } else {
             const int i0 = m0 + r, i1 = i0 + 8;
             const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
-            sU[dvc0][i0] = (i0 < mc) ? f2bf_u(bf2f_u(ws_U0[i0 * 64 + dv0 + dvc0]) - d0[0]) : f2bf_u(0.f);
-            sU[dvc1][i0] = (i0 < mc) ? f2bf_u(bf2f_u(ws_U0[i0 * 64 + dv0 + dvc1]) - d0[1]) : f2bf_u(0.f);
-            sU[dvc0][i1] = (i1 < mc) ? f2bf_u(bf2f_u(ws_U0[i1 * 64 + dv0 + dvc0]) - d0[2]) : f2bf_u(0.f);
-            sU[dvc1][i1] = (i1 < mc) ? f2bf_u(bf2f_u(ws_U0[i1 * 64 + dv0 + dvc1]) - d0[3]) : f2bf_u(0.f);
+            sU[dvc0][i0] = (i0 < mc) ? f2wy(wy2f(ws_U0[i0 * 64 + dv0 + dvc0]) - d0[0]) : f2wy(0.f);
+            sU[dvc1][i0] = (i0 < mc) ? f2wy(wy2f(ws_U0[i0 * 64 + dv0 + dvc1]) - d0[1]) : f2wy(0.f);
+            sU[dvc0][i1] = (i1 < mc) ? f2wy(wy2f(ws_U0[i1 * 64 + dv0 + dvc0]) - d0[2]) : f2wy(0.f);
+            sU[dvc1][i1] = (i1 < mc) ? f2wy(wy2f(ws_U0[i1 * 64 + dv0 + dvc1]) - d0[3]) : f2wy(0.f);
         }
         __syncthreads();
 
@@ -622,7 +649,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         }
         __syncthreads();
 
-        // 4. Rank-48 BF16 m16n8k16 state update: S^T = g_tot * S^T + K_end^T @ U^T (ONLY 6 MMAs/warp!)
+        // 4. Rank-48 state update: S^T = g_tot * S^T + K_end^T @ U^T
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
             st_acc[t][0] *= g_tot; st_acc[t][1] *= g_tot;
@@ -637,15 +664,15 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
                 const int dk0 = wid * 32 + t * 16 + r;
                 const int dk1 = dk0 + 8;
                 uint32_t a[4];
-                a[0] = (uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 0][dk0]) |
-                       ((uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 1][dk0]) << 16);
-                a[1] = (uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 0][dk1]) |
-                       ((uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 1][dk1]) << 16);
-                a[2] = (uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 8][dk0]) |
-                       ((uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 9][dk0]) << 16);
-                a[3] = (uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 8][dk1]) |
-                       ((uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 9][dk1]) << 16);
-                mma_m16n8k16_bf16(st_acc[t], a, b0, b1);
+                a[0] = (uint32_t)wy_bits(sMat[k0 + 2 * c + 0][dk0]) |
+                       ((uint32_t)wy_bits(sMat[k0 + 2 * c + 1][dk0]) << 16);
+                a[1] = (uint32_t)wy_bits(sMat[k0 + 2 * c + 0][dk1]) |
+                       ((uint32_t)wy_bits(sMat[k0 + 2 * c + 1][dk1]) << 16);
+                a[2] = (uint32_t)wy_bits(sMat[k0 + 2 * c + 8][dk0]) |
+                       ((uint32_t)wy_bits(sMat[k0 + 2 * c + 9][dk0]) << 16);
+                a[3] = (uint32_t)wy_bits(sMat[k0 + 2 * c + 8][dk1]) |
+                       ((uint32_t)wy_bits(sMat[k0 + 2 * c + 9][dk1]) << 16);
+                mma_m16n8k16_wy(st_acc[t], a, b0, b1);
             }
         }
         #pragma unroll
@@ -653,10 +680,10 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
             const int dk0 = wid * 32 + t * 16 + r;
             const int dk1 = dk0 + 8;
             const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
-            sS[dvc0][dk0] = f2bf_u(st_acc[t][0]);
-            sS[dvc1][dk0] = f2bf_u(st_acc[t][1]);
-            sS[dvc0][dk1] = f2bf_u(st_acc[t][2]);
-            sS[dvc1][dk1] = f2bf_u(st_acc[t][3]);
+            sS[dvc0][dk0] = f2wy(st_acc[t][0]);
+            sS[dvc1][dk0] = f2wy(st_acc[t][1]);
+            sS[dvc0][dk1] = f2wy(st_acc[t][2]);
+            sS[dvc1][dk1] = f2wy(st_acc[t][3]);
         }
         __syncthreads();
     }
@@ -1039,15 +1066,22 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, g_gdp_halo[dev], T);
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
 #if !defined(STRATA_USE_HIP)
-    static int s_sm_major[16] = {};
-    if (s_sm_major[dev] == 0) {
-        int maj = 0;
+    static int s_sm_ver[16] = {};
+    static bool s_wy_carve[16] = {};
+    if (s_sm_ver[dev] == 0) {
+        int maj = 0, min = 0;
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        s_sm_major[dev] = maj;
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+        s_sm_ver[dev] = maj * 10 + min;
     }
     const size_t per_ch_all_h = (size_t)H * WY_CHUNK_BYTES;
     const int max_sub_ch = (wy_ws && per_ch_all_h > 0) ? (int)(wy_ws_bytes / per_ch_all_h) : 0;
-    if (scan_mode == 0 && s_sm_major[dev] >= 8 && T >= 32 && max_sub_ch >= 4) {
+    if (scan_mode == 0 && s_sm_ver[dev] >= 75 && T >= 32 && max_sub_ch >= 4) {
+        if (!s_wy_carve[dev] && s_sm_ver[dev] == 75) {
+            s_wy_carve[dev] = true;
+            cudaFuncSetAttribute(k_gdp_wy_prep_c16, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(k_gdp_wy_scan_c16, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
         const int n_chunks = (T + 15) / 16;
         for (int ch0 = 0; ch0 < n_chunks; ch0 += max_sub_ch) {
             const int sc = std::min(max_sub_ch, n_chunks - ch0);
@@ -1055,7 +1089,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
             k_gdp_wy_prep_c16<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
             k_gdp_wy_scan_c16<<<dim3(H, 8), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
         }
-    } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_major[dev] >= 8) {
+    } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_ver[dev] >= 80) {
         k_gdp_scan_tc<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
 #else
