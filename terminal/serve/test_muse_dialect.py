@@ -94,12 +94,14 @@ class DialectTest(unittest.TestCase):
             self.assertEqual(chunks(text, size), want, size)
 
     def test_a_literal_header_mid_text_stays_text(self):
-        self.assertEqual(chunks("say  to=user" + MSG + " out loud<|eot|>"),
-                         [("content", "say   out loud")])
+        text = "say  to=user" + MSG + " out loud<|eot|>"
+        want = [("content", "say  to=user" + MSG + " out loud")]
+        for size in (1, 5, len(text)):
+            self.assertEqual(chunks(text, size), want, size)
 
-    def test_a_call_written_in_the_reasoning_channel_is_surfaced(self):
+    def test_a_call_written_in_the_reasoning_channel_stays_reasoning(self):
         text = " to=self" + MSG + "thinking" + CALL_BODY + "<|eot|>"
-        self.assertEqual(chunks(text), [("reasoning", "thinking"), ("content", CALL_XML)])
+        self.assertEqual(chunks(text), [("reasoning", "thinking" + CALL_BODY)])
 
     def test_prose_after_a_bare_invoke_is_kept(self):
         text = (" to=get_weather" + MSG + '<atem:invoke name="get_weather">'
@@ -223,9 +225,9 @@ class MuseArgumentTest(unittest.TestCase):
             body = "<tool_call><function=echo>" + field + "</function></tool_call>"
             self.assertEqual(self.echo(body, recipient="user"), [{"text": "Example: <function=echo>"}])
 
-    def test_bare_invoke_ends_at_channel_boundary(self):
-        # Required-field validation belongs to the host. A wrapped call still needs its closing tag.
-        self.assertEqual(self.echo(self.opener), [{}])
+    def test_incomplete_invoke_is_never_emitted(self):
+        # Both wrapped and bare invocations require a matching closing tag.
+        self.assertEqual(self.echo(self.opener), [])
         self.assertEqual(self.echo(D.CALLS_OPEN + self.opener), [])
         self.assertEqual(self.echo(self.opener + '</atem:invoke>'), [{}])
         self.assertEqual(self.parse(self.opener + '</atem:invoke>', {}, []), [{}])
@@ -436,19 +438,261 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
                          [("reasoning", "saw <tool_call>not a call</tool_call> in docs"),
                           ("content", "Done.")])
 
-    def test_call_in_reasoning_preserves_declared_string(self):
+    def test_call_in_reasoning_emits_no_tool_event(self):
         tools = [{"name": "emit", "parameters": {"type": "object", "properties": {
             "flag": {"type": "string"}, "raw": {"type": "string"}}}}]
-        text = (" to=self" + MSG + "thinking"
+        text = (" to=self" + MSG + "thinking\n```xml\n"
                 '<atem:function_calls><atem:invoke name="emit">'
                 '<atem:parameter name="flag">true</atem:parameter>'
                 '<atem:parameter name="raw">{"k": 1}</atem:parameter>'
-                '</atem:invoke></atem:function_calls><|eot|>')
+                '</atem:invoke></atem:function_calls>\n```<|eom|>'
+                " to=user" + MSG + "Answer.<|eot|>")
+        for size in (1, 7, len(text)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(text), size):
+                ev += p.feed(text[i:i + size])
+            ev += p.finish()
+            self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [], size)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "Answer.", size)
+
+    def test_streaming_chunk_boundaries_literal_header_and_bare_invoke(self):
+        lit = "Literal to=self" + MSG + "example"
+        for size in (1, 3, 7, len(lit)):
+            self.assertEqual(chunks(lit, size), [("content", lit)], size)
+        bare = " to=user" + MSG + '<atem:invoke name="test"></atem:invoke><|eot|>'
+        want = [("content", whole("test", "{}"))]
+        for size in (1, 2, 5, len(bare)):
+            self.assertEqual(chunks(bare, size), want, size)
+
+    def test_literal_closing_tags_and_fenced_answer_example(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        for payload in ("literal </atem:parameter> end", "a </atem:function_calls> b"):
+            with self.subTest(payload=payload):
+                body = (D.CALLS_OPEN + '<atem:invoke name="echo">'
+                        '<atem:parameter name="text">' + payload + '</atem:parameter>'
+                        '</atem:invoke>' + D.CALLS_CLOSE)
+                text = " to=echo" + MSG + body + "<|eot|>"
+                for size in (1, 5, len(text)):
+                    p = MuseOutputParser(tools=tools)
+                    ev = []
+                    for i in range(0, len(text), size):
+                        ev += p.feed(text[i:i + size])
+                    ev += p.finish()
+                    calls = [e.call for e in ev if e.kind == "tool_call"]
+                    self.assertEqual([(c.name, c.arguments) for c in calls], [("echo", {"text": payload})], size)
+        # Fenced ATEM example inside to=user stays verbatim text instead of Qwen XML.
+        fenced = (" to=user" + MSG + "Example:\n```xml\n"
+                  '<atem:function_calls><atem:invoke name="echo"></atem:invoke></atem:function_calls>\n'
+                  "```<|eot|>")
+        for size in (1, 7, len(fenced)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(fenced), size):
+                ev += p.feed(fenced[i:i + size])
+            ev += p.finish()
+            self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [], size)
+            content = "".join(e.text for e in ev if e.kind == "content")
+            self.assertIn("<atem:function_calls>", content, size)
+            self.assertNotIn("<tool_call>", content, size)
+
+    def test_forced_call_closes_active_content_channel(self):
+        tools = [{"name": "test", "parameters": {"type": "object", "properties": {}}}]
         p = MuseOutputParser(tools=tools)
-        ev = p.feed(text) + p.finish()
-        calls = [e.call for e in ev if e.kind == "tool_call"]
-        self.assertEqual([(c.name, c.arguments) for c in calls],
-                         [("emit", {"flag": "true", "raw": '{"k": 1}'})])
+        ev = p.feed(" to=user" + MSG + "Let me check.")
+        self.assertTrue(p.force_open)
+        self.assertTrue(p.channel_open)
+        closing = p.wrap_up_for_force if p.channel_open else ""
+        ev += p.feed(closing + D.force_text("<tool_call>\n<function=test>\n"))
+        ev += p.feed("</atem:invoke></atem:function_calls><|eot|>")
+        ev += p.finish()
+        content = "".join(e.text for e in ev if e.kind == "content")
+        self.assertEqual(content, "Let me check.")
+        self.assertNotIn("to=test", content)
+        self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["test"])
+
+    def test_forced_call_service_run_closes_to_user_channel(self):
+        from serve import server
+        class _Tok:
+            eos_token_id = 200001
+            def encode(self, text, parse_special=False):
+                return [ord(c) for c in text]
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+        class _Engine:
+            muse_engine = True
+            batch = 0
+            max_context = 4096
+            info = {}
+            def __init__(self):
+                self.calls = 0
+                self.last = {}
+            def alive(self):
+                return True
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                self.calls += 1
+                if self.calls == 1:
+                    text = " to=user" + MSG + "Checking."
+                else:
+                    text = "</atem:invoke></atem:function_calls><|eot|>"
+                self.last = {"finish": "stop", "generated": len(text), "prompt_tokens": len(ids), "prompt_read": len(ids)}
+                for ch in text:
+                    yield ord(ch)
+        tok = _Tok()
+        eng = _Engine()
+        tpl = type("T", (), {"source": "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"})()
+        svc = server.Service(eng, tok, tpl, model_name="muse-glimmer")
+        svc.muse = True
+        svc.stop_ids = set()
+        svc.parser_cls = MuseOutputParser
+        svc._force_text = D.force_text
+        tools = [{"name": "test", "parameters": {"type": "object", "properties": {}}}]
+        import threading
+        evs = [ev for kind, ev in svc.run([1, 2], True, tools, 256, {}, threading.Event(), force=D.force_text("<tool_call>\n<function=test>\n")) if kind == "event"]
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertNotIn("to=test", content)
+        self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["test"])
+
+    def test_tool_channel_eom_stops_before_later_reasoning_invoke(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        text = (
+            " to=echo" + MSG + "<atem:invoke name=echo></atem:invoke><|eom|>"
+            " to=self" + MSG + "secret <atem:invoke name=echo></atem:invoke><|eot|>"
+        )
+        for size in (1, 5, len(text)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(text), size):
+                ev += p.feed(text[i:i + size])
+            ev += p.finish()
+            calls = [e.call.name for e in ev if e.kind == "tool_call"]
+            self.assertEqual(calls, ["echo"], size)
+            reasoning = "".join(e.text for e in ev if e.kind == "reasoning")
+            self.assertIn("secret", reasoning, size)
+            content = "".join(e.text for e in ev if e.kind == "content")
+            self.assertNotIn("secret", content, size)
+
+    def test_rejected_xml_blocks_bypass_frontend_recovery(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        cases = [
+            " to=user" + MSG + "<tool_call><function=echo></tool_call>",
+            " to=user" + MSG + '<tool_call><function=echo><arguments>{"a":1}</arguments></tool_call>',
+        ]
+        for text in cases:
+            for size in (1, 7, len(text)):
+                with self.subTest(text=text, size=size):
+                    p = MuseOutputParser(tools=tools)
+                    ev = []
+                    for i in range(0, len(text), size):
+                        ev += p.feed(text[i:i + size])
+                    ev += p.finish()
+                    self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+
+    def test_quoted_and_blockquote_examples_emit_no_tool_calls(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        cases = [
+            " to=user" + MSG + "Example: '<atem:invoke name=echo></atem:invoke>'<|eot|>",
+            " to=user" + MSG + 'Example: "<atem:invoke name=echo></atem:invoke>"<|eot|>',
+            " to=user" + MSG + "Inline `<atem:invoke name=echo></atem:invoke>`<|eot|>",
+            " to=user" + MSG + "> <atem:invoke name=echo></atem:invoke><|eot|>",
+        ]
+        for text in cases:
+            for size in (1, 4, len(text)):
+                with self.subTest(text=text, size=size):
+                    p = MuseOutputParser(tools=tools)
+                    ev = []
+                    for i in range(0, len(text), size):
+                        ev += p.feed(text[i:i + size])
+                    ev += p.finish()
+                    self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+                    content = "".join(e.text for e in ev if e.kind == "content")
+                    self.assertIn("<atem:invoke name=echo></atem:invoke>", content)
+
+    def test_bare_call_with_literal_closing_tag_and_literal_tool_call_close(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        cases = [
+            (' to=user' + MSG + '<function=echo><arguments>{"text":"a </function> b"}</arguments></function><|eot|>',
+             "a </function> b"),
+            (' to=user' + MSG + '<atem:invoke name="echo"><atem:parameter name="text">a </atem:invoke> b</atem:parameter></atem:invoke><|eot|>',
+             "a </atem:invoke> b"),
+            (' to=user' + MSG + '<tool_call><function=echo><arguments>{"text":"a </tool_call> b"}</arguments></function></tool_call><|eot|>',
+             "a </tool_call> b"),
+            (' to=echo' + MSG + '<atem:function_calls><atem:invoke name="echo"><atem:parameter name="text">a </tool_call> b</atem:parameter></atem:invoke></atem:function_calls><|eot|>',
+             "a </tool_call> b"),
+        ]
+        for text, expected in cases:
+            for size in (1, 5, len(text)):
+                with self.subTest(expected=expected, size=size):
+                    p = MuseOutputParser(tools=tools)
+                    ev = []
+                    for i in range(0, len(text), size):
+                        ev += p.feed(text[i:i + size])
+                    ev += p.finish()
+                    calls = [e.call for e in ev if e.kind == "tool_call"]
+                    self.assertEqual([(c.name, c.arguments) for c in calls], [("echo", {"text": expected})])
+
+    def test_fence_immediately_before_eom_does_not_suppress_next_call(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        text = (
+            " to=user" + MSG + "```\nexample\n```<|eom|>"
+            " to=echo" + MSG + "<atem:function_calls><atem:invoke name=echo></atem:invoke></atem:function_calls><|eot|>"
+        )
+        for size in (1, 6, len(text)):
+            p = MuseOutputParser(tools=tools)
+            ev = []
+            for i in range(0, len(text), size):
+                ev += p.feed(text[i:i + size])
+            ev += p.finish()
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["echo"], size)
+
+    def test_hybrid_wrapper_close_streams_cleanly_across_splits(self):
+        text = (
+            " to=echo" + MSG + "<function name=echo></atem:invoke>\n"
+            "</atem:function_calls><|eot|>"
+        )
+        want = [("content", whole("echo", "{}"))]
+        for size in (1, 2, 5, len(text)):
+            self.assertEqual(chunks(text, size), want, size)
+
+    def test_short_wrap_up_keeps_forced_tool_choice(self):
+        import threading
+        from serve import server
+        class _Tok:
+            eos_token_id = 200001
+            def encode(self, text, parse_special=False):
+                return [ord(c) for c in text]
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+        class _Engine:
+            muse_engine = True
+            batch = 0
+            max_context = 4096
+            info = {}
+            def __init__(self):
+                self.calls = 0
+                self.seen_prompts = []
+                self.last = {}
+            def alive(self):
+                return True
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                self.calls += 1
+                self.seen_prompts.append("".join(chr(i) for i in ids))
+                text = " to=self" + MSG + "think" if self.calls == 1 else "</atem:invoke></atem:function_calls><|eot|>"
+                self.last = {"finish": "stop", "generated": len(text), "prompt_tokens": len(ids), "prompt_read": len(ids)}
+                for ch in text:
+                    yield ord(ch)
+        tok = _Tok()
+        eng = _Engine()
+        tpl = type("T", (), {"source": "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"})()
+        svc = server.Service(eng, tok, tpl, model_name="muse-glimmer")
+        svc.muse = True
+        svc.stop_ids = set()
+        svc.parser_cls = MuseOutputParser
+        svc._force_text = D.force_text
+        tools = [{"name": "test", "parameters": {"type": "object", "properties": {}}}]
+        evs = [ev for kind, ev in svc.run([1, 2], True, tools, 150, {"thinking_budget": 1}, threading.Event(), force=D.force_text("<tool_call>\n<function=test>\n")) if kind == "event"]
+        self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["test"])
+        self.assertIn("to=test", eng.seen_prompts[1])
 
 
 if __name__ == "__main__":

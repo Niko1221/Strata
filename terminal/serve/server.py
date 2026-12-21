@@ -1563,6 +1563,30 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
+    def _penalty_keys(sampling: dict) -> str:
+        keys = ""
+        rp = sampling.get("repetition_penalty")
+        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
+        pf = sampling.get("frequency_penalty")
+        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
+        pp = sampling.get("presence_penalty")
+        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
+        if rp_on:
+            keys += f" penalty_repeat={float(rp)!r}"
+        if pf_on:
+            keys += f" penalty_freq={float(pf)!r}"
+        if pp_on:
+            keys += f" penalty_present={float(pp)!r}"
+        if rp_on or pf_on or pp_on:
+            # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
+            pln = sampling.get("penalty_last_n")
+            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
+                keys += f" penalty_last_n={pln}"
+            else:
+                keys += " penalty_last_n=64"
+        return keys
+
+    @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
             keys = ""
@@ -1578,6 +1602,7 @@ class StrataEngine:
             mp = sampling.get("min_p")
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
+            keys += StrataEngine._penalty_keys(sampling)
             seed = sampling.get("seed")
             if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
@@ -1646,25 +1671,7 @@ class StrataEngine:
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
-        rp = sampling.get("repetition_penalty")
-        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
-        pf = sampling.get("frequency_penalty")
-        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
-        pp = sampling.get("presence_penalty")
-        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
-        if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
-        if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
-        if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
-        if rp_on or pf_on or pp_on:
-            # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
-            pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
-                keys += f" penalty_last_n={pln}"
-            else:
-                keys += " penalty_last_n=64"
+        keys += StrataEngine._penalty_keys(sampling)
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
@@ -2197,6 +2204,8 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        if getattr(self, "muse_engine", False):
+            return
         picked = []
         total = len(lead_prompt)
         def seen() -> int:
@@ -2262,6 +2271,8 @@ class StrataEngine:
         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
             return False
         with self.slot_cv:
+            if getattr(self, "_image_draining", 0) > 0:
+                return False
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     # INFO slot_read=1: the engine reads the next turn of a conversation in the slot that holds it - no copy to its
@@ -2364,11 +2375,13 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+        has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
                                    nemochonk=getattr(self, "nemochonk_engine", False),
+                                   muse=getattr(self, "muse_engine", False),
                                    split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
@@ -2398,7 +2411,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2416,6 +2429,7 @@ class StrataEngine:
         yields, solo_again, refused = 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        image_drain_held = False
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -2426,7 +2440,29 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if getattr(self, "inkling_engine", False) and self.batch > 1:
+                if has_muse_images:
+                    # Glimmer rejects image-bearing BGEN: block _may_go_solo() while draining active slots
+                    # and holding ctl (preventing new BGEN admissions), then run an exclusive solo GEN.
+                    if not image_drain_held:
+                        with self.slot_cv:
+                            self._image_draining = getattr(self, "_image_draining", 0) + 1
+                        image_drain_held = True
+                    while True:
+                        if cancel.is_set():
+                            return
+                        if self.gen != born or not self.alive():
+                            raise EngineDied("the engine restarted while waiting to run an image request")
+                        deadline = getattr(cancel, "_strata_queue_deadline", None)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        with self.slot_cv:
+                            if not any(self.slot_busy):
+                                break
+                            wait_t = min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
+                            self.slot_cv.wait(timeout=wait_t)
+                        yield None
+                    solo = True
+                elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
@@ -2472,15 +2508,16 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others,
-                                           on_quiet=give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if has_muse_images else others,
+                                           on_quiet=None if has_muse_images else give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
+                            if not has_muse_images:
+                                give_way()
                             yield None
                     phase = "none"                          # its DONE is read
                     while pending:
@@ -2489,6 +2526,8 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if has_muse_images:
+                        return
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
@@ -2591,7 +2630,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(cancel, "_strata_co", False):
+                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
@@ -2787,6 +2826,11 @@ class StrataEngine:
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
             if holding:
                 self.ctl.release()
+            if image_drain_held:
+                with self.slot_cv:
+                    self._image_draining = max(0, getattr(self, "_image_draining", 0) - 1)
+                    self.slot_cv.notify_all()
+                image_drain_held = False
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
@@ -4858,6 +4902,8 @@ class Service:
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
         if self.muse:
             self.stop_ids = set(self.stop_ids) | muse_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
@@ -5138,12 +5184,12 @@ class Service:
         return asked if isinstance(asked, str) and asked in self.aliases else self.model
 
     _STRATA_MODEL_PREFIXES = (
-        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
+        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "muse-glimmer", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
     )
     # #6778: the catalog's own size names ("iq3_s", "q2_0", "ud-q4_k_xl", "ud-iq4_xs-v31", "sq-15", "gyro-s") are Strata ids
     # too: a client set to one of them while another size is loaded gets the error, not the loaded model's answer.
     _STRATA_SIZE_NAME = re.compile(r"(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z])\Z")
-    _FAMILY_PREFIX = re.compile(r"(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air)-")
+    _FAMILY_PREFIX = re.compile(r"(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|muse-glimmer)-")
 
     @classmethod
     def is_strata_model_id(cls, asked_l: str) -> bool:
@@ -6189,8 +6235,12 @@ class Service:
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
-                            # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            # Muse Glimmer in-process vision requires decoded PNG/JPEG/BMP (no GIF/truncated files)
+                            raw_bytes = src if isinstance(src, bytes) else Vision.load(src)
+                            if getattr(self, "muse", False):
+                                muse_kind.normalize_image(raw_bytes)
+                            else:
+                                Vision.normalize(raw_bytes)
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -6246,7 +6296,8 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
+        extra_img_tokens = 0
+        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else muse_kind if getattr(self, "muse", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -6267,7 +6318,7 @@ class Service:
                     pass
 
             def picture(data, _cap=ink_cap if self.inkling else 0):     # #7043: the CPU picture reader gets a bounded picture
-                data = Vision.normalize(data)
+                data = muse_kind.normalize_image(data) if getattr(self, "muse", False) else Vision.normalize(data)
                 if _cap:
                     data, note = inkling_kind.cap_picture(data, _cap)
                     if note:
@@ -6288,6 +6339,12 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "muse", False):
+                    extra_img_tokens = muse_kind.extra_prompt_tokens(
+                        written,
+                        patch_count=ids.count(muse_vision.PATCH),
+                        info=getattr(self.engine, "info", None),
+                    )
                 if getattr(self, "nemochonk", False) and nemochonk_images.expands_in_serve(getattr(self.engine, "info", None)):
                     ids = nemochonk_images.expand(ids, written)     # ncx: every grid cell's [IMG] with [IMG_BREAK] / [IMG_END], the template writes one per picture
             images = []
@@ -6357,15 +6414,16 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            room = ctx - CTX_SLACK - len(ids)
+            eff_prompt_len = len(ids) + extra_img_tokens
+            room = ctx - CTX_SLACK - eff_prompt_len
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                     # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                     self.forget_prompt(encoded_ids)
                     raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                          f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
+                                          f"prompt ({eff_prompt_len} tokens) leaves no room to answer in the context "
+                                          f"({ctx}); requests are never truncated", prompt=eff_prompt_len, context=ctx)
                 max_new = room
             elif max_new > room:
                 floor = fit_floor(ctx)
@@ -6378,19 +6436,19 @@ class Service:
                     # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
                     self.forget_prompt(encoded_ids)
                     raise ContextOverflow("request exceeds the context window: "
-                                          f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
+                                          f"the prompt ({eff_prompt_len} tokens) leaves {max(0, room)} of the {ctx}-token "
                                           f"context, fewer than the {floor} an answer needs; Strata never truncates "
                                           f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
-                                          prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
+                                          prompt=eff_prompt_len, context=ctx, max_new=max_new, min_room=floor)
                 if not self.fit_max_tokens:
                     self.forget_prompt(encoded_ids)
                     raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                          f"prompt ({eff_prompt_len} tokens) + max tokens ({max_new}) exceeds the context "
                                           f"({ctx}); requests are never truncated. Send a smaller "
                                           f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
                                           "model's strata-<model>.json to shorten it to the room left (#545)",
-                                          prompt=len(ids), context=ctx, max_new=max_new)
-                print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
+                                          prompt=eff_prompt_len, context=ctx, max_new=max_new)
+                print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({eff_prompt_len} tokens) leaves that much "
                       f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
                 max_new = max(1, room)          # a shorter completion beats a 400 (the default)
             if images:
@@ -7193,16 +7251,19 @@ class Service:
                                     or getattr(parser, "wrap_up", None)
                                     or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
-                            # a forced call while Muse is inside `to=self` closes that channel first
-                            closing = getattr(parser, "wrap_up_for_force", "") if getattr(parser, "reasoning_now", False) else ""
+                            # a forced call while Muse is inside an open channel (to=self, to=user, to=commentary) closes that channel first
+                            closing = (getattr(parser, "wrap_up_for_force", "")
+                                       if (getattr(parser, "reasoning_now", False)
+                                           or (self.muse and getattr(parser, "channel_open", False)))
+                                       else "")
                             # NemoChonk writes [TOOL_CALLS] straight after [/THINK] and Muse its ` to=`
                             # channel header straight after the generation prefix: no Qwen-style blank line
                             text = closing + ("" if self.nemochonk or self.muse else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force
-                        force = None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
-                        if wrap and short and max_new - n - len(extra) < max(8, (max_new - n) // 2):
-                            extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
+                        if wrap and short and not force and max_new - n - len(extra) < max(8, (max_new - n) // 2):
+                            extra = self.tok.encode(short, parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
+                        force = None
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
@@ -7259,7 +7320,7 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
-                            if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
+                            if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)))) and not admission_rejected and finish != "cancel":
                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
@@ -9956,6 +10017,8 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     shape-engine `.strata`/`.gguf` file while `arch` / `exe` were left as the generic `strata-engine`."""
     if not isinstance(cfg, dict):
         return
+    if not cfg.get("arch") and muse_kind.is_muse(cfg):
+        cfg["arch"] = muse_kind.ARCH
     args = cfg.get("args")
     if not isinstance(args, list):
         return
@@ -10788,7 +10851,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
