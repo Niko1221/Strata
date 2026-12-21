@@ -1783,7 +1783,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2372,
+     "line": 2379,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1866,13 +1866,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2466,
+     "line": 2473,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2962,
+     "line": 2969,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1994,7 +1994,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2479,
+     "line": 2486,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2074,7 +2074,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2397,
+     "line": 2404,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2121,7 +2121,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2448,
+     "line": 2455,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3281,7 +3281,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2450,
+     "line": 2457,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14659,13 +14659,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2518,
+     "line": 2525,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2842,
+     "line": 2849,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14701,7 +14701,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2522,
+     "line": 2529,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14734,7 +14734,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2546,
+     "line": 2553,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14769,7 +14769,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2553,
+     "line": 2560,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20624,8 +20624,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "59bd323c7b",
-   "last_date": "2026-12-17",
+   "last_commit": "831e33d80b",
+   "last_date": "2026-12-21",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:163=1; gfx1151 (Windows) src/core/arch_defaults.cpp:174=1); opt-in elsewhere; the variable overrides it",
@@ -64261,7 +64261,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2639,
+     "line": 2646,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -64275,14 +64275,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "831e33d80b",
+   "first_date": "2026-12-21",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "last_commit": "831e33d80b",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "[reviewed] =1 (HIP gfx103x, INT8 K/V): the prompt's QSA attention runs one block per (query, KV head) with an online softmax instead of the decode kernel's split and merge (#3381).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70702,13 +70702,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2452,
+     "line": 2459,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2798,
+     "line": 2805,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72089,7 +72089,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2416,
+     "line": 2423,
      "backend": "hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -72122,7 +72122,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2695,
+     "line": 2702,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -72155,7 +72155,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2696,
+     "line": 2703,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_int"
     }
@@ -72188,7 +72188,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2463,
+     "line": 2470,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -72221,13 +72221,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2853,
+     "line": 2860,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2911,
+     "line": 2918,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -72260,7 +72260,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2888,
+     "line": 2895,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_int"
     }
@@ -72293,7 +72293,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2887,
+     "line": 2894,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -72359,7 +72359,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2694,
+     "line": 2701,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
