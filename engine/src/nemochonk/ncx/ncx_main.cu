@@ -560,6 +560,9 @@ struct Engine {
     size_t pp_borrow_start = 0;      // byte offset of borrowed tail in tier.d_pool
     size_t pp_arena_lo = 0, pp_arena_hi = 0;
     int pp_stg_used_hi = 0;          // max staging slot index written in [pp_old_nslots, tier.nslots)
+    inline void pp_note_stg_slot(int slot) {
+        if (pp_on && slot + 1 > pp_stg_used_hi) pp_stg_used_hi = slot + 1;
+    }
     ncx::ExpDesc* d_pp_res_tab = nullptr;
     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
     std::vector<PPStgGroup> pp_stg_groups;
@@ -3006,6 +3009,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
     sizes.reserve((size_t)count);
     for (int i = 0; i < count; ++i) {
         const int g = gs[i], slot = slots[i];
+        pp_note_stg_slot(slot);
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
@@ -3189,6 +3193,7 @@ void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_la
 
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
+    pp_note_stg_slot(slot);
     const ncx::Expert& x = pack.experts[(size_t)g];
     const TierHome home = source_home(g);
     if (home == HOME_PINNED) {
@@ -3240,6 +3245,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         return true;
     };
     for (int i = 0; i < count && read_ok; ++i) {
+        pp_note_stg_slot(slot0 + i);
         const int g = base_g + experts[i];
         const ncx::Expert& x = pack.experts[(size_t)g];
         const TierHome home = source_home(g);
@@ -3541,6 +3547,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 const int e = missing[pf_next++];
                 const int g = base_g + e;
                 const int s = slot0 + n;
+                pp_note_stg_slot(s);
                 tier.res[(size_t)g] = s;
                 tier.slot_g[(size_t)s] = g;
                 ++tier.misses;
@@ -3809,6 +3816,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 }
 
 void Engine::reset() {
+    if (pp_on) pp_end();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);

@@ -43,11 +43,16 @@ int main() {
         CHECK(!ac::tuning_on());
     }
 
-    // which tables are the community's: exactly the two named, only for gfx1030 (feature suffix allowed)
+    // which tables are the community's: the named gfx1030/gfx1031 pairs (feature suffix allowed)
     CHECK(ac::is_community_rocblas_table("gfx1030", "5.4.0.ad84daa81c"));
     CHECK(ac::is_community_rocblas_table("gfx1030:xnack-", "5.2.0.dabb6df2b98-dirty"));
+    CHECK(ac::is_community_rocblas_table("gfx1030", "5.8.0."));               // Arch Linux rocblas 10.2: the string ends in a dot
+    CHECK(!ac::is_community_rocblas_table("gfx1030", "5.8.0"));               // the exact string, dot included
+    CHECK(!ac::is_community_rocblas_table("gfx1030", "5.8.0.efafc1c1"));      // the Windows engine's 5.8.0 build: not this table
+    CHECK(ac::is_community_rocblas_table("gfx1031", "5.4.0.ad84daa81c"));
+    CHECK(ac::is_community_rocblas_table("gfx1031:xnack-", "5.4.0.ad84daa81c"));
     CHECK(!ac::is_community_rocblas_table("gfx1030", "5.6.0.8d1ae90e"));      // shipped before, not under the switch
-    CHECK(!ac::is_community_rocblas_table("gfx1031", "5.4.0.ad84daa81c"));    // another card
+    CHECK(!ac::is_community_rocblas_table("gfx1032", "5.4.0.ad84daa81c"));    // another card
     CHECK(!ac::is_community_rocblas_table("gfx1030", "5.2.0.dabb6df2b9"));    // AMD's Ubuntu build: not this table
     CHECK(!ac::is_community_rocblas_table("gfx1201", "5.4.0.ad84daa81c"));
 
@@ -67,10 +72,10 @@ int main() {
         std::string err;
         strata::prefill::rocblas_tuning::Table ok;
         CHECK(ok.load(path, t.arch, t.version, err));
-        CHECK(ok.rows().size() == 112);
+        CHECK(ok.rows().size() == (std::string(t.arch) == "gfx1031" ? 104u : 112u));
         strata::prefill::rocblas_tuning::Table other_version, other_arch;
         CHECK(!other_version.load(path, t.arch, "5.6.0.8d1ae90e", err));   // a non-matching rocBLAS build just does not load
-        CHECK(!other_arch.load(path, "gfx1031", t.version, err));
+        CHECK(!other_arch.load(path, "gfx1032", t.version, err));
     }
 
     // the dot product (device code): the build option decides; the intrinsics header carries the guard

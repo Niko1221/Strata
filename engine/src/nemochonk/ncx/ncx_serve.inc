@@ -282,21 +282,27 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
+    auto safe_lg = [&](int id) -> float {
+        const float v = lg[(size_t)id];
+        return std::isfinite(v) ? v : -1e30f;
+    };
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
+    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
     std::vector<double> p((size_t)n);
-    const double mx = lg[(size_t)idx[0]];
+    const double mx = safe_lg(idx[0]);
     double sum = 0;
-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((lg[(size_t)idx[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
+    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
     for (auto& v : p) v /= sum;
     int keep = n;
     if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
     if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
     double tot = 0;
     for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
     double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
     for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
     return idx[0];
@@ -687,6 +693,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
+            if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
@@ -695,6 +702,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         add_ckpt();  // end of prompt
         if (max_new == 0) {
+            if (e.pp_on) e.pp_end();
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);

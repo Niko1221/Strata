@@ -112,6 +112,18 @@ inline bool rewind_keep(const int32_t* live, int64_t live_n, const int64_t* prom
     return true;
 }
 
+/// --conversation-cache-park-gain N: whether a conversation of `live_n` tokens has advanced too little past
+/// its already-parked prefix (`park_held`, from ConversationCache::parked_prefix_tokens) to warrant a new
+/// snapshot.  False when N <= 0, no parked prefix exists (`park_held == 0`), `live_n` grew by at least N
+/// tokens, or the slot holds a BYIELD partial read (`partial`) whose prefill work must not be discarded.
+inline bool park_gain_skip(int64_t live_n, size_t park_held, int64_t park_gain, bool partial = false) {
+    if (partial || park_gain <= 0 || park_held == 0) return false;
+    if (live_n <= 0) return true;
+    const uint64_t ln = (uint64_t) live_n;
+    const uint64_t ph = (uint64_t) park_held;
+    return ln <= ph || (ln - ph) < (uint64_t) park_gain;
+}
+
 /// --prompt-cache-spread: the item whose removal leaves the smallest gap for its distance from the newest, so the kept
 /// points thin out geometrically towards the root and an edit d tokens before the end reads about d again.  `lens`:
 /// the chain's token counts.  Never the root, the newest or a pinned item; the tail rule first, as above.

@@ -1004,8 +1004,25 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
+ /* Untouched stale run config (settings_epoch.refresh === true, never hand-edited): automatically re-plan from current Strata defaults
+    reusing the files on disk (0 model re-downloads, preserving user_args, context, vision, data folder and chats) so auto-load, post-update
+    resume and direct loads pick up new release defaults without requiring uninstall/reinstall. Hand-edited configs (refresh !== true) stay untouched. */
+ async function refreshStaleUntouched(job,args,entry,config){
+  if(entry?.settings_epoch?.refresh!==true||entry?.custom===true||args?.firstLoad===true||args?.skipEpochRefresh===true)return false;
+  const fam=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model));
+  const size=fam?.sizes?.find(s=>s.id===args.model);
+  if(!fam||!size)return false;
+  const visionChoice=args.vision??(config.ui_vision_enabled===false?'no':(config.ui_vision_device??(config.vision||nativeStrataVisionShard(config)?'yes':'no')));
+  const ctxChoice=entry.context>0?entry.context:undefined;
+  job.summary='Updating saved model settings to Strata defaults…';job.details=undefined;emit();
+  try{
+   await install(job,{family:fam.family,model:size.model,...(ctxChoice?{context:ctxChoice}:{}),...(visionChoice?{vision:visionChoice}:{}),...(entry.kv?{kv:entry.kv}:{}),...(entry.lowRamMode&&entry.lowRamMode!=='auto'?{low_ram:entry.lowRamMode}:{}),...(config.ui_context_chosen===true?{contextChosen:true}:{}),loadAfter:false});
+   return true;
+  }catch{return false;}
+ }
  async function loadEngine(job,args){
-  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);let config=checkedSettingsConfig(readFileSync(configFile,'utf8'));if(packaged&&!isNativeStrata(config)){const engine=await control.engine();if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
+  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;let {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);let config=checkedSettingsConfig(readFileSync(configFile,'utf8'));if(packaged&&!isNativeStrata(config)){const engine=await control.engine();if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
+  if(await refreshStaleUntouched(job,args,entry,config)){if(job.state!=='running')return;({entry,path:configFile}=recordFile(args.model));config=checkedSettingsConfig(readFileSync(configFile,'utf8'));job.summary='Loading the model…';job.details=undefined;emit();}
   if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
   if(args.multiple&&instances.size>=8)throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
   /* Ling-3.2-Air's Expert skip chosen in this Load is saved with the model, as the Terminal's `--expert-skip` saves it (the pair in the args and in user_args), so it is still there after a restart and in the Terminal. A Load that carries no choice leaves the saved config alone. */

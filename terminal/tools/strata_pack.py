@@ -116,9 +116,17 @@ def tensor_entry(name, meta, tname, raw, seg_offset):
     base = seg_offset
 
     def put(b: bytes) -> dict:
+        # NO padding between a tensor's own planes (codes/scales/offsets): `weights.cpp`'s loader (the
+        # consumer of this layout) reads them as one tightly-packed span with zero gap, and `seg_offset`
+        # itself is not kept aligned across tensors either (`build()`'s `seg_base += len(blob)`, no rounding)
+        # - so an ALIGN pad here would only ever be relative to this tensor's own (arbitrary) start, not to
+        # any real file-offset alignment, and the engine side has no idea it exists. Issue #7295: a
+        # deliberately irregular row count (a synthetic PLE table sized to the sum of 16 primes) was the
+        # first tensor whose plane byte length was not already a multiple of `ALIGN`, so this had never
+        # actually inserted a gap before - and when it did, the engine's own loader correctly refused rather
+        # than read misaligned bytes, which is what `"the plane layout this loader built is not the one the
+        # index describes"` in weights.cpp is for.
         nonlocal body
-        pad = (-len(body)) % ALIGN
-        body += b"\0" * pad
         off = base + len(body)
         body += b
         return {"offset": off, "bytes": len(b)}

@@ -13,15 +13,19 @@
 #ifndef STRATA_XH16_DECL
 #define STRATA_XH16_DECL
 // STRATA_METAL_F16 (function constant 25): the window's x also as half planes, after the float planes and S16:
-// [3][plane] halves - raw (IQ4_XS), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
+// [3][plane] halves - raw (IQ4_XS / Q8_0 / Q6_K), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
 constant bool XH16 [[function_constant(25)]];
 constant bool xh16 = is_function_constant_defined(XH16) && XH16;
+constant bool XH16_RAW [[function_constant(26)]];
+constant bool xh16_raw_only = is_function_constant_defined(XH16_RAW) && XH16_RAW;
 static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, float v) {
     device half* xh = (device half*)(xp + 4 * plane + plane / 16);
-    const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
     xh[idx] = half(v);
-    xh[plane + idx] = half(v * q2b[jj & 3]);
-    xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    if (!xh16_raw_only) {
+        const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
+        xh[plane + idx] = half(v * q2b[jj & 3]);
+        xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    }
 }
 #endif
 

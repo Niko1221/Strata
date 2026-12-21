@@ -62,6 +62,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_ATTN_LANECELL", "1"},
 #endif
         {"STRATA_ATTN_MERGE_V2", "1"},
+        {"STRATA_ATTN_V3", "1"},
+        {"STRATA_SELECT_LONG", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
         {"STRATA_EXPDEC", "1"},
@@ -101,6 +103,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_PA_FAST", "1"},
         {"STRATA_SELECT_WMMA", "1"},
         {"STRATA_PF_GEMM", "1"},
+        {"STRATA_PF_HCDOWN", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_PF_FUSED", "1"},
         {"STRATA_PF_F16", "2"},

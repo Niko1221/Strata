@@ -324,6 +324,37 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertFalse(layer_split_of({"arch": "nemochonk", "gpu": [0, 1], "args": list(self.PACK_ARGS)}))
         self.assertTrue(layer_split_of({"arch": "qwen4", "gpu": [0, 1], "args": ["--native", "x"]}))
 
+    def test_dual_amd_windows_vram_lookup_uses_hip_order_and_single_gpu_is_noop(self):
+        from unittest import mock
+        from serve import telemetry as T
+        rx9070 = {"name": "AMD Radeon RX 9070 XT", "vram_bytes": int(15.92 * (1 << 30))}
+        r9700 = {"name": "AMD Radeon AI PRO R9700", "vram_bytes": int(31.86 * (1 << 30))}
+        # Single GPU -> _hip_names_for returns None (literal no-op)
+        with mock.patch.object(K.os, "name", "nt"), mock.patch.object(T, "windows_amd_cards", return_value=[rx9070]):
+            self.assertIsNone(K._hip_names_for({"backend": "hip"}))
+        # Dual AMD reversed registry vs HIP [R9700, RX 9070 XT]: card 0 resolves R9700 (31.86 GiB), not RX 9070 XT (15.92 GiB)
+        vram_by_name = {"AMD Radeon AI PRO R9700": int(31.86 * (1 << 30)), "AMD Radeon RX 9070 XT": int(15.92 * (1 << 30))}
+
+        class _FakeOff:
+            def ok(self):
+                return False
+
+        def fake_monitor(index=0, amd=False, hip_names=None):
+            order = hip_names or ["AMD Radeon RX 9070 XT", "AMD Radeon AI PRO R9700"]
+            mem = vram_by_name[order[index]]
+            return mock.Mock(ok=lambda: True, read=lambda: {"mem_total": mem})
+
+        cfg = {"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "C:/m/D.strata"}
+        with mock.patch.object(K.os, "name", "nt"), \
+                mock.patch.object(T, "windows_amd_cards", return_value=[r9700, rx9070]), \
+                mock.patch.object(T, "gpu_reader", side_effect=lambda *a, **k: _FakeOff()), \
+                mock.patch.object(T, "monitor_reader", side_effect=fake_monitor), \
+                mock.patch.object(K, "_lead_card", return_value=None), \
+                mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+            got = K.engine_args(cfg, exe="C:/engine/strata-nemochonk.exe", announce=False)
+        vram_gib = float(got[got.index("--vram-gib") + 1])
+        self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
+
 
 if __name__ == "__main__":
     unittest.main()

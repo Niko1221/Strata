@@ -104,7 +104,11 @@ int main(int argc, char** argv) {
         }
         std::vector<float> yref;
         std::vector<int> vars = {1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
-        if (q4) for (int v = 27; v <= 45; ++v) vars.push_back(v);
+        if (q4) {
+            for (int v = 27; v <= 45; ++v) vars.push_back(v);
+            vars.push_back(50);   // HIP: gemm4_lds_pf_kernel (n_in 2048); elsewhere, and for other shapes, it falls back to 21 / 26
+            vars.push_back(51);   // HIP: gemm4_lds_kernel (n_in up to 7168); likewise
+        }
         for (int var : vars) {
             strata::kernels::df2_gemm_variant(var);
             const int ncols = 8;

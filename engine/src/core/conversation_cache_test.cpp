@@ -36,6 +36,12 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     return s;
 }
 
+SavedConversation image(const std::vector<int32_t>& ids, bool cvec = true) {
+    SavedConversation s = image({}, cvec);
+    s.live.ids = ids;
+    return s;
+}
+
 struct ThrowingPool : SegmentPoolBudget {
     size_t idle = 0, reclaims = 0, expected_size = 0;
     uint64_t old_serial = 0, new_serial = 0;
@@ -234,6 +240,479 @@ void publication_allocation_failures() {
               "ordinary replacement can be retried after the pinned entry is taken");
         const auto inserted = cache.best(std::vector<int32_t>{10, 11, 20, 90}, {}, true);
         check(inserted.serial == serials.back() + 1, "ordinary refusal did not consume a serial");
+    }
+}
+
+void gdsf_eviction_policy() {
+    // 1. Fail-closed env parser and strict default-OFF contract.
+    check(!conv_cache_gdsf_flag(nullptr) && !conv_cache_gdsf_flag("") && !conv_cache_gdsf_flag("0") &&
+          !conv_cache_gdsf_flag("false") && !conv_cache_gdsf_flag("2") && !conv_cache_gdsf_flag("10") &&
+          !conv_cache_gdsf_flag(" 1") && !conv_cache_gdsf_flag("1 ") && conv_cache_gdsf_flag("1"),
+          "gdsf: env flag parser is strictly fail-closed on anything other than exact \"1\"");
+    {
+        ConversationCache def(size_t(1) << 20, 4);
+        check(def.gdsf_enabled() == conv_cache_gdsf_env(),
+              "gdsf: constructor initializes strictly from STRATA_CONV_CACHE_GDSF");
+        def.set_gdsf(false);
+        check(!def.gdsf_enabled(), "gdsf: set_gdsf(false) disables GDSF");
+        def.set_gdsf(true);
+        check(def.gdsf_enabled(), "gdsf: set_gdsf(true) enables GDSF");
+    }
+
+    auto make_tokens = [](int32_t tag, size_t n, const std::vector<int32_t>& prefix = {}) {
+        std::vector<int32_t> out = prefix;
+        out.reserve(prefix.size() + n);
+        for (size_t i = 0; i < n; ++i) out.push_back(tag * 1000000 + static_cast<int32_t>(i + 1));
+        return out;
+    };
+    auto make_conv = [&](std::vector<int32_t> ids, size_t extra_bytes,
+                         const std::vector<std::vector<int32_t>>& ck_ids = {}, bool cvec = true) {
+        SavedConversation s;
+        s.live.ids = std::move(ids);
+        s.live.gdn.assign(extra_bytes, 0x2a);
+        s.cvec = cvec;
+        for (const auto& cid : ck_ids) {
+            ConversationCheckpoint cp;
+            cp.ids = cid;
+            cp.gdn.assign(16, 0x11);
+            s.checkpoints.push_back(std::move(cp));
+        }
+        return s;
+    };
+    auto probe = [](const std::vector<int32_t>& ids) {
+        std::vector<int32_t> p = ids;
+        p.push_back(99999999);
+        return p;
+    };
+
+    // 2. W2: 32K parent + 5x 2K subagent burst (slots = 4).
+    // Default-OFF FIFO evicts the 32K parent on subagent 4; GDSF protects it across all 5 subagents.
+    {
+        const auto parent_ids = make_tokens(1, 32768);
+        auto run_w2 = [&](bool gdsf) {
+            ConversationCache c(size_t(512) << 20, 4);
+            c.set_gdsf(gdsf);
+            check(c.put(make_conv(parent_ids, 4096)), "gdsf W2: park 32K parent");
+            const uint64_t parent_serial = c.best(probe(parent_ids), {}, true).serial;
+            check(parent_serial != 0, "gdsf W2: parent serial found");
+            for (int i = 0; i < 5; ++i) {
+                const auto sub_ids = make_tokens(10 + i, 2048);
+                check(c.put(make_conv(sub_ids, 4096)), "gdsf W2: park 2K subagent");
+            }
+            return std::pair<bool, int64_t>(c.find(parent_serial) != nullptr,
+                                            c.best(probe(parent_ids), {}, true).tokens);
+        };
+        const auto fifo = run_w2(false);
+        const auto gdsf = run_w2(true);
+        check(!fifo.first && fifo.second == 0, "gdsf W2: default-OFF FIFO evicts 32K parent on 5x2K burst");
+        check(gdsf.first && gdsf.second == 32768,
+              "gdsf W2: GDSF retains 32K parent across full 5x2K subagent burst");
+    }
+
+    // 3. W3: 3x 24K warm-root branches (shared 8K root checkpoint + multi-turn 16K->24K growth) + 3x 2K lint checks (slots = 4).
+    // Default-OFF FIFO evicts branches B1 & B2; GDSF keeps all three 24K branches by unique-suffix cost + reuse decay.
+    {
+        const auto root = make_tokens(50, 8192);
+        const auto b1_mid = make_tokens(51, 8192, root);
+        const auto b2_mid = make_tokens(52, 8192, root);
+        const auto b3_mid = make_tokens(53, 8192, root);
+        const auto b1 = make_tokens(151, 8192, b1_mid);
+        const auto b2 = make_tokens(152, 8192, b2_mid);
+        const auto b3 = make_tokens(153, 8192, b3_mid);
+        auto run_w3 = [&](bool gdsf) {
+            ConversationCache c(size_t(512) << 20, 4);
+            c.set_gdsf(gdsf);
+            // Each branch grows across two turns (16K -> 24K), superseding its 16K snapshot and earning hits = 1.
+            check(c.put(make_conv(b1_mid, 4096, {root})) && c.put(make_conv(b1, 4096, {root, b1_mid})), "gdsf W3: park B1");
+            const uint64_t s1 = c.best(probe(b1), {}, true).serial;
+            check(c.put(make_conv(b2_mid, 4096, {root})) && c.put(make_conv(b2, 4096, {root, b2_mid})), "gdsf W3: park B2");
+            const uint64_t s2 = c.best(probe(b2), {}, true).serial;
+            check(c.put(make_conv(b3_mid, 4096, {root})) && c.put(make_conv(b3, 4096, {root, b3_mid})), "gdsf W3: park B3");
+            const uint64_t s3 = c.best(probe(b3), {}, true).serial;
+            for (int i = 0; i < 3; ++i) {
+                const auto lint = make_tokens(60 + i, 2048, root);
+                check(c.put(make_conv(lint, 4096)), "gdsf W3: park 2K lint check");
+            }
+            return (c.find(s1) != nullptr ? 1 : 0) + (c.find(s2) != nullptr ? 1 : 0) +
+                   (c.find(s3) != nullptr ? 1 : 0);
+        };
+        check(run_w3(false) == 1, "gdsf W3: default-OFF FIFO evicts two 24K branches during 3 lint checks");
+        check(run_w3(true) == 3, "gdsf W3: GDSF preserves all three 24K branches during 3 lint checks");
+    }
+
+    // 4. W7: Starvation control: abandoned 40K cold parent vs 4 active rotating 12K peers (slots = 4).
+    // Active peers resume (take -> append -> put) earning hits >= 1 (gamma = 0.90), while abandoned
+    // cold 40K parent stays hits = 0 (gamma = 0.60) and is evicted cleanly with zero starvation.
+    {
+        ConversationCache c(size_t(512) << 20, 4);
+        c.set_gdsf(true);
+        const auto abandoned = make_tokens(70, 40960);
+        check(c.put(make_conv(abandoned, 4096)), "gdsf W7: park abandoned 40K cold parent");
+        const uint64_t abandoned_serial = c.best(probe(abandoned), {}, true).serial;
+        std::vector<std::vector<int32_t>> peers;
+        for (int i = 0; i < 4; ++i) peers.push_back(make_tokens(71 + i, 12288));
+        // Park initial 3 peers (cache full: abandoned + P0 + P1 + P2).
+        for (int i = 0; i < 3; ++i) check(c.put(make_conv(peers[(size_t) i], 4096)), "gdsf W7: seed peer");
+        // Rotate active peers 2 rounds: each returning peer takes its prior state and appends 128 tokens.
+        for (int round = 0; round < 2; ++round) {
+            for (size_t i = 0; i < 4; ++i) {
+                const auto m = c.best(probe(peers[i]), {}, true);
+                if (m.tokens > 0) (void) c.take(m.index);
+                for (int t = 0; t < 128; ++t) peers[i].push_back(900000 + round * 1000 + static_cast<int32_t>(i) * 200 + t);
+                check(c.put(make_conv(peers[i], 4096)), "gdsf W7: re-park active peer");
+            }
+        }
+        check(c.find(abandoned_serial) == nullptr,
+              "gdsf W7: abandoned 40K cold parent decays and is evicted once active 12K peers rotate");
+        for (size_t i = 0; i < 4; ++i)
+            check(c.best(probe(peers[i]), {}, true).tokens == static_cast<int64_t>(peers[i].size()),
+                  "gdsf W7: all 4 active rotating 12K peers remain resident");
+    }
+
+    // 5. Dual-constraint byte-budget scoring (by_bytes = true) & evict_oldest / oldest_evictable_bytes parity.
+    {
+        // Budget = 10 MiB, slots = 8 (slot count NOT binding; byte budget IS binding).
+        ConversationCache c(size_t(10) << 20, 8);
+        c.set_gdsf(true);
+        const auto ids_compact = make_tokens(81, 4096);
+        const auto ids_bloated = make_tokens(82, 4096);
+        const auto ids_incoming = make_tokens(83, 4096);
+        // Park compact (512 KiB) first (older!), then bloated (6 MiB) second (newer!).
+        // Same token length; under byte pressure bloated has ~12x worse value/MiB so bloated must go first.
+        check(c.put(make_conv(ids_compact, size_t(512) << 10)), "gdsf bytes: park compact entry");
+        const uint64_t s_compact = c.best(probe(ids_compact), {}, true).serial;
+        check(c.put(make_conv(ids_bloated, size_t(6) << 20)), "gdsf bytes: park bloated entry");
+        const uint64_t s_bloated = c.best(probe(ids_bloated), {}, true).serial;
+        // oldest_evictable_bytes() must report the bloated victim's exact bytes before incoming arrives.
+        check(c.oldest_evictable_bytes() == c.find(s_bloated)->bytes(),
+              "gdsf bytes: oldest_evictable_bytes matches byte-scored GDSF victim");
+        // Incoming 5 MiB pushes total (6.5 + 5 = 11.5 MiB) over 10 MiB budget while slots (2 < 8) are free.
+        check(c.put(make_conv(ids_incoming, size_t(5) << 20)), "gdsf bytes: incoming fits after evicting bloated");
+        check(c.find(s_bloated) == nullptr && c.find(s_compact) != nullptr,
+              "gdsf bytes: byte-budget pressure evicts lower value-per-MiB bloated entry, keeps compact");
+
+        // Drain via evict_oldest() and verify oldest_evictable_bytes() matches exact freed bytes every step.
+        while (c.size() > 0) {
+            const size_t expected = c.oldest_evictable_bytes();
+            const size_t before = c.bytes();
+            check(expected > 0 && c.evict_oldest(), "gdsf bytes: evict_oldest succeeds while evictable");
+            check(before - c.bytes() == expected,
+                  "gdsf bytes: evict_oldest frees exact oldest_evictable_bytes() count");
+        }
+        check(c.oldest_evictable_bytes() == 0 && !c.evict_oldest(),
+              "gdsf bytes: empty cache reports 0 evictable bytes");
+    }
+
+    // 6. Pinned & guarded immunity, count_borrow() donor boost, evict sink, and clear() reset.
+    {
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        std::vector<int32_t> sunk_first_ids;
+        c.set_evict_sink([&](SavedConversation&& v) {
+            if (!v.live.ids.empty()) sunk_first_ids.push_back(v.live.ids.front());
+        });
+
+        // Tiny pinned entry (4 tokens) must NEVER be evicted even alongside 32K entries.
+        auto pinned_conv = make_conv(make_tokens(91, 4), 1024, {make_tokens(91, 2)});
+        pinned_conv.checkpoints[0].pinned = true;
+        check(c.put(std::move(pinned_conv)), "gdsf guard: park tiny pinned");
+        const uint64_t s_pinned = c.best(probe(make_tokens(91, 4)), {}, true).serial;
+
+        // Two equal-size 2K entries: donor D (older) and cold peer C (newer).
+        const auto donor_ids = make_tokens(92, 2048);
+        const auto cold_ids = make_tokens(93, 2048);
+        check(c.put(make_conv(donor_ids, 2048)), "gdsf guard: park donor D");
+        const uint64_t s_donor = c.best(probe(donor_ids), {}, true).serial;
+        check(c.put(make_conv(cold_ids, 2048)), "gdsf guard: park cold C");
+        const uint64_t s_cold = c.best(probe(cold_ids), {}, true).serial;
+
+        // Guard donor D + succeed borrow (count_borrow): boosts D's recency & hits.
+        c.guard(s_donor);
+        check(c.oldest_evictable_bytes() == c.find(s_cold)->bytes(),
+              "gdsf guard: oldest_evictable_bytes skips pinned and guarded entries");
+        c.unguard();
+        c.count_borrow();
+
+        // Park a 3rd unpinned entry (8K): pinned stays, boosted donor D stays, cold C is evicted to sink!
+        const auto big_ids = make_tokens(94, 8192);
+        check(c.put(make_conv(big_ids, 2048)), "gdsf guard: park 8K entry");
+        check(c.find(s_pinned) != nullptr && c.find(s_donor) != nullptr && c.find(s_cold) == nullptr,
+              "gdsf guard: pinned and borrowed donor survive while cold peer is evicted");
+        check(sunk_first_ids.size() == 1 && sunk_first_ids[0] == cold_ids.front(),
+              "gdsf guard: evict sink receives the exact GDSF victim");
+
+        // Guard-blocked check when only pinned + guarded remain in a 2-slot cache.
+        ConversationCache g2(size_t(512) << 20, 2);
+        g2.set_gdsf(true);
+        auto p2 = make_conv(make_tokens(95, 4), 1024, {make_tokens(95, 2)});
+        p2.checkpoints[0].pinned = true;
+        check(g2.put(std::move(p2)), "gdsf guard_blocked: park pinned");
+        check(g2.put(make_conv(make_tokens(96, 4), 1024)), "gdsf guard_blocked: park donor");
+        const uint64_t s_d2 = g2.best(probe(make_tokens(96, 4)), {}, true).serial;
+        g2.guard(s_d2);
+        check(!g2.make_room(1024) && g2.guard_blocked() && g2.size() == 2,
+              "gdsf guard_blocked: make_room refuses without evicting pinned or guarded donor");
+        g2.unguard();
+
+        check(c.clear() == 3 && c.size() == 0 && c.bytes() == 0,
+              "gdsf clear: clears entries and resets GDSF state cleanly");
+    }
+
+    // 7. Shared-root anti-false-positive in taken_ring_ + multimodal/cvec isolation + put_exchanged exception safety.
+    {
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto root = make_tokens(100, 4096);
+        const auto conv_a = make_tokens(101, 4096, root);
+        const auto sib_s = make_tokens(102, 2048, root);
+        const auto peer_p = make_tokens(103, 2048, root);
+        const auto peer_q = make_tokens(104, 2048, root);
+        const auto peer_r = make_tokens(105, 2048, root);
+        // Park A with a single shared root checkpoint, then take A (records taken_ring_ for A's full 8K live only).
+        check(c.put(make_conv(conv_a, 2048, {root})), "gdsf anti-fp: park A");
+        const auto ma = c.best(probe(conv_a), {}, true);
+        (void) c.take(ma.index);
+        // Park unrelated sibling S sharing only `root` (must stay hits = 0!), then equal-length peers P, Q.
+        check(c.put(make_conv(sib_s, 2048)), "gdsf anti-fp: park sibling S");
+        const uint64_t ss = c.best(probe(sib_s), {}, true).serial;
+        check(c.put(make_conv(peer_p, 2048)), "gdsf anti-fp: park peer P");
+        const uint64_t sp = c.best(probe(peer_p), {}, true).serial;
+        check(c.put(make_conv(peer_q, 2048)), "gdsf anti-fp: park peer Q");
+        // Now 4th entry R arrives: because S did NOT falsely inherit A's taken hit, S (oldest, hits=0) is evicted before P!
+        check(c.put(make_conv(peer_r, 2048)), "gdsf anti-fp: trigger eviction");
+        check(c.find(ss) == nullptr && c.find(sp) != nullptr,
+              "gdsf anti-fp: taking A does not falsely grant reuse credit to sibling S sharing only root");
+    }
+    {
+        // Multimodal imgs & cvec isolation in unique-token computation:
+        // An entry with cvec=false (or different imgs) must NOT zero out unique_tokens of a cvec=true entry.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto ids_long = make_tokens(110, 16384);
+        auto long_true = make_conv(ids_long, 2048, {}, true);
+        auto long_false = make_conv(ids_long, 2048, {}, false);
+        auto short_true = make_conv(make_tokens(111, 512), 2048, {}, true);
+        check(c.put(std::move(long_true)), "gdsf iso: park long cvec=true");
+        const uint64_t s_long_t = c.best(probe(ids_long), {}, true).serial;
+        check(c.put(std::move(long_false)), "gdsf iso: park long cvec=false");
+        check(c.put(std::move(short_true)), "gdsf iso: park short cvec=true");
+        const uint64_t s_short = c.best(probe(make_tokens(111, 512)), {}, true).serial;
+        check(c.put(make_conv(make_tokens(112, 8192), 2048, {}, true)), "gdsf iso: evict shortest");
+        check(c.find(s_long_t) != nullptr && c.find(s_short) == nullptr,
+              "gdsf iso: cvec=false duplicate does not cancel unique_tokens of cvec=true entry");
+    }
+    {
+        // P2-2a: Differing ConversationImageKey (`imgs`) isolation in unique-token computation:
+        // Two entries with identical token IDs & cvec=true but distinct image hashes must NOT cancel each other.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto ids_long = make_tokens(113, 16384);
+        const std::vector<ConversationImageKey> img_a{{10, UINT64_C(0x1111222233334444)}};
+        const std::vector<ConversationImageKey> img_b{{10, UINT64_C(0x9999aaaabbbbcccc)}};
+        auto long_a = make_conv(ids_long, 2048);
+        long_a.live.imgs = img_a;
+        auto long_b = make_conv(ids_long, 2048);
+        long_b.live.imgs = img_b;
+        auto short_plain = make_conv(make_tokens(114, 512), 2048);
+        check(c.put(std::move(long_a)), "gdsf imgs iso: park long img_a");
+        const uint64_t s_img_a = c.best(probe(ids_long), img_a, true).serial;
+        check(c.put(std::move(long_b)), "gdsf imgs iso: park long img_b");
+        check(c.put(std::move(short_plain)), "gdsf imgs iso: park short plain");
+        const uint64_t s_short = c.best(probe(make_tokens(114, 512)), {}, true).serial;
+        check(c.put(make_conv(make_tokens(115, 8192), 2048)), "gdsf imgs iso: evict shortest");
+        check(c.find(s_img_a) != nullptr && c.find(s_short) == nullptr,
+              "gdsf imgs iso: differing ConversationImageKey does not cancel unique_tokens");
+    }
+#ifdef STRATA_WITH_LOOP
+    {
+        // P2-2b: STRATA_WITH_LOOP `loop_key` isolation in gdsf_score and taken_ring_.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto ids_long = make_tokens(116, 16384);
+        auto long_k0 = make_conv(ids_long, 2048);
+        long_k0.loop_key = 0;
+        auto long_k2 = make_conv(ids_long, 2048);
+        long_k2.loop_key = 2;
+        auto short_k0 = make_conv(make_tokens(117, 512), 2048);
+        short_k0.loop_key = 0;
+        check(c.put(std::move(long_k0)), "gdsf loop iso: park long loop_key=0");
+        const uint64_t s_k0 = c.best(probe(ids_long), {}, true, 0).serial;
+        check(c.put(std::move(long_k2)), "gdsf loop iso: park long loop_key=2");
+        check(c.put(std::move(short_k0)), "gdsf loop iso: park short loop_key=0");
+        const uint64_t s_short = c.best(probe(make_tokens(117, 512)), {}, true, 0).serial;
+        auto inc = make_conv(make_tokens(118, 8192), 2048);
+        inc.loop_key = 0;
+        check(c.put(std::move(inc)), "gdsf loop iso: evict shortest");
+        check(c.find(s_k0) != nullptr && c.find(s_short) == nullptr,
+              "gdsf loop iso: different loop_key duplicate does not cancel unique_tokens");
+
+        // Taking a loop_key=2 entry must not grant reuse credit to a loop_key=0 entry with identical tokens.
+        ConversationCache c2(size_t(512) << 20, 3);
+        c2.set_gdsf(true);
+        const auto shared_ids = make_tokens(119, 2048);
+        auto lk2 = make_conv(shared_ids, 2048);
+        lk2.loop_key = 2;
+        check(c2.put(std::move(lk2)), "gdsf loop taken: park loop_key=2");
+        (void) c2.take(0);
+        auto lk0 = make_conv(shared_ids, 2048);
+        lk0.loop_key = 0;
+        check(c2.put(std::move(lk0)), "gdsf loop taken: park loop_key=0");
+        const uint64_t s_lk0 = c2.best(probe(shared_ids), {}, true, 0).serial;
+        check(c2.put(make_conv(make_tokens(121, 2048), 2048)), "gdsf loop taken: park newer peer 1");
+        const uint64_t s_p1 = c2.best(probe(make_tokens(121, 2048)), {}, true, 0).serial;
+        check(c2.put(make_conv(make_tokens(122, 2048), 2048)), "gdsf loop taken: park newer peer 2");
+        check(c2.put(make_conv(make_tokens(123, 2048), 2048)), "gdsf loop taken: evict oldest hits=0");
+        check(c2.find(s_lk0) == nullptr && c2.find(s_p1) != nullptr,
+              "gdsf loop taken: taken loop_key=2 does not grant reuse credit to loop_key=0");
+    }
+#endif
+    {
+        // P1-1: Public drop_superseded() followed by put() (the generate.cpp park_source() call sequence)
+        // must preserve reuse hit history into the newly parked continuation.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto turn1 = make_tokens(124, 2048);
+        auto turn2 = turn1;
+        turn2.push_back(55555);
+        check(c.put(make_conv(turn1, 2048)), "gdsf pub drop_superseded: park turn1");
+        std::vector<size_t> gone;
+        check(c.drop_superseded(turn2, {}, {}, true, &gone) == 1 && gone.size() == 1,
+              "gdsf pub drop_superseded: public call drops turn1 before put");
+        check(c.put(make_conv(turn2, 2048)), "gdsf pub drop_superseded: park turn2 after public drop_superseded");
+        const uint64_t s_turn2 = c.best(probe(turn2), {}, true).serial;
+        // Park two newer cold peers of equal length; then trigger eviction.
+        // Because turn2 inherited hits = 1 from public drop_superseded(), cold peer 1 must be evicted instead!
+        const auto cold1 = make_tokens(125, 2049);
+        const auto cold2 = make_tokens(126, 2049);
+        check(c.put(make_conv(cold1, 2048)), "gdsf pub drop_superseded: park cold1");
+        const uint64_t s_cold1 = c.best(probe(cold1), {}, true).serial;
+        check(c.put(make_conv(cold2, 2048)), "gdsf pub drop_superseded: park cold2");
+        check(c.put(make_conv(make_tokens(127, 2049), 2048)), "gdsf pub drop_superseded: trigger eviction");
+        check(c.find(s_turn2) != nullptr && c.find(s_cold1) == nullptr,
+              "gdsf pub drop_superseded: turn2 retains hits=1 across public drop_superseded() + put()");
+    }
+    {
+        // P1-2: Explicit count_borrow(serial) credits unguarded borrows AND overrides stale last_guarded_.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto d_unguarded = make_tokens(128, 2048);
+        const auto d_stale = make_tokens(129, 2048);
+        const auto peer = make_tokens(131, 2048);
+        check(c.put(make_conv(d_unguarded, 2048)), "gdsf count_borrow(serial): park unguarded donor");
+        const uint64_t s_unguarded = c.best(probe(d_unguarded), {}, true).serial;
+        check(c.put(make_conv(d_stale, 2048)), "gdsf count_borrow(serial): park stale-guard peer");
+        const uint64_t s_stale = c.best(probe(d_stale), {}, true).serial;
+        check(c.put(make_conv(peer, 2048)), "gdsf count_borrow(serial): park newest peer");
+        // Simulate an aborted guard on d_stale (no borrow), followed by an unguarded borrow on d_unguarded.
+        c.guard(s_stale);
+        c.unguard();
+        c.count_borrow(s_unguarded);
+        // Trigger eviction: d_unguarded (credited explicitly!) must survive while d_stale (cold hits=0) goes!
+        check(c.put(make_conv(make_tokens(132, 4096), 2048)), "gdsf count_borrow(serial): trigger eviction");
+        check(c.find(s_unguarded) != nullptr && c.find(s_stale) == nullptr,
+              "gdsf count_borrow(serial): explicit serial credits unguarded donor and ignores stale guard");
+    }
+    {
+        // P2-1: High-hit (hits = 8) abandoned long-context (128K) entry must decay past age > 64 (cap 512)
+        // and be evicted cleanly rather than flooring above active short conversations.
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        auto hot = make_tokens(133, 131072);
+        check(c.put(make_conv(hot, 4096)), "gdsf P2-1: park 128K hot entry");
+        for (int r = 0; r < 8; ++r) {
+            (void) c.take(0);
+            hot.push_back(700000 + r);
+            check(c.put(make_conv(hot, 4096)), "gdsf P2-1: boost hot entry to hits=8");
+        }
+        const uint64_t s_hot = c.best(probe(hot), {}, true).serial;
+        // Now abandon `hot` and stream 160 active short 256-token conversations (pushing age(hot) well past 64).
+        for (int i = 0; i < 160; ++i) {
+            check(c.put(make_conv(make_tokens(200 + i, 256), 1024)), "gdsf P2-1: stream active short conv");
+        }
+        check(c.find(s_hot) == nullptr,
+              "gdsf P2-1: abandoned hits=8 128K entry decays past age>64 and is evicted cleanly");
+    }
+    {
+        // put_exchanged strong exception safety under GDSF + ThrowingPool.
+        constexpr size_t budget = size_t(1) << 20, held = 256;
+        ThrowingPool pool;
+        ConversationCache c(budget, 4);
+        c.set_gdsf(true);
+        const auto base_ids = make_tokens(120, 1024);
+        check(c.put(make_conv(base_ids, 512)), "gdsf exch: park base");
+        const uint64_t base_serial = c.best(probe(base_ids), {}, true).serial;
+        auto ext_ids = base_ids;
+        ext_ids.push_back(777);
+        auto repl = make_conv(ext_ids, 512);
+        pool.idle = budget; pool.cache = &c; pool.expected_size = 2;
+        pool.old_serial = base_serial; pool.new_serial = base_serial + 1;
+        c.set_pool(&pool);
+        bool threw = false;
+        try { (void) c.put_exchanged(std::move(repl), held); }
+        catch (const std::bad_alloc&) { threw = true; }
+        check(threw && c.size() == 1 && c.find(base_serial) != nullptr,
+              "gdsf exch: ThrowingPool failure rolls back cleanly under GDSF");
+        c.set_pool(nullptr);
+        check(c.put_exchanged(std::move(repl), held) && c.size() == 1 && c.superseded() == 1,
+              "gdsf exch: retry succeeds and supersedes base cleanly under GDSF");
+    }
+
+    // 8. FakePool invariance under GDSF across 200 deterministic mixed ops + 128K-token O(1) smoke.
+    {
+        struct PoolStub : SegmentPoolBudget {
+            size_t idle = 0, shrinks = 0;
+            size_t idle_bytes() const override { return idle; }
+            size_t shrink(size_t want) override {
+                ++shrinks;
+                const size_t g = want < idle ? want : idle;
+                idle -= g;
+                return g;
+            }
+        };
+        constexpr size_t budget = 64000;
+        ConversationCache plain(budget, 4), pooled(budget, 4);
+        plain.set_gdsf(true);
+        pooled.set_gdsf(true);
+        PoolStub pool;
+        pooled.set_pool(&pool);
+        uint64_t rng = 0x51a7a9d5fULL;
+        auto next = [&] { rng = rng * 6364136223846793005ULL + 1442695040888963407ULL; return rng >> 32; };
+        for (int step = 0; step < 200; ++step) {
+            pool.idle = static_cast<size_t>(next() % (budget * 2));
+            const int op = static_cast<int>(next() % 5);
+            if (op < 3) {
+                const size_t len = static_cast<size_t>(64 + (next() % 512));
+                const size_t pad = static_cast<size_t>(512 + (next() % 18000));
+                const auto ids = make_tokens(130 + static_cast<int32_t>(next() % 12), len);
+                const bool a = plain.put(make_conv(ids, pad));
+                const bool b = pooled.put(make_conv(ids, pad));
+                check(a == b, "gdsf pool invariance: put decision identical with and without pool");
+            } else if (op == 3 && plain.size() > 0) {
+                const size_t idx = static_cast<size_t>(next() % plain.size());
+                (void) plain.take(idx);
+                (void) pooled.take(idx);
+            } else {
+                check(plain.oldest_evictable_bytes() == pooled.oldest_evictable_bytes(),
+                      "gdsf pool invariance: oldest_evictable_bytes identical");
+                check(plain.evict_oldest() == pooled.evict_oldest(),
+                      "gdsf pool invariance: evict_oldest identical");
+            }
+            check(plain.size() == pooled.size() && plain.bytes() == pooled.bytes() &&
+                  plain.evictions() == pooled.evictions(),
+                  "gdsf pool invariance: size/bytes/evictions match after every op");
+        }
+        check(pool.shrinks > 0, "gdsf pool invariance: pool was exercised");
+
+        // 128K-token O(1) fingerprint smoke test.
+        ConversationCache big(size_t(512) << 20, 2);
+        big.set_gdsf(true);
+        const auto huge = make_tokens(150, 131072);
+        check(big.put(make_conv(huge, 4096)), "gdsf 128K: park 128K conversation");
+        auto taken = big.take(0);
+        auto cont = huge;
+        cont.push_back(42);
+        check(big.put(make_conv(cont, 4096)) && big.best(probe(cont), {}, true).tokens == 131073,
+              "gdsf 128K: O(1) fingerprint matches 128K continuation cleanly");
     }
 }
 }
@@ -550,6 +1029,33 @@ int main() {
         check(cache.size() == 0 && cache.bytes() == 0 && cache.retained_bytes() == 0, "clear() leaves nothing parked");
         check(cache.best(std::vector<int64_t>{1, 2, 3, 4}, {}, true).tokens == 0, "a cleared cache matches nothing");
         check(cache.clear() == 0, "clear() on an empty cache");
+    }
+    {   // #2255: every slot holds a conversation with the same pinned prefix (a client that pins its prompt on every
+        // request): a new one still parks, the oldest pinned conversation leaves, the newest holder keeps the prefix
+        auto pin = [&](std::initializer_list<int32_t> ids) {
+            auto c = image(ids);
+            c.checkpoints.push_back(ConversationCheckpoint{});
+            c.checkpoints.back().ids = {1, 2};
+            c.checkpoints.back().pinned = true;
+            c.checkpoints.back().gdn.resize(64, 1);
+            c.checkpoints.push_back(ConversationCheckpoint{});   // its own deeper checkpoint, like a real turn
+            c.checkpoints.back().ids = std::vector<int32_t>(ids);
+            c.checkpoints.back().gdn.resize(64, 2);
+            return c;
+        };
+        const size_t pb = pin({1, 2, 3}).bytes();
+        ConversationCache full(pb * 4, 3);
+        check(full.put(pin({1, 2, 3})) && full.put(pin({1, 2, 4})) && full.put(pin({1, 2, 5})) && full.size() == 3,
+              "#2255: three pinned conversations fill the slots");
+        check(full.put(pin({1, 2, 6})) && full.size() == 3 && full.evictions() == 1,
+              "#2255: a fourth pinned one still parks: the oldest pinned conversation leaves");
+        check(full.best(std::vector<int64_t>{1, 2, 3}, {}, true).tokens == 2, "#2255: the oldest is gone, the pinned prefix is still found");
+        check(full.best(std::vector<int64_t>{1, 2, 6, 9}, {}, true).tokens == 3, "#2255: the newest pinned conversation is found whole");
+        check(full.put(image({7, 8, 9})) && full.size() == 3 && full.evictions() == 2, "#2255: an unpinned one also gets a slot");
+        check(full.evictable_bytes() == full.bytes() - pin({1, 2, 6}).bytes(), "#2255: everything but the newest pinned holder may go");
+        while (full.evict_oldest()) {}
+        check(full.size() == 1 && full.best(std::vector<int64_t>{1, 2, 6, 9}, {}, true).tokens == 3,
+              "#2255: the newest pinned holder is the one that is never evicted");
     }
     {
         auto s = image({1, 2, 3});
@@ -1172,6 +1678,51 @@ int main() {
         ConversationCache plain(one, 4);
         check(plain.put(image({1,2,3})) && plain.put(image({4,5,6})) && plain.size() == 1, "without a sink: evicted as before");
     }
+    {   // an agent conversation: each turn's snapshot ends in the reply as generated, the client re-renders it in the next prompt
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        auto seq = [](int32_t from, int32_t to) { std::vector<int32_t> v; for (int32_t i = from; i < to; ++i) v.push_back(i); return v; };
+        auto cat = [](std::vector<int32_t> a, const std::vector<int32_t>& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+        const auto root = seq(1, 41), body1 = seq(100, 180);   // system prompt (root checkpoint) + turn-1 prompt
+        // turn 1 snapshot: prompt body1, reply R1 as generated; checkpoints: root, a periodic one inside the body, one in the reply
+        SavedConversation t1 = image(cat(cat(root, body1), seq(500, 520)));
+        t1.checkpoints = {cp(root), cp(cat(root, seq(100, 140))), cp(cat(cat(root, body1), seq(500, 510)))};
+        // turn 2 prompt: the same prompt, the reply re-rendered (different tokens), a tool result; its chain holds root + periodic
+        const auto p2 = cat(cat(cat(root, body1), seq(600, 620)), seq(700, 730));
+        const std::vector<ConversationCheckpoint> chain2{cp(root), cp(cat(root, seq(100, 140)))};
+        ConversationCache a(1 << 20, 4);
+        check(a.put(std::move(t1)) && a.size() == 1, "agent: turn 1 parked");
+        std::vector<size_t> gone;
+        check(a.drop_superseded(p2, {}, chain2, true, &gone) == 1 && gone.size() == 1 && a.size() == 0,
+              "agent: the older snapshot (reply re-rendered, deepest checkpoint inside it) is superseded");
+        // pure extension still drops
+        ConversationCache b(1 << 20, 4);
+        check(b.put(image({1, 2, 3, 4})) && b.drop_superseded({1, 2, 3, 4, 5, 6}, {}, {}, true) == 1 && b.size() == 0,
+              "pure prefix extension is superseded");
+        // a different conversation on the same system prompt (and a different one diverging early) is kept
+        ConversationCache c2(1 << 20, 4);
+        SavedConversation other = image(cat(cat(root, seq(900, 980)), seq(500, 520)));
+        other.checkpoints = {cp(root), cp(cat(root, seq(900, 940)))};
+        check(c2.put(std::move(other)), "agent: another conversation parked");
+        check(c2.drop_superseded(p2, {}, chain2, true) == 0 && c2.size() == 1, "two conversations on one system prompt both stay");
+        // early divergence (a timestamp inside the system prompt): nothing of the old snapshot follows the new prompt
+        auto early = p2; early[3] = 9999;
+        SavedConversation t1b = image(cat(cat(root, body1), seq(500, 520)));
+        t1b.checkpoints = {cp(root), cp(cat(root, seq(100, 140)))};
+        ConversationCache d(1 << 20, 4);
+        check(d.put(std::move(t1b)) && d.drop_superseded(early, {}, {cp(std::vector<int32_t>(early.begin(), early.begin() + 40))}, true) == 0,
+              "early divergence cannot be told from another conversation: kept");
+        // images below the held checkpoint must agree; a differing steering mode is isolated
+        ConversationCache e2(1 << 20, 4);
+        SavedConversation t1c = image(cat(cat(root, body1), seq(500, 520)));
+        t1c.cvec = false;
+        t1c.checkpoints = {cp(root), cp(cat(root, seq(100, 140)))};
+        check(e2.put(std::move(t1c)) && e2.drop_superseded(p2, {}, chain2, true) == 0, "steering mode is isolated");
+        // the chain does not hold the checkpoint: kept
+        ConversationCache f(1 << 20, 4);
+        SavedConversation t1d = image(cat(cat(root, body1), seq(500, 520)));
+        t1d.checkpoints = {cp(root), cp(cat(root, seq(100, 140)))};
+        check(f.put(std::move(t1d)) && f.drop_superseded(p2, {}, {cp(root)}, true) == 0, "a checkpoint the chain lacks keeps the snapshot");
+    }
     {
         // #4420: a batch slot's chain holds one checkpoint (its admission's): parking it must not drop (#342) the main session's copy of the
         // same conversation that also holds the root a sibling borrows from (an agent's system prompt and tools) - supersedes_richer()
@@ -1298,5 +1849,6 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
