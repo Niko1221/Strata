@@ -480,6 +480,13 @@ public:
                        std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
             throw std::runtime_error("VRAM-only inference excludes diagnostic readback");
         const bool routed = placement && !placement->julietta_layer0.empty();
+        if (const char* tk = std::getenv("STRATA_MUSE_TOP_K"); tk && *tk) {
+            const int v = std::atoi(tk);
+            if (v >= 1 && v < int(g.n_expert)) top_k_ = v;
+        }
+        if (top_k_ > 0)
+            std::fprintf(stderr, "CUDA %d Muse opt-in sparse MoE Top-%d/%lld active\n",
+                         dev_, top_k_, (long long) g.n_expert);
         if (routed && (N != 6656 || (FF != 5120 && FF != 4992) || g.n_layers != 52 ||
                        g.n_expert != 4 || g.n_expert_used != 4))
             throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K or Q8_0 MoE-4 layout");
@@ -523,7 +530,7 @@ public:
                 if (L.fixed_route.experts.empty())
                     L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
                 const auto dn = t("ffn_down_exps.weight");
-                if (!(l == 0 && routed) && !L.fixed_route.experts.empty() && N <= 6656 && FF > 0 && FF <= 5120 && FF % 256 == 0 &&
+                if (!(l == 0 && routed) && !top_k_ && !L.fixed_route.experts.empty() && N <= 6656 && FF > 0 && FF <= 5120 && FF % 256 == 0 &&
                     !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
                     L.compact = compact_down(w, dn, L.down_exps);
                 if (L.compact && !std::getenv("STRATA_MUSE_SEPARATE_GATE_UP"))
@@ -611,7 +618,7 @@ public:
             !std::getenv("STRATA_MUSE_SERIAL_PREFILL") && !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
             !std::getenv("STRATA_MUSE_GLIMMER_DUMP") && !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
             std::all_of(stream_order_.begin(), stream_order_.end(), [](const auto* m) { return directly_addressable(m->tier); }) &&
-            std::none_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.julietta || (l.moe && !l.paired); })) {
+            std::none_of(layers_.begin(), layers_.end(), [this](const Layer& l) { return l.julietta || (l.moe && !l.paired && !top_k_); })) {
             const int requested = requested_prefill_rows();
             batch_ = std::min(requested, int(kDefaultPrefillRows));
             size_t free_bytes, total_bytes;
@@ -1513,6 +1520,48 @@ private:
                 done(L.down_exps);
                 prefetch_next();
 #endif
+            } else if (L.moe && top_k_ > 0 && !L.fixed_route.experts.empty()) {
+                // Opt-in Top-K sparse MoE execution (STRATA_MUSE_TOP_K=1|2|3): reads only top_k_/4
+                // of FFN expert weights for both prefill (q4_tc32) and decode (iq_mmvq), 100% CUDA-graph safe.
+                const GpuMat& G = use(L.gate_exps);
+                const GpuMat& U = use(L.up_exps);
+                const GpuMat& Dn = use(L.down_exps);
+                const float w_scale = 1.0f / float(top_k_);
+                const long long total_ff = (long long) rows * FF;
+                const long long total_n = (long long) rows * N;
+                for (int i = 0; i < top_k_; ++i) {
+                    int64_t shared_h = 0;
+                    const int64_t e = L.fixed_route.experts[size_t(i)];
+                    gemv_rows(G, h_, fg_, e * FF, FF, &shared_h, rows, stream);
+                    gemv_rows(U, h_, fu_, e * FF, FF, &shared_h, rows, stream);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                    if (fused_ops_ && !audit_q4_ && Dn.type >= 0 && FF % 32 == 0) {
+                        k_swiglu_q8_1<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                            fg_, fu_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_ff);
+                        packed_current_ = false;
+                        int64_t prequant = FF;
+                        gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, &prequant, rows, stream);
+                    } else
+#endif
+                    {
+                        k_swiglu<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(fg_, fu_, (int) total_ff);
+                        gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, nullptr, rows, stream);
+                    }
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                    if (i == 0) {
+                        if (top_k_ > 1)
+                            k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                fd_, nullptr, w_scale, total_n);
+                    } else {
+                        k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                            fd_, aout_, w_scale, total_n);
+                    }
+#endif
+                }
+                done(L.gate_exps);
+                done(L.up_exps);
+                done(L.down_exps);
+                prefetch_next();
             } else if (L.moe) {
                 Routing dynamic;
                 const bool fixed = !L.fixed_route.experts.empty();
@@ -2469,6 +2518,7 @@ private:
     bool graph_input_ = false, packed_ids_ = false, prompt_tail_ = false;
     bool audit_q4_ = false;
     bool fused_ops_ = false, gqa_attn_ = false;
+    int top_k_ = 0;
     bool q4_tc32_ = false, logged_tc32_ = false, pdl_ = false;
     MusePdlContext pdl_ctx_;
     bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;

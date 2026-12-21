@@ -92,26 +92,16 @@
       - Pelican (180 in): Prefill **`664.45 tok/s`** (+10.1%, 新記録) / Decode **`30.79 tok/s`**
     - パリティ検証（リファレンス vs Full Opt `29/23`）: 128 tok 生成で Pi prefix `86/128`・Pelican `74/128`・Pagoda `10/128`（FP16-TC + `exp2f` による1 ULP丸め差のみ、厳密一致時は `STRATA_MUSE_ATTN_FP32=1` / 既定経路を使用）。
     - 注: `mm_q4k_tc32_smem64` のダブルバッファ化（11.2 KiB）は占有率低下で Pagoda 889 tok/s に悪化したため実測に基づき棄却し、5.6 KiB 版を維持。
-- **完了済み（08:15 JST 時点）**:
-  - SemVer を `0.13.1` → `0.13.2` へ統一更新完了（`VERSION`, `CONTROL_VERSION`, `Cargo.toml`, `Cargo.lock`, `app/desktop/package*.json`, `app/host/package*.json`, `docs/data/release.json` (`additional_assets` 含む), `AGENTS.md`, `full_installer.nsi`）。
-  - リリース・バージョン整合テスト全件合格:
-    - `release_manifest.py --check` → `ok (0.13.2, engine 0.13.2)`
-    - `bump_hakua_product_version.py --check` → `OK product sources match 0.13.2`
-    - `manual_windows_gate.py --manifest docs/data/release.json --candidate` → `Candidate declaration matches v0.13.2`
-    - `tools/release/test_manual_windows_gate.py` → `31 tests OK (1 Windows symlink skip)`
-    - `tools/release/test_updater_gate.py` → `5 tests OK`
-    - `pytest` semver/manifest スイート → `62 passed in 17.32s`
-  - 8言語 README（`README.md`, `README.ja.md`, `README.de.md`, `README.es.md`, `README.fr.md`, `README.pl.md`, `README.pt-BR.md`, `README.zh-CN.md`）を `v0.13.2` および最新実測ベンチへリライト完了。
-  - **オラクル Deep Research（一次資料照合・クリーンルーム原則）**:
-    - Basalt (`jesdga95/basalt`): SM120 ゼロドアベル PDL 連鎖・レジスタ常駐融合 RMSNorm → `muse_pdl.cuh` / `pdl.hpp` / `ink_pdl.cuh` / `nc_pdl.cuh` / `muse_fused_ops.cuh` 実装済み。
-    - Project Maya (`mw00/project-maya`): 512K–1M スパース索引・ホストマップ埋込階層・多GPUパイプライン検証 → `--host-map-embedding` (`29/23`・`31/21` Roofline) / `STRATA_MUSE_VERIFY_PIPELINE=1` / `STRATA_MUSE_DSE1_2GRAM=1` 実装済み。
-    - YASAKANI (`yasakani-dev/yasakani`): cuBLAS 非依存モデル特化カスタム CUDA カーネル・多段先読み → `mm_q4k_tc32_smem64` / `muse_flash_attn4_tc_gqa16` / `muse_flash_decode_gqa16` 実装済み（4-bit KV 圧縮はキャッシュ契約変更を伴う次期課題）。
-  - **Julietta NN 先読みドラフト確認**: `C:\Strata\Dev\tmp\julietta_draft_out\proposal.mgd` (134,284 bytes, Julietta 0.2.0 CUDA 学習済み) の存在を確認。統合エンジン完了後に高マージン閾値（`STRATA_MUSE_DRAFT_FLOOR=4.0/6.0` + `STRATA_MUSE_QSA_DRAFT=1`）で実測＆モデル永続配置を実施予定。
-- **実行中**:
-  - 統合エンジン `strata.exe` (`0.13.2`, `-DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_ENABLE_Q38=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON`, `sm_86;sm_120`, `-j 4`) を `C:\Strata\Dev\output\muse-opt-build` でビルド中 (`task-252`)。
-- **次のステップ（順番）**:
-  1. `task-252` 完了後、`strata.exe --families`・`check_no_mmq.py` を検証し、`C:\Strata\Dev\engine-local\strata.exe` へ上書きインストール。
-  2. Julietta NN (`proposal.mgd`, `STRATA_MUSE_DRAFT_FLOOR=4.0/6.0`, `STRATA_MUSE_QSA_DRAFT=1`) の統合 `strata.exe --family muse-glimmer` 実測＆永続配置。
-  3. **GUI (`app/host` + `app/desktop` Tauri) & CLI/Control (`terminal/`)** をビルドし、`C:\Strata\Apps\Strata-app-0.13.2` / `C:\Strata\Dev\control` へ上書きインストール。
-  4. クリーンな変更ファイルのみを `main` にコミット＆プッシュ。
-  5. リリースワークフロー最終確認および実装ログ最終更新。
+- **完了済み（08:48 JST 最終完了状態）**:
+  - SemVer を `0.13.1` → `0.13.2` へ統一更新完了、全リリース・バージョンテスト合格（`release_manifest.py` / `bump_hakua_product_version.py` / `manual_windows_gate.py` 31件 + updater 5件 + pytest 62件）。
+  - 猫耳はくあ v0.13.2 実測ベンチマーク紹介画像を生成・目視確認し `docs/assets/strata_hakua_v0_13_2_banner.png` (1344×756 PNG) へ保存、全8言語 README を更新完了。
+  - **全11ファミリー統合エンジン `strata.exe` (`0.13.2`)**（`qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo`）をビルド・上書きインストール完了（`C:\Strata\Dev\engine-local\strata.exe` 418,708,480 bytes、`strata-muse-glimmer.exe` 45,942,272 bytes）。
+  - **GUI (`strata-desktop.exe` v0.13.2 7.74 MB + `app/host` dist/server) & CLI/Control (`terminal/` v0.13.2)** をビルド・上書きインストール完了（`C:\Strata\Apps\Strata-app-0.13.1-stage97\` & `C:\Strata\Dev\control\`、`strata 0.13.2 (build 0.13.2)` 起動確認済み）。
+  - **オプトイン Top-K スパース MoE (`STRATA_MUSE_TOP_K=1|2|3`)**（`muse_glimmer_gpu.cu` / `muse_fused_ops.cuh`、プレフィル `q4_tc32`・デコード `iq_mmvq`・投機検証・CUDA Graph 全対応、既定 `0` = 無損失 4/4 維持）を実装・統合 `strata.exe` で実測完了:
+    - `STRATA_MUSE_TOP_K=2` + `STRATA_MUSE_PIPELINE_MIN=3`: Pagoda Prefill **`1,356.03 tok/s`** / Decode **`197.54 tok/s`**、Pi **`876.16 / 155.18 tok/s`**、Pelican **`855.92 / 141.32 tok/s`**（※未再学習の機械4分割モデルでの Top-2 剪定は出力反復により n-gram 受容が膨張するため、品質維持下での実運用には学習済みスパースルーターが必要）。
+    - `STRATA_MUSE_TOP_K=1` + `STRATA_MUSE_PIPELINE_MIN=3`: Pagoda Prefill **`1,847.37 tok/s`**（ベースライン比 **6.89×**）、Pi **`1,211.66 tok/s`**、Pelican **`1,193.63 tok/s`**、Decode `30.23–40.67 tok/s`。
+  - `proposal.mgd` (Julietta 0.2.0 CUDA 学習済み) を `C:\Strata\models\muse-recovery-20261221\proposal.mgd` へ永続配置。
+  - `main` へクリーンコミット＆SSHプッシュ完了（初回 `39d376d06` + `STRATA_MUSE_TOP_K` 追補コミット）。
+- **残留リスク・次の推奨アクション**:
+  - `v0.13.2` の GitHub Release 公開は、`docs/data/release.json` の unsigned-manual 契約（`hakua-tag.yml`）に従い、GitHub Actions（`backends.yml` → `hakua-windows.yml` → `hakua-bundle.yml` → `hakua-tag.yml` `prepare_draft` → タグプッシュ）の順で署名なし配布物と `docs/data/hakua-v0.13.2.SHA256SUMS` を固定してから公開する（未検証タグの先行プッシュは禁止のためローカルでは候補ゲート検証まで完了）。
+  - `STRATA_MUSE_TOP_K=1|2` を品質劣化なしで実用化するため、学習済みスパースルーター（または Julietta Top-2 ルーター）の学習・結合が次の推奨アクション。

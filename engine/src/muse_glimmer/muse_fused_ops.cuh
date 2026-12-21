@@ -161,6 +161,15 @@ __global__ void k_swiglu_q8_1(const float* __restrict__ gate,
     muse_q8_1_store(xi, y, i);
 }
 
+// Scales dst by scale (when add == nullptr) or accumulates dst += scale * add (for opt-in Top-K sparse MoE).
+__global__ void k_moe_scale_acc(float* __restrict__ dst, const float* __restrict__ add,
+                                float scale, long long total) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    if (add) dst[i] = fmaf(scale, add[i], dst[i]);
+    else dst[i] *= scale;
+}
+
 }  // namespace
 }  // namespace strata::muse_glimmer
 
