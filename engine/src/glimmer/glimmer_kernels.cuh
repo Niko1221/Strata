@@ -2336,6 +2336,263 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_kvq(
 #endif
 }
 
+// FP32 online-softmax tiled GQA prefill for Q8_0 KV cache (pre-Ampere fallback; no TC).
+// Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps). Matches k_gqa_flash_prefill tiling.
+__global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ cache_k, const int8_t* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, int kv_cap, float scale) {
+    const int pos0 = *d_pos;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int row_base = static_cast<int>(blockIdx.x) * 4;
+    const int kv_half = static_cast<int>(blockIdx.y);
+    const int kv_h = kv_half >> 1;
+    const int h_half = (kv_half & 1) * 8;
+    const int group = n_head / n_kv;
+    const int h_base = kv_h * group + h_half;
+
+    const int row = row_base + (warp >> 1);
+    const int h_sub = (warp & 1) * 4;
+    const bool row_ok = (row < T);
+
+    const int nv = n_kv * head_dim;
+    const int stride = kv8_stride(n_kv, head_dim);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float o0[4] = {0.f, 0.f, 0.f, 0.f};
+    float o1[4] = {0.f, 0.f, 0.f, 0.f};
+    float o2[4] = {0.f, 0.f, 0.f, 0.f};
+    float o3[4] = {0.f, 0.f, 0.f, 0.f};
+    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            q0[j] = qr[lane];
+            q1[j] = qr[lane + 32];
+            q2[j] = qr[lane + 64];
+            q3[j] = qr[lane + 96];
+        }
+    }
+
+    const int q_pos = pos0 + row;
+    const int my_k_end = q_pos + 1;
+    const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
+
+    const int tile_k_end = pos0 + min(T - 1, row_base + 3) + 1;
+    const int min_q_pos = pos0 + row_base + 1;
+    const int tile_k_beg = (sw_win > 0 && min_q_pos > sw_win) ? (min_q_pos - sw_win) : 0;
+
+    __shared__ float s_k[32][128];
+    __shared__ float s_v[32][128];
+
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    for (int kt0 = tile_k_beg; kt0 < tile_k_end; kt0 += 32) {
+        const int kt_len = min(32, tile_k_end - kt0);
+        for (int idx = tid; idx < kt_len * 32; idx += 256) {
+            const int lt = idx >> 5;
+            const int lc = idx & 31;
+            const int t_abs = kt0 + lt;
+            const int slot = sw_slot_fast(t_abs, kv_cap, kv_mask);
+            const int8_t* kcell = cache_k + static_cast<size_t>(slot) * stride;
+            const int8_t* vcell = cache_v + static_cast<size_t>(slot) * stride;
+            const int elem0 = kv_h * head_dim + lc * 4;
+            const int grp = elem0 >> 5;
+            const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[grp]);
+            const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[grp]);
+            const char4 kv4 = *reinterpret_cast<const char4*>(kcell + elem0);
+            const char4 vv4 = *reinterpret_cast<const char4*>(vcell + elem0);
+            s_k[lt][lc * 4 + 0] = static_cast<float>(kv4.x) * ks;
+            s_k[lt][lc * 4 + 1] = static_cast<float>(kv4.y) * ks;
+            s_k[lt][lc * 4 + 2] = static_cast<float>(kv4.z) * ks;
+            s_k[lt][lc * 4 + 3] = static_cast<float>(kv4.w) * ks;
+            s_v[lt][lc * 4 + 0] = static_cast<float>(vv4.x) * vs;
+            s_v[lt][lc * 4 + 1] = static_cast<float>(vv4.y) * vs;
+            s_v[lt][lc * 4 + 2] = static_cast<float>(vv4.z) * vs;
+            s_v[lt][lc * 4 + 3] = static_cast<float>(vv4.w) * vs;
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            for (int lt = 0; lt < kt_len; ++lt) {
+                const int t_abs = kt0 + lt;
+                if (t_abs < my_k_beg || t_abs >= my_k_end) continue;
+                const float k0 = s_k[lt][lane];
+                const float k1 = s_k[lt][lane + 32];
+                const float k2 = s_k[lt][lane + 64];
+                const float k3 = s_k[lt][lane + 96];
+                const float v0 = s_v[lt][lane];
+                const float v1 = s_v[lt][lane + 32];
+                const float v2 = s_v[lt][lane + 64];
+                const float v3 = s_v[lt][lane + 96];
+
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float dot = q0[j] * k0 + q1[j] * k1 + q2[j] * k2 + q3[j] * k3;
+                    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+                    const float s = dot * scale;
+                    const float m_new = fmaxf(m_max[j], s);
+                    const float alpha = expf(m_max[j] - m_new);
+                    const float p = expf(s - m_new);
+                    l_sum[j] = l_sum[j] * alpha + p;
+                    m_max[j] = m_new;
+                    o0[j] = o0[j] * alpha + p * v0;
+                    o1[j] = o1[j] * alpha + p * v1;
+                    o2[j] = o2[j] * alpha + p * v2;
+                    o3[j] = o3[j] * alpha + p * v3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float inv_l = (l_sum[j] > 0.0f) ? (1.0f / l_sum[j]) : 0.0f;
+            float* out_r = out + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            out_r[lane]      = o0[j] * inv_l;
+            out_r[lane + 32] = o1[j] * inv_l;
+            out_r[lane + 64] = o2[j] * inv_l;
+            out_r[lane + 96] = o3[j] * inv_l;
+        }
+    }
+}
+
+// FP32 online-softmax tiled GQA prefill for Q5_0/Q4_0 KV cache (pre-Ampere fallback; no TC).
+template <bool IS_Q5>
+__global__ void __launch_bounds__(256) k_gqa_flash_prefill_kvq(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, int kv_cap, float scale) {
+    constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
+    const int pos0 = *d_pos;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int row_base = static_cast<int>(blockIdx.x) * 4;
+    const int kv_half = static_cast<int>(blockIdx.y);
+    const int kv_h = kv_half >> 1;
+    const int h_half = (kv_half & 1) * 8;
+    const int group = n_head / n_kv;
+    const int h_base = kv_h * group + h_half;
+
+    const int row = row_base + (warp >> 1);
+    const int h_sub = (warp & 1) * 4;
+    const bool row_ok = (row < T);
+
+    const int stride = kvq_stride(n_kv, head_dim, IS_Q5);
+    const int b_base = kv_h * (head_dim >> 5);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float o0[4] = {0.f, 0.f, 0.f, 0.f};
+    float o1[4] = {0.f, 0.f, 0.f, 0.f};
+    float o2[4] = {0.f, 0.f, 0.f, 0.f};
+    float o3[4] = {0.f, 0.f, 0.f, 0.f};
+    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            q0[j] = qr[lane];
+            q1[j] = qr[lane + 32];
+            q2[j] = qr[lane + 64];
+            q3[j] = qr[lane + 96];
+        }
+    }
+
+    const int q_pos = pos0 + row;
+    const int my_k_end = q_pos + 1;
+    const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
+
+    const int tile_k_end = pos0 + min(T - 1, row_base + 3) + 1;
+    const int min_q_pos = pos0 + row_base + 1;
+    const int tile_k_beg = (sw_win > 0 && min_q_pos > sw_win) ? (min_q_pos - sw_win) : 0;
+
+    __shared__ float s_k[32][128];
+    __shared__ float s_v[32][128];
+
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    for (int kt0 = tile_k_beg; kt0 < tile_k_end; kt0 += 32) {
+        const int kt_len = min(32, tile_k_end - kt0);
+        for (int idx = tid; idx < kt_len * 32; idx += 256) {
+            const int lt = idx >> 5;
+            const int lc = idx & 31;
+            const int t_abs = kt0 + lt;
+            const int slot = sw_slot_fast(t_abs, kv_cap, kv_mask);
+            const uint8_t* kcell = cache_k + static_cast<size_t>(slot) * stride;
+            const uint8_t* vcell = cache_v + static_cast<size_t>(slot) * stride;
+            const int d0 = lc * 4;
+            const int blk = b_base + (d0 >> 5);
+            const int jj0 = d0 & 31;
+            const uint8_t* kblk = kcell + blk * BLK_BYTES;
+            const uint8_t* vblk = vcell + blk * BLK_BYTES;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_k[lt][d0 + j] = kvq_ld_elem(kblk, jj0 + j, IS_Q5);
+                s_v[lt][d0 + j] = kvq_ld_elem(vblk, jj0 + j, IS_Q5);
+            }
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            for (int lt = 0; lt < kt_len; ++lt) {
+                const int t_abs = kt0 + lt;
+                if (t_abs < my_k_beg || t_abs >= my_k_end) continue;
+                const float k0 = s_k[lt][lane];
+                const float k1 = s_k[lt][lane + 32];
+                const float k2 = s_k[lt][lane + 64];
+                const float k3 = s_k[lt][lane + 96];
+                const float v0 = s_v[lt][lane];
+                const float v1 = s_v[lt][lane + 32];
+                const float v2 = s_v[lt][lane + 64];
+                const float v3 = s_v[lt][lane + 96];
+
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float dot = q0[j] * k0 + q1[j] * k1 + q2[j] * k2 + q3[j] * k3;
+                    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+                    const float s = dot * scale;
+                    const float m_new = fmaxf(m_max[j], s);
+                    const float alpha = expf(m_max[j] - m_new);
+                    const float p = expf(s - m_new);
+                    l_sum[j] = l_sum[j] * alpha + p;
+                    m_max[j] = m_new;
+                    o0[j] = o0[j] * alpha + p * v0;
+                    o1[j] = o1[j] * alpha + p * v1;
+                    o2[j] = o2[j] * alpha + p * v2;
+                    o3[j] = o3[j] * alpha + p * v3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float inv_l = (l_sum[j] > 0.0f) ? (1.0f / l_sum[j]) : 0.0f;
+            float* out_r = out + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            out_r[lane]      = o0[j] * inv_l;
+            out_r[lane + 32] = o1[j] * inv_l;
+            out_r[lane + 64] = o2[j] * inv_l;
+            out_r[lane + 96] = o3[j] * inv_l;
+        }
+    }
+}
+
 // Tensor Core (mma.m16n8k16) GQA-16:1 FlashAttention-2 prefill for head_dim=128, n_head=32, n_kv=2.
 // Each warp handles 1 query token across all 16 query heads (M=16) simultaneously, keeping Q and P in registers.
 // Grid: ((T + 3) / 4, n_kv), Block: 128 (4 warps).

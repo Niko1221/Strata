@@ -485,6 +485,8 @@ struct GlimmerEngine::Impl {
                                std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0);
     const bool tap_pinned = (std::getenv("GLIMMER_TAP_PINNED") != nullptr &&
                              std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
+    const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
+                                       std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
     const bool use_suffix = (std::getenv("GLIMMER_SUFFIX") != nullptr &&
                              std::atoi(std::getenv("GLIMMER_SUFFIX")) != 0);
     const bool use_ze_spec = []() {
@@ -1902,6 +1904,11 @@ struct GlimmerEngine::Impl {
                             w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     }
+                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
+                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_prefill_q8<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
@@ -1965,6 +1972,10 @@ struct GlimmerEngine::Impl {
                 if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
+                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_prefill_kvq<true><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
@@ -2004,6 +2015,10 @@ struct GlimmerEngine::Impl {
                         kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                             w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     }
+                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
+                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_prefill_kvq<false><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {

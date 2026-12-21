@@ -2763,6 +2763,111 @@ static void test_shift_kv_slot_isolation_with_graph(const TempDir& tmp) {
     std::printf("[PASS] test_shift_kv_slot_isolation_with_graph\n");
 }
 
+static void test_kv_flash_fp32_prefill_parity() {
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int stride_q8 = kern::kv8_stride(n_kv, head_dim);
+    const int stride_q5 = kern::kvq_stride(n_kv, head_dim, true);
+    const int stride_q4 = kern::kvq_stride(n_kv, head_dim, false);
+    SplitMix64 rng(0x2468ACE1ULL);
+
+    struct AttnCase { int T; int pos0; int sw_win; int kv_cap; };
+    const AttnCase cases[] = {
+        {17, 0,  0,  0},   // causal, non-multiple of Q_TILE=4 / K_TILE=32
+        {37, 80, 48, 64},  // sliding window + ring wraparound
+    };
+    std::vector<float> one_d(head_dim, 1.0f);
+    DeviceBuf<float> d_norm(head_dim);
+    d_norm.upload(one_d);
+
+    auto check_close = [](const std::vector<float>& ref, const std::vector<float>& got, const char* label) {
+        double max_abs = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+            if (d > max_abs) max_abs = d;
+        }
+        CHECK_TRUE(max_abs < 1e-4, std::string(label) + " max_abs=" + std::to_string(max_abs));
+    };
+
+    for (const auto& ac : cases) {
+        const int kv_rows = (ac.kv_cap > 0) ? ac.kv_cap : (ac.pos0 + ac.T);
+        std::vector<float> h_q(static_cast<size_t>(ac.T) * n_head * head_dim);
+        std::vector<float> h_k(static_cast<size_t>(ac.T) * n_kv * head_dim);
+        std::vector<float> h_v(static_cast<size_t>(ac.T) * n_kv * head_dim);
+        for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_k) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_v) x = rng.uniform(-0.6f, 0.6f);
+        DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size());
+        DeviceBuf<float> d_ref(h_q.size()), d_got(h_q.size());
+        DeviceBuf<int> d_pos(1);
+        d_pos.upload(&ac.pos0, 1);
+
+        // Q8_0
+        {
+            DeviceBuf<int8_t> d_k8(static_cast<size_t>(kv_rows) * stride_q8), d_v8(static_cast<size_t>(kv_rows) * stride_q8);
+            d_k8.zero(); d_v8.zero();
+            if (ac.pos0 > 0) {
+                std::vector<float> hk(static_cast<size_t>(ac.pos0) * n_kv * head_dim), hv(hk.size());
+                for (float& x : hk) x = rng.uniform(-0.5f, 0.5f);
+                for (float& x : hv) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_hk(hk.size()), d_hv(hv.size()); DeviceBuf<int> z(1);
+                int z0 = 0; z.upload(&z0, 1); d_hk.upload(hk); d_hv.upload(hv);
+                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_k8.ptr, d_v8.ptr, z.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            }
+            d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+            d_ref.poison_nan(); d_got.poison_nan();
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                d_k8.ptr, d_v8.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            kern::k_gqa_attention_q8_w<<<dim3(n_head, ac.T), 256>>>(
+                d_q.ptr, d_k8.ptr, d_v8.ptr, d_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, true, scale);
+            kern::k_gqa_flash_prefill_q8<<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                d_q.ptr, d_k8.ptr, d_v8.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_close(d_ref.download(), d_got.download(), "k_gqa_flash_prefill_q8");
+        }
+        // Q5_0 and Q4_0
+        for (int is_q5 = 0; is_q5 <= 1; ++is_q5) {
+            const int st = is_q5 ? stride_q5 : stride_q4;
+            DeviceBuf<uint8_t> d_kq(static_cast<size_t>(kv_rows) * st), d_vq(static_cast<size_t>(kv_rows) * st);
+            d_kq.zero(); d_vq.zero();
+            if (ac.pos0 > 0) {
+                std::vector<float> hk(static_cast<size_t>(ac.pos0) * n_kv * head_dim), hv(hk.size());
+                for (float& x : hk) x = rng.uniform(-0.5f, 0.5f);
+                for (float& x : hv) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_hk(hk.size()), d_hv(hv.size()); DeviceBuf<int> z(1);
+                int z0 = 0; z.upload(&z0, 1); d_hk.upload(hk); d_hv.upload(hv);
+                if (is_q5) kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr, d_kq.ptr, d_vq.ptr, z.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                else kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr, d_kq.ptr, d_vq.ptr, z.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            }
+            d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+            d_ref.poison_nan(); d_got.poison_nan();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr, d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_attention_kvq_w<true><<<dim3(n_head, ac.T), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, true, scale);
+                kern::k_gqa_flash_prefill_kvq<true><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr, d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_attention_kvq_w<false><<<dim3(n_head, ac.T), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, true, scale);
+                kern::k_gqa_flash_prefill_kvq<false><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_close(d_ref.download(), d_got.download(), is_q5 ? "k_gqa_flash_prefill_kvq<Q5>" : "k_gqa_flash_prefill_kvq<Q4>");
+        }
+    }
+    std::printf("[PASS] test_kv_flash_fp32_prefill_parity\n");
+}
+
 static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
     if (prop.major < 8) {
         std::printf("[SKIP] test_prefill_q8t_async_kernels_parity (requires sm_80+)\n");
@@ -4243,6 +4348,7 @@ int main() {
         test_shared_act_non_aliasing_and_coherency(tmp);
         test_will_consume_q8_1_and_epilogue_parity(tmp, prop);
         test_shift_kv_slot_isolation_with_graph(tmp);
+        test_kv_flash_fp32_prefill_parity();
         test_prefill_q8t_async_kernels_parity(prop);
         test_vision_multidim_bounds_check(tmp);
         test_round3_perf_kernels(prop);
