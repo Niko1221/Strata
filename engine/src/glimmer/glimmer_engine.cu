@@ -207,7 +207,28 @@ struct DeviceWorkspace {
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
     float* tap_stage = nullptr; // [max_t, H] staging on GPU0 for stall-free cross-device tap copies
     bool tap_stage_busy = false;
-    float* taps = nullptr;      // [max_t, 5 * H]
+    float* taps = nullptr;      // [max_t, 5 * H] (nullptr when taps stored in BF16)
+    __nv_bfloat16* taps_bf16 = nullptr; // [max_t, 5 * H] when GLIMMER_TAPS_BF16=1
+    size_t arena_a_floats = 0;
+    size_t arena_b_floats = 0;
+    bool logits_aliased = false;
+    bool kv_part_o_aliased = false;
+    // Itemized byte counters for GLIMMER_VRAM_REPORT=1 (sum == alloc_bytes)
+    size_t bytes_lt_ws = 0;
+    size_t bytes_res = 0;
+    size_t bytes_x_norm = 0;
+    size_t bytes_arena_a = 0;
+    size_t bytes_arena_b = 0;
+    size_t bytes_shared_act = 0;
+    size_t bytes_pf_scratch = 0;
+    size_t bytes_nc_deq = 0;
+    size_t bytes_target_kv = 0;
+    size_t bytes_draft_kv = 0;
+    size_t bytes_kv_part_o = 0;
+    size_t bytes_logits = 0;
+    size_t bytes_taps = 0;
+    size_t bytes_draft_scratch = 0;
+    size_t bytes_misc = 0;
     float* df_ctx = nullptr;    // [max_t, H]
     float* df_delta = nullptr;  // [16, 1664]
     float* df_prep = nullptr;   // [16, H]
@@ -372,11 +393,45 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
+    static bool init_low_vram() {
+        const char* e = std::getenv("GLIMMER_LOW_VRAM");
+        if (e && *e) {
+            if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) return true;
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return false;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            constexpr size_t k17GiB = 17ull * 1024ull * 1024ull * 1024ull;
+            return total_b <= k17GiB;
+        }
+        return false;
+    }
     static int init_max_chunk() {
         const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
-        if (!e || !*e) return 1024;
-        return std::max(256, std::min(8192, std::atoi(e)));
+        if (e && *e) return std::max(256, std::min(8192, std::atoi(e)));
+        const char* lv = std::getenv("GLIMMER_LOW_VRAM");
+        if (lv && *lv) {
+            if (std::strcmp(lv, "1") == 0 || std::strcmp(lv, "on") == 0 || std::strcmp(lv, "true") == 0) return 256;
+            if (std::strcmp(lv, "0") == 0 || std::strcmp(lv, "off") == 0 || std::strcmp(lv, "false") == 0) return 1024;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            constexpr size_t k13GiB = 13ull * 1024ull * 1024ull * 1024ull;
+            constexpr size_t k17GiB = 17ull * 1024ull * 1024ull * 1024ull;
+            if (total_b <= k13GiB) return 256;
+            if (total_b <= k17GiB) return 512;
+        }
+        return 1024;
     }
+    const bool low_vram = init_low_vram();
+    const bool use_int8_pf = (std::getenv("GLIMMER_INT8_PREFILL") != nullptr);
+    const bool taps_bf16 = [this]() {
+        const char* e = std::getenv("GLIMMER_TAPS_BF16");
+        if (e && *e) return std::atoi(e) != 0;
+        return low_vram;
+    }();
+    const bool vram_report = (std::getenv("GLIMMER_VRAM_REPORT") != nullptr &&
+                              std::atoi(std::getenv("GLIMMER_VRAM_REPORT")) != 0);
     const int kMaxChunk = init_max_chunk();
     const int kv_splits_t1 = []() {
         const char* e = std::getenv("GLIMMER_KV_SPLITS_T1");
@@ -903,22 +958,39 @@ struct GlimmerEngine::Impl {
             if (cublasLtCreate(&w.lt) != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cublasLtCreate failed");
             }
+            auto track_alloc = [&](size_t& bucket, size_t before) {
+                bucket += (w.alloc_bytes - before);
+            };
+            size_t b0 = w.alloc_bytes;
             w.lt_ws = w.alloc<uint8_t>(8 * 1024 * 1024);
+            track_alloc(w.bytes_lt_ws, b0);
 
+            b0 = w.alloc_bytes;
             w.d_pos     = w.alloc<int>(1);
+            track_alloc(w.bytes_misc, b0);
 
+            b0 = w.alloc_bytes;
             w.res       = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
+            track_alloc(w.bytes_res, b0);
+
+            b0 = w.alloc_bytes;
             w.x_norm    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
+            track_alloc(w.bytes_x_norm, b0);
+
             // Lifetime-aliased activation arenas:
             // Arena A: {q, k, v, attn_gate, attn_out} during attention; {ffn_g == ffn_act} during FFN.
             // Arena B: {branch} during attention/FFN-down; {ffn_u} during FFN-up/SwiGLU; {df_ctx} during tap ingest.
             const size_t q_dim = static_cast<size_t>(cfg.n_head) * cfg.head_dim;
-            const size_t arena_a_floats = static_cast<size_t>(kMaxChunk) *
-                                          std::max<size_t>(static_cast<size_t>(I), 3u * q_dim + 2048u);
-            const size_t arena_b_floats = static_cast<size_t>(kMaxChunk) *
-                                          std::max<size_t>(static_cast<size_t>(I), static_cast<size_t>(H));
-            float* arena_a = w.alloc<float>(arena_a_floats);
-            float* arena_b = w.alloc<float>(arena_b_floats);
+            w.arena_a_floats = static_cast<size_t>(kMaxChunk) *
+                               std::max<size_t>(static_cast<size_t>(I), 3u * q_dim + 2048u);
+            w.arena_b_floats = static_cast<size_t>(kMaxChunk) *
+                               std::max<size_t>(static_cast<size_t>(I), static_cast<size_t>(H));
+            b0 = w.alloc_bytes;
+            float* arena_a = w.alloc<float>(w.arena_a_floats);
+            track_alloc(w.bytes_arena_a, b0);
+            b0 = w.alloc_bytes;
+            float* arena_b = w.alloc<float>(w.arena_b_floats);
+            track_alloc(w.bytes_arena_b, b0);
             w.q         = arena_a;
             w.k         = w.q + static_cast<size_t>(kMaxChunk) * q_dim;
             w.v         = w.k + static_cast<size_t>(kMaxChunk) * 1024u;
@@ -929,25 +1001,55 @@ struct GlimmerEngine::Impl {
             w.branch    = arena_b;
             w.ffn_u     = arena_b;
             if (model.num_gpus == 2 && d != model.draft_device && model.df_cfg.enabled) {
+                b0 = w.alloc_bytes;
                 w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
+                track_alloc(w.bytes_misc, b0);
             }
 
             const size_t q8_blocks = static_cast<size_t>(kMaxChunk) * ((static_cast<size_t>(max_k) + 31u) / 32u);
             const size_t act_scratch = std::max({
                 q8_blocks * 36u,
                 static_cast<size_t>(kMaxChunk) * max_k * sizeof(__half)});
+            b0 = w.alloc_bytes;
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
+            track_alloc(w.bytes_shared_act, b0);
             w.q8_1       = shared_act;
             w.x_f16      = reinterpret_cast<__half*>(shared_act);
             // Dedicated non-overlapping 6-row staging buffer for Nemochonk DP4A so
             // nc_quant_bf16_to_act_img never overwrites BF16 inputs held in w.x_f16.
+            b0 = w.alloc_bytes;
             w.nc_act_img = w.alloc<uint8_t>(
                 6u * strata::nemochonk::nc_act_img_col_bytes(max_k));
-            const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
-            if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
-            // Keep nc_deq_scratch allocated so FP8 TC prefill (line 1176) stays active.
-            w.nc_deq_elems = static_cast<size_t>(I) * H;
+            track_alloc(w.bytes_shared_act, b0);
+            if (use_int8_pf) {
+                const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
+                if (pf_sc > 0) {
+                    b0 = w.alloc_bytes;
+                    w.pf_scratch = w.alloc<uint8_t>(pf_sc);
+                    track_alloc(w.bytes_pf_scratch, b0);
+                }
+            }
+            const bool need_kv_split = use_kv_split &&
+                                       cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128;
+            const size_t kv_part_o_need = need_kv_split
+                ? (static_cast<size_t>(kMaxDraft) * cfg.n_head * DeviceWorkspace::kMaxKvSplits * cfg.head_dim)
+                : 0u;
+            // Tiled-N prefill scratch: GLIMMER_NC_DEQ_MIB=0 keeps full I*H*2 B; default 64 MiB (48 MiB in low_vram).
+            const size_t full_deq_elems = static_cast<size_t>(I) * H;
+            size_t target_deq_elems = full_deq_elems;
+            if (const char* e_deq = std::getenv("GLIMMER_NC_DEQ_MIB")) {
+                const int mib = std::atoi(e_deq);
+                if (mib > 0) {
+                    target_deq_elems = static_cast<size_t>(mib) * 1024u * 1024u / sizeof(__nv_bfloat16);
+                }
+            } else {
+                const size_t default_mib = low_vram ? 48u : 64u;
+                target_deq_elems = default_mib * 1024u * 1024u / sizeof(__nv_bfloat16);
+            }
+            w.nc_deq_elems = std::min(full_deq_elems, std::max(target_deq_elems, kv_part_o_need * 2u));
+            b0 = w.alloc_bytes;
             w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
+            track_alloc(w.bytes_nc_deq, b0);
 
             // KV cache for layers owned by this device
             w.cache_k.resize(cfg.n_layers, nullptr);
@@ -961,6 +1063,7 @@ struct GlimmerEngine::Impl {
                                      : (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0)
                                          ? static_cast<size_t>(kernels::kvq_stride(cfg.n_kv, cfg.head_dim, kv_mode == KvMode::Q5_0))
                                          : static_cast<size_t>(cfg.n_kv) * cfg.head_dim * sizeof(__half);
+            b0 = w.alloc_bytes;
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (model.layers[l].device != d) continue;
                 const bool is_full = (cfg.sw_pattern[l] == 0);
@@ -991,27 +1094,49 @@ struct GlimmerEngine::Impl {
                     w.cache_v[l] = w.alloc<__half>(elems);
                 }
             }
+            track_alloc(w.bytes_target_kv, b0);
             if (max_batch > 1) {
+                b0 = w.alloc_bytes;
                 d_slot_pos[d]   = w.alloc<int>(kMaxDraft);
                 d_slot_gbase[d] = w.alloc<size_t>(kMaxDraft);
                 d_slot_sbase[d] = w.alloc<size_t>(kMaxDraft);
+                track_alloc(w.bytes_misc, b0);
             }
             if (elastic) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
-            if (use_kv_split &&
-                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+            if (need_kv_split) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * cfg.n_head * DeviceWorkspace::kMaxKvSplits;
                 w.kv_part_o_floats = n_ml * cfg.head_dim;
-                w.kv_part_o = w.alloc<float>(w.kv_part_o_floats);
+                // kv_part_o is strictly T<=16 while nc_deq_scratch is strictly T>16 (never live together).
+                if (w.nc_deq_elems * sizeof(__nv_bfloat16) >= w.kv_part_o_floats * sizeof(float)) {
+                    w.kv_part_o = reinterpret_cast<float*>(w.nc_deq_scratch);
+                    w.kv_part_o_aliased = true;
+                } else {
+                    b0 = w.alloc_bytes;
+                    w.kv_part_o = w.alloc<float>(w.kv_part_o_floats);
+                    track_alloc(w.bytes_kv_part_o, b0);
+                }
+                b0 = w.alloc_bytes;
                 w.kv_part_m = w.alloc<float>(n_ml);
                 w.kv_part_l = w.alloc<float>(n_ml);
+                track_alloc(w.bytes_misc, b0);
             }
 
             const bool is_tail  = (d == model.num_gpus - 1);
             const bool is_draft = (model.df_cfg.enabled && d == model.draft_device);
             if (is_tail || is_draft) {
-                w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
+                const size_t logit_floats = static_cast<size_t>(kMaxDraft) * cfg.vocab_size;
+                // w.res is dead after final layer's residual_rmsnorm (lm_head reads x_norm, ingest_draft_taps leaves res untouched).
+                if (static_cast<size_t>(kMaxChunk) * H >= logit_floats) {
+                    w.logits = w.res;
+                    w.logits_aliased = true;
+                } else {
+                    b0 = w.alloc_bytes;
+                    w.logits = w.alloc<float>(logit_floats);
+                    track_alloc(w.bytes_logits, b0);
+                }
             }
             if (is_tail) {
+                b0 = w.alloc_bytes;
                 w.argmax_ids = w.alloc<int32_t>(kMaxDraft);
                 if (model.df_cfg.enabled && !is_draft) {
                     // Mirror buffers on tail_dev for k_verify_leviathan / verify_tokens_ze
@@ -1020,14 +1145,24 @@ struct GlimmerEngine::Impl {
                     w.df_ids    = w.alloc<int32_t>(kMaxDraft);
                     w.df_accept = w.alloc<int32_t>(kMaxDraft);
                 }
+                track_alloc(w.bytes_misc, b0);
             }
             if (is_draft) {
+                b0 = w.alloc_bytes;
                 w.topk_part  = w.alloc<kernels::DraftCand>(15 * 16 * 16);
                 w.topk_part_cnt = w.alloc<uint8_t>(15 * 16);
+                track_alloc(w.bytes_misc, b0);
                 {
                     const auto& dc = model.df_cfg;
-                    w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
+                    b0 = w.alloc_bytes;
+                    if (taps_bf16) {
+                        w.taps_bf16 = w.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxChunk) * 5 * H);
+                    } else {
+                        w.taps = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
+                    }
+                    track_alloc(w.bytes_taps, b0);
                     w.df_ctx   = w.branch; // aliases Arena B (non-overlapping with attention/FFN; k/v live in Arena A)
+                    b0 = w.alloc_bytes;
                     w.df_delta = w.alloc<float>(static_cast<size_t>(kMaxDraft) * 1664);
                     w.df_prep  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * H);
                     w.df_x     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * H);
@@ -1044,14 +1179,17 @@ struct GlimmerEngine::Impl {
                     w.d_tree_pos = w.alloc<int32_t>(kMaxDraft);
                     w.d_tree_mask = w.alloc<uint16_t>(kMaxDraft);
                     w.d_tree_path = w.alloc<int32_t>(kMaxDraft);
+                    track_alloc(w.bytes_draft_scratch, b0);
                     w.df_cache_k.resize(dc.n_layers, nullptr);
                     w.df_cache_v.resize(dc.n_layers, nullptr);
                     const int dcap = draft_kv_alloc_cap;
+                    b0 = w.alloc_bytes;
                     for (int l = 0; l < dc.n_layers; ++l) {
                         const size_t elems = static_cast<size_t>(dcap) * dc.n_kv * dc.head_dim;
                         w.df_cache_k[l] = w.alloc<__half>(elems);
                         w.df_cache_v[l] = w.alloc<__half>(elems);
                     }
+                    track_alloc(w.bytes_draft_kv, b0);
                 }
             }
         }
@@ -1072,6 +1210,51 @@ struct GlimmerEngine::Impl {
         if (prof_ops && model.num_gpus == 1) {
             ev_op0.create(0);
             ev_op1.create(0);
+        }
+        if (vram_report) {
+            print_vram_report();
+        }
+    }
+
+    void print_vram_report() const {
+        auto mib = [](size_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+        for (int d = 0; d < model.num_gpus; ++d) {
+            const auto& w = ws[d];
+            const size_t draft_w = (model.df_cfg.enabled && d == model.draft_device) ? model.draft_weight_bytes : 0u;
+            const size_t target_w = (model.vram_bytes[d] >= draft_w) ? (model.vram_bytes[d] - draft_w) : 0u;
+            const size_t sel_host_b = (model.df_cfg.enabled && d == model.draft_device)
+                ? ((model.sel_pred_host ? model.df_sel_pred.bytes : 0u) +
+                   (model.sel_succ_host ? model.df_sel_succ.bytes : 0u))
+                : 0u;
+            const size_t sel_dev_b = (model.df_cfg.enabled && d == model.draft_device)
+                ? ((model.sel_pred_host ? 0u : model.df_sel_pred.bytes) +
+                   (model.sel_succ_host ? 0u : model.df_sel_succ.bytes))
+                : 0u;
+            const size_t total = model.vram_bytes[d] + w.alloc_bytes;
+            std::fprintf(stderr, "[vram_report] dev=%d kMaxChunk=%d low_vram=%d taps_bf16=%d sel_host=%d\n",
+                         d, kMaxChunk, low_vram ? 1 : 0, taps_bf16 ? 1 : 0, model.sel_on_host ? 1 : 0);
+            std::fprintf(stderr, "[vram_report]   target_weights : %12zu B (%8.2f MiB)\n", target_w, mib(target_w));
+            std::fprintf(stderr, "[vram_report]   draft_weights  : %12zu B (%8.2f MiB) [selectors: %.2f MiB host-mapped, %.2f MiB device]\n",
+                         draft_w, mib(draft_w), mib(sel_host_b), mib(sel_dev_b));
+            std::fprintf(stderr, "[vram_report]   target_kv      : %12zu B (%8.2f MiB)\n", w.bytes_target_kv, mib(w.bytes_target_kv));
+            std::fprintf(stderr, "[vram_report]   draft_kv       : %12zu B (%8.2f MiB)\n", w.bytes_draft_kv, mib(w.bytes_draft_kv));
+            std::fprintf(stderr, "[vram_report]   nc_deq_scratch : %12zu B (%8.2f MiB)\n", w.bytes_nc_deq, mib(w.bytes_nc_deq));
+            std::fprintf(stderr, "[vram_report]   pf_scratch     : %12zu B (%8.2f MiB)\n", w.bytes_pf_scratch, mib(w.bytes_pf_scratch));
+            std::fprintf(stderr, "[vram_report]   taps           : %12zu B (%8.2f MiB)\n", w.bytes_taps, mib(w.bytes_taps));
+            std::fprintf(stderr, "[vram_report]   shared_act     : %12zu B (%8.2f MiB)\n", w.bytes_shared_act, mib(w.bytes_shared_act));
+            std::fprintf(stderr, "[vram_report]   arena_a        : %12zu B (%8.2f MiB)\n", w.bytes_arena_a, mib(w.bytes_arena_a));
+            std::fprintf(stderr, "[vram_report]   arena_b        : %12zu B (%8.2f MiB)\n", w.bytes_arena_b, mib(w.bytes_arena_b));
+            std::fprintf(stderr, "[vram_report]   res            : %12zu B (%8.2f MiB)\n", w.bytes_res, mib(w.bytes_res));
+            std::fprintf(stderr, "[vram_report]   x_norm         : %12zu B (%8.2f MiB)\n", w.bytes_x_norm, mib(w.bytes_x_norm));
+            std::fprintf(stderr, "[vram_report]   logits         : %12zu B (%8.2f MiB)%s\n",
+                         w.bytes_logits, mib(w.bytes_logits), w.logits_aliased ? " [aliased->res]" : "");
+            std::fprintf(stderr, "[vram_report]   kv_part_o      : %12zu B (%8.2f MiB)%s\n",
+                         w.bytes_kv_part_o, mib(w.bytes_kv_part_o), w.kv_part_o_aliased ? " [aliased->nc_deq]" : "");
+            std::fprintf(stderr, "[vram_report]   draft_scratch  : %12zu B (%8.2f MiB)\n", w.bytes_draft_scratch, mib(w.bytes_draft_scratch));
+            std::fprintf(stderr, "[vram_report]   lt_ws          : %12zu B (%8.2f MiB)\n", w.bytes_lt_ws, mib(w.bytes_lt_ws));
+            std::fprintf(stderr, "[vram_report]   misc           : %12zu B (%8.2f MiB)\n", w.bytes_misc, mib(w.bytes_misc));
+            std::fprintf(stderr, "[vram_report]   total_device   : %12zu B (%8.2f MiB, %.3f GiB)\n",
+                         total, mib(total), static_cast<double>(total) / (1024.0 * 1024.0 * 1024.0));
         }
     }
 
@@ -1236,8 +1419,8 @@ struct GlimmerEngine::Impl {
         }
 
         // Prefill T > 16: BF16-TC dequant+cuBLAS is faster than dense_i8_tc_prefill_from_q8 (203ms vs 241ms on 5080)
-        static const bool force_int8_pf = (std::getenv("GLIMMER_INT8_PREFILL") != nullptr);
-        if (force_int8_pf && w.sm_major >= 8 && T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        if (use_int8_pf && w.pf_scratch != nullptr && w.sm_major >= 8 && T > 16 &&
+            strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
             const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (!w.pf_q8_valid) {
                 if (w.x_f16_fmt != ActBufFormat::Fp16) {
@@ -1268,44 +1451,77 @@ struct GlimmerEngine::Impl {
                                          mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
                                          mat.ggml_type == 19 || mat.ggml_type == 21 || mat.ggml_type == 22 ||
                                          mat.ggml_type == 23 || mat.ggml_type == 29 || mat.ggml_type == 42);
-                if (!use_bf16_pf && allow_fp8_tc(w) && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0 &&
-                    static_cast<size_t>(N) * K <= w.nc_deq_elems * 2) {
-                    auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
-                    auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
-                    if (w.x_f16_fmt != ActBufFormat::Fp8) {
-                        tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
-                        w.x_f16_fmt = ActBufFormat::Fp8;
-                        w.q8_1_valid = false;
-                    }
-                    strata::nemochonk::nc_dequant_to_fp8(nc_qt, static_cast<const uint8_t*>(mat.d_ptr), w_fp8,
-                                                         static_cast<int64_t>(N) * K, w.stream);
-                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
-                        return;
+                const size_t fp8_cap = w.nc_deq_elems * 2u;
+                if (!use_bf16_pf && allow_fp8_tc(w) && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0) {
+                    const int max_tile_n = static_cast<int>(
+                        std::min<size_t>(static_cast<size_t>(N), fp8_cap / static_cast<size_t>(K))) & ~15;
+                    if (max_tile_n >= 16) {
+                        const int n_tiles = (N + max_tile_n - 1) / max_tile_n;
+                        const int tile_n = (n_tiles == 1)
+                            ? N
+                            : std::min(max_tile_n, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
+                        auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
+                        auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
+                        if (w.x_f16_fmt != ActBufFormat::Fp8) {
+                            tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
+                            w.x_f16_fmt = ActBufFormat::Fp8;
+                            w.q8_1_valid = false;
+                        }
+                        const size_t w_row_bytes = row_byte_size(static_cast<uint32_t>(mat.ggml_type), K);
+                        bool fp8_ok = true;
+                        for (int n0 = 0; n0 < N; n0 += tile_n) {
+                            const int nt = std::min(tile_n, N - n0);
+                            const uint8_t* w_src = static_cast<const uint8_t*>(mat.d_ptr) +
+                                                   static_cast<size_t>(n0) * w_row_bytes;
+                            strata::nemochonk::nc_dequant_to_fp8(
+                                nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
+                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8,
+                                                   y_f32 + n0, T, nt, K, w.stream, N)) {
+                                fp8_ok = false;
+                                break;
+                            }
+                        }
+                        if (fp8_ok) return;
                     }
                 }
                 const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
                 const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
-                const size_t deq_need = has_bf16_tc
-                    ? static_cast<size_t>(N) * K
-                    : (fp32_pf ? 2u * (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N))
-                               : (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N)));
+                const size_t act_need = has_bf16_tc
+                    ? 0u
+                    : (fp32_pf ? 2u * static_cast<size_t>(T) * K : static_cast<size_t>(T) * K);
+                const size_t w_cap_elems = (w.nc_deq_elems > act_need)
+                    ? (fp32_pf ? (w.nc_deq_elems - act_need) / 2u : (w.nc_deq_elems - act_need))
+                    : 0u;
+                const int raw_max_tile = static_cast<int>(
+                    std::min<size_t>(static_cast<size_t>(N), w_cap_elems / static_cast<size_t>(K)));
+                const bool tiled_ok = (raw_max_tile >= N) || (raw_max_tile >= 16 && fp8_deq_ok);
                 // Guard on nc_dequant_supported so types without a dequant kernel (e.g. Q4_0)
                 // fall through to the 6-row tiled DP4A path instead of passing M>6 to nc_act_img.
-                if (nc_dequant_supported(nc_qt) && deq_need <= w.nc_deq_elems) {
+                if (nc_dequant_supported(nc_qt) && tiled_ok) {
+                    const int eff_max = (raw_max_tile >= N) ? N : (raw_max_tile & ~15);
+                    const int n_tiles = (N + eff_max - 1) / eff_max;
+                    const int tile_n = (n_tiles == 1)
+                        ? N
+                        : std::min(eff_max, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
                     auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
-                    strata::nemochonk::NcLinearWeight nc_w;
-                    nc_w.qtype = nc_qt;
-                    nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
-                    nc_w.N     = N;
-                    nc_w.K     = K;
                     if (w.x_f16_fmt != ActBufFormat::Bf16) {
                         kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                         w.x_f16_fmt = ActBufFormat::Bf16;
                         w.q8_1_valid = false;
                     }
-                    strata::nemochonk::nc_kquant_linear_f32(
-                        w.cublas, nc_bf16, nullptr, nc_w, y_f32, T,
-                        w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
+                    const size_t w_row_bytes = (n_tiles > 1)
+                        ? row_byte_size(static_cast<uint32_t>(mat.ggml_type), K) : 0u;
+                    for (int n0 = 0; n0 < N; n0 += tile_n) {
+                        const int nt = std::min(tile_n, N - n0);
+                        strata::nemochonk::NcLinearWeight nc_w;
+                        nc_w.qtype = nc_qt;
+                        nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr) + static_cast<size_t>(n0) * w_row_bytes;
+                        nc_w.N     = nt;
+                        nc_w.K     = K;
+                        strata::nemochonk::nc_kquant_linear_f32(
+                            w.cublas, nc_bf16, nullptr, nc_w, y_f32 + n0, T,
+                            w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems, N);
+                    }
                     return;
                 }
             }
@@ -1882,27 +2098,47 @@ struct GlimmerEngine::Impl {
                 tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                 (l + 1) == model.df_cfg.target_layers[tap_idx]) {
                 auto& tw = ws[model.draft_device];
+                const dim3 strided_grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(T));
                 if (d == model.draft_device) {
-                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                        tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
-                        w.res, static_cast<size_t>(H) * sizeof(float),
-                        static_cast<size_t>(H) * sizeof(float), T,
-                        cudaMemcpyDeviceToDevice, w.stream));
+                    if (taps_bf16) {
+                        kernels::k_f32_to_bf16_strided<<<strided_grid, 256, 0, w.stream>>>(
+                            w.res, tw.taps_bf16 + tap_idx * H, T, H, static_cast<size_t>(5) * H);
+                    } else {
+                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                            tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
+                            w.res, static_cast<size_t>(H) * sizeof(float),
+                            static_cast<size_t>(H) * sizeof(float), T,
+                            cudaMemcpyDeviceToDevice, w.stream));
+                    }
                 } else {
                     if (w.tap_stage_busy) {
                         GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done.get(), 0));
                     }
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                        w.tap_stage, w.res, static_cast<size_t>(T) * H * sizeof(float),
-                        cudaMemcpyDeviceToDevice, w.stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
-                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                        tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
-                        w.tap_stage, static_cast<size_t>(H) * sizeof(float),
-                        static_cast<size_t>(H) * sizeof(float), T,
-                        cudaMemcpyDefault, tw.stream));
+                    if (taps_bf16) {
+                        auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tap_stage);
+                        kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(
+                            w.res, stage_bf16, T * H);
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
+                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                            tw.taps_bf16 + tap_idx * H, 5ULL * H * sizeof(__nv_bfloat16),
+                            stage_bf16, static_cast<size_t>(H) * sizeof(__nv_bfloat16),
+                            static_cast<size_t>(H) * sizeof(__nv_bfloat16), T,
+                            cudaMemcpyDefault, tw.stream));
+                    } else {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                            w.tap_stage, w.res, static_cast<size_t>(T) * H * sizeof(float),
+                            cudaMemcpyDeviceToDevice, w.stream));
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
+                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                            tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
+                            w.tap_stage, static_cast<size_t>(H) * sizeof(float),
+                            static_cast<size_t>(H) * sizeof(float), T,
+                            cudaMemcpyDefault, tw.stream));
+                    }
                     GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap_done.get(), tw.stream));
                     w.tap_stage_busy = true;
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -2205,13 +2441,110 @@ struct GlimmerEngine::Impl {
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
+    void project_from_bf16_taps(DeviceWorkspace& w, const GpuMatrix& mat,
+                                const __nv_bfloat16* x_bf16, float* y_f32, int T) {
+        const int K = mat.n_in;
+        const int N = mat.n_out;
+        w.q8_1_valid = false;
+        w.nc_img_valid = false;
+        w.pf_q8_valid = false;
+        w.x_f16_fmt = ActBufFormat::Invalid;
+        if (T > 16) {
+            strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
+            if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
+                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
+                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
+                                         mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
+                                         mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
+                                         mat.ggml_type == 19 || mat.ggml_type == 21 || mat.ggml_type == 22 ||
+                                         mat.ggml_type == 23 || mat.ggml_type == 29 || mat.ggml_type == 42);
+                const size_t fp8_cap = w.nc_deq_elems * 2u;
+                if (!use_bf16_pf && allow_fp8_tc(w) && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0) {
+                    const int max_tile_n = static_cast<int>(
+                        std::min<size_t>(static_cast<size_t>(N), fp8_cap / static_cast<size_t>(K))) & ~15;
+                    if (max_tile_n >= 16) {
+                        const int n_tiles = (N + max_tile_n - 1) / max_tile_n;
+                        const int tile_n = (n_tiles == 1)
+                            ? N
+                            : std::min(max_tile_n, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
+                        auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
+                        auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
+                        tc16::k_bf16_to_fp8<<<(static_cast<int64_t>(T) * K + 255) / 256, 256, 0, w.stream>>>(
+                            x_bf16, a_fp8, static_cast<int64_t>(T) * K);
+                        w.x_f16_fmt = ActBufFormat::Fp8;
+                        const size_t w_row_bytes = row_byte_size(static_cast<uint32_t>(mat.ggml_type), K);
+                        bool fp8_ok = true;
+                        for (int n0 = 0; n0 < N; n0 += tile_n) {
+                            const int nt = std::min(tile_n, N - n0);
+                            const uint8_t* w_src = static_cast<const uint8_t*>(mat.d_ptr) +
+                                                   static_cast<size_t>(n0) * w_row_bytes;
+                            strata::nemochonk::nc_dequant_to_fp8(
+                                nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
+                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8,
+                                                   y_f32 + n0, T, nt, K, w.stream, N)) {
+                                fp8_ok = false;
+                                break;
+                            }
+                        }
+                        if (fp8_ok) return;
+                    }
+                }
+                const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
+                const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
+                const size_t act_need = has_bf16_tc
+                    ? 0u
+                    : (fp32_pf ? 2u * static_cast<size_t>(T) * K : static_cast<size_t>(T) * K);
+                const size_t w_cap_elems = (w.nc_deq_elems > act_need)
+                    ? (fp32_pf ? (w.nc_deq_elems - act_need) / 2u : (w.nc_deq_elems - act_need))
+                    : 0u;
+                const int raw_max_tile = static_cast<int>(
+                    std::min<size_t>(static_cast<size_t>(N), w_cap_elems / static_cast<size_t>(K)));
+                const bool tiled_ok = (raw_max_tile >= N) || (raw_max_tile >= 16 && fp8_deq_ok);
+                if (tiled_ok) {
+                    const int eff_max = (raw_max_tile >= N) ? N : (raw_max_tile & ~15);
+                    const int n_tiles = (N + eff_max - 1) / eff_max;
+                    const int tile_n = (n_tiles == 1)
+                        ? N
+                        : std::min(eff_max, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
+                    const size_t w_row_bytes = (n_tiles > 1)
+                        ? row_byte_size(static_cast<uint32_t>(mat.ggml_type), K) : 0u;
+                    for (int n0 = 0; n0 < N; n0 += tile_n) {
+                        const int nt = std::min(tile_n, N - n0);
+                        strata::nemochonk::NcLinearWeight nc_w;
+                        nc_w.qtype = nc_qt;
+                        nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr) + static_cast<size_t>(n0) * w_row_bytes;
+                        nc_w.N     = nt;
+                        nc_w.K     = K;
+                        strata::nemochonk::nc_kquant_linear_f32(
+                            w.cublas, x_bf16, nullptr, nc_w, y_f32 + n0, T,
+                            w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems, N);
+                    }
+                    return;
+                }
+            }
+        }
+        // T <= 16 (or fallback): unpack BF16 taps into arena_a (unused during df_fc; y_f32 is in arena_b).
+        const size_t total = static_cast<size_t>(T) * K;
+        if (total > w.arena_a_floats) {
+            throw std::runtime_error("BF16 tap unpack exceeds arena_a capacity");
+        }
+        kernels::k_bf16_to_f32<<<(static_cast<int>(total) + 255) / 256, 256, 0, w.stream>>>(
+            x_bf16, w.ffn_act, static_cast<int>(total));
+        project(w, mat, w.ffn_act, y_f32, T, false);
+    }
+
     void ingest_draft_taps(int T, int df_pos0) {
         if (!model.df_cfg.enabled || T <= 0) return;
         const auto& dc = model.df_cfg;
         auto& w = ws[model.draft_device];
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        if (taps_bf16) {
+            project_from_bf16_taps(w, model.df_fc, w.taps_bf16, w.df_ctx, T);
+        } else {
+            project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        }
         kernels::launch_rmsnorm(
             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
 

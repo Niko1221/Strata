@@ -1393,9 +1393,15 @@ static __global__ void k_f32_to_fp8(const float* __restrict__ in, __nv_fp8_e4m3*
     if (i < n) out[i] = __nv_fp8_e4m3(in[i]);
 }
 
+static __global__ void k_bf16_to_fp8(const __nv_bfloat16* __restrict__ in, __nv_fp8_e4m3* __restrict__ out, int64_t n) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __nv_fp8_e4m3(__bfloat162float(in[i]));
+}
+
 inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
                         const __nv_fp8_e4m3* W_fp8, const __nv_fp8_e4m3* A_fp8,
-                        float* Y_f32, int T, int N, int K, cudaStream_t s) {
+                        float* Y_f32, int T, int N, int K, cudaStream_t s, int ldy = 0) {
+    const int out_ld = (ldy > 0) ? ldy : N;
     struct CachedPlan {
         cublasLtMatmulDesc_t desc = nullptr;
         cublasLtMatrixLayout_t lW = nullptr, lA = nullptr, lY = nullptr;
@@ -1404,19 +1410,20 @@ inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
     };
     struct Key {
         uintptr_t lt;
-        int T, N, K;
+        int T, N, K, ldy;
         bool operator==(const Key& o) const noexcept {
-            return lt == o.lt && T == o.T && N == o.N && K == o.K;
+            return lt == o.lt && T == o.T && N == o.N && K == o.K && ldy == o.ldy;
         }
     };
     struct KeyHash {
         size_t operator()(const Key& k) const noexcept {
             return (k.lt * 1315423911u) ^ (static_cast<size_t>(k.T) << 32) ^
-                   (static_cast<size_t>(k.N) << 16) ^ static_cast<size_t>(k.K);
+                   (static_cast<size_t>(k.N) << 16) ^ static_cast<size_t>(k.K) ^
+                   (static_cast<size_t>(k.ldy) << 8);
         }
     };
     static thread_local std::unordered_map<Key, CachedPlan, KeyHash> cache;
-    const Key key{reinterpret_cast<uintptr_t>(lt), T, N, K};
+    const Key key{reinterpret_cast<uintptr_t>(lt), T, N, K, out_ld};
     auto it = cache.find(key);
     if (it == cache.end()) {
         CachedPlan plan;
@@ -1426,7 +1433,7 @@ inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
             cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
             cublasLtMatrixLayoutCreate(&plan.lW, CUDA_R_8F_E4M3, K, N, K);
             cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, K, T, K);
-            cublasLtMatrixLayoutCreate(&plan.lY, CUDA_R_32F, N, T, N);
+            cublasLtMatrixLayoutCreate(&plan.lY, CUDA_R_32F, N, T, out_ld);
             cublasLtMatmulPreference_t pref = nullptr;
             cublasLtMatmulPreferenceCreate(&pref);
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));

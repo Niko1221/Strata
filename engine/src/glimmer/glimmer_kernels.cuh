@@ -2557,6 +2557,21 @@ __global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __re
     if (i < total) dst[i] = __float2bfloat16_rn(src[i]);
 }
 
+__global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ void k_f32_to_bf16_strided(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst,
+                                      int rows, int cols, size_t dst_stride) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows && col < cols) {
+        dst[static_cast<size_t>(row) * dst_stride + col] =
+            __float2bfloat16_rn(src[static_cast<size_t>(row) * cols + col]);
+    }
+}
+
 __global__ void k_softcap_scale(float* __restrict__ logits, int total, float scale, float softcap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) {

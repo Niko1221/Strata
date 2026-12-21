@@ -214,14 +214,67 @@ public:
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
     size_t vram_bytes[2] = {0, 0};
+    size_t draft_weight_bytes = 0;
+    size_t host_mapped_bytes = 0;
+    bool sel_pred_host = false;
+    bool sel_succ_host = false;
+    bool sel_on_host = false;
 
     ~GlimmerModelData() { free_all(); }
 
     void free_all() {
         for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
         for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
+        for (void* p : host_allocs_) { cudaFreeHost(p); }
         allocs_dev0_.clear();
         allocs_dev1_.clear();
+        host_allocs_.clear();
+    }
+
+    static bool selector_host_pref(int dev) {
+        const char* env = std::getenv("GLIMMER_SELECTOR_HOST");
+        if (env && *env) {
+            if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) {
+                return true;
+            }
+            if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+                return false;
+            }
+        }
+        // auto: map selectors to pinned host memory when GPU VRAM is tight (<= 17 GiB total or <= 4 GiB free).
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            constexpr size_t kTightTotal = 17ull * 1024ull * 1024ull * 1024ull;
+            constexpr size_t kTightFree  = 4ull * 1024ull * 1024ull * 1024ull;
+            return (total_b <= kTightTotal) || (free_b <= kTightFree);
+        }
+        return false;
+    }
+
+    void* host_alloc_mapped_upload(int dev, const void* host_ptr, size_t bytes, bool& used_host) {
+        used_host = false;
+        int can_map = 0;
+        if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess || !can_map) {
+            return gpu_alloc_upload(dev, host_ptr, bytes);
+        }
+        host_allocs_.reserve(host_allocs_.size() + 1);
+        void* h_ptr = nullptr;
+        if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !h_ptr) {
+            cudaGetLastError();
+            return gpu_alloc_upload(dev, host_ptr, bytes);
+        }
+        std::memcpy(h_ptr, host_ptr, bytes);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        void* d_ptr = nullptr;
+        if (cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) != cudaSuccess || !d_ptr) {
+            cudaGetLastError();
+            cudaFreeHost(h_ptr);
+            return gpu_alloc_upload(dev, host_ptr, bytes);
+        }
+        host_allocs_.push_back(h_ptr);
+        host_mapped_bytes += bytes;
+        used_host = true;
+        return d_ptr;
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
@@ -283,7 +336,8 @@ public:
     }
 
     GpuMatrix load_selector_bf16(const strata::GgufModel& gm, const std::string& name, int dev,
-                                 int expected_in, int expected_out) {
+                                 int expected_in, int expected_out, bool prefer_host = false,
+                                 bool* out_on_host = nullptr) {
         size_t shard_idx = 0;
         const strata::TensorInfo* ti = gm.find(name, &shard_idx);
         if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
@@ -327,11 +381,22 @@ public:
         m.bytes = min_sel_bytes;
         m.device = dev;
 
+        auto upload_sel = [&](const void* src) -> void* {
+            if (prefer_host) {
+                bool used_host = false;
+                void* ptr = host_alloc_mapped_upload(dev, src, min_sel_bytes, used_host);
+                if (out_on_host) *out_on_host = used_host;
+                return ptr;
+            }
+            if (out_on_host) *out_on_host = false;
+            return gpu_alloc_upload(dev, src, min_sel_bytes);
+        };
+
         if (gt == 30) {
             if (raw.size() < min_sel_bytes) {
                 throw std::runtime_error("Truncated BF16 selector table: " + name);
             }
-            m.d_ptr = gpu_alloc_upload(dev, raw.data(), min_sel_bytes);
+            m.d_ptr = upload_sel(raw.data());
             return m;
         }
 
@@ -347,9 +412,10 @@ public:
             throw std::runtime_error("Unsupported or malformed tensor type " + std::to_string(gt) +
                                      " for " + name + ": " + e.what());
         }
-        m.d_ptr = gpu_alloc_upload(dev, bf16.data(), min_sel_bytes);
-        std::fprintf(stderr, "[glimmer] converted %s from quant_type=%u to BF16 (%dx%d)\n",
-                     name.c_str(), gt, n_in, n_out);
+        m.d_ptr = upload_sel(bf16.data());
+        std::fprintf(stderr, "[glimmer] converted %s from quant_type=%u to BF16 (%dx%d)%s\n",
+                     name.c_str(), gt, n_in, n_out,
+                     (out_on_host && *out_on_host) ? " [host-mapped]" : "");
         return m;
     }
 
@@ -512,6 +578,9 @@ public:
                 output_weight_draft = output_weight;
             }
             load_draft(draft_gguf, chosen_draft_dev);
+            if (chosen_draft_dev != tail_dev) {
+                draft_weight_bytes += output_weight_draft.bytes;
+            }
         }
     }
 
@@ -587,13 +656,26 @@ public:
         if (df_cfg.target_layers.empty()) df_cfg.target_layers = {2, 14, 26, 38, 50};
 
         draft_device = dev;
+        const size_t draft_vram_start = vram_bytes[dev];
+        const bool sel_prefer_host = selector_host_pref(dev);
+        bool pred_host = false, succ_host = false;
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
         df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
-        df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
-        df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
+        df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size,
+                                            sel_prefer_host, &pred_host);
+        df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size,
+                                            sel_prefer_host, &succ_host);
+        sel_pred_host = pred_host;
+        sel_succ_host = succ_host;
+        sel_on_host = pred_host && succ_host;
+        if (pred_host || succ_host) {
+            const size_t saved = (pred_host ? df_sel_pred.bytes : 0u) + (succ_host ? df_sel_succ.bytes : 0u);
+            std::fprintf(stderr, "[glimmer] selector tables host-mapped (saved %.2f MiB VRAM)\n",
+                         static_cast<double>(saved) / (1024.0 * 1024.0));
+        }
 
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;
@@ -617,6 +699,7 @@ public:
             dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
             dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
         }
+        draft_weight_bytes = vram_bytes[dev] - draft_vram_start;
     }
 
     void dequant_embeddings_to_f32(const int32_t* ids, int count, float* dst_host, bool rms_norm = true) const {
@@ -638,6 +721,7 @@ public:
 private:
     std::vector<void*> allocs_dev0_;
     std::vector<void*> allocs_dev1_;
+    std::vector<void*> host_allocs_;
 };
 
 } // namespace strata::glimmer
