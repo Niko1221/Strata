@@ -8,6 +8,7 @@
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/core/spill_gate.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +56,22 @@ int main() {
     CHECK(parallel_default_env_cuda(true, 0).empty());
     CHECK(parallel_default_env_cuda(false, 4).empty());            // HIP, Windows, Metal, SYCL builds
     for (const auto& kv : parallel_default_env_cuda(true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
+    {   // #6160: with STRATA_PIPED_MTP asked the stack leaves STRATA_BATCH_SELF_COMMIT out, and only that
+        const auto all = parallel_default_env_cuda(true, 4), pm = parallel_default_env_cuda(true, 4, true);
+        CHECK(pm.size() == all.size() - 1);
+        for (const auto& kv : pm) CHECK(kv.first != "STRATA_BATCH_SELF_COMMIT");
+        for (const auto& kv : pm) CHECK(std::find(all.begin(), all.end(), kv) != all.end());
+        CHECK(parallel_default_env_cuda(true, 1, true).empty());
+        CHECK(parallel_default_env_cuda(false, 4, true).empty());
+        CHECK(parallel_default_env("gfx1151", true, 4).size() == 9);   // (the Windows gfx1151 table is not touched here)
+        unset("STRATA_BATCH_SELF_COMMIT");
+        apply_self_commit_default();                                    // put back when PIPED_MTP does not run
+        CHECK(std::getenv("STRATA_BATCH_SELF_COMMIT") != nullptr && std::strcmp(std::getenv("STRATA_BATCH_SELF_COMMIT"), "1") == 0);
+        put("STRATA_BATCH_SELF_COMMIT", "0");
+        apply_self_commit_default();                                    // the user's =0 stays
+        CHECK(std::strcmp(std::getenv("STRATA_BATCH_SELF_COMMIT"), "0") == 0);
+        unset("STRATA_BATCH_SELF_COMMIT");
+    }
     {
         const auto cuda = parallel_default_env_cuda(true, 4), gfx = parallel_default_env("gfx1151", true, 4);
         CHECK(cuda == gfx);                                         // one table for both
@@ -169,9 +186,15 @@ int main() {
                 CHECK(find(lin, kv.first.c_str()) != nullptr && *find(lin, kv.first.c_str()) == kv.second);
             }
         }
-        // other architectures: the platform changes nothing
-        for (const char* a : {"gfx1100", "gfx1030", "gfx1103", "gfx1150", "gfx1152", "gfx1201", "gfx1200", ""}) {
+        // other architectures: the platform changes nothing (gfx12 adds GPU_ENABLE_PAL_SDMA on Windows)
+        for (const char* a : {"gfx1100", "gfx1030", "gfx1103", "gfx1150", "gfx1152", ""}) {
             CHECK(arch_default_env(a, false, true) == arch_default_env(a, false, false));
+            CHECK(arch_default_env(a, true, true) == arch_default_env(a, true, false));
+        }
+        for (const char* a : {"gfx1201", "gfx1200"}) {
+            CHECK(arch_default_env(a, false, true).size() == arch_default_env(a, false, false).size() + 1);
+            CHECK(find(arch_default_env(a, false, true), "GPU_ENABLE_PAL_SDMA") != nullptr);
+            CHECK(find(arch_default_env(a, false, false), "GPU_ENABLE_PAL_SDMA") == nullptr);
             CHECK(arch_default_env(a, true, true) == arch_default_env(a, true, false));
         }
         CHECK(arch_default_env(nullptr, false, true).empty());
@@ -217,31 +240,38 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(!gfx12_prefill_share_default("gfx1201", false));
     unset("STRATA_GFX12_DEFAULTS");
-    // gfx12: the five prompt switches and seven bit-identical decode switches, no bit-changing one
+    // gfx12: the exact prompt & decode switches (plus GPU_ENABLE_PAL_SDMA on Windows), no bit-changing one
     unset("STRATA_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-        CHECK(t.size() == 12);
+#if defined(_WIN32)
+        constexpr size_t kG12ExtraWin = 1;
 #else
-        CHECK(t.size() == 11);   // the q4_lite (Qwen4-35B-A3B) build leaves STRATA_ATTN_LANECELL out (arch_defaults.cpp)
+        constexpr size_t kG12ExtraWin = 0;
 #endif
-        bool attn_lane = false, attn_merge = false, tsum = false, expdec = false;
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        CHECK(t.size() == 25 + kG12ExtraWin);
+#else
+        CHECK(t.size() == 24 + kG12ExtraWin);   // the q4_lite (Qwen4-35B-A3B) build leaves STRATA_ATTN_LANECELL out (arch_defaults.cpp)
+#endif
+        bool attn_lane = false, attn_merge = false, attn_v3 = false, sel_long = false, tsum = false, expdec = false, q8p = false;
         for (const auto& kv : t) {
             if (kv.first == "STRATA_ATTN_LANECELL") attn_lane = kv.second == "1";
             if (kv.first == "STRATA_ATTN_MERGE_V2") attn_merge = kv.second == "1";
+            if (kv.first == "STRATA_ATTN_V3") attn_v3 = kv.second == "1";
+            if (kv.first == "STRATA_SELECT_LONG") sel_long = kv.second == "1";
             if (kv.first == "STRATA_TSUM") tsum = kv.second == "1";
             if (kv.first == "STRATA_EXPDEC") expdec = kv.second == "1";
+            if (kv.first == "STRATA_Q8_PACKED") q8p = kv.second == "1";
         }
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-        CHECK(attn_lane && attn_merge && tsum && expdec);   // the 0.2.7 R9700 decode measurement, bit-identical
+        CHECK(attn_lane && attn_merge && attn_v3 && sel_long && tsum && expdec && q8p);
 #else
-        CHECK(!attn_lane && attn_merge && tsum && expdec);
+        CHECK(!attn_lane && attn_merge && attn_v3 && sel_long && tsum && expdec && q8p);
 #endif
         for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
         for (const auto& kv : t) {
-            CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
-                  kv.first != "STRATA_PF_FUSED");
+            CHECK(kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" && kv.first != "STRATA_PF_FUSED");
         }
     }
     CHECK(arch_default_env("gfx12010").empty());
@@ -304,9 +334,9 @@ int main() {
         const bool win_on = m.expect_on && m.integrated && std::string(m.gcn).rfind("gfx1151", 0) == 0;
 #if defined(STRATA_HIP_GFX1150)
         const bool win_890m = m.expect_on && m.integrated && std::string(m.gcn).rfind("gfx1150", 0) == 0;   // 0.2.34: the 890M's five-switch set
-        CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 12u : (win_890m ? 5u : 0u)));
+        CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 13u : (win_890m ? 5u : 0u)));
 #else
-        CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 12u : 0u));
+        CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 13u : 0u));
 #endif
 #else
         CHECK(igpu_default_env(m.gcn, m.integrated).size() == (want ? 5u : 0u));
@@ -343,10 +373,11 @@ int main() {
 #if defined(_WIN32)
             halo_win = std::string(m.gcn).rfind("gfx1151", 0) == 0;
 #endif
-            CHECK(t.size() == (halo_win ? 12u : 5u));
+            CHECK(t.size() == (halo_win ? 13u : 5u));
             std::vector<const char*> want = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_HC_UPMIX"};
             want.push_back("STRATA_SELECT_WMMA");
             if (halo_win) {
+                want.push_back("STRATA_PF_HCDOWN");
                 want.push_back("STRATA_PF_FUSED"); want.push_back("STRATA_PF_DM16"); want.push_back("STRATA_PF_P1A");
                 want.push_back("STRATA_PF_P1A_L2"); want.push_back("STRATA_DFLASH_WMMA"); want.push_back("STRATA_HIP_FAST_DEC");
             }
@@ -360,7 +391,7 @@ int main() {
                 for (const auto& kv : t) found_f16_2 = found_f16_2 || (kv.first == "STRATA_PF_F16" && kv.second == "2");
                 CHECK(found_f16_2);
             }
-            for (const auto& kv : t) CHECK(kv.first != "STRATA_HC_Q8" && kv.first != "STRATA_PF_HCDOWN");
+            for (const auto& kv : t) CHECK(kv.first != "STRATA_HC_Q8" && (halo_win || kv.first != "STRATA_PF_HCDOWN"));
             if (!halo_win) { for (const auto& kv : t) CHECK(kv.first != "STRATA_PF_FUSED"); }
         }
         if (!m.expect_on) std::printf("  (not on) %s\n", m.name);
@@ -382,28 +413,20 @@ int main() {
     const char* five[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"};
     for (const char* k : five) unset(k);
     CHECK(apply_arch_defaults("gfx1030", false).empty());
-    // gfx12: a discrete RDNA4 card gets its own twelve switches (five prompt, seven decode); a second call has nothing to do
-    const char* g12[] = {"STRATA_GDN_HEAD", "STRATA_GDN_PP",  "STRATA_GDN_CONVL2",    "STRATA_GDN_NOY", "STRATA_CVEC_FUSE",
-                         "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2", "STRATA_TSUM", "STRATA_EXPDEC"};
-    for (const char* k : g12) unset(k);
-    unset("STRATA_SMALL_UNR"); unset("STRATA_GR_Q32_G"); unset("STRATA_GR_Q8_PFS");
+    // gfx12: a discrete RDNA4 card gets its full exact table; a second call has nothing to do
+    const auto g12_expected = arch_default_env("gfx1201");
+    for (const auto& kv : g12_expected) unset(kv.first.c_str());
     const auto g12set = apply_arch_defaults("gfx1201", false);
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-    CHECK(g12set.size() == 12);
-#else
-    CHECK(g12set.size() == 11);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
-#endif
-    for (const char* k : g12) {
-#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
-        if (std::strcmp(k, "STRATA_ATTN_LANECELL") == 0) { CHECK(std::getenv(k) == nullptr); continue; }
-#endif
-        CHECK(std::getenv(k) != nullptr);
-        CHECK(std::string(std::getenv(k)) == (std::strcmp(k, "STRATA_GDN_PP") == 0 ? "2" : "1"));
+    CHECK(g12set.size() == g12_expected.size());
+    for (const auto& kv : g12_expected) {
+        CHECK(std::getenv(kv.first.c_str()) != nullptr);
+        CHECK(std::string(std::getenv(kv.first.c_str())) == kv.second);
     }
-    CHECK(std::string(std::getenv("STRATA_SMALL_UNR")) == "3" && std::string(std::getenv("STRATA_GR_Q32_G")) == "2" &&
-          std::string(std::getenv("STRATA_GR_Q8_PFS")) == "1");
     CHECK(apply_arch_defaults("gfx1201", false).empty());
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS"); unset("STRATA_HEAD_MIX_MULTI");   // gfx12_extra.hpp's defaults (own test: gfx12_extra_test)
+    for (const char* k : five) unset(k);
+    unset("STRATA_PF_FUSED"); unset("STRATA_PF_F16"); unset("STRATA_PF_DM16"); unset("STRATA_PF_P1A");
+    unset("STRATA_PF_P1A_L2"); unset("STRATA_HIP_FAST_DEC"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    unset("STRATA_HEAD_MIX_MULTI");   // gfx12_extra.hpp's defaults (own test: gfx12_extra_test)
     CHECK(apply_arch_defaults("gfx1103", false).empty());   // integrated == false: a mixed box (iGPU + dGPU) keeps the old defaults
     for (const char* k : five) CHECK(std::getenv(k) == nullptr);
     put("STRATA_HC_UPMIX", "0");
@@ -433,12 +456,12 @@ int main() {
     CHECK(!igpu_prompt_set_enabled("gfx1103", true));
     {
         const auto t = igpu_default_env("gfx1151", true);
-        CHECK(t.size() == 12);
+        CHECK(t.size() == 13);
         auto has = [&t](const char* k, const char* v = "1") {
             for (const auto& kv : t) if (kv.first == k) return kv.second == v;
             return false;
         };
-        CHECK(has("STRATA_HIP_WMMA") && has("STRATA_PF_GEMM") && has("STRATA_PA_FAST") && has("STRATA_HC_UPMIX") &&
+        CHECK(has("STRATA_HIP_WMMA") && has("STRATA_PF_GEMM") && has("STRATA_PF_HCDOWN") && has("STRATA_PA_FAST") && has("STRATA_HC_UPMIX") &&
               has("STRATA_PF_FUSED") && has("STRATA_SELECT_WMMA") && has("STRATA_PF_F16", "2") && has("STRATA_PF_DM16") &&
               has("STRATA_PF_P1A") && has("STRATA_PF_P1A_L2") && has("STRATA_DFLASH_WMMA") && has("STRATA_HIP_FAST_DEC"));
         CHECK(igpu_default_env("gfx1151", false).empty());   // a gfx1151 reported as a discrete card
@@ -450,7 +473,7 @@ int main() {
         CHECK(igpu_default_env("gfx1103", true).empty());    // 780M on Windows: unchanged
     }
     {
-        const char* halo[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_HC_UPMIX", "STRATA_PF_FUSED",
+        const char* halo[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PF_HCDOWN", "STRATA_PA_FAST", "STRATA_HC_UPMIX", "STRATA_PF_FUSED",
                               "STRATA_SELECT_WMMA", "STRATA_PF_F16", "STRATA_PF_DM16", "STRATA_PF_P1A", "STRATA_PF_P1A_L2",
                               "STRATA_DFLASH_WMMA", "STRATA_HIP_FAST_DEC"};
         for (const char* k : halo) unset(k);
@@ -670,10 +693,15 @@ int main() {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-            CHECK(t26.size() == 5 && t27.size() == 12);
+#if defined(_WIN32)
+            constexpr size_t kG12WinExtra = 1;
 #else
-            CHECK(t26.size() == 5 && t27.size() == 11);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+            constexpr size_t kG12WinExtra = 0;
+#endif
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+            CHECK(t26.size() == 5 && t27.size() == 25 + kG12WinExtra);
+#else
+            CHECK(t26.size() == 5 && t27.size() == 24 + kG12WinExtra);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
 #endif
             CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
             CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC"));

@@ -56,6 +56,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/mapped_pages.hpp"
+#endif
 #if defined(__linux__)
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
@@ -1440,7 +1443,8 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
 #if defined(_WIN32)
             ranges.push_back({(PVOID) p, (SIZE_T) role_bytes_[i]});
 #else
-            const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+            static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+            const uintptr_t a = (uintptr_t) p & ~(pg - 1);
             (void) madvise((void*) a, (size_t) ((uintptr_t) p + role_bytes_[i] - a), MADV_WILLNEED);
 #endif
         }
@@ -2747,10 +2751,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (kind[i] < 0) { any_cpu = true; break; }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
-        // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
-        const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
+        // Skip host activation quantization for any token whose routed experts all execute on GPU (VRAM hit, PCIe, peer, or helper).
         for (int64_t t = 0; t < n_tok; ++t) {
-            if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
+            if (std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
             else if (native)
@@ -3390,6 +3393,13 @@ void Q4sExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     prefetch(layer, experts, n);
 }
 
+uint64_t Q4sExpertSource::release(int64_t layer, int64_t expert) {
+    if (!file_release_opt_in() || base_ == nullptr) return 0;
+    const size_t idx = idx_of(layer, expert);
+    if (idx == SIZE_MAX || idx >= body_off_.size()) return 0;
+    return release_readonly_mapped_pages(base_ + sec4_off_ + body_off_[idx], body_bytes_[idx]);
+}
+
 bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
     static const char* roles[3] = {"gate", "up", "down"};
     {
@@ -3919,7 +3929,8 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ || layer * n_expert_ + expert >= blobs_) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    const uint64_t off = lay.blob_offset(layer, expert) & ~(uint64_t) 4095;
+    static const uint64_t pg = (uint64_t) sysconf(_SC_PAGESIZE);   // 16 KiB on Apple silicon Linux: madvise refuses a 4 KiB-aligned range
+    const uint64_t off = lay.blob_offset(layer, expert) & ~(pg - 1);
     const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer);
     madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_WILLNEED);
 #endif
@@ -3938,8 +3949,9 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ || layer * n_expert_ + expert >= blobs_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
-    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
+    static const uint64_t pg = (uint64_t) sysconf(_SC_PAGESIZE);
+    const uint64_t off = (lay.blob_offset(layer, expert) + pg - 1) & ~(pg - 1);
+    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(pg - 1);
     if (end <= off) return 0;
     if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
     return end - off;

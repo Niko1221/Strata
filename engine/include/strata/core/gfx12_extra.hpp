@@ -51,16 +51,30 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     return gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026());
 }
 
-/// The value-changing defaults of gfx12 (see above).  `defaults026`: STRATA_DEFAULTS=026.
+/// The value-changing / matrix-core defaults of gfx12 (RDNA4: R9700, RX 9070, RX 9060) on Windows & Linux.
+/// Uses Strata's own native Wave32 WMMA prompt & MoE kernels (zero MMQ). `defaults026`: STRATA_DEFAULTS=026.
+/// Escape hatches: STRATA_GFX12_WMMA_DEFAULTS=0 or STRATA_GFX12_DEFAULTS=0; any user-set env var always wins.
 inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env(const char* gcn_arch, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
+    const char* woff = std::getenv("STRATA_GFX12_WMMA_DEFAULTS");
+    if (woff != nullptr && woff[0] == '0') return t;
     if (defaults026) return t;
-    t.push_back({"STRATA_SELECT_WMMA", "1"});
-    t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "28672"});
-    if (kGfx12PromptDefaultsOn) t.push_back({"STRATA_MMQ_KQ", "1"});   // Linux only, like the other approved gfx12 prompt defaults
+    t = {
+        {"STRATA_HIP_WMMA", "1"},
+        {"STRATA_PA_FAST", "1"},
+        {"STRATA_SELECT_WMMA", "1"},
+        {"STRATA_PF_GEMM", "1"},
+        {"STRATA_HC_UPMIX", "1"},
+        {"STRATA_PF_FUSED", "1"},
+        {"STRATA_PF_F16", "2"},
+        {"STRATA_PF_DM16", "1"},
+        {"STRATA_PF_P1A", "1"},
+        {"STRATA_PF_P1A_L2", "1"},
+        {"STRATA_HIP_FAST_DEC", "1"},
+    };
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env(const char* gcn_arch) {

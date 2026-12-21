@@ -443,7 +443,9 @@ struct GpuPlanSink {
     int pcie_mode = 0;
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
+    bool conditional_x[2] = {true, true};      ///< doorbell tests residency on the first / repeated pass
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    bool host_zeroes_hits = false;   ///< per-window override: GPU uses copy_or_zero_from_mapped, so host must zero hit/PCIe rows in h_ymiss
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
@@ -612,6 +614,8 @@ struct ExpertDispatch {
     /// of what the device hit path reads.  When set, the pool leaves a resident expert's row at zero (the GPU
     /// computes it) without any `Launch` callback.
     const int32_t* host_res = nullptr;
+    /// Optional static reference cache, indexed like host_res. Frozen before serving.
+    std::vector<uint8_t> reference_hits;
     /// Plan v0.3 P4: split every expert by rows across the pool's threads (default on; A/B `--no-split-rows`).
     bool split_rows = true;
 
@@ -695,9 +699,9 @@ struct ExpertDispatch {
     bool evict_sync = false;
     bool res_dirty = false;
     std::vector<int32_t> res_dirty_idx;
-    /// STRATA_ADAPT_CHECKRES: the device's residency table as read back before the window; a layer with CPU experts
-    /// whose routed ids all look resident there publishes no activation (doorbell_publish_res) - counted
+    /// STRATA_ADAPT_CHECKRES: device snapshot before the window and highest layer visited in it.
     const int32_t* dres_check = nullptr;
+    int64_t checked_through = -1;
     int64_t stale_x = 0;
     /// Opt-in (STRATA_ADAPT_FETCH): the PCIe share admits into the VRAM tier.  Its blobs cross into VRAM anyway, so the
     /// layer's most-routed misses (`usage`) take the share, and one routed at least `fetch_min` and `fetch_margin` more
@@ -999,6 +1003,26 @@ public:
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the
     /// GPU cache's fill from the profile) - one batch of reads instead of one blob at a time.  At most 64 pairs.
     void prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n);
+    /// #286 follow-up (2026-12-14), unbuffered: read one layer's three role regions whole (gate, up,
+    /// down - n_expert_ experts each, contiguous per role in the file) with three overlapped reads.
+    /// The profile fill's per-blob reads (1.4 MB) run at the drive's small-request rate (~0.5 GiB/s on
+    /// this box's NVMe path, measured flat from 1 to 16 threads); whole regions are >=98 MiB requests
+    /// that reach the drive's ~3 GiB/s.  Contract: dst[r] is sector-aligned and holds at least
+    /// max_role_region_bytes() + 2 sectors; the region's bytes land at dst[r] + skip_out[r] (region
+    /// starts are usually not sector-aligned), so expert e's role r bytes are at
+    /// dst[r] + skip_out[r] + e * role_bytes.  False when not unbuffered, the layer is invalid, or a
+    /// read fails (a short read past the file's end is fine: only the region's own bytes have to land).
+    bool read_layer_regions(int64_t layer, uint8_t* const* dst, uint64_t* skip_out) const;
+    /// The largest single role region of any layer for one role (0 = gate, 1 = up, 2 = down), in bytes
+    /// (what read_layer_regions' dst[r] needs, plus its sector rounding at the start).
+    uint64_t max_role_region_bytes(int role) const;
+    /// Whether read_layer_regions can serve this source's format (unbuffered, GGUF in place: three
+    /// role tensors per layer; experts.bin's one-contiguous-blob layout is not a region layout).
+    bool layer_regions_supported() const { return !direct_.empty() && !role_ptr_.empty(); }
+    /// One role's per-expert byte count (read_layer_regions' regions are n_expert_ of these).
+    uint64_t role_stride(int64_t layer, int role) const {
+        return role_bytes_[(size_t) (3 * layer + (size_t) role)];
+    }
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;

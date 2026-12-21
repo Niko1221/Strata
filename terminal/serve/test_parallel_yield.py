@@ -245,6 +245,38 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 3)
 
+    def test_full_slots_preserve_the_last_give_way(self):
+        """#9741: while B decodes beside the resumed read A, C needs B's slot.
+        A's last give-way must let C in before A resumes again."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.start(2)
+        started, resumed = threading.Event(), threading.Event()
+        send = self.engine._send
+        reads = []
+
+        def observe(line):
+            send(line)
+            if line.startswith(("GEN ", "BGEN ")):
+                reads.append(line.rsplit(" ", 1)[1])
+                if len(reads) == 1:
+                    started.set()
+                elif len(reads) == 3:  # GEN A, BGEN B, BGEN A
+                    resumed.set()
+
+        with mock.patch.object(self.engine, "_send", observe), ThreadPoolExecutor(3) as pool:
+            a = pool.submit(self.chat, "long " * 600)
+            self.assertTrue(started.wait(5))
+            b = pool.submit(self.chat, "first short request")
+            self.assertTrue(resumed.wait(5))
+            c = pool.submit(self.chat, "next")
+            for request in (a, b, c):
+                self.assertEqual(request.result()["choices"][0]["message"]["content"], "ok, done.")
+
+        # Label each distinct prompt in arrival order, including A's initial solo GEN.
+        names = dict(zip(dict.fromkeys(reads), "ABC"))
+        self.assertEqual("".join(names[ids] for ids in reads), "ABACA", self.log.read_text())
+
     def test_an_admission_gives_way_too(self):
         """The same while another request decodes in a slot: the long one is being admitted, a short one waits."""
         self.start(3)

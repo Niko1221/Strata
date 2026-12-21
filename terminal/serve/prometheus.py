@@ -88,9 +88,9 @@ def render(m: dict, lat: dict) -> str:
            _num(totals.get("prompt_tokens")))
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens the prompt cache already held.",
            _num(totals.get("reused")))
-    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "MTP draft tokens offered.",
+    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "Speculative draft tokens offered.",
            _num(totals.get("drafts_offered")))
-    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "MTP draft tokens accepted.",
+    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "Speculative draft tokens accepted.",
            _num(totals.get("drafts_accepted")))
     metric("vllm:num_preemptions_total", "counter", "Preempted requests (Strata does not preempt).", 0)
     for name, key, help_ in (("vllm:time_to_first_token_seconds", "ttft", "Time to the first token."),
@@ -130,11 +130,12 @@ def strata(m: dict, out: list, lab: str):
            live.get("prefill_tok_s_mean") or 0)
     metric("live_prompt_read", "gauge", "Prompt tokens read so far by the running request (live.prompt_read).",
            live.get("prompt_read") or 0)
-    for state in ("idle", "reading", "generating"):
-        slots = live.get("slots")
-        if isinstance(slots, list) and slots:
+    slots = live.get("slots")
+    if isinstance(slots, list) and slots:
+        for state, slot_states in (("idle", ("idle",)), ("reading", ("reading",)),
+                                   ("generating", ("generating", "decoding"))):
             metric("live_slots", "gauge", "The batch slots in each state (live.slots).",
-                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") == state), f',state="{state}"')
+                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") in slot_states), f',state="{state}"')
     metric("engine_max_context", "gauge", "The engine's context (engine.max_context).", eng.get("max_context"))
     metric("totals_prompt_seconds_total", "counter", "Time spent reading prompts (totals.prompt_ms).",
            round((totals.get("prompt_ms") or 0) / 1000, 3))

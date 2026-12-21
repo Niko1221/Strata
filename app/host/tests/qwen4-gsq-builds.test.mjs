@@ -5,14 +5,22 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4BuildOfConfig, isQwen4GgufBuild, qwen4GgufBuildOf } from '../server/qwen4.mjs';
 
-const GSQ = ['GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S'];          // ISTA-DASLab's, then SC117's abliterated two
+const GSQ = ['GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S', 'GSQ-RCO-Q4_K_S-abliterated'];          // ISTA-DASLab's (including Q2_K_XL), SC117's, UkisAI's, ISTA kquants, and Abiray's uncensored Q4_K_S
 
-test('all three GSQ-RCO builds are Qwen4 GGUF builds with a title', () => {
+test('every listed GSQ-RCO build is a Qwen4 GGUF build with a title', () => {
   for (const build of GSQ) {
     assert.ok(QWEN4_GGUF_BUILDS.includes(build), build);
     assert.equal(isQwen4GgufBuild(build), true, build);
     assert.ok(QWEN4_GGUF_TITLES[build], `title of ${build}`);
     assert.equal(qwen4GgufBuildOf(`qwen4-35b-a3b-${build.toLowerCase()}`), build);
+  }
+});
+
+test('AtomicChat trunk files resolve to their own build without a model name', () => {
+  const builds = QWEN4_GGUF_BUILDS.filter(b => b.startsWith('AD-Uncensored-'));
+  assert.equal(builds.length, 8);
+  for (const build of builds) {
+    assert.equal(qwen4BuildOfConfig({ args: ['--native', `/models/trunk40-${build}.gguf`] }), build);
   }
 });
 

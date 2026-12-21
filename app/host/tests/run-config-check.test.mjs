@@ -209,6 +209,14 @@ test('inkling_thinking_budget (Inkling-2-Mini default thinking budget, 0.2.21) i
   assert.ok(bad.issues.some(i => i.key === 'inkling_thinking_budget'), 'a negative budget is reported');
 });
 
+test('think_eos_ban (#5839/#9245: opt-in EOS ban inside thinking) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('think_eos_ban'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'think_eos_ban').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: 'yes' }));
+  assert.ok(bad.issues.some(i => i.key === 'think_eos_ban'), 'a string is reported');
+});
+
 test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) is a known key and must be true or false', () => {
   assert.ok(KNOWN_KEYS.has('inkling_budget_cap'));
   const ok = checkRunConfig(JSON.stringify({ exe: 'component:strata-inkling', arch: 'inkling2_loop', args: ['--native', 'Inkling-2-Mini-SQ-10.strata'], inkling_budget_cap: false }));

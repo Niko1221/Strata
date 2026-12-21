@@ -994,22 +994,24 @@ bool b70_esimd_q8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 }
 
 bool b70_esimd_q6k_raw_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols <= 8 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
+    if (ncols < 4 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
     const int blocks_per_row = n_in / 256;
     if (uint64_t(n_out) * uint64_t(blocks_per_row) * 210ull >= (1ull << 31)) return false;
     auto* q = strata::q_of(stream);
-    launch_q6k_raw_xmx<16>(static_cast<const uint8_t*>(weights), static_cast<const Q81BlockRaw*>(x_q8_1), y, blocks_per_row, n_out, ncols, q);
+    if (ncols <= 8) launch_q6k_raw_xmx<8>(static_cast<const uint8_t*>(weights), static_cast<const Q81BlockRaw*>(x_q8_1), y, blocks_per_row, n_out, ncols, q);
+    else launch_q6k_raw_xmx<16>(static_cast<const uint8_t*>(weights), static_cast<const Q81BlockRaw*>(x_q8_1), y, blocks_per_row, n_out, ncols, q);
     return true;
 }
 
 bool b70_esimd_q6k_planar_mmvq(const uint8_t* ql, const uint8_t* qh, const uint8_t* sc, const void* d_half,
                                int n_in, int n_out, const void* x_q8_1, float* y, int ncols, void* stream) {
-    if (ncols <= 8 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
+    if (ncols < 4 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
     const int blocks_per_row = n_in / 256;
     if (uint64_t(n_out) * uint64_t(blocks_per_row) * 128ull >= (1ull << 31)) return false;
     auto* q = strata::q_of(stream);
-    launch_q6k_planar_xmx<16>(ql, qh, sc, d_half, n_in, n_out, static_cast<const Q81BlockRaw*>(x_q8_1), y, ncols, q);
+    if (ncols <= 8) launch_q6k_planar_xmx<8>(ql, qh, sc, d_half, n_in, n_out, static_cast<const Q81BlockRaw*>(x_q8_1), y, ncols, q);
+    else launch_q6k_planar_xmx<16>(ql, qh, sc, d_half, n_in, n_out, static_cast<const Q81BlockRaw*>(x_q8_1), y, ncols, q);
     return true;
 }
 
