@@ -9,6 +9,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/r9700_q4.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -69,8 +70,10 @@ __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
+#elif defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__)
+    return __dp4a(w, a, acc);
 #else
     return __builtin_amdgcn_sdot4(w, a, acc, false);
 #endif
@@ -269,7 +272,7 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
 
 // ---- T=8..16 Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 (direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) ----
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define STRATA_RDNA_WMMA_I8 1
 #else
 #define STRATA_RDNA_WMMA_I8 0
@@ -431,6 +434,7 @@ bool rdna_q6k_enabled() {
     if (env == 0) return false;
     if (env == 1) return true;
     if (env == 2) return arch_is_rdna3_or_4();
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_RDNA_MMVQ", false)) return true;
     return strata::core::rdna23_active() && !strata::core::rdna23_exact();
 }
 

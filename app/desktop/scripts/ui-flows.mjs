@@ -30,7 +30,7 @@ const nodeExe = resolve(args.node ?? join(staged, 'node', process.platform === '
 const work = mkdtempSync(join(tmpdir(), 'strata-ui-flows-'));
 const shots = resolve(args.shots ?? join(work, 'shots'));
 mkdirSync(shots, { recursive: true });
-const only = new Set(String(args.only ?? 'download,models,profile,ui2,ui2d,tune,fail,delete,theme,restart,perf,polish,stop,latest').split(','));
+const only = new Set(String(args.only ?? 'download,models,custom,profile,ui2,ui2d,tune,fail,delete,theme,restart,perf,polish,stop,latest').split(','));
 const isWin = process.platform === 'win32';
 const { chromium } = await import(pathToFileURL(join(repoHost, 'node_modules/playwright-core/index.mjs')).href).catch(() => import('playwright-core'));
 const CHROME = process.env.CHROME ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome'].find(existsSync);
@@ -78,6 +78,7 @@ def call(name, a):
         return {'summary': 'Deleted', 'plan': {'gb': 83.6}, 'failed': []}
     if name == 'strata_status': return {'summary': 'fake', 'installed': {'models': [{'model': 'iq3_s', 'disk_gb': 83.6, 'disk_bytes': 83600000000}]}, 'hardware': HARDWARE, 'recommendation': CATALOG['recommendation'], 'install': job(), 'running': []}
     if name == 'strata_install':
+        with open(STATE / 'installs.jsonl', 'a') as log: log.write(json.dumps(a) + '\n')       # every request the host makes of the installer (the custom-model flow reads it)
         if a.get('cancel'):
             f = STATE / 'job.json'
             if f.exists(): j = json.loads(f.read_text()); j['cancelled'] = True; f.write_text(json.dumps(j))
@@ -270,6 +271,48 @@ await scenario('models', { installed: true }, async ({ base, api, browser, shot 
   check(gone, 'Unload stops the engine');
   await page.getByRole('button', { name: /^Load model$/ }).first().waitFor({ timeout: 15000 }).catch(() => {});
   check(await page.getByRole('button', { name: /^Load model$/ }).count() > 0, 'and Load model is back');
+  check(page.problems.length === 0, 'no page error', page.problems.join('; '));
+});
+
+// ------------------------------------------------------------------------------------------------ a custom model: select it, change the context, Load (#10210)
+// An imported [Custom] version is picked in the Models page and loaded with another context (so the Load re-prepares it). Everything the host asks of the installer
+// is recorded (the fake installer's installs.jsonl): each request must carry the person's own folder and name, never the official model's family and size alone,
+// which is what started the download of the official shards. The run config names its folder only as own_gguf_dir (an import that recorded no custom_source).
+await scenario('custom', { installed: true }, async ({ base, api, browser, dirs, shot }) => {
+  const source = join(dirs.home, 'my-ggufs');
+  mkdirSync(source, { recursive: true });
+  writeFileSync(join(source, 'Mine-IQ3_S-00001-of-00001.gguf'), 'x');
+  const stub = JSON.parse(readFileSync(join(dirs.install, 'strata-iq3_s.json'), 'utf8'));
+  writeFileSync(join(dirs.install, 'strata-qwen-custom-my-custom-build.json'), JSON.stringify({ ...stub, model_name: 'qwen3.8-flash-next-custom-my-custom-build', custom: true, display_name: 'My Custom Build', base_family: 'qwen', base_model: 'IQ3_S', custom_bytes: 1000, own_gguf_dir: source }));
+  await api('/api/native?refresh=1');
+  const page = await newPage(browser, base);
+  await clickText(page, /Go straight to the app/i);
+  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
+  await page.locator('.version-trigger').first().click();
+  const row = page.getByRole('menuitemradio').filter({ hasText: /My Custom Build/ }).first();
+  await row.waitFor({ timeout: 20000 });
+  check(true, 'the imported custom build is listed beside the official versions');
+  await row.click();
+  await delay(800);
+  const summary = (await page.locator('.version-trigger').first().textContent({ timeout: 5000 }).catch(() => '')) ?? '';
+  check(/My Custom Build/.test(summary), 'picking it selects the custom build, not the official version of the same size', summary.replace(/\s+/g, ' ').trim());
+  await page.getByRole('combobox', { name: 'Conversation context' }).first().click();
+  const options = page.getByRole('option');
+  const pick = (await options.allTextContents()).findIndex(t => /^8K$/.test(t.trim()));
+  if (pick >= 0) await options.nth(pick).click();
+  await shot(page, '1-custom-selected');
+  await page.getByRole('button', { name: /^Load model$|^Download . load$|^Prepare again|^Set up . load$/ }).first().click();
+  const installsFile = join(dirs.state, 'installs.jsonl');
+  let calls = [];
+  for (let i = 0; i < 40 && !calls.length; i++) { await delay(500); try { calls = readFileSync(installsFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { /* not written yet */ } }
+  await delay(2500);
+  try { calls = readFileSync(installsFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { /* none */ }
+  const asked = calls.filter(c => !c.cancel);
+  console.log('info  installer requests:', JSON.stringify(asked));
+  check(asked.length > 0, 'the Load asked the installer to prepare the build (the context changed)');
+  check(asked.every(c => c.gguf_dir === source && c.custom_label === 'My Custom Build'), 'every request names the person\'s own folder and the build\'s name, so no official download is planned');
+  check(asked.every(c => !(c.family && c.model && !c.gguf_dir)), 'no request is the official family and size alone');
   check(page.problems.length === 0, 'no page error', page.problems.join('; '));
 });
 

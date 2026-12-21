@@ -8,6 +8,7 @@ using strata::prefill::kFusedOnlyFloor;
 using strata::prefill::kStreamFloorDefault;
 using strata::prefill::kTrellisCudaFloor;
 using strata::prefill::stream_floor_default;
+using strata::prefill::stream_floor_with_share;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
@@ -60,6 +61,17 @@ int main() {
     // the gfx12 and CUDA rows are not changed by the new flag's default
     CHECK(stream_floor_default(false, false, false, false, true, false, false) == kFusedOnlyFloor);
     CHECK(stream_floor_default(false, false, false, false, false, true, false) == kTrellisCudaFloor);
+    // C1-21 (#7642, #8429, #8546): preserve #10198 default share_limit unless opt_in is true.
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 3072) == 3072);
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 8193) == 8193);
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 3072, false) == 3072);
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 8193, false) == 8193);
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 3072, true) == kTrellisCudaFloor);
+    CHECK(stream_floor_with_share(true, kTrellisCudaFloor, 8193, true) == kTrellisCudaFloor);
+    CHECK(stream_floor_with_share(false, kStreamFloorDefault, 3072) == 3072);
+    CHECK(stream_floor_with_share(false, kStreamFloorDefault, 0) == kStreamFloorDefault);
+    CHECK(stream_floor_with_share(false, kFusedOnlyFloor, 0) == kFusedOnlyFloor);
+    CHECK(stream_floor_with_share(true, 0, 3072, true) == 3072);
     if (failed) {
         std::fprintf(stderr, "stream_floor_rule_test: %d check(s) failed\n", failed);
         return 1;

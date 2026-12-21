@@ -6,6 +6,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -251,6 +252,70 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
                 });
     }
     check("kv_gather_q8 launch");
+}
+
+void kv_append_q8_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots, int qi, int n_qsa,
+                                 const int32_t* brow, int n_rows, const int32_t* steps, int step_stride,
+                                 const float* kcur, const float* vcur, int cur_stride,
+                                 const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8_batch_indirect");
+    if (n_rows < 1) return;
+    const dpct::dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_rows));
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    const int kv_heads = (int) s.n_head_kv;
+    const int head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class kv_append_q8_batch_indirect_k>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, KV_Q8_GROUP), sycl::range(1, 1, KV_Q8_GROUP)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                const int j = (int) item_ct1.get_group(0) >> 1;
+                const int slot = brow[j];
+                if (slot < 0 || slot >= n_slots) return;
+                const SyclQsaSlotDesc& d = qsa_slots[(size_t) slot * (size_t) n_qsa + (size_t) qi];
+                const int32_t* st = steps + (size_t) j * step_stride;
+                const float* kc = kcur + (size_t) j * cur_stride;
+                const float* vc = vcur + (size_t) j * cur_stride;
+                const long long pos = (long long) st[kStepPos];
+                const int h = (int) item_ct1.get_group(2);
+                const int g = (int) item_ct1.get_group(1);
+                const int t = (int) item_ct1.get_local_id(2);
+                const bool is_v = (item_ct1.get_group(0) & 1) == 1;
+                const int groups = head_dim / KV_Q8_GROUP;
+                const float x = (is_v ? vc : kc)[h * head_dim + g * KV_Q8_GROUP + t];
+                if (d.kv_kind == 1) {
+                    float a = sycl::fabs(x);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1)
+                        a = sycl::fmax(a, dpct::experimental::permute_sub_group_by_xor(
+                            0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), a, o));
+                    auto &warp_max = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2]>(
+                        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+                    if ((t & 31) == 0) warp_max[t >> 5] = a;
+                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    const float amax = sycl::fmax(warp_max[0], warp_max[1]);
+                    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+                    const float sf = f32_from_f16(sbits);
+                    int q = 0;
+                    if (sf > 0.0f) {
+                        q = sycl::vec<float, 1>{(x / sf)}.convert<int, sycl::rounding_mode::rte>()[0];
+                        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                    }
+                    const long long page = (long long) d.page_table[pos / page_size];
+                    if (page >= 0) {
+                        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+                        (is_v ? d.v_q : d.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+                        if (t == 0) (is_v ? d.v_scale : d.k_scale)[row * groups + g] = sbits;
+                    }
+                } else if (d.kv_kind == 0) {
+                    const long long page = (long long) d.page_table[pos / page_size];
+                    if (page >= 0) {
+                        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+                        (is_v ? d.v_pool : d.k_pool)[row * head_dim + g * KV_Q8_GROUP + t] = f16_from_f32(x);
+                    }
+                }
+            });
+    check("kv_append_q8_batch_indirect");
 }
 
 }  // namespace strata::kernels

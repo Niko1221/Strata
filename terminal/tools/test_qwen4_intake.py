@@ -721,7 +721,17 @@ class TablesMatchTheSources(unittest.TestCase):
         self.assertEqual(_ints(_func(text, "int gu_qk(int t)"), r"case (\d+):"), L["gu"])
         self.assertEqual(_ints(_func(text, "int d_qk(int t)"), r"case (\d+):"), L["down"])
         self.assertEqual(_is_iq_ints(text) | _ints(_func(text, "bool is_tq(int t)"), r"t == (\d+)"), L["is_iq"])
+        self.assertEqual(_ints(_func(text, "bool expert_only(int t)"), r"t == (\d+)"), L["expert_only"])
+        self.assertIn("expert_only(gu_type)", _func(text, "bool native_expert_supported"))
         self.assertEqual(_ints(_func(text, "bool embed_type_supported"), r"t == (\d+)"), L["embed_extra"])
+
+    def test_metal_kquants_pairs(self):
+        # the GSQ-RCO k-quant builds of Qwen4-35B-A3B (n_embd 2048, n_ff 512): Q2_K / Q3_K gate/up, Q2_K down on Metal
+        for gu, dn in ((10, 10), (10, 11), (10, 23), (42, 10), (11, 11), (11, 10), (11, 12), (11, 23), (11, 42), (13, 10)):
+            with self.subTest((gu, dn)):
+                self.assertTrue(Q.expert_pair_ok("metal", gu, dn, 2048, 512))
+        # Q2_K stays out of Metal's dense / embedding list (is_iq): expert-only
+        self.assertNotIn(10, Q.BACKEND_LISTS["metal"]["is_iq"])
 
     def test_block_sizes_known_for_every_expert_type(self):
         for be, L in Q.BACKEND_LISTS.items():

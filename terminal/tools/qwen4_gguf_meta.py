@@ -52,7 +52,10 @@ def ple_keys(ple_gguf: str, gguf):
     r = gguf.GGUFReader(ple_gguf)
     out = {}
     for k in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
-        f = r.fields["qwen4exp.ple." + k]
+        try:
+            f = r.fields["qwen4exp.ple." + k]
+        except KeyError:
+            raise SystemExit("%s is not Strata's n-gram (PLE) table: its header has no qwen4exp.ple.%s entry. Use the official Qwen4-35B-A3B-PLE-Q4.gguf" % (os.path.basename(ple_gguf), k)) from None
         out[k] = [int(x) for x in f.contents()]
     return out
 

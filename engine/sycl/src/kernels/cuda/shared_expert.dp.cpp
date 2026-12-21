@@ -1,4 +1,8 @@
 #include "b60_layout_state.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "b60_mtp_q8_cache.hpp"
+#endif
+#include "../../qwen4_bmg.hpp"
 // src/kernels/cuda/shared_expert.cu - P2.S2: the shared expert.
 //
 // `ref/moe.py::shared_expert`, transcribed:
@@ -32,6 +36,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cmath>
 #include <climits>
@@ -323,8 +328,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
+    if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+        throw std::invalid_argument("shared_expert_multi: needs 1..kWindowMaxT tokens, native weights, scratch and a stream");
     dpct::queue_ptr cs = strata::q_of(stream);
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
@@ -333,11 +338,22 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         x_q8_1 = nw.q8_1;
     }
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls)
-    if (!(pair && nw.gate_type == nw.up_type &&
+    bool projected = false;
+#ifdef STRATA_Q4S_BMG_AOT
+    if ((lfuse & kQ4sCachedSharedPair) && nw.gate_type == 8 && nw.up_type == 8)
+        projected = q4s_q8_pair(nw.gate_data, nw.up_data, x_q8_1, gate, up, int(n_embd), int(n_ff), int(n_ff), n_tok, stream);
+#endif
+    if (!projected && strata::qwen4_bmg::moe() && nw.gate_type == 8 && nw.up_type == 8)
+        projected = native_q8_0_packed_pair(nw.gate_data, nw.up_data, x_q8_1, gate, up, (int)n_embd, (int)n_ff, n_tok, stream);
+    if (!projected && !(pair && nw.gate_type == nw.up_type &&
           native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    if (native_bf16 && !gate_deferred && (batch || n_tok == 1) && nw.down_type == 8 &&
+        fused_swiglu_q81_enabled() && native_qwen4_shared_down(nw.down_data, x, gate_inp_bf16, gate, up,
+            nw.q8_1, g, out, n_embd, n_ff, n_tok, stream)) return;
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
@@ -383,7 +399,6 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                                         dpct::get_error_string_dummy(e));
         return;
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);

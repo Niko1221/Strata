@@ -40,6 +40,47 @@ class RepoOption(unittest.TestCase):
         self.assertEqual(seen["repo"], M.PINNED)
         self.assertTrue(pinned)
 
+    def test_family_qwen4_selects_pinned_qwen4_repo_and_pins(self):
+        for fam in ("qwen4-35b-a3b", "qwen4"):
+            with self.subTest(family=fam), mock.patch.dict(M.os.environ, {"HF_ENDPOINT": "", "STRATA_SOURCE": ""}):
+                seen, pinned = self.run_main("--family", fam)
+                self.assertEqual(
+                    seen["repo"],
+                    f"https://huggingface.co/{M.QWEN4_REPO}/resolve/{M.QWEN4_REVISION}/",
+                )
+                self.assertTrue(pinned)
+
+    def test_family_qwen4_honours_hf_endpoint_and_modelscope(self):
+        with mock.patch.dict(M.os.environ, {"HF_ENDPOINT": "https://hf-mirror.example/", "STRATA_SOURCE": ""}):
+            seen, pinned = self.run_main("--family", "qwen4-35b-a3b")
+            self.assertEqual(
+                seen["repo"],
+                f"https://hf-mirror.example/{M.QWEN4_REPO}/resolve/{M.QWEN4_REVISION}/",
+            )
+            self.assertTrue(pinned)
+        with mock.patch.dict(M.os.environ, {"STRATA_SOURCE": "modelscope", "MODELSCOPE_ENDPOINT": ""}):
+            seen, pinned = self.run_main("--family", "qwen4")
+            self.assertEqual(
+                seen["repo"],
+                f"https://www.modelscope.cn/models/{M.QWEN4_REPO}/resolve/master/",
+            )
+            self.assertTrue(pinned)
+
+    def test_family_and_repo_cannot_be_combined(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_main("--family", "qwen4", "--repo", "https://huggingface.co/u/finetune/resolve/main/")
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_repo_label_extracts_checkpoint_and_revision(self):
+        self.assertEqual(
+            M.repo_label(f"https://huggingface.co/{M.QWEN4_REPO}/resolve/{M.QWEN4_REVISION}/"),
+            f"{M.QWEN4_REPO} @ {M.QWEN4_REVISION[:12]}",
+        )
+        self.assertEqual(
+            M.repo_label(f"https://www.modelscope.cn/models/{M.QWEN4_REPO}/resolve/master/"),
+            f"{M.QWEN4_REPO} @ master",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

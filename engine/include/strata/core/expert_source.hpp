@@ -259,6 +259,16 @@ public:
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
+    /// The decode window's PCIe share only: whether this miss may be read by the GPU over PCIe (`device_alias` / `blob` give its
+    /// page-locked bytes).  `pinned` for every source but the Q4S one, whose page-locked tier serves the decode misses only
+    /// (the prompt path keeps its own reads of the mapped file).
+    virtual bool pcie_pinned(int64_t layer, int64_t expert) const { return pinned(layer, expert); }
+    /// ONE-ENG: true when the adaptive tier should not swap this expert in because its copy would come from a source that is
+    /// costly under RAM pressure (Q4S with a page-locked tier: an expert the tier does not hold is read from the mapped file).
+    virtual bool swap_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// ONE-ENG: true when the adaptive tier should not evict this expert from VRAM: under RAM pressure (a page-locked tier that leaves
+    /// too little page cache for what it does not hold) an evicted expert the tier does not hold would come back from the drive.
+    virtual bool evict_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 
     /// CS-T: whether `blob(layer, expert)` would be assembled into a short-lived buffer (a native pack read from its
     /// GGUF shards in place, where an expert's gate, up and down rows are three separate slices).  Such a pointer
@@ -433,7 +443,9 @@ struct GpuPlanSink {
     int pcie_mode = 0;
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
+    bool conditional_x[2] = {true, true};      ///< doorbell tests residency on the first / repeated pass
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    bool host_zeroes_hits = false;   ///< per-window override: GPU uses copy_or_zero_from_mapped, so host must zero hit/PCIe rows in h_ymiss
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
@@ -602,6 +614,8 @@ struct ExpertDispatch {
     /// of what the device hit path reads.  When set, the pool leaves a resident expert's row at zero (the GPU
     /// computes it) without any `Launch` callback.
     const int32_t* host_res = nullptr;
+    /// Optional static reference cache, indexed like host_res. Frozen before serving.
+    std::vector<uint8_t> reference_hits;
     /// Plan v0.3 P4: split every expert by rows across the pool's threads (default on; A/B `--no-split-rows`).
     bool split_rows = true;
 
@@ -685,9 +699,9 @@ struct ExpertDispatch {
     bool evict_sync = false;
     bool res_dirty = false;
     std::vector<int32_t> res_dirty_idx;
-    /// STRATA_ADAPT_CHECKRES: the device's residency table as read back before the window; a layer with CPU experts
-    /// whose routed ids all look resident there publishes no activation (doorbell_publish_res) - counted
+    /// STRATA_ADAPT_CHECKRES: device snapshot before the window and highest layer visited in it.
     const int32_t* dres_check = nullptr;
+    int64_t checked_through = -1;
     int64_t stale_x = 0;
     /// Opt-in (STRATA_ADAPT_FETCH): the PCIe share admits into the VRAM tier.  Its blobs cross into VRAM anyway, so the
     /// layer's most-routed misses (`usage`) take the share, and one routed at least `fetch_min` and `fetch_margin` more
@@ -962,6 +976,14 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Opt-in host page-cache eviction (STRATA_EVICT_VRAM_PAGE_CACHE=1|auto) for VRAM-resident expert
+    /// byte ranges after GPU upload completes (adapted from the clean-room posix_fadvise(DONTNEED) pattern
+    /// in MIT PcificLtd/perence flat_image.rs). Coalesces contiguous dropped byte spans per mapped file
+    /// descriptor before inward page-alignment, then issues madvise(MADV_DONTNEED) + posix_fadvise(DONTNEED)
+    /// so clean page-cache pages are immediately returned to the OS without disturbing any kept (non-VRAM)
+    /// neighbor pages. Returns bytes evicted (0 when nothing evicted or not Linux).
+    uint64_t evict_vram_resident_page_cache(const std::function<bool(int64_t, int64_t)>& keep,
+                                            uint64_t* coalesced_ranges_out = nullptr);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
@@ -981,6 +1003,26 @@ public:
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the
     /// GPU cache's fill from the profile) - one batch of reads instead of one blob at a time.  At most 64 pairs.
     void prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n);
+    /// #286 follow-up (2026-12-14), unbuffered: read one layer's three role regions whole (gate, up,
+    /// down - n_expert_ experts each, contiguous per role in the file) with three overlapped reads.
+    /// The profile fill's per-blob reads (1.4 MB) run at the drive's small-request rate (~0.5 GiB/s on
+    /// this box's NVMe path, measured flat from 1 to 16 threads); whole regions are >=98 MiB requests
+    /// that reach the drive's ~3 GiB/s.  Contract: dst[r] is sector-aligned and holds at least
+    /// max_role_region_bytes() + 2 sectors; the region's bytes land at dst[r] + skip_out[r] (region
+    /// starts are usually not sector-aligned), so expert e's role r bytes are at
+    /// dst[r] + skip_out[r] + e * role_bytes.  False when not unbuffered, the layer is invalid, or a
+    /// read fails (a short read past the file's end is fine: only the region's own bytes have to land).
+    bool read_layer_regions(int64_t layer, uint8_t* const* dst, uint64_t* skip_out) const;
+    /// The largest single role region of any layer for one role (0 = gate, 1 = up, 2 = down), in bytes
+    /// (what read_layer_regions' dst[r] needs, plus its sector rounding at the start).
+    uint64_t max_role_region_bytes(int role) const;
+    /// Whether read_layer_regions can serve this source's format (unbuffered, GGUF in place: three
+    /// role tensors per layer; experts.bin's one-contiguous-blob layout is not a region layout).
+    bool layer_regions_supported() const { return !direct_.empty() && !role_ptr_.empty(); }
+    /// One role's per-expert byte count (read_layer_regions' regions are n_expert_ of these).
+    uint64_t role_stride(int64_t layer, int role) const {
+        return role_bytes_[(size_t) (3 * layer + (size_t) role)];
+    }
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
@@ -1506,10 +1548,25 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override { return blob(layer, expert); }
-    bool transient(int64_t layer, int64_t expert) const override { (void) layer; (void) expert; return true; }
-    bool pinned(int64_t, int64_t) const override { return false; }
-    const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
-    bool pcie_layer(int64_t) const override { return false; }
+    /// A blob in the page-locked tier (pin_tier) is stable and pinned: the prompt path DMAs it straight from there and the
+    /// adaptive tier's swaps copy it asynchronously; every other blob is assembled from the mapped file as before.
+    bool transient(int64_t layer, int64_t expert) const override { return !pcie_pinned(layer, expert); }
+    bool pinned(int64_t layer, int64_t expert) const override { return pcie_pinned(layer, expert); }
+    /// The page-locked tier (pin_tier): the decode misses the GPU reads over PCIe, each blob laid out as in a cache slot
+    /// (256-byte header, then the body), so the grouped kernel takes its pointer like a VRAM slot's.
+    const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+    bool pcie_layer(int64_t layer) const override;
+    bool pcie_pinned(int64_t layer, int64_t expert) const override;
+    bool swap_skipped(int64_t layer, int64_t expert) const override;
+    bool evict_skipped(int64_t layer, int64_t expert) const override;
+    /// Under RAM pressure (set by the caller after pin_tier): the adaptive swaps evict only experts the tier holds.
+    void set_tier_tight(bool on) { tier_tight_ = on; }
+    bool tier_tight() const { return tier_tight_; }
+    /// Copies the blobs of `pairs` (layer, expert) into one page-locked, mapped host buffer, up to `budget` bytes, in the given
+    /// order.  Returns the bytes pinned (0 when nothing was, with the reason in `err`).  Called once, before the first window.
+    uint64_t pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err);
+    uint64_t tier_bytes() const { return tier_bytes_; }
+    int64_t tier_blobs() const { return tier_blobs_; }
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
     void prefetch(int64_t layer, int64_t expert) override;
     void warm(int64_t layer, const int64_t* experts, int64_t n) override;
@@ -1535,6 +1592,15 @@ private:
     std::mutex stage_mu_;
     std::vector<std::vector<uint8_t>> stage_buf_;
     size_t stage_next_ = 0;
+    // the page-locked tier (pin_tier): one cudaHostAlloc'd mapped buffer; tier_off_[layer * n_expert + expert] is the blob's
+    // offset in it (-1: not in the tier); tier_layer_[layer] != 0 when the layer has any
+    uint8_t* tier_host_ = nullptr;
+    uint8_t* tier_dev_ = nullptr;
+    uint64_t tier_bytes_ = 0;
+    bool tier_tight_ = false;
+    int64_t tier_blobs_ = 0;
+    std::vector<int64_t> tier_off_;
+    std::vector<uint8_t> tier_layer_;
 #if defined(_WIN32)
     void* file_ = nullptr;
     void* mapping_ = nullptr;

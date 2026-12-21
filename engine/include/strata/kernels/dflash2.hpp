@@ -50,10 +50,13 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 /// True when the active device runs the CUDA sm_80+ BF16 TC attention path (so a BF16 KV ring is bit-exact and halves KV ring traffic).
 bool df2_bf16_ring_supported();
+/// Attention partial-chunk capacity required by df2_attention_bf16 (kDf2MaxChunks by default; 65 for kv_heads <= 4 or 33 for kv_heads > 4 when STRATA_DF2_ATTN_SPLIT=1 on CUDA sm_80+).
+int df2_attn_part_chunks(int kv_heads);
 /// BF16 KV ring variant of df2_attention (kring/vring hold uint16_t bf16 bits [kv_heads][ring_slots][128]; kblk/vblk stay float).
+/// `max_chunks` is the caller-allocated chunk capacity of `part` (default kDf2MaxChunks; pass df2_attn_part_chunks(kv_heads) to enable STRATA_DF2_ATTN_SPLIT=1).
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
-                        const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+                        const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int max_chunks = kDf2MaxChunks);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -75,13 +78,19 @@ void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
+struct Df2Slots {
+    const uint8_t* codes[3];
+    const float* scales[3];
+    float* output[3][3];
+};
+void df2_slot_gemm(const Df2Mat* mats, int count, Df2Slots slots, int width, int columns, void* stream);
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// df2_conv without residual, then quantized.
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len = 0);
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
@@ -92,7 +101,7 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream);
+                        float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
@@ -104,9 +113,42 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                       int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
+/// Device descriptor for one drafter layer in df2_record_kv_all (stored in device memory to keep zero kernel stack spills).
+struct Df2KvLayerDesc {
+    const void* kq;
+    const void* kd;       ///< fp16 scale plane (__half* on CUDA)
+    const void* vq;
+    const void* vd;       ///< fp16 scale plane (__half* on CUDA)
+    const float* k_norm;
+    void* kring;          ///< uint16_t* (BF16 ring) or float* (F32 ring)
+    void* vring;          ///< uint16_t* (BF16 ring) or float* (F32 ring)
+    float* kc_scratch;    ///< [kDf2Rows][heads * kDf2Hd]
+    float* vc_scratch;    ///< [kDf2Rows][heads * kDf2Hd]
+};
+/// True when opt-in STRATA_DF2_KV_FUSE=1 is active and the current CUDA device supports sm_80+ all-layer fused record_kv.
+bool df2_kv_fuse_supported();
+/// Opt-in all-layer fused INT8 TC K/V projection + K-norm/RoPE/ring write (2 launches across all n_layers, 0-ULP bitwise
+/// identical to per-layer df2_gemm(..., prefer_tc=true) + df2_kv_ring[_bf16]). `layers` is a device array of n_layers descriptors.
+void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, const void* xq, const float* xd,
+                       const int32_t* pos, const float* table, int slots, int n_in, int ncols, float eps,
+                       bool q4, bool ring_bf16, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+/// Repack `n_rows` rows of target head (`head_type`: 2=Q4_0, 8=Q8_0, 14=Q6_K) into row-scaled INT8 (out_i8, out_sc).
+/// If `row_ids != nullptr`, gathers rows `row_ids[0..n_rows-1]` from `head_w`; otherwise repacks contiguous `[0..n_rows)`.
+bool df2_head_repack_i8(int head_type, const void* head_w, const int32_t* row_ids, int n_rows, int n_in,
+                        int8_t* out_i8, float* out_sc, void* stream);
+
+/// Fused INT8 Tensor Core (mma.sync.m16n8k32) top-16 draft head: scores `fn_rows[ndraft, n_in]` against row-scaled
+/// `w_i8[n_rows, n_in]` without materializing global FP32 logits, writing exact top-16 `(val, tok)` directly.
+/// `n_rows_dev` (optional device pointer) bounds active shortlist rows dynamically inside CUDA Graphs (<= max_rows).
+bool df2_head_i8_mma_topk(const int8_t* w_i8, const float* w_sc, const int32_t* idx_map,
+                          int max_rows, const int32_t* n_rows_dev,
+                          const float* fn_rows, int n_in, int ndraft,
+                          uint32_t* scratch, float* top_val, int32_t* top_tok, void* stream);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
@@ -126,5 +168,54 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+/// Strided prompt landmark tap: out[r][:n_embd] = mean over hc of R[r * stride], r = 0..rows-1.
+void df2_tap_rows_strided(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, int stride, void* stream);
+/// Write BF16 K/V rows into a linear long-range KV pool [heads][pool_cap][128] at slot_ids[r] and record pos_to_slot[pos[r]] = slot.
+void df2_kv_pool_write_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* slot_ids,
+                            const float* table, uint16_t* kpool, uint16_t* vpool, int pool_cap, int rows, int heads, float eps,
+                            int32_t* pos_to_slot, int pos_map_cap, void* stream);
+/// Dual BF16 KV write: writes local ring [heads][ring_slots][128] AND mirrors into long pool [heads][pool_cap][128] at (*long_slot0 + r) % pool_cap.
+void df2_kv_ring_bf16_dual(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                           uint16_t* kring, uint16_t* vring, int ring_slots,
+                           uint16_t* kpool, uint16_t* vpool, int pool_cap, const int32_t* long_slot0,
+                           int32_t* pos_to_slot, int pos_map_cap,
+                           int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// Build deduplicated long-range landmark slot list from target QSA layer-39 sel_ids (<= max_long <= 1024 slots).
+void df2_build_sparse_slots(const int32_t* qsa_sel_row, int sel_cap, const int32_t* pos_to_slot, int pos_map_cap,
+                            const int32_t* anchor_pos, int local_keep, int max_long, int stride,
+                            int32_t* out_slots, int32_t* out_nlong, void* stream);
+void df2_gather_rope_sparse_kv(uint16_t* const* kpool_ptrs, uint16_t* const* vpool_ptrs, int pool_cap,
+                               const int32_t* sparse_slots, const int32_t* n_long_ptr,
+                               const int32_t* anchor_pos, int local_keep, int max_long,
+                               const double* rope_inv, uint16_t* ksparse_all, uint16_t* vsparse_all,
+                               int n_layers, int kv_heads, void* stream);
+/// R9700 QSA-sparse BF16 WMMA attention: attends over n_long QSA-selected long-range keys + n_local recent ring keys + n_draft_kv Eagle-3 drafted keys + 8 block keys (<= 2063 total).
+void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint16_t* vring,
+                               const uint16_t* kpool, const uint16_t* vpool, int pool_cap,
+                               const int32_t* sparse_slots, const int32_t* n_long_ptr, int local_keep,
+                               const float* kdraft, const float* vdraft, const int32_t* n_draft_kv_ptr,
+                               const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                               int ring_slots, int window, int q_heads, int kv_heads,
+                               float* part, void* xq, float* xd, void* stream,
+                               const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int n_branches = 1);
+void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out, void* stream);
+void df2_mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
+                            int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
+                            const int32_t* floor_cell, void* stream);
+/// Eagle-3 helper: gather + quantize up to 4 rows of fn starting at *src_row0 (count = *n_prefix) for eagle_proj GEMM.
+void df2_eagle_gather_quant(const float* fn, const int32_t* src_row0_ptr, const int32_t* n_prefix_ptr, int N,
+                            void* xq, float* xd, void* stream);
+/// Eagle-3 helper: inject h[r] += feat[r] for r < *n_prefix_ptr.
+void df2_eagle_inject(float* h, const float* feat, const int32_t* n_prefix_ptr, int N, void* stream);
+/// Fill pos[r] = pos0 + r * stride and slot_ids[r] = (slot0 + r) % pool_cap.
+void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int stride, int32_t slot0, int pool_cap, int rows, void* stream);
+
+/// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
+/// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.
+void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
+                       const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                       const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
+                       int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
 
 }  // namespace strata::kernels

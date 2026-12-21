@@ -30,6 +30,8 @@ export interface InstalledEngine {
 }
 export interface EngineGroup { family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[] }
 
+/** The plain name of a model shape's engine when the catalog has no title for it (mirrors strata_control/shape_engine.py PROGRAM_TITLES). */
+const SHAPE_NAMES: Record<string, string> = { q4_lite: 'Qwen4-35B-A3B' };
 /** The model family of the feed that runs on a shape's engine (strata_control/shape_engine.py family_of). */
 const SHAPE_FAMILY_PREFIX = 'qwen4exp_';
 /**
@@ -40,7 +42,10 @@ export function engineGroupTitle(group: EngineGroup, catalogFamilies: readonly {
   if (group.title) return group.title;
   const shape = group.shape ?? (group.family.startsWith('shape:') ? group.family.slice(6) : '');
   const title = (catalogFamilies ?? []).find(f => f.family === SHAPE_FAMILY_PREFIX + shape)?.title;
-  return title?.trim() || shape;
+  if (title?.trim()) return title.trim();
+  /* One engine (owner 2026-12-14): nobody but an AMD PC sees the geometry's name q4_lite; the model's own name stands in for it (the shape stays in the data, never on the page). */
+  const own = SHAPE_NAMES[shape];
+  return own && !(group.engines.length > 0 && group.engines.every(e => e.backend === 'hip')) ? own : shape;
 }
 export interface EngineList { available: boolean; families: EngineGroup[]; total_bytes: number }
 

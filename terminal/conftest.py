@@ -22,6 +22,22 @@ def _fresh_host_memory():
     forget()
 
 @_pytest.fixture(autouse=True)
+def _launch_keeps_no_feed_in_tests(request):
+    """`strata launch` on an Intel PC reads and keeps the signed feed once (strata_control/feed_models.keep_feed): a test that simulates an Intel PC must not reach the network. The tests of keep_feed itself (test_feed_models.py) call the real one."""
+    if request.module.__name__.rsplit('.', 1)[-1] == 'test_feed_models':
+        yield
+        return
+    try:
+        from unittest import mock
+        from strata_control import feed_models
+    except ImportError:
+        yield
+        return
+    with mock.patch.object(feed_models, 'keep_feed', return_value=False):
+        yield
+
+
+@_pytest.fixture(autouse=True)
 def _no_language_of_the_box():
     """The draft vocabulary follows the computer's languages (strata_control/drafting.py auto_vocab): a test that starts the drafter must not depend on the language, regional format or keyboards of the
     box it runs on (a Windows PC with a Slovenian keyboard layout, a Russian runner). Every test starts on a computer that says no language; the tests about the rule give their own signals."""

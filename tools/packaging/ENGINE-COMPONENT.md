@@ -40,7 +40,7 @@ A package folder is immutable: a new build is a new folder.
 Example (shortened):
 
 ```json
-{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.74",
+{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.89",
  "platform": "linux-x86_64", "backend": "cuda", "archs": ["sm_86"], "min_driver": {"nvidia": "580.65"},
  "build_id": "be885026f96a-cuda13.0", "entrypoint": "strata",
  "files": [{"path": "strata", "sha256": "<64 hex>", "bytes": 191000000}], "signature": null}
@@ -83,7 +83,7 @@ UTF-8). It contains every file hash, so one signature covers the whole package. 
 
 ## Building a package
 
-    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.74 \
+    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.89 \
         --out <components>/engine --arch sm_86 --arch compute_89 --min-driver nvidia=580.65 \
         [--build-id <id>] [--variant cuda13] [--platform linux-x86_64] [--include 'rocm/**' --include strata-vision.exe | --tree]
     python packaging/package_engine.py --verify <package folder>       # full hash check
@@ -98,7 +98,7 @@ the manifest file (which holds every file's hash), used as the package's digest 
 
 ## What each target's package holds
 
-Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`; Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
+Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`, `strixpoint` (0.2.34: gfx1150, Radeon 890M / 880M; + gfx1152 = Radeon 860M / 840M, unvalidated); Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
 the SYCL and Metal packages, and (0.2.7.1) Linux ARM64 `cuda13` for the NVIDIA DGX Spark.
 
 | Package | Built on | Contents | Notes |
@@ -142,6 +142,15 @@ with the package). `packaging/stage_tuning.py` does it for the Linux build scrip
 `python packaging/package_engine.py --stamp-vision <stage> --vision-archs "60;61;70;75;80;86;89"` writes the record for a reader built by hand.
 At run time a reader that still cannot start tells why (stderr tail, exit status, and for a kernel-image error the card hint).
 
+## Picture reader in an Intel Arc (SYCL) q4_lite package
+
+The `strata-q4-lite` component package of Intel Arc (`build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`; the strata-q4-lite port packagers are deleted since 0.2.34) carries
+the CPU picture reader `strata-vision[.exe]` beside `strata` (built by `packaging/vision_cpu.py`: Strata's own reader, portable, no GPU runtime; `--no-reader` / `READER=0` leave it out).
+`package_engine.py` then writes the capability word `strata_vision` into the manifest's `features` (a package without the reader writes none), `feed_tool.py` copies it into the feed
+entry, and the Control moves a Qwen4 tier that spills the card to the main `strata` route with pictures on only for a package that declares it
+(`qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]`). The package of 0.1.79 / 0.1.80 has no reader and keeps pictures on `strata-q4-lite`. No other SYCL package (Flash-Next,
+Ling, Inkling, Hy4) gets the program or the word.
+
 ## Picture readers in an AMD package
 
 A HIP package carries two programs for pictures next to `strata` (`vision` in its BUILD.json): `strata-vision` is the CPU reader, which
@@ -159,3 +168,10 @@ holds the choice; `tools/test_vision_reader.py` the tests.
   "device kernel image is invalid". `package_engine.py` now checks `vision_archs`.
 - **Missing sm_60 / 61 / 70 (#3503):** the first cuda12 package lacked Pascal and Volta code. `package_engine.py` now refuses a cuda12 package without them.
 - **Mac without a reader (#3697):** a macOS package once shipped without `strata-vision`. It is refused unless `--no-picture-reader` is given.
+
+## NemoChonk-Nano-95B-A7B engine (`strata-nemochonk`, shape `nemochonk`)
+
+The engine of Mistral 5 NemoChonk-Nano-95B-A7B is a shape component like Hy4-Flash, Inkling-2-Mini and Ling-3.2-Air: id `strata-nemochonk`, `"shape": "nemochonk"`, entrypoint `strata-nemochonk[.exe]`, folder `<components>/shapes/nemochonk/engine/<version>-<platform>-<backend>[-<variant>]/`. Its package holds the program, the GPU runtime libraries it imports, BUILD.json and licenses/ (and on a Mac the `*.metal` kernel sources); never a model or tokenizer file. Build, package and check it with `tools/packaging/nemochonk/build.py` (`--dry-run` shows the exact cmake line and the manifest words per backend and platform: CUDA 13 / CUDA 12 on Windows and Linux x86_64, the DGX Spark on linux-aarch64, HIP, SYCL, Metal) and `tools/packaging/nemochonk/verify_pkg.py`. What the engine must print and how it must be linked is in phaseA-tests/notes-nc-control.md, section packaging.
+
+Linux HIP packages are one per card family: `python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>` (also `rx7900`, `rx6000`, `halo` / `gfx1151`) builds `engine/src/nemochonk/hip`.
+It needs `patchelf` and the ROCm wheels of that card family; it stops when the ROCm has no rocBLAS kernels for the cards. Windows HIP defaults to all 10 archs (`gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201`, including `gfx1102` RX 7600 XT).

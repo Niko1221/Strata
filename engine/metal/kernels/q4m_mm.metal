@@ -26,8 +26,10 @@ static inline void qm_w8(device const uchar* row, int k, threadgroup const uint*
     const int j = k & 255;
     const float eff = sk_eff(blk, j >> 6);
     device const uchar* pl = blk + 6;
-    a = half4(qm_q4<CODE>(pl, j, tab) * eff);
-    b = half4(qm_q4<CODE>(pl, j + 16, tab) * eff);
+    const float4 fg0 = qm_q4<CODE>(pl, j, tab) * eff;
+    const float4 fg1 = qm_q4<CODE>(pl, j + 16, tab) * eff;
+    a = half4(qm_hsat(fg0.x), qm_hsat(fg0.y), qm_hsat(fg0.z), qm_hsat(fg0.w));
+    b = half4(qm_hsat(fg1.x), qm_hsat(fg1.y), qm_hsat(fg1.z), qm_hsat(fg1.w));
 }
 
 template <int CODE, int MS, int TN, int TK, int SG>
@@ -113,7 +115,7 @@ kernel void q4m_mm_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* body = sec4 + d.off;
+    device const uchar* body = d.ptr;
     switch (d.gu_code) {
         case 1: qm_gu_body<1, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
         case 2: qm_gu_body<2, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
@@ -212,7 +214,7 @@ kernel void q4m_mm_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* w0 = sec4 + d.off + (ulong)d.dn_off;
+    device const uchar* w0 = d.ptr + (ulong)d.dn_off;
     switch (d.dn_code) {
         case 1: qm_dn_body<1, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
         case 2: qm_dn_body<2, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;

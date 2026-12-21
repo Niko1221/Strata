@@ -178,6 +178,7 @@ int mode() {
     return v;
 }
 bool enabled() { return mode() != 0; }
+bool sg16_built() { return STRATA_HAVE_XMX_SG16 != 0; }
 
 int gu_max_mean() {
     static const int v = [] { const char* e = std::getenv("STRATA_PF_XMX_GU_MAX"); return e ? std::atoi(e) : 250; }();

@@ -42,8 +42,9 @@ public:
     void append(const int32_t* tokens, size_t n) override { d_.append(tokens, n); }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
         n_pending = n_pending < n_tail ? n_pending : n_tail;
-        const int k = d_.propose_after(tail + (n_tail - n_pending), n_pending, max_k, out);
-        *match = k > 0 ? d_.last_match() : 0;
+        int m = 0;
+        const int k = d_.propose_after(tail + (n_tail - n_pending), n_pending, max_k, out, &m);
+        *match = k > 0 ? m : 0;
         return k;
     }
 

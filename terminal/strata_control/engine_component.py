@@ -202,6 +202,12 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
+def _shape_label(shape: str) -> str:
+    """The plain name of a model shape's engine for a line a person reads (shape_engine.label: the model's own name off AMD, never `q4_lite`)."""
+    from strata_control import shape_engine
+    return shape_engine.label(shape)
+
+
 def cached_notice(root: Path | None = None) -> str | None:
     """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
     touches the network, so showing it at a start does not break the rule that only an update step downloads.
@@ -210,7 +216,7 @@ def cached_notice(root: Path | None = None) -> str | None:
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
-            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            [f"engine {row['version']} for {row.get('title') or _shape_label(shape)}" for shape, row in (offers.get("shapes") or {}).items()] + \
             ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
@@ -771,7 +777,7 @@ def gfx_from_name(name: str) -> str:
         return "gfx1103"
     if re.search(r"\b(?:880M|890M)\b", text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if re.search(r"\b8[46]0M\b", text):
         return "gfx1152"
     found = re.search(r"\bRX (6\d{3})\b", text)
     if found:
@@ -906,10 +912,8 @@ def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
             continue
         if device not in WIN_AMD_IGPU_IDS:
             guess = gfx_from_name(adapter.get("name", ""))              # a card whose id is not in the table: its name says
-            if guess in ("gfx1151", "gfx1150", "gfx1103"):
+            if guess in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
                 uma.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
-                continue
-            if guess == "gfx1152":                                      # Krackan Point: still unvalidated
                 continue
             if guess or float(adapter.get("vram_gb") or 0) >= 3.0:
                 discrete.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
@@ -937,11 +941,43 @@ def cuda_archs_present(environ=None) -> list[str]:
     return found
 
 
+def cuda_cards_present() -> list[dict]:
+    """[{"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}, ...] for each NVIDIA card nvidia-smi reports, in its order (the compute capability, the total memory in MiB and the name; mib 0 when the
+    memory field is not a number, e.g. a chip that shares the system memory).  Empty when nvidia-smi cannot say or its three answers do not line up.  Windows and Linux (the same nvidia-smi)."""
+    caps, mems, names = _smi_query("compute_cap"), _smi_query("memory.total"), _smi_query("name")
+    if not caps or not (len(caps) == len(mems) == len(names)):
+        return []
+    out = []
+    for cap, mem, name in zip(caps, mems, names):
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        size = re.match(r"\s*(\d+)\s*(MiB)?\s*$", mem)
+        out.append({"arch": f"sm_{match.group(1)}{match.group(2)}" if match else "", "mib": int(size.group(1)) if size else 0, "name": name.strip()})
+    return out
+
+
 def narrow_archs(archs: list[str], devices) -> list[str]:
     """The architectures of the cards a model runs on: `archs` is every NVIDIA card in nvidia-smi order (cuda_archs_present), `devices` their numbers as nvidia-smi gives them.
     No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
     picked = [archs[i] for i in (devices or []) if isinstance(i, int) and 0 <= i < len(archs)]
     return picked or list(archs)
+
+
+def cuda_archs_of(devices) -> list[str] | None:
+    """``sm_XX`` of the named NVIDIA cards (numbers as nvidia-smi gives them), read with each card's own index (#9718): cuda_archs_present() leaves out
+    a card whose capability nvidia-smi gives as ``[N/A]``, so a position in its list is not a card number once one row is missing.
+    None when it cannot say: nvidia-smi does not answer, none of the numbers is a card of this PC, or a named card's capability is not given
+    (the caller then keeps every card, as before; nothing is judged from a row that cannot be read)."""
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        if not index.strip().isdigit():
+            continue
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        table[int(index.strip())] = f"sm_{match.group(1)}{match.group(2)}" if match else None
+    named = [i for i in (devices or []) if isinstance(i, int) and not isinstance(i, bool) and i in table]
+    if not named or any(table[i] is None for i in named):
+        return None
+    return [table[i] for i in named]
 
 
 def cuda_devices_of_config(cfg) -> list[int] | None:
@@ -1154,7 +1190,8 @@ def driver_notice(have: str | None, need: str) -> str:
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
 HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
-                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)))
+                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
 
 
 def hip_family(arch: str) -> str:
@@ -1257,6 +1294,20 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
     return _gfx_base(best["arch"])
 
 
+def hip_environ(devices, environ=None):
+    """The environment `hip_main_arch` reads for a start whose run config names its cards (`devices`, the config's "gpu"): the first named card as
+    HIP_VISIBLE_DEVICES, the same way the install's and the launch's package step tell the package choice which card (QA34-AMD-d).  A person's own
+    HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES still wins; None (= os.environ) when the config names no card (RC34-X5-03: with the RX 6000 and
+    the RX 7000 build of one version installed, a start on the 6700 XT ran the 7900 XT's build)."""
+    env = os.environ if environ is None else environ
+    if any(str(env.get(name) or "").strip() for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")):
+        return None if environ is None else environ
+    first = next(iter(devices or ()), None)
+    if first is None or not str(first).strip().isdigit():
+        return None if environ is None else environ
+    return {**env, "HIP_VISIBLE_DEVICES": str(int(str(first).strip()))}
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1307,7 +1358,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"

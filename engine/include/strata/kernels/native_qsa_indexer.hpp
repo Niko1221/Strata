@@ -57,6 +57,8 @@ struct QsaIndexerAppendGroups {
         int64_t max_cells;
         int first;
         int ntok;
+        const int32_t* pos_ptr = nullptr;   ///< optional per-group device positions (stride 1, overrides shared `pos`)
+        const float* tail_src = nullptr;    ///< optional device tail snapshot copied into buffers.tail before appending
     } group[kMax]{};
     int ng = 0;
 };
@@ -64,6 +66,24 @@ static_assert(sizeof(QsaIndexerAppendGroups) + 256 < 4096);
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
                                       const QsaShapes& shapes, const RopeScaling& scaling, void* stream);
+
+// Batched commit-time QSA indexer restore + multi-step append across up to 32 slots in one launch.
+struct QsaIndexerCommitGroups {
+    static constexpr int kMax = 32;
+    struct Group {
+        QsaIndexerBuffers buffers;
+        const float* tail_src = nullptr;
+        const int32_t* pos = nullptr;
+        int first = 0;
+        int ntok = 0;
+        int max_cells = 0;
+    } group[kMax]{};
+    int ng = 0;
+};
+static_assert(sizeof(QsaIndexerCommitGroups) + 256 < 4096);
+void native_qsa_indexer_commit_groups(const float* raw, const float* gamma, float epsilon,
+                                      const QsaIndexerCommitGroups& groups, const QsaShapes& shapes,
+                                      const RopeScaling& scaling, void* stream);
 
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the
@@ -76,10 +96,34 @@ struct QsaIndexerLayers {
     float* dead[kMax] = {};
     float* pooled[kMax] = {};
     int32_t* block_pos[kMax] = {};
+    const int32_t* page_table[kMax] = {};
+    int64_t pooled_pages[kMax] = {};
 };
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+// R9700_Q4_TREE_EXACT: exact intra-window QSA indexer block scoring along each tree node's ancestor path.
+// Overwrites scores[t * max_blocks + b] for pos0/4 <= b < step_sel[t].n_bid without mutating idx_tail/idx_pooled.
+void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
+                                        float epsilon, const float* q_idx, const int32_t* step_in,
+                                        const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
+                                        int64_t max_blocks, const QsaShapes& shapes, const RopeScaling& scaling,
+                                        float* scores, void* stream);
+
+// STRATA_E12_DECODE=1 (opt-in, default off): split-plane INT8 shadow registry and sync helpers.
+struct E12PooledShadow {
+    int8_t* q8 = nullptr;
+    uint32_t* meta = nullptr;
+    int64_t rows = 0;
+    bool host_fp32 = false;
+};
+void e12_decode_register_pooled(const float* pooled, int8_t* q8, uint32_t* meta, int64_t rows, bool host_fp32);
+void e12_decode_unregister_pooled(const float* pooled);
+bool e12_decode_lookup_pooled(const float* pooled, E12PooledShadow& out);
+void e12_decode_quantize_pooled_rows(const float* pooled, int8_t* q8, uint32_t* meta,
+                                     int64_t row_begin, int64_t row_count, void* stream);
+void e12_decode_zero_pooled(float* pooled, int8_t* q8, uint32_t* meta, int64_t rows, void* stream);
 
 } // namespace strata::kernels

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +44,62 @@ inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, in
     want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_output));
     want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_context));
     return std::min(want, requested_cap);
+}
+
+/// Default active-slot ceiling for GGUF native-expert batch DFlash2 auto-backoff (#8956).
+/// At B=1..4, DFlash2 drafting accelerates each slot; at B>=5 on GGUF native MoE, skipping
+/// per-slot drafting avoids wider verify windows, MoE expert fan-out, and per-slot D2H tap syncs.
+inline constexpr int kDf2AutoMaxActiveSlots = 4;
+
+/// Resolve the active-slot threshold for batch DFlash2 backoff (0 = disabled, preserving default behavior).
+/// Explicit STRATA_DF2_MAX_ACTIVE_SLOTS takes precedence (<=0 disables, >0 sets threshold).
+/// Otherwise STRATA_DF2_BATCH_AUTO=1 enables kDf2AutoMaxActiveSlots on native GGUF packs.
+inline int df2_max_active_slots(const char* max_active_env, const char* auto_env, bool native_gguf) {
+    if (max_active_env != nullptr && max_active_env[0] != '\0') {
+        const int n = std::atoi(max_active_env);
+        return n > 0 ? n : 0;
+    }
+    if (auto_env != nullptr && auto_env[0] != '\0' && auto_env[0] != '0' && native_gguf)
+        return kDf2AutoMaxActiveSlots;
+    return 0;
+}
+
+/// True when the batch round should back off from DFlash2 drafting because active_slots exceeds max_active_slots.
+inline bool df2_batch_backoff(int active_slots, int max_active_slots) {
+    return max_active_slots > 0 && active_slots > max_active_slots;
+}
+
+/// Decide whether to collect this active slot's committed taps after verification.
+template<class Drafter>
+inline bool df2_collect_taps(bool backoff, bool& skipped, Drafter& drafter) {
+    if (backoff) {
+        skipped = true;
+        return false;
+    }
+    if (skipped) {
+        // Never catch up across a gap. Drop deferred rows and invalidate the
+        // old ring epoch before the first fresh rows are gathered or deferred.
+        drafter.reset();
+        skipped = false;
+    }
+    return true;
+}
+
+/// Pack active slots in canonical ascending slot order when they fit in one window so CUDA graphs reuse 100%.
+inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
+    return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;
+}
+
+/// Starting slot for batch window packing: preserves `df2_canonical_slot_order(...)` for DFlash2,
+/// and when `STRATA_BATCH_MTP_CANONICAL_PACK=1` is opted in for native batch-MTP with all active slots
+/// fitting in one window (`nact_all <= win_cap / 2`), packs in canonical ascending slot order (0, 1, ...)
+/// so captured CUDA graphs are reused.
+inline std::size_t batch_start_slot(bool batch_df2, bool batch_wide_df2, bool df2_backoff, bool batch_mtp,
+                                    bool mtp_canonical_pack, int nact_all, int win_cap, std::size_t next_slot) {
+    if (df2_canonical_slot_order(batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) return 0;
+    if (batch_mtp && !batch_df2 && mtp_canonical_pack && nact_all > 0 && win_cap > 0 && nact_all <= win_cap / 2)
+        return 0;
+    return next_slot;
 }
 
 
