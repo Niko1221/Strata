@@ -3545,10 +3545,15 @@ class MuseOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import muse_dialect
-        self._dialect = muse_dialect.MuseDialect()
+        self._dialect = muse_dialect.MuseDialect(self._is_string_parameter)
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
         self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
+
+    def _is_string_parameter(self, name, key):
+        schema = self.schemas.get(self.aliases.get(name, name)) or {}
+        props = (schema.get("parameters") or {}).get("properties") or {}
+        return _declares(declared_type(props.get(key)), "string")
 
     @property
     def reasoning_now(self) -> bool:

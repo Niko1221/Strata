@@ -182,6 +182,69 @@ class ContentCallTest(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"command": "ls -la /"})
 
 
+class MuseArgumentTest(unittest.TestCase):
+    opener = '<atem:invoke name="echo">'
+
+    def parse(self, body, properties, required, recipient="echo", declared="echo"):
+        tools = [{"name": declared, "parameters": {
+            "type": "object", "required": required, "properties": properties}}]
+        s = f" to={recipient}{MSG}{body}{D.EOM}"
+        results = []
+        for stream in (True, False):
+            for step in (1, 7, len(s)):
+                p = MuseOutputParser(tools=tools, declared_only=True, stream_tools=stream)
+                events = []
+                for i in range(0, len(s), step):
+                    events.extend(p.feed(s[i:i + step]))
+                events.extend(p.finish("stop"))
+                calls = [e.call.arguments for e in events if e.kind == "tool_call"]
+                if not calls:
+                    self.assertFalse([e for e in events if e.kind.startswith("tool_")])
+                results.append(calls)
+        self.assertEqual(results, [results[0]] * len(results))
+        return results[0]
+
+    def call(self, text):
+        return self.opener + '<atem:parameter name="text">' + text + '</atem:parameter></atem:invoke>'
+
+    def echo(self, body, **kwargs):
+        return self.parse(body, {"text": {"type": "string"}}, ["text"], **kwargs)
+
+    def test_tag_in_argument_does_not_start_a_call(self):
+        value = "Example: " + self.opener
+        self.assertEqual(self.echo(D.CALLS_OPEN + self.call(value) + D.CALLS_CLOSE), [{"text": value}])
+        body = D.CALLS_OPEN + self.call(value) + self.call("next") + D.CALLS_CLOSE
+        self.assertEqual(self.echo(body), [{"text": value}, {"text": "next"}])
+        self.assertEqual(self.echo(self.call(value)), [{"text": value}])
+
+    def test_function_tags_in_xml_and_json_arguments(self):
+        for field in ('<parameter=text>Example: <function=echo></parameter>',
+                      '<arguments>{"text":"Example: <function=echo>"}</arguments>'):
+            body = "<tool_call><function=echo>" + field + "</function></tool_call>"
+            self.assertEqual(self.echo(body, recipient="user"), [{"text": "Example: <function=echo>"}])
+
+    def test_bare_invoke_ends_at_channel_boundary(self):
+        # Required-field validation belongs to the host. A wrapped call still needs its closing tag.
+        self.assertEqual(self.echo(self.opener), [{}])
+        self.assertEqual(self.echo(D.CALLS_OPEN + self.opener), [])
+        self.assertEqual(self.echo(self.opener + '</atem:invoke>'), [{}])
+        self.assertEqual(self.parse(self.opener + '</atem:invoke>', {}, []), [{}])
+
+    def test_declared_strings_keep_the_original_text(self):
+        for text in ("hello", "true", "false", "null", '{"a":1}', "[1, 2]", "  true  ", ""):
+            with self.subTest(text=text):
+                body = D.CALLS_OPEN + self.call(text) + D.CALLS_CLOSE
+                self.assertEqual(self.echo(body), [{"text": text}])
+        self.assertEqual(self.echo(self.call("true"), declared="test.echo"), [{"text": "true"}])
+
+    def test_other_types_and_schema_free_inference(self):
+        body = (self.opener + '<atem:parameter name="flag">true</atem:parameter>'
+                '<atem:parameter name="data">{"a":1}</atem:parameter>'
+                '<atem:parameter name="extra">[1]</atem:parameter></atem:invoke>')
+        props = {"flag": {"type": "boolean"}, "data": {"type": "object"}}
+        self.assertEqual(self.parse(body, props, ["data"]), [{"flag": True, "data": {"a": 1}, "extra": [1]}])
+
+
 class ParserTest(unittest.TestCase):
     def test_muse_template_bos_is_scoped_to_muse(self):
         with tempfile.TemporaryDirectory() as tmp:
