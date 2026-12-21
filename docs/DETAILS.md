@@ -962,9 +962,15 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   no room; `500` for other I/O failures or an engine that ended. `error.published: true` means a save failed after its new
   file had replaced the old one. Requests must be `application/json` (else `415`) and come from no browser page, Strata's own
   page or a trusted origin.
-- Not supported with `--layer-split`, `--peer-device`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
-  only for this feature. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can
-  change later output.
+- The native CUDA/HIP engine saves a layer-split session as one file for all stages. Restoring needs the same layer
+  ranges, engine and K/V layout. The engine verifies every stage before writing to the GPUs and reads K/V through a
+  bounded buffer instead of holding a full copy in RAM. The automatic SSD tier uses the same split format: when a
+  layer-split snapshot will not fit the RAM cache, it captures the stage metadata and streams K/V directly to one
+  atomic SSD file. On a cache hit it validates the file once, keeps its metadata and open file through parking, then
+  streams K/V directly into the engine buffers without a second RAM preflight or a full host-RAM copy. Snapshots
+  already parked in RAM are also spilled automatically. Single-GPU session files retain their original format.
+- Not supported with `--peer-device`, `--batch` or `--prompt-cache 0`, or with layer splitting on SYCL or using shared K/V
+  pools. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can change later output.
 
 ### The web page (Chat, Images, Monitor, About)
 

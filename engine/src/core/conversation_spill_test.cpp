@@ -200,6 +200,120 @@ int main() {
     }
     fs::remove_all(root, ec);
     {
+        const fs::path split_root = fs::temp_directory_path() /
+            ("strata-spill-split-" + std::to_string(std::random_device{}()));
+        fs::remove_all(split_root, ec);
+        const SessionFileIdentity id{0x1234, 0x5678};
+        auto stage = [](int64_t lo, int64_t hi, uint8_t fill) {
+            SavedConversation s;
+            s.layer_lo = lo; s.layer_hi = hi; s.cvec = true;
+            s.live.ids = {11, 12, 13};
+            s.live.gdn = {fill};
+            ConversationKv kv;
+            kv.format = 1; kv.cells = 1; kv.heads = 1; kv.head_dim = 1; kv.page_size = 1;
+            kv.k = {fill, uint8_t(fill + 1)};
+            kv.v = {uint8_t(fill + 2)};
+            s.kv.push_back(std::move(kv));
+            return s;
+        };
+        SavedConversation split = stage(0, 1, 21);
+        split.stage_images.push_back(stage(1, 2, 31));
+        std::string e;
+        ConversationSpill s;
+        check(s.open(split_root, uint64_t(8) << 20, e) && s.put(split, id, e), "layer split: spill one atomic stage file");
+        const auto match = s.best(std::vector<int32_t>{11, 12, 13, 14}, {}, true);
+        std::vector<SessionReadLimits> limits(2);
+        for (size_t i = 0; i < limits.size(); ++i) {
+            limits[i].max_kv_layers = 1;
+            limits[i].max_kv_bytes.push_back({UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX});
+            limits[i].layer_range = std::pair<int64_t, int64_t>{(int64_t) i, (int64_t) i + 1};
+        }
+        SavedConversation peeked;
+        std::vector<uint8_t> inspected_k;
+        std::vector<uint8_t> expected_k;
+        check(split.kv[0].k.visit(0, split.kv[0].k.size(), [&](const uint8_t* data, size_t size, size_t) {
+                  expected_k.insert(expected_k.end(), data, data + size);
+                  return true;
+              }), "layer split: read expected K/V fixture bytes");
+        const bool peek_ok = s.peek_serial_split(match.serial, id, limits, {},
+            [&](std::vector<SessionFileStage>& disk, size_t, std::string&, SessionStatus&) {
+                return disk.size() == 2 && disk[0].kv.size() == 1 &&
+                       disk[0].kv[0].visit(0, [&](const uint8_t* data, size_t size) {
+                           inspected_k.insert(inspected_k.end(), data, data + size);
+                           return true;
+                       });
+            }, peeked, e);
+        check(match.tokens == 3 && peek_ok && peeked.kv.empty() && peeked.stage_images.size() == 1 &&
+              peeked.stage_images[0].kv.empty() && inspected_k == expected_k &&
+              s.best(std::vector<int32_t>{11, 12, 13, 14}, {}, true).serial == match.serial,
+              "layer split: metadata peek streams verified K/V and keeps the entry for deferred restore");
+        SavedConversation blocked_take;
+        check(!s.take_serial_split(match.serial, id, limits, {}, blocked_take, e) &&
+              e == "SSD entry is already in use",
+              "layer split: a peeked entry cannot be removed before its deferred restore");
+        SessionReadLimits refuse_read;
+        refuse_read.admit = [](uint64_t, std::string& why) { why = "test admission refusal"; return false; };
+        SessionStatus refused_status;
+        bool restore_called = false;
+        check(!s.restore_serial_split(match.serial, id, limits, refuse_read,
+                  [&](std::vector<SessionFileStage>&, size_t, std::string&, SessionStatus&) {
+                      restore_called = true;
+                      return true;
+                  }, e, &refused_status) &&
+              refused_status.error == SessionError::memory && !restore_called &&
+              s.best(std::vector<int32_t>{11, 12, 13, 14}, {}, true).serial == match.serial,
+              "layer split: low-memory preflight preserves the pinned file for a later retry");
+        e.clear();
+        SavedConversation restored;
+        check(match.tokens == 3 && s.take_serial_split(match.serial, id, limits, {}, restored, e),
+              "layer split: match and read all stages from disk");
+        check(restored.live.gdn == std::vector<uint8_t>{21} && restored.kv[0].k == split.kv[0].k &&
+              restored.stage_images.size() == 1 && restored.stage_images[0].live.gdn == std::vector<uint8_t>{31} &&
+              restored.stage_images[0].kv[0].k == split.stage_images[0].kv[0].k,
+              "layer split: stage state and K/V round-trip byte for byte");
+        auto source_for = [](const ConversationKv& kv) {
+            SessionKvSource source;
+            source.format = kv.format; source.cells = kv.cells; source.heads = kv.heads;
+            source.head_dim = kv.head_dim; source.page_size = kv.page_size;
+            source.pooled_rows = kv.pooled_rows; source.idx_dim = kv.idx_dim;
+            const std::array<const ConversationBuffer*, 5> parts{&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+            for (size_t i = 0; i < parts.size(); ++i) source.sizes[i] = parts[i]->size();
+            source.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
+                return part < parts.size() && parts[part]->read(dst, offset, n);
+            };
+            return source;
+        };
+        std::vector<SessionFileStage> streamed(2);
+        streamed[0].image = split;
+        streamed[0].image.kv.clear();
+        streamed[0].image.stage_images.clear();
+        streamed[0].kv.push_back(source_for(split.kv[0]));
+        streamed[1].image = split.stage_images[0];
+        streamed[1].image.kv.clear();
+        streamed[1].kv.push_back(source_for(split.stage_images[0].kv[0]));
+        check(s.put_split_sources(streamed, id, e), "layer split: stream live K/V sources into the SSD file");
+        const auto streamed_match = s.best(std::vector<int32_t>{11, 12, 13, 14}, {}, true);
+        std::vector<SessionFileStage> prepared;
+        std::vector<uint8_t> direct_main_v, direct_stage_v;
+        const bool prepared_ok = streamed_match.tokens == 3 &&
+            s.prepare_serial_split(streamed_match.serial, id, limits, {}, prepared, e) &&
+            prepared.size() == 2 && prepared[0].kv.size() == 1 && prepared[1].kv.size() == 1 &&
+            prepared[0].kv[0].visit(1, [&](const uint8_t* data, size_t size) {
+                direct_main_v.insert(direct_main_v.end(), data, data + size);
+                return true;
+            }) &&
+            prepared[1].kv[0].visit(1, [&](const uint8_t* data, size_t size) {
+                direct_stage_v.insert(direct_stage_v.end(), data, data + size);
+                return true;
+            });
+        prepared.clear();
+        check(prepared_ok && direct_main_v == std::vector<uint8_t>{23} &&
+              direct_stage_v == std::vector<uint8_t>{33} && s.consume_pinned(streamed_match.serial),
+              "layer split: prepared K/V sources stay open for deferred reads and consume after restore");
+        s.close();
+        fs::remove_all(split_root, ec);
+    }
+    {
         SpillNamespace a, b2;
         std::string err;
         check(a.open(root, err) && a.is_open() && fs::is_directory(a.dir()), "the first engine's folder");

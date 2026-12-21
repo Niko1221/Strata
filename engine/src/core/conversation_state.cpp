@@ -732,7 +732,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
-                                   const QsaState* draft, std::string& error) {
+                                   const QsaState* draft, std::string& error, bool deepest_checkpoint_only) {
     if (!view_validate(view, ss, g, error) || !sync(error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -740,10 +740,12 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.live.ids = view.ids; captured.live.imgs = view.images;
 #ifdef STRATA_WITH_LOOP
     captured.cvec = view.cvec; captured.loop_key = view.loop_key;
-    captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #else
-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    captured.cvec = view.cvec;
 #endif
+    captured.checkpoints = deepest_checkpoint_only
+        ? session_checkpoints_to_save(view.checkpoints)
+        : conversation_detail::copy_checkpoints_beating(view.checkpoints);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
     conversation_checkpoint_join(captured.live.gdn.data());
@@ -791,8 +793,8 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     return true;
 }
 
-bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss,
-                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
+static bool snapshot_state_validate(const SavedConversation& image, const SessionState& ss,
+                                    const ModelGeometry& g, std::string& error) {
     if (!image.live.stage_parts.empty())
         return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
@@ -804,13 +806,39 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 #else
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
 #endif
-    if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
+    return view_validate(view, ss, g, error) && conversation_checkpoint_validate(image.live, ss, g, error);
+}
+
+bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss,
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
+    if (!snapshot_state_validate(image, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+}
+
+bool conversation_snapshot_file_validate(const SessionFileStage& stage, const SessionState& ss,
+                                         const ModelGeometry& g, const QsaState* draft, std::string& error) {
+    if (!snapshot_state_validate(stage.image, ss, g, error)) return false;
+    const size_t layers = owned_qsa(ss);
+    if (stage.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
+    const int64_t upto = (int64_t) stage.image.live.ids.size();
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_file_validate(stage.kv[j], owned(ss, j), g, upto, true, error)) return false;
+    return !draft || conversation_kv_file_validate(stage.kv.back(), *draft, g, upto, false, error);
+}
+
+bool conversation_snapshot_file_restore(const SessionFileStage& stage, SessionState& ss,
+                                        const ModelGeometry& g, const QsaState* draft, std::string& error) {
+    if (!sync(error)) return false;
+    const int64_t upto = (int64_t) stage.image.live.ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!conversation_kv_file_restore(stage.kv[j], owned(ss, j), g, upto, error)) return false;
+    return (!draft || conversation_kv_file_restore(stage.kv.back(), *draft, g, upto, error)) &&
+           conversation_checkpoint_restore(stage.image.live, ss, g, error) && sync(error);
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }

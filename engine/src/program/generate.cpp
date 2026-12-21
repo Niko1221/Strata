@@ -17024,6 +17024,11 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                if (!stages.empty()) {
+                    c.switches.push_back({"disk_stage_end", ss.layer_hi});
+                    for (const auto& st : stages) c.switches.push_back({"disk_stage_end", st->ss.layer_hi});
+                    c.switches.push_back({"disk_mtp_stage", use_mtp ? (mtp_first ? 0 : (int64_t) stages.size()) : -1});
+                }
 #ifdef STRATA_WITH_LOOP
                 if (strata::kernels::loop_adapter().loaded()) {
                     const auto& lad = strata::kernels::loop_adapter();
@@ -17041,13 +17046,12 @@ int main(int argc, char** argv) {
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
-        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
-        // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
-        // session SAVE / RESTORE's.
+        // prompt it serves best reads it back. Only on pressure: a park that fits in RAM never touches the disk. The file
+        // format, its identity and its read limits are the session SAVE / RESTORE's, including layer-split stage images.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
-        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
+        if (conversations.enabled() && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
                 root = o.conversation_spill_dir;
@@ -17097,12 +17101,8 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
-        // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
-        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || !img.stage_images.empty()) return false;
-            const int64_t tokens = (int64_t) img.live.ids.size();
-            const uint64_t bytes = (uint64_t) img.bytes();
+        auto spill_worth = [&](int64_t tokens, uint64_t bytes, const char* why) -> bool {
+            if (!spill.enabled()) return false;
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth(tokens, bytes)) {
@@ -17129,6 +17129,13 @@ int main(int argc, char** argv) {
                 }
             }
             return true;
+        };
+        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, the cost rule says it pays -
+        // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
+        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+            const int64_t tokens = (int64_t) img.live.ids.size();
+            const uint64_t bytes = (uint64_t) img.bytes();
+            return spill_worth(tokens, bytes, why);
         };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
@@ -17327,6 +17334,65 @@ int main(int argc, char** argv) {
 #else
             const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
 #endif
+            auto spill_live_to_disk = [&](size_t estimate, const char* why) -> bool {
+                if (!spill_worth((int64_t) src.ids.size(), (uint64_t) estimate, why) || !spill_id) return false;
+                const auto started = Clock::now();
+                std::string spill_error;
+                uint64_t serial = 0;
+                bool ok = false;
+                if (n_st == 0) {
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        spill_error = "device synchronization failed before the streamed snapshot";
+                    } else {
+                        strata::core::SavedConversation meta;
+                        std::vector<strata::core::SessionKvSource> sources;
+                        if (strata::core::conversation_snapshot_sources(meta, sources, view, src.session, g,
+                                                                        draft0, spill_error, true))
+                            ok = spill.put_sources(meta, sources, *spill_id, spill_error, &serial);
+                    }
+                } else {
+                    std::vector<strata::core::SessionFileStage> disk(n_st + 1);
+                    for (size_t i = 0; i <= n_st && spill_error.empty(); ++i) {
+                        const int dev = i == 0 ? 0 : stages[i - 1]->dev;
+                        const strata::core::OnDevice on(dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            spill_error = "stage CUDA" + std::to_string(dev) +
+                                          " synchronization failed before the streamed snapshot";
+                            break;
+                        }
+                        if (i == 0) {
+                            if (!strata::core::conversation_snapshot_sources(disk[i].image, disk[i].kv, view,
+                                    src.session, g, draft0, spill_error, true)) break;
+                        } else {
+#ifdef STRATA_WITH_LOOP
+                            const strata::core::ConversationView stage_view{src.ids, src.imgs, cs.parts[i - 1],
+                                                                            src.cvec, src.loop_key};
+#else
+                            const strata::core::ConversationView stage_view{src.ids, src.imgs, cs.parts[i - 1], src.cvec};
+#endif
+                            if (!strata::core::conversation_snapshot_sources(disk[i].image, disk[i].kv, stage_view,
+                                    *src.stage_sessions[i - 1], g, draft_of(i - 1), spill_error, true)) break;
+                        }
+                    }
+                    if (spill_error.empty())
+                        ok = spill.put_split_sources(disk, *spill_id, spill_error, &serial);
+                }
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+                if (ok) {
+                    if (const auto entry = spill.find(serial)) {
+                        std::lock_guard<std::mutex> lk(spill_cost_mu);
+                        spill_cost.saw_write(entry->bytes, ms);
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: streamed %zu tokens directly to the SSD tier "
+                                         "(%s) in %.1f ms; on SSD %zu, %llu MiB\n",
+                                 src.ids.size(), why, ms, spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                    return true;
+                }
+                std::fprintf(stderr, "strata serve: conversation cache: could not stream %zu tokens to the SSD tier "
+                                     "(%s): %s\n", src.ids.size(), why,
+                             spill_error.empty() ? "capture failed" : spill_error.c_str());
+                return false;
+            };
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
             // main session's stays retained for its own park
@@ -17394,6 +17460,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
+                if (spill_live_to_disk(estimate, "snapshot exceeds the RAM cache budget")) return true;
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
@@ -17460,6 +17527,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!fits) {
+                    if (spill_live_to_disk(estimate, "not enough RAM to capture the snapshot")) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
@@ -23856,7 +23924,7 @@ int main(int argc, char** argv) {
                 strata::core::conversation_checkpoint_join(nullptr);
                 strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
                 if (path.empty()) { refuse("missing path"); continue; }
-                if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
+                if (multi_gpu && stages.empty()) { refuse("session files need a complete layer split"); continue; }
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
@@ -23876,6 +23944,199 @@ int main(int argc, char** argv) {
                     continue;
                 } catch (const std::exception& e) {
                     refuse(std::string("session identity: ") + e.what(), strata::core::SessionError::io);
+                    continue;
+                }
+                auto reclaim_save_ram = [&](const strata::core::SessionSaveLive& sizes, uint64_t floor) {
+                    if (!o.session_save_reclaim) return;
+                    const auto freed = strata::core::session_save_reclaim(
+                        checks, conversations, sizes, floor, strata::core::available_host_bytes);
+                    if (!freed.bytes && !freed.checkpoints && !freed.parked) return;
+                    // A removed tail must not mark a later checkpoint at this length as a tail.
+                    if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
+                            return int64_t(c.ids.size()) == tail_ckpt_len;
+                        })) tail_ckpt_len = -1;
+                    std::fprintf(stderr, "strata serve: save reclaimed %zu checkpoints, %zu parked, "
+                                         "%zu host bytes; checking RAM again\n",
+                                 freed.checkpoints, freed.parked, freed.bytes);
+                };
+                if (!stages.empty()) {
+                    using namespace strata::core;
+                    const size_t n = stages.size() + 1;
+                    auto state = [&](size_t i) -> SessionState& { return i ? stages[i - 1]->ss : ss; };
+                    auto device = [&](size_t i) { return i ? stages[i - 1]->dev : 0; };
+                    auto draft = [&](size_t i) { return i == (mtp_first ? 0 : n - 1) ? session_draft : nullptr; };
+                    if (ss.shared_kv || std::any_of(stages.begin(), stages.end(),
+                            [](const auto& stage) { return stage->ss.shared_kv != nullptr; })) {
+                        refuse("layer-split session files do not support shared K/V pools");
+                        continue;
+                    }
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    auto admit = [&](uint64_t need, std::string& why) {
+                        const auto mem = sample_host_memory();
+                        if (conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                      need, floor)) return true;
+                        why = "not enough RAM for split session (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                              std::to_string(floor >> 20) + " MiB needed, " + ram_note(mem) + ")";
+                        return false;
+                    };
+                    auto select_device = [&](size_t i) {
+                        const auto status = cudaSetDevice(device(i));
+                        if (status == cudaSuccess) return true;
+                        err = std::string("session stage device: ") + cudaGetErrorString(status);
+                        return false;
+                    };
+                    struct ResetDevice {
+                        ~ResetDevice() { (void) cudaSetDevice(0); }
+                    } reset_device;
+                    bool restoring = false;
+                    size_t bytes = 0;
+                    SessionStatus st;
+                    const char* saved = save ? "saved" : "restored";
+                    try {
+                        pools_budget.shrink((size_t) -1);
+                        if (save && (!live_ok || live.empty())) { refuse("no complete session to save"); continue; }
+                        std::vector<SessionReadLimits> limits(n);
+                        for (size_t i = 0; i < n; ++i)
+                            if (!conversation_session_read_limits(limits[i], state(i), g, draft(i),
+                                    (uint64_t) o.max_context, 1, err)) break;
+                        if (!err.empty()) { refuse(err, SessionError::io); continue; }
+                        if (save) {
+                            SessionSaveLive peak;
+                            const auto accumulate = [](uint64_t& total, uint64_t bytes) {
+                                total = bytes > UINT64_MAX - total ? UINT64_MAX : total + bytes;
+                            };
+                            for (const auto& limit : limits) {
+                                for (uint64_t bytes : limit.max_state_bytes) accumulate(peak.state_bytes, bytes);
+                                accumulate(peak.kv_layers, limit.max_kv_layers);
+                            }
+                            peak.stages = n;
+                            peak.tokens = live.size();
+                            peak.images = live_imgs.size();
+                            const auto* deepest = session_deepest_checkpoint(checks);
+                            if (deepest && deepest->stage_parts.size() != n - 1) {
+                                refuse("incomplete layer-split checkpoint");
+                                continue;
+                            }
+                            reclaim_save_ram(peak, floor);
+                            std::string why;
+                            if (!admit(session_save_peak_bytes(session_deepest_checkpoint(checks), peak), why)) {
+                                refuse(why, SessionError::memory);
+                                continue;
+                            }
+                            auto ck = conversation_checkpoints_split(session_checkpoints_to_save(checks), n - 1);
+                            std::string device_error;
+                            std::vector<SessionFileStage> disk(n);
+                            blocking("capture", peak.state_bytes);
+                            for (size_t i = 0; i < n; ++i) {
+                                const auto& checkpoints = i ? ck.parts[i - 1] : ck.stage0;
+#ifdef STRATA_WITH_LOOP
+                                const ConversationView view{live, live_imgs, checkpoints, cvec_cached, loop_key_cached};
+#else
+                                const ConversationView view{live, live_imgs, checkpoints, cvec_cached};
+#endif
+                                if (!select_device(i) ||
+                                    !conversation_snapshot_sources(disk[i].image, disk[i].kv, view, state(i), g,
+                                                                   draft(i), err)) break;
+                                for (auto& kv : disk[i].kv) {
+                                    kv.read = [&, i, read = std::move(kv.read)](size_t part, size_t offset,
+                                                                             void* dst, size_t size) {
+                                        if (select_device(i)) return read(part, offset, dst, size);
+                                        device_error = std::move(err);
+                                        return false;
+                                    };
+                                    kv.error = [&, error = std::move(kv.error)] {
+                                        return device_error.empty() ? error() : device_error;
+                                    };
+                                }
+                            }
+                            if (!err.empty()) { refuse(err, SessionError::io); continue; }
+                            SessionWriteOptions options;
+                            options.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+                            options.progress = moving;
+                            options.phase = blocking;
+                            if (!session_file_write_split(path, disk, id, bytes, err, options, &st)) {
+                                refuse(err, st.error, st.published);
+                                continue;
+                            }
+                            if (st.dir_flush_unsupported)
+                                std::fprintf(stderr, "strata serve: session saved to %s; the folder cannot be flushed\n",
+                                             path.c_str());
+                        } else {
+                            SessionReadLimits options;
+                            options.admit = admit;
+                            options.progress = moving;
+                            const bool ok = session_file_read_split(path, id, bytes, err, limits, options,
+                                [&](std::vector<SessionFileStage>& disk, size_t size, std::string& why, SessionStatus& status) {
+                                    blocking("validate", size);
+                                    for (size_t i = 0; i < n; ++i) {
+                                        if (!select_device(i)) { status.error = SessionError::io; return false; }
+                                        if (!conversation_snapshot_file_validate(disk[i], state(i), g, draft(i), why))
+                                            return false;
+                                    }
+                                    ConversationCheckpointSplit ck;
+                                    // Prepare the whole checkpoint chain before the first device write.
+                                    ck.stage0 = std::move(disk[0].image.checkpoints);
+                                    for (size_t i = 1; i < n; ++i) ck.parts.push_back(std::move(disk[i].image.checkpoints));
+                                    std::vector<ConvCheckpoint> merged;
+                                    if (!conversation_checkpoints_merge(std::move(ck), merged)) {
+                                        why = "inconsistent layer-split checkpoints";
+                                        return false;
+                                    }
+                                    auto& image = disk[0].image;
+                                    if (!select_device(0)) { status.error = SessionError::io; return false; }
+                                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                                        why = "the K/V cannot grow to the saved conversation";
+                                        status.error = SessionError::memory;
+                                        return false;
+                                    }
+                                    conversations.take_reuse();
+                                    live_ok = false;
+                                    restoring = true;
+                                    blocking("transfer", size);
+                                    for (size_t i = 0; i < n; ++i)
+                                        if (!select_device(i) ||
+                                            !conversation_snapshot_file_restore(disk[i], state(i), g, draft(i), why))
+                                            return false;
+                                    live = std::move(image.live.ids);
+                                    live_imgs = std::move(image.live.imgs);
+                                    checks = std::move(merged);
+                                    for (const auto& c : checks) check_clock = std::max(check_clock, c.used);
+                                    tail_ckpt_len = -1;
+                                    cvec_cached = image.cvec;
+#ifdef STRATA_WITH_LOOP
+                                    loop_key_cached = image.loop_key;
+#endif
+                                    live_ok = true;
+                                    return true;
+                                }, &st);
+                            if (!ok) {
+                                if (restoring) {
+                                    std::printf("FATAL restoring split session after device writes: %s\n", err.c_str());
+                                    std::fflush(stdout);
+                                    return 1;
+                                }
+                                refuse(err, st.error);
+                                continue;
+                            }
+                            if (nan_flush) {
+                                nan_flush = false;
+                                conversations.clear();
+                                spill_clear();
+                            }
+                        }
+                    } catch (const std::bad_alloc&) {
+                        if (restoring) {
+                            std::printf("FATAL out of memory restoring split session after device writes\n");
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                        refuse("not enough RAM for split session", SessionError::memory);
+                        continue;
+                    }
+                    std::fprintf(stderr, "strata serve: session %s %zu tokens, %zu bytes across %zu stages in %.1f ms\n",
+                                 saved, live.size(), bytes, n, ms());
+                    std::printf("%s %zu %zu %.1f\n", save ? "SAVED" : "RESTORED", live.size(), bytes, ms());
+                    std::fflush(stdout);
                     continue;
                 }
                 if (save) {
@@ -23906,19 +24167,7 @@ int main(int argc, char** argv) {
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session save)
-                        if (o.session_save_reclaim) {
-                            const auto freed = strata::core::session_save_reclaim(
-                                checks, conversations, sl, floor, strata::core::available_host_bytes);
-                            if (freed.bytes || freed.checkpoints || freed.parked) {
-                                // A removed tail must not mark a later checkpoint at this length as a tail.
-                                if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
-                                        return int64_t(c.ids.size()) == tail_ckpt_len;
-                                    })) tail_ckpt_len = -1;
-                                std::fprintf(stderr, "strata serve: save reclaimed %zu checkpoints, %zu parked, "
-                                                     "%zu host bytes; checking RAM again\n",
-                                             freed.checkpoints, freed.parked, freed.bytes);
-                            }
-                        }
+                        reclaim_save_ram(sl, floor);
                         auto admit = [&](uint64_t need, std::string& why) {
                             const auto mem = strata::core::sample_host_memory();
                             const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
@@ -24975,10 +25224,20 @@ int main(int argc, char** argv) {
             // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
             // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
+            bool from_ssd_file = false;
+            uint64_t ssd_serial = 0;
+            uint64_t ssd_bytes = 0;
+            double ssd_peek_ms = 0.0;
+            std::vector<strata::core::SessionFileStage> ssd_file_stages;
+            struct SsdEntryPin {
+                strata::core::ConversationSpill& spill;
+                uint64_t serial = 0;
+                ~SsdEntryPin() { if (serial) spill.unpin_serial(serial); }
+            } ssd_entry_pin{spill};
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (spill_writer) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -25015,7 +25274,7 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -25029,33 +25288,103 @@ int main(int argc, char** argv) {
                     strata::core::SavedConversation image;
                     std::string why;
                     try {
-                        strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
-                            w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
-                            return false;
+                        const size_t stage_count = stages.size() + 1;
+                        std::vector<strata::core::SessionReadLimits> stage_limits(stage_count);
+                        auto session_at = [&](size_t i) -> strata::core::SessionState& {
+                            return i == 0 ? ss : stages[i - 1]->ss;
                         };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
-                            from_ssd = true;
-                        else
-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        auto draft_at = [&](size_t i) -> const strata::core::QsaState* {
+                            if (!use_mtp) return nullptr;
+                            return mtp_first ? (i == 0 ? &mtp.kv_state() : nullptr)
+                                             : (i + 1 == stage_count ? &mtp.kv_state() : nullptr);
+                        };
+                        pools_budget.shrink((size_t) -1);
+                        for (size_t i = 0; i < stage_count; ++i) {
+                            if (!strata::core::conversation_session_read_limits(stage_limits[i], session_at(i), g, draft_at(i),
+                                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) break;
+                        }
+                        if (why.empty()) {
+                            strata::core::SessionReadLimits options;
+                            options.admit = [floor, &o](uint64_t need, std::string& w) {
+                                const auto mem = strata::core::sample_host_memory();
+                                if (strata::core::conversation_memory_admit(
+                                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor))
+                                    return true;
+                                w = "not enough RAM to read it (" + std::to_string(need >> 20) +
+                                    " MiB plus a floor of " +
+                                    std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                                    ram_note(mem) + ")";
+                                return false;
+                            };
+                            bool read_ok = false;
+                            if (stage_count > 1) {
+                                std::vector<strata::core::SessionFileStage> prepared;
+                                read_ok = spill.prepare_serial_split(sp.serial, *spill_id, stage_limits, options,
+                                                                     prepared, why);
+                                if (read_ok) {
+                                    ssd_entry_pin.serial = sp.serial;
+                                    auto session_at = [&](size_t i) -> strata::core::SessionState& {
+                                        return i == 0 ? ss : stages[i - 1]->ss;
+                                    };
+                                    auto draft_at = [&](size_t i) -> const strata::core::QsaState* {
+                                        if (!use_mtp) return nullptr;
+                                        return mtp_first ? (i == 0 ? &mtp.kv_state() : nullptr)
+                                                         : (i + 1 == stage_count ? &mtp.kv_state() : nullptr);
+                                    };
+                                    for (size_t i = 0; i < stage_count; ++i) {
+                                        bool valid;
+                                        if (i == 0) {
+                                            valid = strata::core::conversation_snapshot_file_validate(
+                                                prepared[i], session_at(i), g, draft_at(i), why);
+                                        } else {
+                                            const strata::core::OnDevice on(stages[i - 1]->dev);
+                                            valid = strata::core::conversation_snapshot_file_validate(
+                                                prepared[i], session_at(i), g, draft_at(i), why);
+                                        }
+                                        if (!valid) { read_ok = false; break; }
+                                    }
+                                }
+                                if (read_ok) {
+                                    image.live = sp_entry->live;
+                                    image.checkpoints = sp_entry->checkpoints;
+                                    image.stage_images.resize(stage_count - 1);
+                                    image.cvec = sp_entry->cvec;
+#ifdef STRATA_WITH_LOOP
+                                    image.loop_key = sp_entry->loop_key;
+#endif
+                                    ssd_file_stages = std::move(prepared);
+                                    from_ssd_file = true;
+                                    ssd_serial = sp.serial;
+                                    ssd_bytes = sp_bytes;
+                                } else {
+                                    prepared.clear();
+                                    spill.drop_serial(sp.serial);
+                                }
+                            } else {
+                                stage_limits[0].admit = options.admit;
+                                read_ok = spill.take_serial(sp.serial, *spill_id, stage_limits[0], image, why);
+                            }
+                            if (read_ok) {
+                                from_ssd = true;
+                                ssd_peek_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                            }
+                            else spill.drop_serial(sp.serial);
+                        } else {
+                            spill.drop_serial(sp.serial);   // limits that cannot be formed: the entry cannot be read here either
+                        }
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
                         spill.drop_serial(sp.serial);
                     }
                     if (from_ssd) {
-                        std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
+                        if (!from_ssd_file) {
+                            std::lock_guard<std::mutex> lk(spill_cost_mu);
+                            spill_cost.saw_read(sp_bytes, ssd_peek_ms);
+                        }
+                        std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens from the SSD tier in %.1f ms "
+                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n",
+                                     from_ssd_file ? "validated" : "read", sp_tokens, ssd_peek_ms, (long long) sp.tokens,
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
@@ -25076,7 +25405,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: discard snapshot (stage count)\n");
                 incoming.reset();
             }
-            if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
+            if (incoming && !from_ssd_file) for (size_t i = 0; i < stages.size(); ++i) {
                 const strata::core::OnDevice on(stages[i]->dev);
                 if (!strata::core::conversation_snapshot_validate(incoming->stage_images[i], stages[i]->ss, g,
                         use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
@@ -25087,7 +25416,7 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
+            if (incoming && !from_ssd_file && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
                     use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
@@ -25582,10 +25911,106 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
-                    if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                if (from_ssd_file) {
+                    const size_t stage_count = stages.size() + 1;
+                    auto session_at = [&](size_t i) -> strata::core::SessionState& {
+                        return i == 0 ? ss : stages[i - 1]->ss;
+                    };
+                    auto draft_at = [&](size_t i) -> const strata::core::QsaState* {
+                        if (!use_mtp) return nullptr;
+                        return mtp_first ? (i == 0 ? &mtp.kv_state() : nullptr)
+                                         : (i + 1 == stage_count ? &mtp.kv_state() : nullptr);
+                    };
+                    const auto restore_t0 = Clock::now();
+                    bool valid = ssd_file_stages.size() == stage_count;
+                    if (!valid) err = "session file: inconsistent stage count";
+                    for (size_t i = 0; valid && i < stage_count; ++i) {
+                        if (i == 0) {
+                            valid = strata::core::conversation_snapshot_file_validate(
+                                ssd_file_stages[i], session_at(i), g, draft_at(i), err);
+                        } else {
+                            const strata::core::OnDevice on(stages[i - 1]->dev);
+                            valid = strata::core::conversation_snapshot_file_validate(
+                                ssd_file_stages[i], session_at(i), g, draft_at(i), err);
+                        }
+                    }
+                    if (!valid) {
+                        std::fprintf(stderr, "strata serve: conversation cache: prepared SSD restore is invalid; "
+                                             "rejecting this request (%s)\n", err.c_str());
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    for (size_t i = 0; i < stage_count; ++i) {
+                        bool restored_stage;
+                        if (i == 0) {
+                            restored_stage = strata::core::conversation_snapshot_file_restore(
+                                ssd_file_stages[i], session_at(i), g, draft_at(i), err);
+                        } else {
+                            const strata::core::OnDevice on(stages[i - 1]->dev);
+                            restored_stage = strata::core::conversation_snapshot_file_restore(
+                                ssd_file_stages[i], session_at(i), g, draft_at(i), err);
+                        }
+                        if (!restored_stage) {
+                            std::printf("ERR restoring conversation directly from SSD: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                    strata::core::SavedConversation restored_image = std::move(ssd_file_stages[0].image);
+                    restored_image.stage_images.reserve(stage_count - 1);
+                    for (size_t i = 1; i < stage_count; ++i)
+                        restored_image.stage_images.push_back(std::move(ssd_file_stages[i].image));
+                    *incoming = std::move(restored_image);
+                    ssd_file_stages.clear();
+                    if (!spill.consume_pinned(ssd_serial)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: restored SSD entry %llu but could not "
+                                             "consume its index\n", (unsigned long long) ssd_serial);
+                        spill.unpin_serial(ssd_serial);
+                    }
+                    ssd_entry_pin.serial = 0;
+                    const double restore_ms =
+                        std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+                    {
+                        std::lock_guard<std::mutex> lk(spill_cost_mu);
+                        spill_cost.saw_read(ssd_bytes, ssd_peek_ms + restore_ms);
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens directly from the SSD tier "
+                                         "without a host K/V copy in %.1f ms (this prompt starts with %lld of them)\n",
+                                 (long long) incoming->live.ids.size(), restore_ms, (long long) taken.tokens);
+                } else {
+                    if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
+                            use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
+                        strata::core::ConversationRestore::restored) {
+                        if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                            (void) conversations.put(std::move(*incoming));
+                            incoming.reset();
+                            release_main_shared_kv();
+                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            continue;
+                        }
+                        // Already prevalidated above: a failure here is fatal, never permission to decode from a partial restore.
+                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                        return 1;
+                    }
+                    bool incoming_skv_oom = false;
+                    for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
+                        const strata::core::OnDevice on(stages[i]->dev);
+                        if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
+                                use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
+                            strata::core::ConversationRestore::restored) {
+                            if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                                incoming_skv_oom = true;
+                                break;
+                            }
+                            std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
+                                        err.c_str());
+                            return 1;
+                        }
+                        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
+                    }
+                    if (incoming_skv_oom) {
                         (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
@@ -25594,37 +26019,8 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
                 }
-                bool incoming_skv_oom = false;
-                for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
-                    const strata::core::OnDevice on(stages[i]->dev);
-                    if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
-                            use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
-                        strata::core::ConversationRestore::restored) {
-                        if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                            incoming_skv_oom = true;
-                            break;
-                        }
-                        std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
-                                    err.c_str());
-                        return 1;
-                    }
-                    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
-                }
-                if (incoming_skv_oom) {
-                    (void) conversations.put(std::move(*incoming));
-                    incoming.reset();
-                    release_main_shared_kv();
-                    std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                    std::printf("ERR %s\n", err.c_str());
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                if (!from_ssd_file && use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
                     const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
@@ -25654,7 +26050,7 @@ int main(int argc, char** argv) {
 #endif
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
-                if (!swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                if (!from_ssd_file && !swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP

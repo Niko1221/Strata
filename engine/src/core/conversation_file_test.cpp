@@ -278,6 +278,108 @@ int main() {
         check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
     }
+    {
+        SavedConversation split = sample();
+        split.stage_images.emplace_back();
+        const fs::path p = dir / "split-stage-image.bin";
+        check(!session_file_write(p.string(), split, id, written, error), "layer-split stage image refused");
+        check(!fs::exists(p) && no_temp(dir), "refused stage image leaves no file");
+        check(!session_file_write(good.string(), split, id, written, error), "layer-split stage cannot overwrite a session");
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(good.string(), id, back, read, error) && same(original, back),
+              "refused stage image preserves the existing session");
+        split.kv.clear();
+        const std::vector<SessionKvSource> sources;
+        check(!session_file_write(p.string(), split, sources, id, written, error),
+              "layer-split stage image refused with streaming sources");
+        check(!fs::exists(p) && no_temp(dir), "refused streaming write leaves no file");
+    }
+    {
+        std::vector<SessionFileStage> stages(2);
+        std::vector<SessionReadLimits> limits(stages.size());
+        for (size_t i = 0; i < stages.size(); ++i) {
+            auto& s = stages[i].image;
+            s.geometry = original.geometry;
+            s.layer_lo = (int64_t)i * 24;
+            s.layer_hi = s.layer_lo + 24;
+            s.live = checkpoint(1000, 1);
+            s.live.gdn = bytes_of(4099, (uint8_t)i);
+            s.checkpoints = {original.checkpoints.back()};
+            auto& k = stages[i].kv.emplace_back();
+            k.format = 2 + (int)i;
+            k.cells = 1024;
+            k.sizes[0] = (17u << 20) + i;
+            k.read = [i](size_t, size_t offset, void* dst, size_t size) {
+                auto* data = static_cast<uint8_t*>(dst);
+                for (size_t j = 0; j < size; ++j) data[j] = uint8_t(offset + j + i);
+                return true;
+            };
+            auto& l = limits[i];
+            l.max_tokens = 1000;
+            l.max_checkpoints = 1;
+            l.geometry = s.geometry;
+            l.layer_range = {{s.layer_lo, s.layer_hi}};
+            l.max_state_bytes = {4099, 77, 301, 64, 8};
+            l.max_kv_layers = 1;
+            l.max_kv_bytes = {{k.sizes[0], 0, 0, 0, 0}};
+        }
+        const fs::path p = dir / "two-gpu.bin";
+        check(session_file_write_split(p.string(), stages, id, written, error), "split write succeeds");
+        check(rejects(p, id, "unsupported version"), "v1 reader refuses a split file");
+        size_t read = 0;
+        SessionReadLimits options;
+        const uint64_t budget = 20u << 20;
+        check(written > budget, "split file exceeds the test's RAM budget");
+        options.admit = [&](uint64_t n, std::string& why) {
+            if (n <= budget) return true;
+            why = "split restore exceeded test RAM budget";
+            return false;
+        };
+        int calls = 0;
+        const SessionSplitRestore restore = [&](std::vector<SessionFileStage>& disk, size_t size, std::string&, SessionStatus&) {
+            ++calls;
+            check(disk.size() == 2 && size == written, "both stages and the whole file size reach restore");
+            for (size_t i = 0; i < disk.size(); ++i) {
+                check(same(stages[i].image, disk[i].image), "stage running state and checkpoint round trip");
+                const auto& kv = disk[i].kv.at(0);
+                check(kv.format == stages[i].kv[0].format && kv.sizes == stages[i].kv[0].sizes,
+                      "stage K/V metadata round trips");
+                size_t at = 0;
+                check(kv.visit(0, [&](const uint8_t* data, size_t n) {
+                    for (size_t j = 0; j < n; ++j) if (data[j] != uint8_t(at + j + i)) return false;
+                    at += n;
+                    return true;
+                }) && at == kv.sizes[0], "stage K/V bytes stream without a full RAM copy");
+            }
+            return true;
+        };
+        const bool restored = session_file_read_split(p.string(), id, read, error, limits, options, restore);
+        if (!restored) std::fprintf(stderr, "  split read: %s\n", error.c_str());
+        check(restored && calls == 1 && read == written, "valid stages fit a RAM budget smaller than the file");
+        auto different = limits;
+        different[1].layer_range->first++;
+        check(!session_file_read_split(p.string(), id, read, error, different, options, restore) && calls == 1,
+              "wrong stage geometry is rejected before restore");
+        check(!session_file_read_split(p.string(), {id.model, id.config ^ 1}, read, error, limits, options, restore) &&
+              calls == 1 && error.find("config fingerprint") != std::string::npos,
+              "a split file is bound to its configuration");
+        auto damaged = slurp(p);
+        damaged[damaged.size() - 100] ^= 1;
+        const fs::path broken = dir / "damaged-stage.bin";
+        spit(broken, damaged);
+        check(!session_file_read_split(broken.string(), id, read, error, limits, options, restore) &&
+              calls == 1 && error.find("checksum") != std::string::npos, "corrupt later stage never calls restore");
+        stages[1].image.live.ids[0]++;
+        check(!session_file_write_split(p.string(), stages, id, written, error), "inconsistent split is refused");
+        stages[1].image.live.ids[0]--;
+        stages[1].kv[0].read = [](size_t, size_t, void*, size_t) { return false; };
+        check(!session_file_write_split(p.string(), stages, id, written, error) &&
+              error.find("K/V source read") != std::string::npos && no_temp(dir),
+              "a source failure in the last stage removes the temporary file");
+        check(session_file_read_split(p.string(), id, read, error, limits, options, restore) && calls == 2,
+              "refused split write preserves previous file");
+    }
     // a write into a missing directory fails cleanly
     check(!session_file_write((dir / "nope" / "x.bin").string(), original, id, written, error),
           "write into a missing directory fails");

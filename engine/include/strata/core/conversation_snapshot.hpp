@@ -46,6 +46,10 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
+bool conversation_kv_file_validate(const SessionKvSource& source, const QsaState& state,
+                                   const ModelGeometry& g, int64_t upto, bool include_index, std::string& error);
+bool conversation_kv_file_restore(const SessionKvSource& source, const QsaState& state,
+                                  const ModelGeometry& g, int64_t upto, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
@@ -147,7 +151,12 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
                                    const ModelGeometry& g, const QsaState& draft, std::string& error);
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
-                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                   bool deepest_checkpoint_only = false);
+bool conversation_snapshot_file_validate(const SessionFileStage& stage, const SessionState& session,
+                                         const ModelGeometry& g, const QsaState* draft, std::string& error);
+bool conversation_snapshot_file_restore(const SessionFileStage& stage, SessionState& session,
+                                        const ModelGeometry& g, const QsaState* draft, std::string& error);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this

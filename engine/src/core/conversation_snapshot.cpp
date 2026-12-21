@@ -1102,6 +1102,45 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     return true;
 }
 
+bool conversation_kv_file_validate(const SessionKvSource& source, const QsaState& st,
+                                   const ModelGeometry& g, int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (st.shared_kv || !source.visit || source.format != l.format || source.cells != l.cells ||
+        source.heads != g.n_head_kv || source.head_dim != g.head_dim || source.page_size != l.page_size ||
+        source.pooled_rows != l.pooled_rows || source.idx_dim != g.idx_key_dim ||
+        source.sizes != std::array<size_t, 5>{l.data, l.value_data, l.scales, l.value_scales, l.pooled}) {
+        error = "conversation snapshot: incompatible file K/V layout";
+        return false;
+    }
+    const auto dst = pools(st);
+    for (size_t i = 0; i < dst.size(); ++i)
+        if (source.sizes[i] && !dst[i]) {
+            error = "conversation snapshot: missing target state buffer";
+            return false;
+        }
+    return true;
+}
+
+bool conversation_kv_file_restore(const SessionKvSource& source, const QsaState& st,
+                                  const ModelGeometry& g, int64_t upto, std::string& error) {
+    const auto dst = pools(st);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        size_t offset = 0;
+        if (!source.visit(i, [&](const uint8_t* data, size_t size) {
+                if (size > source.sizes[i] - offset ||
+                    !transfer(static_cast<uint8_t*>(dst[i]) + offset, data, size, error)) return false;
+                offset += size;
+                progress_beat();
+                return true;
+            }) || offset != source.sizes[i]) {
+            if (error.empty()) error = "conversation snapshot: could not read verified K/V bytes";
+            return false;
+        }
+    }
+    return refresh_residency(st, g, upto, error);
+}
+
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();

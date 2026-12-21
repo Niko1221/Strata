@@ -183,6 +183,9 @@ struct SessionKvSource {
     std::array<size_t, 5> sizes{};
     std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
     std::function<std::string()> error;
+    using Block = std::function<bool(const uint8_t*, size_t)>;
+    // Disk restore: visit a verified part in file-buffer-sized blocks, during the restore callback only.
+    std::function<bool(size_t part, const Block&)> visit;
 };
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
@@ -198,8 +201,9 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
 // What a SAVE copies into RAM besides what the engine already holds, for its RAM preflight.
 struct SessionSaveLive {
     uint64_t state_bytes = 0;   // the live running state (gdn + ple + every owned QSA layer's tail, dead, block_pos)
-    uint64_t tokens = 0, images = 0;
+    uint64_t tokens = 0, images = 0;   // the live identity, repeated once per stage in a split file
     uint64_t kv_layers = 0;     // K/V sources (owned QSA layers + the draft)
+    uint64_t stages = 1;        // state_bytes and kv_layers already cover all stages
 };
 // The peak, with saturating arithmetic: two copies of the deepest checkpoint (the list handed to the capture and the
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
@@ -244,6 +248,33 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+
+struct SessionFileStage {
+    SavedConversation image;  // running state and checkpoints, without host K/V copies
+    std::vector<SessionKvSource> kv;
+};
+// Fully validates a split file and returns its metadata and file-backed K/V sources. The sources keep the opened file
+// alive until they are destroyed, so callers can defer restore without reopening or reparsing the session.
+bool session_file_read_split_prepare(const std::string& path, const SessionFileIdentity& id,
+                                     size_t& bytes, std::string& error,
+                                     const std::vector<SessionReadLimits>& stages,
+                                     const SessionReadLimits& options, std::vector<SessionFileStage>& out,
+                                     SessionStatus* status = nullptr);
+// Format v2: one atomic file for all stages, in layer order. The v1 APIs do not accept v2.
+bool session_file_write_split(const std::string& path, const std::vector<SessionFileStage>& stages,
+                              const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                              const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+// Writes an already-captured layer-split cache image without copying its stage metadata or K/V buffers.
+bool session_file_write_split(const std::string& path, const SavedConversation& image,
+                              const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                              const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+// Calls restore only after the whole file (including every stage and K/V byte) passes verification.
+// The stage sources borrow the open file and are valid only inside restore.
+using SessionSplitRestore = std::function<bool(std::vector<SessionFileStage>&, size_t, std::string&, SessionStatus&)>;
+bool session_file_read_split(const std::string& path, const SessionFileIdentity& id, size_t& bytes,
+                             std::string& error, const std::vector<SessionReadLimits>& stages,
+                             const SessionReadLimits& options, const SessionSplitRestore& restore,
+                             SessionStatus* status = nullptr);
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

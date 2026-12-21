@@ -276,6 +276,7 @@ public:
         std::filesystem::path file;
         uint64_t bytes = 0;
         bool cvec = false;
+        bool pinned = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -321,57 +322,35 @@ public:
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
-        uint64_t serial = 0;
-        std::filesystem::path f;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
-            if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-            while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
-            }
-            serial = next_serial_++;
-            f = ns_.file_for(serial);
+        return put_impl(image, image.bytes(), id, error, serial_out, [&](const std::string& path, size_t& written,
+                                                                         std::string& why) {
+            return image.stage_images.empty() ? session_file_write(path, image, id, written, why)
+                                              : session_file_write_split(path, image, id, written, why);
+        });
+    }
+
+    bool put_sources(const SavedConversation& image, const std::vector<SessionKvSource>& sources,
+                     const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+        return put_impl(image, source_estimate(image, sources), id, error, serial_out,
+                        [&](const std::string& path, size_t& written, std::string& why) {
+            return session_file_write(path, image, sources, id, written, why);
+        });
+    }
+
+    bool put_split_sources(const std::vector<SessionFileStage>& stages, const SessionFileIdentity& id,
+                           std::string& error, uint64_t* serial_out = nullptr) {
+        if (stages.size() < 2) { error = "expected at least two stages"; return false; }
+        uint64_t estimate = 0;
+        for (const auto& stage : stages) {
+            estimate = add_estimate(estimate, stage.image.bytes());
+            for (const auto& source : stage.kv)
+                for (uint64_t size : source.sizes) estimate = add_estimate(estimate, size);
         }
-        size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        }
-        Entry e;
-        if (ok) {
-#ifdef STRATA_WITH_LOOP
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
-#else
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
-#endif
-            e.live = stub(image.live);
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-            budget_.drop(written);
-            error = "the entry's index file could not be written";
-            return false;
-        }
-        if (!ok) return false;
-        e.used = ++tick_;
-        // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
-        for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
-        entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
-        if (serial_out) *serial_out = serial;
-        return true;
+        const SavedConversation& image = stages.front().image;
+        return put_impl(image, estimate, id, error, serial_out, [&](const std::string& path, size_t& written,
+                                                                    std::string& why) {
+            return session_file_write_split(path, stages, id, written, why);
+        });
     }
 
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
@@ -407,20 +386,7 @@ public:
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            const size_t i = index_locked(serial);
-            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
-            f = entries_[i].file;
-            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
-                entries_[i].used = ++tick_;
-                std::error_code ec;
-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            } else {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-            }
-        }
+        if (!begin_take(serial, f, error)) return false;
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
@@ -432,6 +398,133 @@ public:
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
         if (ok) out = std::move(image);
+        return ok;
+    }
+    bool take_serial_split(uint64_t serial, const SessionFileIdentity& id,
+                           const std::vector<SessionReadLimits>& stages, const SessionReadLimits& options,
+                           SavedConversation& out, std::string& error) {
+        std::filesystem::path f;
+        if (!begin_take(serial, f, error)) return false;
+        const bool keep = persistent_now();
+        size_t read = 0;
+        SessionStatus status;
+        SavedConversation image;
+        const bool ok = session_file_read_split(f.string(), id, read, error, stages, options,
+            [&](std::vector<SessionFileStage>& disk, size_t, std::string& why, SessionStatus& st) {
+                if (disk.size() != stages.size() || disk.size() < 2) {
+                    why = "session file: inconsistent stage count";
+                    return false;
+                }
+                auto materialize = [&](SessionFileStage& stage, SavedConversation& destination) {
+                    destination = std::move(stage.image);
+                    for (const SessionKvSource& source : stage.kv) {
+                        ConversationKv kv;
+                        kv.format = source.format; kv.cells = source.cells; kv.heads = source.heads;
+                        kv.head_dim = source.head_dim; kv.page_size = source.page_size;
+                        kv.pooled_rows = source.pooled_rows; kv.idx_dim = source.idx_dim;
+                        std::array<ConversationBuffer*, 5> parts{&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+                        for (size_t p = 0; p < parts.size(); ++p) {
+                            parts[p]->resize(source.sizes[p]);
+                            size_t offset = 0;
+                            if (!source.visit || !source.visit(p, [&](const uint8_t* data, size_t size) {
+                                    if (size > source.sizes[p] - offset) return false;
+                                    const bool copied = parts[p]->visit(offset, size, [&](uint8_t* dst, size_t n, size_t) {
+                                        std::memcpy(dst, data, n);
+                                        return true;
+                                    });
+                                    if (copied) offset += size;
+                                    return copied;
+                                }) || offset != source.sizes[p]) {
+                                why = "session file: could not materialize verified K/V bytes";
+                                st.error = SessionError::io;
+                                return false;
+                            }
+                        }
+                        destination.kv.push_back(std::move(kv));
+                    }
+                    return true;
+                };
+                if (!materialize(disk[0], image)) return false;
+                image.stage_images.reserve(disk.size() - 1);
+                for (size_t i = 1; i < disk.size(); ++i) {
+                    SavedConversation stage;
+                    if (!materialize(disk[i], stage)) return false;
+                    image.stage_images.push_back(std::move(stage));
+                }
+                return true;
+            }, &status);
+        if (!keep) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+        } else if (!ok) {
+            drop_serial(serial);
+        }
+        if (ok) out = std::move(image);
+        return ok;
+    }
+    bool peek_serial_split(uint64_t serial, const SessionFileIdentity& id,
+                           const std::vector<SessionReadLimits>& stages, const SessionReadLimits& options,
+                           const SessionSplitRestore& inspect, SavedConversation& out, std::string& error) {
+        std::filesystem::path f;
+        if (!begin_peek(serial, f, error)) return false;
+        size_t read = 0;
+        SessionStatus status;
+        SavedConversation image;
+        const bool ok = session_file_read_split(f.string(), id, read, error, stages, options,
+            [&](std::vector<SessionFileStage>& disk, size_t file_bytes, std::string& why, SessionStatus& st) {
+                if (disk.size() != stages.size() || disk.size() < 2) {
+                    why = "session file: inconsistent stage count";
+                    return false;
+                }
+                if (inspect && !inspect(disk, file_bytes, why, st)) return false;
+                image = std::move(disk[0].image);
+                image.stage_images.reserve(disk.size() - 1);
+                for (size_t i = 1; i < disk.size(); ++i)
+                    image.stage_images.push_back(std::move(disk[i].image));
+                return true;
+            }, &status);
+        if (!ok) {
+            drop_serial(serial);
+            return false;
+        }
+        out = std::move(image);
+        return true;
+    }
+    bool prepare_serial_split(uint64_t serial, const SessionFileIdentity& id,
+                              const std::vector<SessionReadLimits>& stages, const SessionReadLimits& options,
+                              std::vector<SessionFileStage>& out, std::string& error) {
+        std::filesystem::path f;
+        if (!begin_peek(serial, f, error)) return false;
+        size_t read = 0;
+        SessionStatus status;
+        std::vector<SessionFileStage> prepared;
+        const bool ok = session_file_read_split_prepare(f.string(), id, read, error, stages, options, prepared, &status);
+        if (!ok) {
+            if (status.error == SessionError::memory) unpin_serial(serial);
+            else drop_serial(serial);
+            return false;
+        }
+        out = std::move(prepared);
+        return true;
+    }
+    bool restore_serial_split(uint64_t serial, const SessionFileIdentity& id,
+                              const std::vector<SessionReadLimits>& stages, const SessionReadLimits& options,
+                              const SessionSplitRestore& restore, std::string& error,
+                              SessionStatus* read_status = nullptr) {
+        std::filesystem::path f;
+        if (!begin_pinned_read(serial, f, error)) return false;
+        const bool keep = persistent_now();
+        size_t read = 0;
+        SessionStatus status;
+        const bool ok = session_file_read_split(f.string(), id, read, error, stages, options, restore, &status);
+        if (ok && !keep) {
+            drop_serial(serial);
+        } else if (!ok && status.error != SessionError::memory) {
+            drop_serial(serial);
+        } else {
+            unpin_serial(serial);
+        }
+        if (read_status) *read_status = status;
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -453,6 +546,25 @@ public:
         drop_locked(i);
         return true;
     }
+    void unpin_serial(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i != SIZE_MAX) entries_[i].pinned = false;
+    }
+    bool consume_pinned(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX || !entries_[i].pinned) return false;
+        if (ns_.persistent()) {
+            entries_[i].pinned = false;
+            entries_[i].used = ++tick_;
+            std::error_code ec;
+            std::filesystem::last_write_time(meta_path(entries_[i].file), std::filesystem::file_time_type::clock::now(), ec);
+        } else {
+            drop_locked(i);
+        }
+        return true;
+    }
     /// A snapshot of the same conversation is being parked, grown past these tokens: deletes the entries (file and index file)
     /// whose live tokens are a prefix of `image_live` (same steering and pictures) - they would never be read again.  Returns the
     /// token counts of the deleted entries.
@@ -472,7 +584,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!entries_[i].pinned && superseded_by(entries_[i], image_live)) {
+                out.push_back(entries_[i].live.ids.size());
+                drop_locked(i);
+            }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -490,6 +605,123 @@ public:
     }
 
 private:
+    static uint64_t add_estimate(uint64_t a, uint64_t b) {
+        return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+    }
+    static uint64_t source_estimate(const SavedConversation& image, const std::vector<SessionKvSource>& sources) {
+        uint64_t estimate = image.bytes();
+        for (const auto& source : sources)
+            for (uint64_t size : source.sizes) estimate = add_estimate(estimate, size);
+        return estimate;
+    }
+    template <class Writer>
+    bool put_impl(const SavedConversation& image, uint64_t estimate, const SessionFileIdentity& id,
+                  std::string& error, uint64_t* serial_out, Writer&& writer) {
+        if (estimate > UINT64_MAX - (uint64_t(1) << 20)) {
+            error = "conversation is too large for the SSD tier";
+            return false;
+        }
+        const uint64_t need = estimate + (uint64_t(1) << 20);
+        uint64_t serial = 0;
+        std::filesystem::path f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            while (!budget_.reserve(need)) {
+                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
+                size_t victim = SIZE_MAX;
+                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
+                    if (!entries_[i].pinned && superseded_by(entries_[i], image)) victim = i;
+                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) { error = "no room in the SSD tier (all entries are in use)"; return false; }
+                drop_locked(victim);
+            }
+            serial = next_serial_++;
+            f = ns_.file_for(serial);
+        }
+        size_t written = 0;
+        const bool ok = writer(f.string(), written, error);
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+        }
+        Entry e;
+        if (ok) {
+#ifdef STRATA_WITH_LOOP
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+#else
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+#endif
+            e.live = stub(image.live);
+            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_.finish(need, ok ? written : 0);
+        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            budget_.drop(written);
+            error = "the entry's index file could not be written";
+            return false;
+        }
+        if (!ok) return false;
+        e.used = ++tick_;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (!entries_[i].pinned && superseded_by(entries_[i], image)) drop_locked(i);
+        entries_.push_back(std::move(e));
+        while (budget_.over() && entries_.size() > 1) {
+            const size_t victim = lru_locked();
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim);
+        }
+        if (serial_out) *serial_out = serial;
+        return true;
+    }
+    bool begin_take(uint64_t serial, std::filesystem::path& file, std::string& error, bool allow_pinned = false) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+        file = entries_[i].file;
+        if (entries_[i].pinned && !allow_pinned) { error = "SSD entry is already in use"; return false; }
+        entries_[i].pinned = false;
+        if (ns_.persistent()) {
+            entries_[i].used = ++tick_;
+            std::error_code ec;
+            std::filesystem::last_write_time(meta_path(file), std::filesystem::file_time_type::clock::now(), ec);
+        } else {
+            budget_.drop(entries_[i].bytes);
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+        }
+        return true;
+    }
+    bool begin_peek(uint64_t serial, std::filesystem::path& file, std::string& error) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+        file = entries_[i].file;
+        if (entries_[i].pinned) { error = "SSD entry is already in use"; return false; }
+        entries_[i].pinned = true;
+        entries_[i].used = ++tick_;
+        if (ns_.persistent()) {
+            std::error_code ec;
+            std::filesystem::last_write_time(meta_path(file), std::filesystem::file_time_type::clock::now(), ec);
+        }
+        return true;
+    }
+    bool begin_pinned_read(uint64_t serial, std::filesystem::path& file, std::string& error) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+        if (!entries_[i].pinned) { error = "SSD entry is not pinned"; return false; }
+        file = entries_[i].file;
+        entries_[i].used = ++tick_;
+        if (ns_.persistent()) {
+            std::error_code ec;
+            std::filesystem::last_write_time(meta_path(file), std::filesystem::file_time_type::clock::now(), ec);
+        }
+        return true;
+    }
     bool enabled_locked() const { return ns_.is_open() && budget_.cap > 0; }
     size_t index_locked(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -499,9 +731,9 @@ private:
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     size_t lru_locked() const {
-        size_t b = 0;
-        for (size_t i = 1; i < entries_.size(); ++i)
-            if (entries_[i].used < entries_[b].used) b = i;
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned && (b == SIZE_MAX || entries_[i].used < entries_[b].used)) b = i;
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
