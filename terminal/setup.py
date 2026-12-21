@@ -14205,6 +14205,7 @@ def qwen4_main_prepare_if_needed(
         return cfg
     be = str(cfg.get("backend") or "cuda").strip().lower()
     args = [str(a) for a in (cfg.get("args") or [])]
+    pictures = qwen4_family.config_pictures(cfg, args)
     build = qwen4_family.build_of_config(cfg, args)
     par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
     ctx_word = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("--max-ctx", "--max-context")), None)
@@ -14224,7 +14225,7 @@ def qwen4_main_prepare_if_needed(
             size_now = have.stat().st_size if have is not None and have.is_file() else None
         except OSError:
             size_now = None
-        if not qwen4_family.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=size_now, pictures=qwen4_family.config_pictures(cfg, args)):
+        if not qwen4_family.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=size_now, pictures=pictures):
             return cfg
         if have is None:
             return cfg
@@ -14273,13 +14274,13 @@ def qwen4_main_prepare_if_needed(
     else:
         saved = qwen4_saved_main_draft(folder, build) if preserve_draft else None
         mtp_strata = saved or qwen4_family.find_mtp(strata, [folder])
-    vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
-    vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
+    vision_strata = None
+    if pictures:
+        vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
+        vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
     if rebuild:                                                       # the same model again for the new file: what the config had stays (no draft layer or pictures turned on that were off)
         if not mtp_raw:
             mtp_strata = None
-        if not (args and "--vision" in args) and not isinstance(cfg.get("vision"), dict):
-            vision_strata = None
         if reader is None and isinstance(cfg.get("vision"), dict):
             reader = cfg["vision"].get("exe")
     if reader is None and vision_strata is not None and be == "sycl" and qwen4_family.main_route_reads_pictures(be, components):
