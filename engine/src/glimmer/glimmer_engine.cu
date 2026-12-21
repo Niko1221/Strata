@@ -352,6 +352,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
+    int max_batch = 1;
     int max_ctx = 4096;
     KvMode kv_mode = KvMode::Fp16;
     bool elastic = false;
@@ -2175,16 +2176,20 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
                              bool elastic, int kv_init_tokens,
                              const std::string& mmproj_path, bool mmproj_keep_ram,
                              int image_cache_mib, const std::string& image_cache_dir,
-                             int image_cache_disk_mib, int image_cache_disk_days, int split_layer)
+                             int image_cache_disk_mib, int image_cache_disk_days, int split_layer,
+                             int max_batch)
     : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
                                    elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram,
                                    image_cache_mib, image_cache_dir,
-                                   image_cache_disk_mib, image_cache_disk_days, split_layer)) {}
+                                   image_cache_disk_mib, image_cache_disk_days, split_layer)) {
+    impl_->max_batch = std::max(1, std::min(64, max_batch));
+}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }
+int GlimmerEngine::max_batch() const { return impl_->max_batch; }
 size_t GlimmerEngine::device_bytes(int dev) const {
     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
 }
@@ -2675,6 +2680,18 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
     inv_guard.disarm();
     return generated;
+}
+
+std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchReq>& reqs) {
+    std::vector<BatchResult> results;
+    results.reserve(reqs.size());
+    for (const auto& r : reqs) {
+        BatchResult out;
+        out.slot = r.slot;
+        out.ids = generate(r.prompt_ids, r.max_tokens, r.opts, r.reuse_prefix, out.stats);
+        results.push_back(std::move(out));
+    }
+    return results;
 }
 
 } // namespace strata::glimmer
