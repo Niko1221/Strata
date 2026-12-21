@@ -10,6 +10,23 @@ This source build supports a resident text chat in the desktop app and Terminal.
 engine and the CUDA candidate both returned 2 followed by the end-of-turn
 token on the recovered 30B pair.
 
+## DeepSeek V4.1 Flash 1214 packs
+
+Set `STRATA_MUSE_DSV41_1214` to the absolute directory of a prepared pack. The host uses the installed Python, `strata_cli/muse_bench.py` and the unified CUDA engine configured with `STRATA_MUSE_PYTHON`, `STRATA_MUSE_SCRIPT` and `STRATA_MUSE_ENGINE`. From a checkout, set the Python path to your Terminal environment's interpreter and the script path to `terminal/strata_cli/muse_bench.py`. Start the app from that environment, or set these variables in the user profile and restart the app. Paths remain local. The UI sends only a preset name and validated GPU selections.
+
+A pack has `ds4.txt`, `tensors.txt`, `engram.bin` and a `tokenizer` folder. `model_dir` in the descriptor must still point to the correct files after a drive change. The CLI also accepts `--model-path` with the descriptor or an indexed 1214 GGUF shard. Select the exact pack directory if there are several matches. It will not convert or download a large checkpoint during model selection.
+
+```powershell
+python terminal/strata.py muse info --preset dsv41-1214
+python terminal/strata.py muse chat --preset dsv41-1214 --gpus 0,1
+python terminal/strata.py muse serve --preset dsv41-1214 --gpus 0,1
+python terminal/strata.py bench muse --preset dsv41-1214 --gpus 0,1 --prompt "What is a binary tree?"
+```
+
+Run one command at a time. Quit interactive chat with `/quit` and close standard input to end JSON Lines service. GPU selectors accept CUDA ordinals or PCI bus IDs. This route uses the DeepSeek token IDs, chat template and expert layout. It serves text with a total context limit of 8,224 tokens. Chat defaults to 128 output tokens. The optional visual and DSpark paths are off for this route.
+
+The CLI and Host inspected a local GSQ-RCO IQ2_XXS pack with four referenced files. The check reported zero missing or short files. It reads the pack metadata and checks tensor bounds, tokenizer files and the Engram header. It does not verify every weight byte, allocate the whole model, test generation or predict a throughput. The DSE1 history lookup used by the Muse benchmark is a different operation.
+
 ## Resident text chat
 
 Set the engine and model paths shown below. In the app, select Muse and the GPU roles before starting a chat. For an interactive Terminal session use the following command.
@@ -239,6 +256,56 @@ node app/host/scripts/check-muse-host.mjs (Get-Command python.exe).Source .\stra
 ```
 
 The four benchmark IDs and 32 completion IDs must match between interfaces and across Dense and MoE-4. Random weights produce arbitrary bytes. Use this check for routing and token parity only.
+
+## QSA rerun on December 22
+
+We compared the recovered Q4_K pair on Windows using a Ryzen 5 5500F, 64 GiB RAM, a 10 GiB RTX 3080 and a 16 GiB RTX 5060 Ti. The first card ran layers 0 through 18 and the second ran the remaining 33 layers. QSA loaded on 13 layers. Both cards started pruning at position 2,051 in both visual tasks. We ran one request at a time. The engine used a two-slot pinned host buffer between cards and checked n-gram proposals against the model. CUDA Graph replay was off.
+
+The [paired results](bench-results/muse-20261222/verification.json) include the last-prompt logit comparison. All five rows of 202,048 scores matched bit for bit. This gives KL 0 for those predictions. All [12,181 generated IDs](bench-results/muse-20261222/generated-ids.json) matched, including stop tokens and the two-token startup check. Each ID digest covers consecutive little-endian signed 32-bit integers. On a separate [64-position test](muse-ppl-20261222.json) with a [Japanese passage](muse-ppl-ja-20261222.txt), both models had perplexity 6.5572, maximum KL 0 and minimum logit cosine similarity 1. These tests did not store full-vocabulary scores at every generation step.
+
+[Pagoda](bench-results/muse-20261222/pagoda.png) completed in 8,984 output tokens under the revised cap of 16,384. The page reported fewer than 15,000 voxels and imported two passes outside the permitted list. [The pelican](bench-results/muse-20261222/pelican.png) completed in 2,293 tokens. The [render record](bench-results/muse-20261222/render.json) covers local captures. There is no official score. The [Japanese proof](bench-results/muse-20261222/pi-proof.txt) uses a regular dodecagon inscribed in a unit circle. The [Python answer](bench-results/muse-20261222/python-response.txt) passed 22 boundary tests in a restricted evaluator. None of these tasks met the 2,000 prefill and 150 decode tokens/s targets. A 2.2× speedup over other engines remains unverified.
+
+### Reproduce the comparison
+
+Run these commands from the project root using PowerShell 7.4 or newer. Set STRATA_MUSE_ENGINE to the CUDA runner, STRATA_MUSE_DENSE and STRATA_MUSE_MOE4 to the two GGUF files and STRATA_MUSE_QSA_INDEX to the [packed sidecar](../README.md#qsa-indexer). Save the [Pagoda prompt](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) to pagoda.txt. The checker expects SHA-256 0221b0589379ba83a6c0b9d5ed9f1de2e129c78ba26b6d289414d6bcb4324dc1. Replace the PCI IDs below with your cards in the desired order.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$dir = (New-Item -ItemType Directory -Path .\muse-pair).FullName
+$tools = '.\tools\evolution'
+$gpus = '0000:04:00.0,0000:07:00.0'
+$engine = $env:STRATA_MUSE_ENGINE
+$hash = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
+$dense = $env:STRATA_MUSE_DENSE
+$moe = $env:STRATA_MUSE_MOE4
+python "$tools\muse_release_check.py" dense $dense "$dir\dense-integrity.json" --mib-per-s 32
+python "$tools\muse_release_check.py" moe $moe "$dir\moe-integrity.json" --reference "$dir\dense-integrity.json" --mib-per-s 32
+$env:STRATA_MUSE_DIRECT_LOAD = '1'
+$env:STRATA_MUSE_LOOKUP = '1'
+$env:STRATA_MUSE_VERIFY_PIPELINE = '1'
+$env:STRATA_MUSE_GRAPH = '0'
+$env:STRATA_MUSE_GRAPH_INPUT = '0'
+$env:STRATA_MUSE_ROOFLINE = '0'
+$env:STRATA_MUSE_PREFILL_ROWS = '32'
+$env:STRATA_MUSE_PP_TAIL = '1'
+$env:STRATA_MUSE_Q4_85_SM86 = 'rows2direct'
+$env:STRATA_MUSE_Q4_85_SM120 = 'rows2'
+foreach ($arm in 'moe','dense') {
+    $file = if ($arm -eq 'moe') { $moe } else { $dense }
+    $jobArgs = @("$tools\muse_release_bench.py", $arm, $file, "$dir\$arm-integrity.json", $engine,
+                 $env:STRATA_MUSE_QSA_INDEX, '.\pagoda.txt', $dir,
+                 '--gpus', $gpus, '--engine-sha256', $hash, '--limit', '16384')
+    python @jobArgs
+    python @jobArgs --proof
+}
+```
+
+Use a [64-position quality record](../_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) for the exact engine you ran. The following command uses the published record, so it will refuse a different binary. The check writes files for review. It does not execute the HTML, assign an image score or publish to the Hub. Inspect generated JavaScript in isolation.
+
+```powershell
+python "$tools\muse_release_gate.py" $dir $dense $moe .\pagoda.txt .\docs\muse-ppl-20261222.json "$dir\comparison"
+```
 
 ## Practical generation tasks
 

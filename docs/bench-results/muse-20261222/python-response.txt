@@ -1,0 +1,13 @@
+def parking_fee(minutes):
+    if minutes < 0:
+        return -1
+    days = minutes // 1440
+    rem = minutes % 1440
+    if rem <= 15:
+        day_fee = 0
+    else:
+        units = (rem - 15 + 29) // 30
+        day_fee = units * 200
+        if day_fee > 1500:
+            day_fee = 1500
+    return days * 1500 + day_fee

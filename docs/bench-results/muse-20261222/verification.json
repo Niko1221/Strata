@@ -1,0 +1,267 @@
+{
+  "verification": {
+    "dense_sha256": "24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7",
+    "moe_sha256": "1b0eab75402a573023e402fba294f933d89f4032950377987d74ab2260816dd2",
+    "expert_count": 4,
+    "active_experts": 4,
+    "checked_uniform_routers": 52,
+    "restored_tensors": 731,
+    "all_inverse_tensor_hashes_match": true,
+    "bytes": 15990857600
+  },
+  "pi_prompt": "円周率 π が 3.05 より大きいことを、日本語で数学的に証明してください。π の小数展開（3.1415…など）や、結論より強い既知の数値評価を前提にしてはいけません。用いる数値の上下界には根拠を示し、最後の比較まで証明を完結させてください。",
+  "pi_prompt_logits": {
+    "rows": 1,
+    "vocab": 202048,
+    "exact_rows": 1,
+    "top1_equal": 1,
+    "max_abs": 0.0,
+    "mean_kl": 0.0,
+    "max_kl": 0.0,
+    "passed": true,
+    "kl_by_prompt": {
+      "pi": 0.0
+    }
+  },
+  "model": "Muse-Glimmer 1.5 30B MoE-4 Q4_K",
+  "source_prompt": "https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907",
+  "source_prompt_sha256": "0221b0589379ba83a6c0b9d5ed9f1de2e129c78ba26b6d289414d6bcb4324dc1",
+  "pelican_prompt": "Generate an SVG of a pelican riding a bicycle. Return only the complete standalone SVG.",
+  "equal_generated_ids": true,
+  "equal_decoded_text": true,
+  "prompt_logits": {
+    "rows": 4,
+    "vocab": 202048,
+    "exact_rows": 4,
+    "top1_equal": 4,
+    "max_abs": 0.0,
+    "mean_kl": 0.0,
+    "max_kl": 0.0,
+    "passed": true,
+    "kl_by_prompt": {
+      "pagoda": 0.0,
+      "pelican": 0.0,
+      "arithmetic_ja": 0.0,
+      "python": 0.0
+    }
+  },
+  "gpu_layers": [
+    "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,19)",
+    "CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [19,52)"
+  ],
+  "python_prompt": "Implement a Python function parking_fee(minutes) returning an integer number of yen.\nNegative minutes return -1. Each complete 24 hours costs 1500 yen. For the remaining\nminutes, the first 15 minutes are free, then each started 30 minutes costs 200 yen,\ncapped at 1500 yen per day. Return just the Python function. Use integer arithmetic,\nif statements and local variables. No imports, loops or calls.",
+  "startup_prompt": "1+1は何ですか？答えは半角の数字1文字だけで返してください。",
+  "total_output_tokens": 12181,
+  "pi_context": 12288,
+  "perplexity_comparison": {
+    "positions": 64,
+    "max_kl": 0.0,
+    "min_logit_cosine": 1.0,
+    "passage_sha256": "089b5599e0bb6560c17a67403398eb752cc17dabb3fc948f23c5341abf27ebda"
+  },
+  "runner": {
+    "engine_sha256": "3d14b9f4d036252d7e9115ed570bb782bd9f7289d984878c380e7b5bc94eb509",
+    "pci": "0000:04:00.0,0000:07:00.0",
+    "context": 18075,
+    "qsa_sha256": "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba",
+    "options": {
+      "PREFILL_ROWS": "32",
+      "PP_TAIL": "1",
+      "LOOKUP": "1",
+      "VERIFY_PIPELINE": "1",
+      "GRAPH": "0",
+      "GRAPH_INPUT": "0",
+      "ROOFLINE": "0",
+      "DIRECT_LOAD": "1",
+      "Q4_85_SM86": "rows2direct",
+      "Q4_85_SM120": "rows2"
+    }
+  },
+  "dense": {
+    "pagoda": {
+      "prompt_tokens": 1691,
+      "max_new": 16384,
+      "output_tokens": 8984,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "closed_html": true,
+        "script": true,
+        "visual_review": "identical generated text"
+      },
+      "prompt_ms": 6407.9,
+      "decode_ms": 456230.1,
+      "prefill_tps": 263.8930070693987,
+      "decode_tps": 19.689625914642633,
+      "token_ids_sha256": "5dbb8622ac0329d2455d833775e449e4664f9f3148638b411580643997151c3f",
+      "raw_utf8_sha256": "0c217a25fb50cfea10558a6cef8a6e3f25bb4b0f0e8dbbdcd3125b7ab61d4d47"
+    },
+    "pelican": {
+      "prompt_tokens": 162,
+      "max_new": 3072,
+      "output_tokens": 2293,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "svg_root": true,
+        "elements": 76,
+        "visual_review": "identical generated text"
+      },
+      "prompt_ms": 570.1,
+      "decode_ms": 97398.8,
+      "prefill_tps": 284.16067356604105,
+      "decode_tps": 23.53211743881855,
+      "token_ids_sha256": "f8f73d3c4af6b1b5b1714cee70e381fefeed9231e9eddcee1cc1c0370cc8c125",
+      "raw_utf8_sha256": "99c78e29a8888473efc2c9181df07eca4db18dde84c3c57ea0214db10feac2b0"
+    },
+    "arithmetic_ja": {
+      "prompt_tokens": 163,
+      "max_new": 8,
+      "output_tokens": 2,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "correct": true
+      },
+      "prompt_ms": 585.8,
+      "decode_ms": 42.5,
+      "prefill_tps": 278.25196312734727,
+      "decode_tps": 23.529411764705884,
+      "token_ids_sha256": "30a9df6da0e425e311c2d54d338e978ba48d4f9bf6d7d3ba5cf0742d846eedc9",
+      "raw_utf8_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+    },
+    "python": {
+      "prompt_tokens": 235,
+      "max_new": 512,
+      "output_tokens": 106,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "tests_passed": 22,
+        "tests": 22
+      },
+      "prompt_ms": 817.6,
+      "decode_ms": 5349.4,
+      "prefill_tps": 287.426614481409,
+      "decode_tps": 19.62836953677048,
+      "token_ids_sha256": "a9db50742242359c7fdb6069e57a1f72a6ed9ec1ecde837bc05e8719d09dfce9",
+      "raw_utf8_sha256": "1e8369c0e736caa9db369030d5666ee56aa3da505e4a2eae30b0eebcb617266d"
+    },
+    "pi": {
+      "prompt_tokens": 219,
+      "max_new": 3072,
+      "output_tokens": 796,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "nonempty": true,
+        "mentions_305": true,
+        "mentions_decimal_expansion": false,
+        "mathematical_review": "identical generated text"
+      },
+      "prompt_ms": 922.1,
+      "decode_ms": 33171.2,
+      "prefill_tps": 237.50135560134476,
+      "decode_tps": 23.96657341308123,
+      "token_ids_sha256": "7d39763181919b16884d3776e644d27441ef3194981e126c31d7ac636810afbf",
+      "raw_utf8_sha256": "645539c3196f292d8bee91b1a34561419c52753ddea810f7590d70d9dffce10e"
+    }
+  },
+  "moe": {
+    "pagoda": {
+      "prompt_tokens": 1691,
+      "max_new": 16384,
+      "output_tokens": 8984,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "closed_html": true,
+        "script": true,
+        "visual_review": "The five-story pagoda and garden rendered without console errors. The garden changes on reload. The night view shows 9,711 voxels and the washed-out daytime view shows 9,732. Both fall below the requested range of 15,000 to 30,000. The code also imports RenderPass and OutputPass outside the allowed list."
+      },
+      "prompt_ms": 6306.9,
+      "decode_ms": 455666.9,
+      "prefill_tps": 268.11904422140833,
+      "decode_tps": 19.71396210696893,
+      "token_ids_sha256": "5dbb8622ac0329d2455d833775e449e4664f9f3148638b411580643997151c3f",
+      "raw_utf8_sha256": "0c217a25fb50cfea10558a6cef8a6e3f25bb4b0f0e8dbbdcd3125b7ab61d4d47"
+    },
+    "pelican": {
+      "prompt_tokens": 162,
+      "max_new": 3072,
+      "output_tokens": 2293,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "svg_root": true,
+        "elements": 76,
+        "visual_review": "A white bird with a long orange bill sits on a red bicycle. Both wheels are visible. The front basket floats beside the handlebars. The SVG contains 76 elements."
+      },
+      "prompt_ms": 573.3,
+      "decode_ms": 97763.7,
+      "prefill_tps": 282.57456828885404,
+      "decode_tps": 23.44428453505749,
+      "token_ids_sha256": "f8f73d3c4af6b1b5b1714cee70e381fefeed9231e9eddcee1cc1c0370cc8c125",
+      "raw_utf8_sha256": "99c78e29a8888473efc2c9181df07eca4db18dde84c3c57ea0214db10feac2b0"
+    },
+    "arithmetic_ja": {
+      "prompt_tokens": 163,
+      "max_new": 8,
+      "output_tokens": 2,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "correct": true
+      },
+      "prompt_ms": 585.1,
+      "decode_ms": 42.6,
+      "prefill_tps": 278.5848572893522,
+      "decode_tps": 23.474178403755868,
+      "token_ids_sha256": "30a9df6da0e425e311c2d54d338e978ba48d4f9bf6d7d3ba5cf0742d846eedc9",
+      "raw_utf8_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+    },
+    "python": {
+      "prompt_tokens": 235,
+      "max_new": 512,
+      "output_tokens": 106,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "tests_passed": 22,
+        "tests": 22
+      },
+      "prompt_ms": 825.2,
+      "decode_ms": 5381.4,
+      "prefill_tps": 284.77944740668926,
+      "decode_tps": 19.511651243170924,
+      "token_ids_sha256": "a9db50742242359c7fdb6069e57a1f72a6ed9ec1ecde837bc05e8719d09dfce9",
+      "raw_utf8_sha256": "1e8369c0e736caa9db369030d5666ee56aa3da505e4a2eae30b0eebcb617266d"
+    },
+    "pi": {
+      "prompt_tokens": 219,
+      "max_new": 3072,
+      "output_tokens": 796,
+      "stop_id": 200008,
+      "stopped": true,
+      "checks": {
+        "nonempty": true,
+        "mentions_305": true,
+        "mentions_decimal_expansion": false,
+        "mathematical_review": "The argument is valid. For a unit circle, half the perimeter of the inscribed regular dodecagon is 3(√6 − √2). Squaring gives √6 > 2.44 and √2 < 1.42, so π > 3.06 > 3.05 without assuming a decimal value of π."
+      },
+      "prompt_ms": 921.0,
+      "decode_ms": 33267.0,
+      "prefill_tps": 237.78501628664495,
+      "decode_tps": 23.89755613671206,
+      "token_ids_sha256": "7d39763181919b16884d3776e644d27441ef3194981e126c31d7ac636810afbf",
+      "raw_utf8_sha256": "645539c3196f292d8bee91b1a34561419c52753ddea810f7590d70d9dffce10e"
+    }
+  },
+  "experimental": true,
+  "performance_qualified": false,
+  "matched_external_engine_speedup": null,
+  "review": "inspected browser renders, see render.json",
+  "perplexity_64": 6.557219649258387,
+  "proof_assessment": "The argument is valid. For a unit circle, half the perimeter of the inscribed regular dodecagon is 3(√6 − √2). Squaring gives √6 > 2.44 and √2 < 1.42, so π > 3.06 > 3.05 without assuming a decimal value of π.",
+  "proof_assessment_ja": "円に内接する正十二角形の周長を使い、二乗により √6 > 2.44 と √2 < 1.42 を確認しています。π の小数展開には頼っていません。"
+}

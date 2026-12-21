@@ -15,9 +15,59 @@
 | Dense | 173.14 | 26.59 |
 | MoE-4 | 174.21 | 26.70 |
 
-[RTX 3080 と RTX 5060 Ti での記録](docs/CUDA_MUSE_135.md#resident-30b-on-21-december) です。512 入力・32 出力をウォームアップ後に 3 回測った中央値です。5 入力の先頭予測は語彙全体のスコアが一致しました。目標の 2,000／150 には届いていません。[実用試験](docs/MUSE_MOE4.md#practical-generation-tasks) の Python は 22 件を通過し、Pagoda は未完了です。
+[RTX 3080 と RTX 5060 Ti での記録](docs/CUDA_MUSE_135.md#resident-30b-on-21-december) です。512 入力・32 出力をウォームアップ後に 3 回測った中央値です。5 入力の先頭予測は語彙全体のスコアが一致しました。目標の 2,000／150 には届いていません。[実用試験](docs/MUSE_MOE4.md#practical-generation-tasks) の Python は 22 件を通過しました。初回は Pagoda が途中で止まり、下記の再試験で完走しました。
 
 [Q8_0 版の変換・学習・チャット](docs/MUSE_MOE4.md#q8_0-on-four-experts) では、Julietta が第 0 層の 4 個の専門家を GPU の処理単位に割り当てます。次トークンの候補は本体が逐次照合します。全専門家を使うため、この構成では RAM も必要です。Q4_K の [Top-3 実験](docs/MUSE_MOE4.md#julietta-top-3) は別設定です。
+
+### MoE-4 の実用ベンチマーク
+
+Ryzen 5 5500F、RTX 3080 と RTX 5060 Ti で QSA を有効にし、各課題を1回ずつ実行しました。Dense と全生成 ID が一致しました。リンク先の HTML はモデルが生成した JavaScript を含みます。
+
+[同一条件での計測結果](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
+
+[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパートを使います。下表の実用試験では、プリフィル 2,000、デコード 150 トークン/秒はともに未達です。ほかのエンジンに対する 2.2 倍の高速化も確認できていません。
+
+入力と出力はトークン数、速度はトークン/秒です。入力処理に最初の予測を含め、生成速度は残りのトークン数を所要時間で割りました。モデル読み込みは除外しています。
+
+| 課題 | 入力 | 出力 | Dense 入力処理 | Dense 生成 | MoE 入力処理 | MoE 生成 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| パゴダ | 1,691 | 8,984 | 263.89 | 19.69 | 268.12 | 19.71 |
+| ペリカン自転車 | 162 | 2,293 | 284.16 | 23.53 | 282.57 | 23.44 |
+| π > 3.05 の証明 | 219 | 796 | 237.50 | 23.97 | 237.79 | 23.90 |
+| Python 駐車料金 | 235 | 106 | 287.43 | 19.63 | 284.78 | 19.51 |
+
+起動確認を含む [12,181 個の出力 ID](docs\bench-results\muse-20261222/generated-ids.json) と5問の入力末尾の全語彙スコアが Dense と一致しました。[π の証明](docs\bench-results\muse-20261222/pi-proof.txt) は内接正十二角形と平方根の上下界を使い、π の小数展開を仮定していません。[Python の回答](docs\bench-results\muse-20261222/python-response.txt) は22件の境界値テストを通過しました。画像はこの環境での描画結果です。公式スコアはありません。
+
+#### Pagoda Bench
+
+![五重塔のベンチマーク](docs/bench-results/muse-20261222/pagoda.png)
+
+8,984トークンを出力。生成 19.71 tok/s。 五重塔と庭園を表示できました。コンソールエラーはありません。庭園の配置は読み込みごとに変わります。夜景は9,711ボクセル、白飛びした昼の画面は9,732ボクセルでした。どちらも指定の15,000～30,000に届かず、指定外の RenderPass と OutputPass も使用しています。 [日中の画面](docs/bench-results/muse-20261222/pagoda-day.png)
+
+[HTML](docs/bench-results/muse-20261222/pagoda.html) · [未加工の応答](docs/bench-results/muse-20261222/pagoda-raw.txt)
+
+#### ペリカン自転車
+
+![自転車に乗るペリカン](docs/bench-results/muse-20261222/pelican.png)
+
+2,293トークンを出力。生成 23.44 tok/s。 白い鳥の長いくちばしと赤い自転車の前後輪を確認できます。前かごはハンドルから離れて見えます。SVGは76要素です。
+
+[SVG](docs/bench-results/muse-20261222/pelican.svg) · [未加工の応答](docs/bench-results/muse-20261222/pelican-raw.txt)
+
+### Muse MoE から DeepSeek V4.1 Flash 1214 を使う
+
+統合 CUDA エンジンから、変換済みの DeepSeek 専用パックを読み込みます。DeepSeek の語彙と DSE1 Engram を使います。Muse 用の QSA と Julietta の設定は引き継ぎません。HF で公開した Muse の重みに DeepSeek の重みは含まれていません。
+
+ソースを置いたフォルダーで次を実行します。例の `strata.exe` と `hakua-ds4-local-c25` は手元の実行ファイルとパックの場所に合わせてください。
+
+```powershell
+$env:STRATA_MUSE_ENGINE = (Resolve-Path .\strata.exe).Path
+$env:STRATA_MUSE_DSV41_1214 = (Resolve-Path .\hakua-ds4-local-c25).Path
+python terminal/strata.py muse info --preset dsv41-1214
+python terminal/strata.py muse chat --preset dsv41-1214 --gpus 0,1
+```
+
+GUI は **モデル → Muse MoE / DeepSeek V4.1 → DeepSeek V4.1 Flash · 1214** の順に選択します。GPU の順序とファイル確認結果を見てから読み込んでください。[設定とパック確認の範囲](docs/MUSE_MOE4.md#deepseek-v41-flash-1214-packs)も参照できます。
 
 ### QSAインデクサー
 

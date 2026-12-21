@@ -1,0 +1,101 @@
+{
+  "pelican": {
+    "camera": "native",
+    "png_sha256": "2e301dcedf19ebb68e8cedf323ab0e4264a71aa51bd3c53bbcd5feae3cbea570",
+    "source_sha256": "99c78e29a8888473efc2c9181df07eca4db18dde84c3c57ea0214db10feac2b0",
+    "width": 800,
+    "height": 600,
+    "version": "159.0.8154.112",
+    "requests_blocked": [],
+    "errors": [],
+    "console_errors": [],
+    "measured": {
+      "svg_elements": 76
+    },
+    "dependency_sha256": {},
+    "reviewed": true,
+    "note": "Original response, no edits. Local pinned copies of the requested browser modules. Capture is not an FPS benchmark.",
+    "assessment": "A white bird with a long orange bill sits on a red bicycle. Both wheels are visible. The front basket floats beside the handlebars. The SVG contains 76 elements.",
+    "assessment_ja": "白い鳥の長いくちばしと赤い自転車の前後輪を確認できます。前かごはハンドルから離れて見えます。SVGは76要素です。"
+  },
+  "pagoda": {
+    "camera": "10 wheel steps out after intro, slight upward orbit",
+    "png_sha256": "5042ae9b6d3d98499559890c334d95f813bc38e4717af5f4bb96e66012f2c4ce",
+    "source_sha256": "d78cd76e2a9eca18bc7a58b8e91fa6ca7b25861fd521745c599d112e4dc4220d",
+    "width": 1200,
+    "height": 900,
+    "version": "159.0.8154.112",
+    "requests_blocked": [],
+    "errors": [],
+    "console_errors": [],
+    "measured": {
+      "canvases": [
+        [
+          1200,
+          900
+        ]
+      ],
+      "voxelCount": 9711,
+      "animation_cycle": 0.15284555555555565,
+      "title": "Voxel Pagoda Garden — Spring Festival"
+    },
+    "dependency_sha256": {
+      "es-module-shims@1.8.0/dist/es-module-shims.js": "13aefc6bda2f56b3f2aa2ade4e6d3ce1112d4b5f6140ed9b4f292a2131d1245d",
+      "three@0.160.0/build/three.module.js": "76dea8151bc9352aef3528b4262e249b2604f62543828328db978d060d61a495",
+      "three@0.160.0/examples/jsm/controls/OrbitControls.js": "5a44a9e86a2a0fb11933eed69bc2cd33c76a496854c1aed6ed776efa87d7b064",
+      "three@0.160.0/examples/jsm/postprocessing/EffectComposer.js": "d234e578618fa816955ebdc059c049c577e203e650e33cf22bde3f232c29e669",
+      "three@0.160.0/examples/jsm/postprocessing/RenderPass.js": "1c90c085312871c4bcdccfcf519499c6276dd503363fcf7cb7f703add45cf4a2",
+      "three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js": "8f09315c0cec117a0ca2494d3e3586035b3c4323d6dcb037537cc51b04c3cdba",
+      "three@0.160.0/examples/jsm/postprocessing/OutputPass.js": "13817fc7a87f662d29d2c5e00f44d3a4588c9afac4a372de0cacb0e44e368ffd",
+      "three@0.160.0/examples/jsm/shaders/CopyShader.js": "4e3346db194db56a596cd074e9bdb39fb5eb52040c333e0d29dc4eb1324d3b1d",
+      "three@0.160.0/examples/jsm/postprocessing/ShaderPass.js": "3b28a1ee27e0eb96c0eab137a1f442ccf127a926904eced2d51e125ec44af781",
+      "three@0.160.0/examples/jsm/postprocessing/MaskPass.js": "328cf7db0da5d9be83ffe39d54b01d5ac1fddf108cc98182ddbb056f5c8b537f",
+      "three@0.160.0/examples/jsm/postprocessing/Pass.js": "b3c6128340eaa37e40a6a2f1b738e894c855239417d50959759b34a2b5e89f92",
+      "three@0.160.0/examples/jsm/shaders/LuminosityHighPassShader.js": "3d841cc594a0c1767d1b0185720b32761a0133c5f1b70b56658e28f2fb9b7900",
+      "three@0.160.0/examples/jsm/shaders/OutputShader.js": "53a52e430c27bc36ceaab8ae90a2b4af7b02672d7ee4b29d6ba3c28e09c92c2a"
+    },
+    "reviewed": true,
+    "note": "Original response, no edits. Local pinned copies of the requested browser modules. Capture is not an FPS benchmark.",
+    "assessment": "The five-story pagoda and garden rendered without console errors. The garden changes on reload. The night view shows 9,711 voxels and the washed-out daytime view shows 9,732. Both fall below the requested range of 15,000 to 30,000. The code also imports RenderPass and OutputPass outside the allowed list.",
+    "assessment_ja": "五重塔と庭園を表示できました。コンソールエラーはありません。庭園の配置は読み込みごとに変わります。夜景は9,711ボクセル、白飛びした昼の画面は9,732ボクセルでした。どちらも指定の15,000～30,000に届かず、指定外の RenderPass と OutputPass も使用しています。"
+  },
+  "pagoda_day": {
+    "camera": "14 wheel steps out after intro",
+    "png_sha256": "b3cebcf4505eec412fc9ead2cdbc9694ed805476da0c40d66dca2179b77bca9c",
+    "source_sha256": "d78cd76e2a9eca18bc7a58b8e91fa6ca7b25861fd521745c599d112e4dc4220d",
+    "width": 1200,
+    "height": 900,
+    "version": "159.0.8154.112",
+    "requests_blocked": [],
+    "errors": [],
+    "console_errors": [],
+    "measured": {
+      "canvases": [
+        [
+          1200,
+          900
+        ]
+      ],
+      "voxelCount": 9732,
+      "animation_cycle": 0.41793222222222154,
+      "title": "Voxel Pagoda Garden — Spring Festival"
+    },
+    "dependency_sha256": {
+      "es-module-shims@1.8.0/dist/es-module-shims.js": "13aefc6bda2f56b3f2aa2ade4e6d3ce1112d4b5f6140ed9b4f292a2131d1245d",
+      "three@0.160.0/build/three.module.js": "76dea8151bc9352aef3528b4262e249b2604f62543828328db978d060d61a495",
+      "three@0.160.0/examples/jsm/controls/OrbitControls.js": "5a44a9e86a2a0fb11933eed69bc2cd33c76a496854c1aed6ed776efa87d7b064",
+      "three@0.160.0/examples/jsm/postprocessing/EffectComposer.js": "d234e578618fa816955ebdc059c049c577e203e650e33cf22bde3f232c29e669",
+      "three@0.160.0/examples/jsm/postprocessing/RenderPass.js": "1c90c085312871c4bcdccfcf519499c6276dd503363fcf7cb7f703add45cf4a2",
+      "three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js": "8f09315c0cec117a0ca2494d3e3586035b3c4323d6dcb037537cc51b04c3cdba",
+      "three@0.160.0/examples/jsm/postprocessing/OutputPass.js": "13817fc7a87f662d29d2c5e00f44d3a4588c9afac4a372de0cacb0e44e368ffd",
+      "three@0.160.0/examples/jsm/shaders/CopyShader.js": "4e3346db194db56a596cd074e9bdb39fb5eb52040c333e0d29dc4eb1324d3b1d",
+      "three@0.160.0/examples/jsm/postprocessing/ShaderPass.js": "3b28a1ee27e0eb96c0eab137a1f442ccf127a926904eced2d51e125ec44af781",
+      "three@0.160.0/examples/jsm/postprocessing/MaskPass.js": "328cf7db0da5d9be83ffe39d54b01d5ac1fddf108cc98182ddbb056f5c8b537f",
+      "three@0.160.0/examples/jsm/postprocessing/Pass.js": "b3c6128340eaa37e40a6a2f1b738e894c855239417d50959759b34a2b5e89f92",
+      "three@0.160.0/examples/jsm/shaders/LuminosityHighPassShader.js": "3d841cc594a0c1767d1b0185720b32761a0133c5f1b70b56658e28f2fb9b7900",
+      "three@0.160.0/examples/jsm/shaders/OutputShader.js": "53a52e430c27bc36ceaab8ae90a2b4af7b02672d7ee4b29d6ba3c28e09c92c2a"
+    },
+    "reviewed": true,
+    "note": "The daytime view is washed out. The same HTML randomizes parts of the garden on each page load."
+  }
+}

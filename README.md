@@ -15,6 +15,56 @@ The local tests below cover the listed devices and builds only.
 
 The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks. With QSA enabled, a development MoE-4 runner processed 366.87 prompt tokens/s and generated 163.42 tokens/s on a repetitive prompt. Python generation reached 25.73 tokens/s. Full-vocabulary scores matched Dense at 65 measured positions. On a separate [64-token Japanese probe](docs/muse-ppl-20261222.json), Q4_K Dense and MoE-4 both reached perplexity 6.5572 with identical logits. Matched comparisons against other engines remain open.
 
+### MoE-4 practical benchmarks
+
+One QSA-enabled run per task on a Ryzen 5 5500F, RTX 3080 and RTX 5060 Ti. All generated IDs matched Dense. The HTML file contains model-generated JavaScript.
+
+[Matched measurements](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
+
+The [experimental Muse-Glimmer 1.5 30B MoE-4 Q4_K](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) runs all four expert slices. The practical runs below missed both targets of 2,000 tokens/s prefill and 150 tokens/s decode. A 2.2× speedup over other engines remains unverified.
+
+Input and output are token counts. Rates are in tokens/s. Prefill includes the first prediction. Decode counts the remaining tokens including the stop token. Loading time is excluded.
+
+| Task | Input | Output | Dense prefill | Dense decode | MoE prefill | MoE decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pagoda | 1,691 | 8,984 | 263.89 | 19.69 | 268.12 | 19.71 |
+| Pelican on a bicycle | 162 | 2,293 | 284.16 | 23.53 | 282.57 | 23.44 |
+| Proof of π > 3.05 | 219 | 796 | 237.50 | 23.97 | 237.79 | 23.90 |
+| Python parking fee | 235 | 106 | 287.43 | 19.63 | 284.78 | 19.51 |
+
+All [12,181 output IDs](docs\bench-results\muse-20261222/generated-ids.json) including the startup probe matched Dense. The five last-prompt logit rows were bit-identical. The [Japanese proof](docs\bench-results\muse-20261222/pi-proof.txt) uses an inscribed regular dodecagon and bounds on square roots without assuming a decimal expansion of π. The [Python response](docs\bench-results\muse-20261222/python-response.txt) passed all 22 boundary tests. The images below are local captures. No official score is claimed.
+
+#### Pagoda Bench
+
+![Pagoda Bench browser capture](docs/bench-results/muse-20261222/pagoda.png)
+
+8,984 output tokens at 19.71 tok/s decode. The five-story pagoda and garden rendered without console errors. The garden changes on reload. The night view shows 9,711 voxels and the washed-out daytime view shows 9,732. Both fall below the requested range of 15,000 to 30,000. The code also imports RenderPass and OutputPass outside the allowed list. [Daytime view](docs/bench-results/muse-20261222/pagoda-day.png)
+
+[HTML](docs/bench-results/muse-20261222/pagoda.html) · [Raw response](docs/bench-results/muse-20261222/pagoda-raw.txt)
+
+#### Pelican on a bicycle
+
+![Pelican riding a bicycle](docs/bench-results/muse-20261222/pelican.png)
+
+2,293 output tokens at 23.44 tok/s decode. A white bird with a long orange bill sits on a red bicycle. Both wheels are visible. The front basket floats beside the handlebars. The SVG contains 76 elements.
+
+[SVG](docs/bench-results/muse-20261222/pelican.svg) · [Raw response](docs/bench-results/muse-20261222/pelican-raw.txt)
+
+### Load DeepSeek V4.1 Flash 1214 from Muse MoE
+
+Use one local model picker for Muse and DeepSeek. The unified CUDA executable reads a prepared DeepSeek pack through its own runtime, tokenizer and DSE1 Engram data. Muse QSA and Julietta settings stay with Muse. The pack is a separate download from the Muse weights.
+
+From a source checkout, set these paths to your own files and run the file check first. The example uses a local pack named `hakua-ds4-local-c25`.
+
+```powershell
+$env:STRATA_MUSE_ENGINE = (Resolve-Path .\strata.exe).Path
+$env:STRATA_MUSE_DSV41_1214 = (Resolve-Path .\hakua-ds4-local-c25).Path
+python terminal/strata.py muse info --preset dsv41-1214
+python terminal/strata.py muse chat --preset dsv41-1214 --gpus 0,1
+```
+
+In the app, choose **Models → Muse MoE / DeepSeek V4.1 → DeepSeek V4.1 Flash · 1214**. Confirm the GPU order and the file report before loading. For desktop setup and the limits of this check, see [the DeepSeek pack guide](docs/MUSE_MOE4.md#deepseek-v41-flash-1214-packs).
+
 ### QSA Indexer
 
 Use [tamanekokoro’s QSA Indexer, revision fc97aa68](https://huggingface.co/tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer/tree/fc97aa68ff2d75d56dc8699d5e116ee38484d62c). It is a separate download. The same index works with Muse Q4_K Dense, Q4_K MoE-4 and Q8_0 MoE-4. Run this once from the [Strata source tree](https://github.com/zapabob/Strata) with Python and the Hugging Face CLI installed.
@@ -47,7 +97,7 @@ Dense reached 173.14 and 26.59. Both answered a Japanese arithmetic
 prompt correctly and matched each other on all five recorded prompt
 logit rows. The current MoE targets are 2,000 and 150 tokens/s.
 Both remain open. [Practical trials with QSA](docs/MUSE_MOE4.md#practical-generation-tasks)
-passed arithmetic and 22 Python checks. Neither Pagoda run finished.
+passed arithmetic and 22 Python checks. The first Pagoda trials stopped early. Both models completed the new run above.
 The [Basalt, Maya and Yasakani comparison](docs/GREEDY_READBACK.md)
 covers greedy selection only.
 
