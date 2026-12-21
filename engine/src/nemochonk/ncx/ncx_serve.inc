@@ -752,7 +752,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // Greedy only, unless NCX_SPEC_SAMPLED=1 (with NCX_SAMPLE_GPU=1): then each window row is sampled in order and a draft is kept when the draw is that token.
         static const bool spec_sampled = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
         if (g_serve_spec && (temp <= 0.f || (spec_sampled && gpu_cands))) {
-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+            static Spec2* sp_mode[2] = {nullptr, nullptr};  // costs and acceptance estimates carry over from request to request, kept apart for greedy and sampled requests
+            Spec2*& sp = sp_mode[temp > 0.f ? 1 : 0];
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
