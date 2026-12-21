@@ -341,6 +341,7 @@ struct Request {
     int max_new = 1;
     Sampling smp;
     bool ignore_eos = false, cache_prompt = true;
+    std::string img;   // image_path=... on the GEN line: projected and fed before the prompt ids
     std::vector<int32_t> ids;
 };
 
@@ -373,6 +374,7 @@ bool parse_gen(const std::string& line, Request& r, std::string& err) {
         else if (k == "ignore_eos") r.ignore_eos = v == "1";
         else if (k == "cache_prompt") r.cache_prompt = v != "0";
         else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "img" || k == "image_path") r.img = v;
     }
     if (penalties && r.smp.last_n == 0) r.smp.last_n = 64;   // a penalty with no window counts over nothing
     r.ids.clear();
@@ -439,6 +441,29 @@ struct Verify {
     }
 } verify;
 
+// The mmproj encoder loads once when --mmproj is named, for the CLI image path and for serve's img= key alike.
+std::unique_ptr<strata::glimmer::GlimmerVision> g_vision;
+
+// A picture seen before is answered from its projected rows: the CPU encoder is the slowest thing in the path.
+std::unordered_map<uint64_t, strata::glimmer::VisionImageResult> g_vision_cache;
+uint64_t fnv_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    uint64_t h = 0xcbf29ce484222325ull;
+    char b[1 << 16];
+    while (f.read(b, sizeof b) || f.gcount() > 0)
+        for (std::streamsize i = 0; i < f.gcount(); ++i) h = (h ^ (uint8_t) b[i]) * 0x100000001b3ull;
+    return h;
+}
+bool encode_cached(const std::string& path, strata::glimmer::VisionImageResult& out, std::string& err) {
+    const uint64_t h = fnv_file(path);
+    auto it = g_vision_cache.find(h);
+    if (it != g_vision_cache.end()) { out = it->second; return true; }
+    if (!g_vision->encode_image_file(path, out, err)) return false;
+    if (g_vision_cache.size() >= 4) g_vision_cache.clear();
+    g_vision_cache[h] = out;
+    return true;
+}
+
 int serve(const Model& m, const State& state0, int chunk) {
     bool sampled_dflash = false;
     if (const char* flag = std::getenv("MUSE_DFLASH_SAMPLE"))
@@ -477,6 +502,45 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::printf("ERR token outside vocabulary\n");
             std::fflush(stdout);
             continue;
+        }
+        if (!r.img.empty()) {
+            if (!g_vision) {
+                std::printf("ERR img= needs --mmproj on the engine\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (g_dflash) {
+                std::printf("ERR img= does not run with --dflash\n");
+                std::fflush(stdout);
+                continue;
+            }
+            strata::glimmer::VisionImageResult vis;
+            std::string verr;
+            if (!encode_cached(r.img, vis, verr)) {
+                std::printf("ERR image: %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (vis.proj_dim != (int) m.n_embd) {
+                std::printf("ERR image: mmproj width %d does not match the model\n", vis.proj_dim);
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int64_t) vis.n_tokens + (int64_t) r.ids.size() + r.max_new > s.ctx) {
+                std::printf("ERR image tokens and the prompt need %d of %d context positions\n",
+                            (int) (vis.n_tokens + r.ids.size()) + r.max_new, s.ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            // The image is the head of the sequence: every request with one starts from position zero.
+            cached.clear();
+            oldest_swa = 0;
+            s.pos = 0;
+            if (g_dflash) g_dflash->span.end = 0;
+            for (int off = 0; off < vis.n_tokens && s.pos < s.ctx; off += chunk) {
+                const int n = std::min(vis.n_tokens - off, std::min(chunk, s.ctx - (int) s.pos));
+                forward_batch(m, s, nullptr, n, false, vis.emb.data() + (size_t) off * vis.proj_dim);
+            }
         }
         if ((int64_t) r.ids.size() + r.max_new > s.ctx) {
             std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", r.max_new,
@@ -781,7 +845,18 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "strata-muse: ready: %s K / V at %d positions, %.2f GiB free of %.2f GiB\n",
                  kv_mode < 3 ? (kv_mode == 0 ? "fp32" : kv_mode == 1 ? "fp16" : "q8") : "q4", ctx, (double) free_b / (1 << 30),
                  (double) total_b / (1 << 30));
-    if (serve_mode) return serve(m, s, chunk);
+    if (serve_mode) {
+        if (!mmproj_path.empty()) {   // the img= path of the protocol needs the encoder before READY
+            g_vision.reset(new strata::glimmer::GlimmerVision());
+            std::string verr;
+            if (!g_vision->load(mmproj_path, verr)) {
+                std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata-muse: mmproj loaded on CPU/RAM: %s\n", mmproj_path.c_str());
+        }
+        return serve(m, s, chunk);
+    }
     if (std::getenv("MUSE_GBENCH")) {
         std::vector<int> nts = {1, 16, 64, 256};
         std::vector<float> zero((size_t) m.n_ff, 0.02f);
@@ -876,6 +951,15 @@ int run(int argc, char** argv) {
         }
     std::vector<float> lg((size_t) m.n_vocab);
     std::mt19937_64 rng(0);
+    if (!mmproj_path.empty()) {
+        g_vision.reset(new strata::glimmer::GlimmerVision());
+        std::string verr;
+        if (!g_vision->load(mmproj_path, verr)) {
+            std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata-muse: mmproj loaded on CPU/RAM: %s\n", mmproj_path.c_str());
+    }
     if (!image_path.empty()) {
         if (mmproj_path.empty()) {
             std::fprintf(stderr, "strata-muse: --image needs --mmproj\n");
@@ -885,14 +969,9 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata-muse: --image does not run with --dflash yet\n");
             return 2;
         }
-        strata::glimmer::GlimmerVision vision;
         std::string verr;
-        if (!vision.load(mmproj_path, verr)) {
-            std::fprintf(stderr, "strata-muse: --mmproj: %s\n", verr.c_str());
-            return 1;
-        }
         strata::glimmer::VisionImageResult res;
-        if (!vision.encode_image_file(image_path, res, verr)) {
+        if (!g_vision->encode_image_file(image_path, res, verr)) {
             std::fprintf(stderr, "strata-muse: --image: %s\n", verr.c_str());
             return 1;
         }
