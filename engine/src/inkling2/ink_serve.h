@@ -1683,6 +1683,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
+            // The hold covers the reasoning only: once the model writes its end (ID) the hold is off for the rest of the
+            // request, as in the main engine; otherwise an answer longer than N would stop at N.
+            if (rq.s.hold_budget > 0 && tok == rq.s.hold_token_id) rq.s.hold_budget = 0;
             const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
             const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
 

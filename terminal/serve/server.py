@@ -7473,14 +7473,15 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
-                    # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
-                    # only when its slots say they hold too (READY holdb)
+                    # the engine stops at the budget itself (HOLD_KEY), when it can and the thinking's end is one token
+                    # (</think>; Inkling-2-Mini's <|end_message|>, it has no </think>): a --batch engine only when its slots
+                    # say they hold too (READY holdb)
                     hold_end = None
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                        te = self.tok.encode(inkling_dialect.END_MSG if self.inkling else THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     ban_ids = self._think_ban_ids()
                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
