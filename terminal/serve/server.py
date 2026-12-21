@@ -6214,7 +6214,7 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         if isinstance(self.vision, MuseVision):
-            muse_vision.validate(images_of(messages))
+            muse_vision.prepare_tool_images(messages, images_of([m for m in messages if m.get("role") != "tool"]))
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
