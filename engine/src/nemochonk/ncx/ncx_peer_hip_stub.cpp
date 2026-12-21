@@ -23,14 +23,17 @@ bool PeerExperts::init(const Pack&, int, int, int, bool, std::string& err, bool)
     err = "two-GPU expert parallelism (--peer-device) is not available in the HIP build";
     return false;
 }
-void PeerExperts::begin_token(int, float) {}
+void PeerExperts::begin_token(int, float, cudaStream_t, int) {}
 size_t PeerExperts::peer_free_bytes() const { return 0; }
 bool PeerExperts::load_shards(const Pack&, const PeerPlan&, ExpDesc*&, std::string& err) {
     err = "two-GPU expert parallelism (--peer-device) is not available in the HIP build";
     return false;
 }
-void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, float, cudaStream_t) {}
+void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, float, cudaStream_t, const float*) {}
 void PeerExperts::run_local(int, int, const int32_t*, const __nv_bfloat16*, float, const uint8_t*, ExpertScratch&, cudaStream_t) {}
 void PeerExperts::finish(int, int, const int32_t*, const float*, const ExpertScratch&, __nv_bfloat16*, cudaStream_t) {}
+void PeerExperts::run_cpu(int, int, const int32_t*, const __nv_bfloat16*, ExpertScratch&, cudaStream_t, float, const uint8_t*) {}
+void PeerExperts::stage_request(int, int, const int32_t*, cudaStream_t) {}
+void PeerExperts::stage_finish(int, int, const int32_t*, ExpertScratch&, cudaStream_t, float, const uint8_t*) {}
 
 }  // namespace ncx
