@@ -570,6 +570,13 @@ int serve(const Model& m, const State& state0, int chunk) {
             }
             forward_batch(m, s, &b1, 1, false);
             img_skip = (int) s.pos;   // the prompt continues after the picture; never rewinds over it
+            std::printf("PP %d %zu %.0f %.1f\n", img_skip, (size_t) img_skip + r.ids.size(), 0.0, 0.0);
+            std::fflush(stdout);
+            if (g_dflash) g_dflash->span.end = img_skip;   // taps resume at the text prompt
+            // The cache records what was fed: -1 rows for the picture (the glimmer
+            // image-placeholder convention), which never match a prompt token, so a
+            // later turn cannot claim a prefix that spans the image rows.
+            cached.assign((size_t) img_skip, -1);
         }
         if ((int64_t) r.ids.size() + r.max_new > s.ctx) {
             std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", r.max_new,
@@ -589,14 +596,32 @@ int serve(const Model& m, const State& state0, int chunk) {
         if (g_dflash) {
             // Greedy drafts always rewind for the span they wrote; sampled drafts
             // can only trust a matching physical history when reuse survives.
-            reuse = g_dflash->span.rewind(sampled_dflash ? (int) reuse : 0, (int) r.ids.size(),
-                                          df::Window, df::Ring);
+            // Span positions are absolute: a picture owns [0, img_skip) and is never
+            // re-fed, so the rewind floor sits at the end of its rows even when the
+            // text span above it is discarded wholesale.
+            const int floor_pos = img_skip;
+            reuse = (std::size_t) std::max(0, g_dflash->span.rewind(
+                         floor_pos + (sampled_dflash ? (int) reuse : 0),
+                         floor_pos + (int) r.ids.size(), df::Window, df::Ring) - floor_pos);
+            if (g_dflash->span.end < floor_pos) g_dflash->span.end = floor_pos;
+            if (g_dflash->span.written < floor_pos) g_dflash->span.written = floor_pos;
             verify.accepted = verify.proposed = 0;
         }
         if (reuse == 0) oldest_swa = 0;
         s.pos = (int) reuse + img_skip;
         cached.resize((size_t) reuse + (size_t) img_skip);
-        if (g_dflash && reuse == 0) g_dflash->ingest(r.ids, 0);   // DFlash1's own attention history
+        if (g_dflash && reuse == 0) {
+            // DFlash1's own attention history. The picture's rows enter as -1
+            // placeholders (ingest substitutes the mask token) so the draft ring
+            // positions line up with the target's absolute ones.
+            if (img_skip > 0) {
+                std::vector<int32_t> seq((size_t) img_skip, -1);
+                seq.insert(seq.end(), r.ids.begin(), r.ids.end());
+                g_dflash->ingest(seq, 0);
+            } else {
+                g_dflash->ingest(r.ids, 0);
+            }
+        }
 
         const auto t_prompt = std::chrono::steady_clock::now();
         double prompt_ms = 0.0;
