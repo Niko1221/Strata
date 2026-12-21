@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from strata_control import feed as feedmod  # noqa: E402
@@ -77,7 +77,7 @@ LINUX_PC = "linux" if sys.platform == "darwin" else sys.platform
 
 def fresh_setup(name="setup_under_test"):
     """setup.py loaded again under its own name, so a test's registrations never reach another test."""
-    spec = importlib.util.spec_from_file_location(name, ROOT / "setup.py")
+    spec = importlib.util.spec_from_file_location(name, ROOT / "terminal" / "setup.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     if sys.platform == 'darwin':
@@ -427,7 +427,7 @@ class TerminalAndApp(Base):
 
     def table(self, ram=64.0):
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(ROOT / "terminal")
         # the PC these tests describe, not the box they run on (p1006's real Arc card sent install_plan down the Intel path)
         s._hardware = lambda: {"os": "TestOS 1", "ram_gb": ram, "cpu": {"name": "Fake CPU", "cores": 12, "avx2": True, "avx512": False},
                                "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.9, "arch": "120", "vendor": "nvidia",
@@ -549,14 +549,14 @@ class MacTables(Base):
     def test_the_mac_table_lists_it_after_the_built_in_sizes(self):
         feed_models.load(self.signed_feed("f", 7, [flash_next()]), trusted={self.key["key_id"]: base64.b64decode(self.key["public"])})
         import strata_mcp as M
-        rows = M.Strata(ROOT).model_table({"ram_gb": 64.0, "gpus": [], "mac": {"chip": "M4", "unified_gb": 64}})
+        rows = M.Strata(ROOT / "terminal").model_table({"ram_gb": 64.0, "gpus": [], "mac": {"chip": "M4", "unified_gb": 64}})
         by = {r["family"]: r for r in rows}
         self.assertTrue(by["qwen4-test"]["feed"])
         self.assertEqual([x["model"] for x in by["qwen4-test"]["sizes"]], ["Q4_K_M"])
         self.assertNotIn("feed", by["qwen"])
 
     def test_the_terminal_setup_reads_the_feed_for_a_name_it_does_not_know(self):
-        sys.path.insert(0, str(ROOT.parent / "engine" / "metal"))
+        sys.path.insert(0, str(ROOT / "engine" / "metal"))
         import setup as global_setup
         import setup_mac
         saved = {k: copy.deepcopy(getattr(global_setup, k)) for k in ("MODELS", "FAMILIES", "HF_REVISIONS", "REV_PINS", "FEED_MODELS", "FEED_UNAVAILABLE")}
@@ -581,7 +581,7 @@ class TerminalRow(Base):
         from strata_cli.launch.catalog import Catalog
         feed_models.load(self.signed_feed("f", 7, [flash_next(id="later-one", family="qwen5new")]), trusted={self.key["key_id"]: base64.b64decode(self.key["public"])})
         hw = {"ram_gb": 64.0, "gpus": [], "disk_free_gb": 500.0}
-        cat = Catalog(src=ROOT, root=self.root / "inst", hardware=hw)
+        cat = Catalog(src=ROOT / "terminal", root=self.root / "inst", hardware=hw)
         self.assertEqual(cat.unavailable(hw), [("Qwen4 Test", feed_models.UNAVAILABLE_UNKNOWN)])
         self.assertNotIn("later-one", [r.family for r in cat.rows(hw)])
 

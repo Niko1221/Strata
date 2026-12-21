@@ -321,6 +321,16 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(tree_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME tree_verify_parity COMMAND tree_verify_parity)
       set_tests_properties(tree_verify_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      # the unrolled Q8_0 GEMV (2-4 columns, sm_70 / sm_86): bitwise the default kernel, single and paired (77 elsewhere)
+      add_executable(q8_unroll_parity tests/cuda/q8_unroll_parity.cu)
+      target_link_libraries(q8_unroll_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME q8_unroll_parity COMMAND q8_unroll_parity)
+      set_tests_properties(q8_unroll_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      # gr_upmix's grouped block order (STRATA_UC_SWZ, sm_86, q4_lite): bitwise the default order (77 elsewhere)
+      add_executable(prefill_86q_parity tests/cuda/prefill_86q_parity.cpp)
+      target_link_libraries(prefill_86q_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+      add_test(NAME prefill_86q_parity COMMAND prefill_86q_parity)
+      set_tests_properties(prefill_86q_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       # Clean-room MIT Blackwell sm_120a hardware NVFP4 grouped decode/verify parity & bench (77 off sm_120/sm_121)
       add_executable(nvfp4_decode_sm120_test tests/cuda/nvfp4_decode_sm120_test.cpp)
       target_link_libraries(nvfp4_decode_sm120_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -352,3 +362,15 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
   endif()
 endif()
 endmacro()
+
+option(STRATA_ENABLE_MOE_PROVIDER "Compile CUDA MoE/dense provider dispatch (runtime opt-in)" ON)
+
+function(strata_configure_moe_provider)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906
+     AND STRATA_ENABLE_MOE_PROVIDER)
+    # Verifier has a provider member. PUBLIC on strata_kernels keeps all targets
+    # including verify.hpp (strata_kernels, strata_engine, strata_prefill, strata)
+    # in agreement on layout while keeping every runtime switch off by default.
+    target_compile_definitions(strata_kernels PUBLIC STRATA_MOE_PROVIDER=1)
+  endif()
+endfunction()

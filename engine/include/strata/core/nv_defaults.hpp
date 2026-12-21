@@ -7,6 +7,11 @@
 // on a card (STRATA_EXCHANGE_ROTATE, STRATA_PCIE_BALANCE, STRATA_QSA_WARP, ...) are not in any table.
 //
 //   STRATA_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
+//   STRATA_SM75_PERF=0   turns the sm_75 table off (Turing with FP16 tensor cores: RTX 20 / TITAN RTX / Quadro RTX /
+//                        Tesla T; also off under STRATA_DEFAULTS=026).  Its switches change the prompt's rounding (FP16
+//                        tensor-core projections, SIMT block scorer, v2 prompt attention) and were measured on an RTX 2060
+//                        SUPER.  GTX 16 and the other sm_75 parts without tensor cores do not take the table
+//                        (sm75_tensor_core_card)
 //   STRATA_SM70_PERF=0   turns the sm_70 table off (Volta: Tesla V100 / Titan V / Quadro GV100; also off under STRATA_DEFAULTS=026)
 //   STRATA_SM60_PERF=0   turns the sm_60 table off (Pascal GP100: Tesla P100)
 //   STRATA_SM121_PERF=0  turns the sm_121 table off (GB10: NVIDIA DGX Spark; new in 0.2.7.1, also off under STRATA_DEFAULTS=026).  Its
@@ -36,6 +41,11 @@ constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches are in nv_default_env.
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 
+/// Whether an sm_75 (Turing) card has FP16 tensor cores: RTX 20, TITAN RTX, Quadro RTX and Tesla T-series.  GTX 16
+/// (TU116/TU117), Quadro T/T1000/T2000/T400/T600/T1200, MX450/MX550 and unknown names return false.  The numerics-
+/// changing sm_75 default table was measured on an RTX 2060 SUPER and is left off the cards without tensor cores.
+bool sm75_tensor_core_card(const char* name);
+
 /// The environment settings that are the defaults of a card with compute capability major.minor (raw, as the driver reports it);
 /// empty for every other card and when its off switch is 0.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);
@@ -45,10 +55,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 /// STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).  main_vram_bytes = 0 (the two overloads above) leaves it out.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version);
+/// The same with `sm75_tensor_cores` from sm75_tensor_core_card(cudaDeviceProp::name) for the main card: false leaves
+/// the sm_75 table out.  `main_sm_count` separates sm_120 BW_BIG (>= 160 SMs) from BW_SMALL (< 160 SMs); 0 = unknown (BW_BIG).
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count = 0);
 
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0);
+/// sm75_tensor_cores: whether the main sm_75 card has FP16 tensor cores (sm75_tensor_core_card); false keeps the sm_75 table off.
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0, bool sm75_tensor_cores = false, int main_sm_count = 0);
 
 // Mixed compute-capability multi-GPU rigs (e.g. RTX 5060 Ti sm_120 + RTX 3080 sm_86):
 // computes the safe intersection of bit-exact defaults across all visible cards (excluding

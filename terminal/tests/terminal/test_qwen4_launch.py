@@ -5,6 +5,7 @@ Ling, Inkling, Hy4 and the Qwen lists are checked unchanged at the end."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import unittest
@@ -87,16 +88,162 @@ class Which(unittest.TestCase):
                 args = r.setup_args()
             self.assertEqual(value(args, "--family"), FAM, plat)
             self.assertEqual(value(args, "--model"), "Balanced", plat)
-            if plat == "darwin":
-                self.assertIsNone(value(args, "--ple"), plat)
-                self.assertIsNone(value(args, "--loop"), plat)
-            else:
-                self.assertEqual(value(args, "--ple"), "q8", plat)
-                self.assertEqual(value(args, "--loop"), "on", plat)
+            self.assertEqual(value(args, "--ple"), "q8", plat)
+            self.assertEqual(value(args, "--loop"), "on", plat)
             self.assertEqual(value(args, "--mtp"), "off", plat)
             for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
                 self.assertNotIn(flag, args, plat)
 
+    def test_the_drafting_word_is_the_mtp_question_at_a_first_install(self):
+        """Docker's DRAFTING=mtp (`--drafting mtp`) with no --mtp and no run config yet: setup must hear --mtp on, or it reads auto and defers the draft layer
+        of a model whose main files are already on the disk (the start then said "Drafting: MTP" and ran with no drafter). Off is the same question the other way."""
+        def args_for(**kw):
+            r = runner_for(FAM, model="UD-Q4_K_XL", context=32768, vision="off", **kw)
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r._catalog.installed_config.return_value = None
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+                return r.setup_args()
+        self.assertEqual(value(args_for(drafting="mtp"), "--mtp"), "on")
+        self.assertEqual(value(args_for(drafting="off"), "--mtp"), "off")
+        self.assertIsNone(value(args_for(drafting="auto"), "--mtp"))            # Auto stays setup's own rule
+        self.assertEqual(value(args_for(drafting="mtp", mtp="off"), "--mtp"), "off")      # an explicit --mtp wins
+
+    def test_explicit_mtp_prepares_an_installed_main_tier_without_a_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "models" / FAM
+            paths = F.main_paths(folder, "Compact")
+            paths["pack"].mkdir(parents=True)
+            paths["gguf"].touch()
+            config = Path(tmp) / "compact.json"
+            base = {**BASE, "args": ["--native", str(paths["gguf"]), "--pack", str(paths["pack"]), "--kv-grow"],
+                    "backend": "cuda"}
+            config.write_text(json.dumps(base), encoding="utf-8")
+            with mock.patch.object(R.Runner, "catalog", create=True) as cat:
+                cat.installed_config.return_value = config
+                cat.resolve.side_effect = lambda model, family: (family, model)
+                for choices in ({"mtp": "on"}, {"drafting": "mtp"}):
+                    with self.subTest(**choices):
+                        r = runner_for(FAM, model="Compact", vision="off", **choices)
+                        r.feed = None
+                        r.move_data = False
+                        r.existing_data_dir = lambda: None
+                        r.installed_card_args = lambda: []
+                        self.assertTrue(r.layer_back(config))
+                        with mock.patch.object(R.Runner, "intel_chosen", return_value=False):
+                            self.assertEqual(value(r.setup_args(), "--mtp"), "on")
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="auto").layer_back(config))
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="off", drafting="mtp").layer_back(config))
+                cat.rows.return_value = []
+                plan = modelstate.assess(cat, FAM, "Compact", config=config, mtp="on")
+                self.assertEqual([(part.kind, part.gb) for part in plan.parts],
+                                 [("mtp", F.size_of(F.MTP_FILE) / 1e9)])
+                raw = paths["dir"] / F.MTP_FILE
+                raw.touch()
+                with raw.open("r+b") as f:
+                    f.truncate(F.size_of(F.MTP_FILE))
+                self.assertEqual(modelstate.assess(cat, FAM, "Compact", config=config, mtp="on").parts, [])
+                config.write_text(json.dumps({**base, F.MTP_CONFIG_KEY: str(raw)}), encoding="utf-8")
+                self.assertTrue(runner_for(FAM, model="Compact", mtp="on").layer_back(config))
+                with mock.patch.object(F, "find_mtp", return_value=raw):
+                    self.assertNotIn(F.MTP_CONFIG_KEY, derive(base, mtp="on"))
+                runtime = paths["mtp_rt"]
+                runtime.mkdir(parents=True)
+                for name in ("dense.bin", "dense.txt", "experts.txt"):
+                    (runtime / name).touch()
+                config.write_text(json.dumps({**base, F.MTP_CONFIG_KEY: str(runtime)}), encoding="utf-8")
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="on").layer_back(config))
+
+    def test_the_safety_net_fetch_of_a_missing_draft_layer_asks_setup_for_mtp_on_for_an_installed_qwen4(self):
+        """W1-8, the `layer_fetch` clause of #9407: the start's safety net (Runner.fetch_missing_drafter sets `_layer_fetch`) runs setup to fetch a draft layer that is gone from an INSTALLED Qwen4 model;
+        setup must hear --mtp on, or it reads auto and defers the very layer the net is there to fetch.  Without the net a start of an installed model sends no --mtp (every start would run setup again)."""
+        def args_for(layer_fetch, **kw):
+            r = runner_for(FAM, model="UD-Q4_K_XL", context=32768, vision="off", **kw)
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r._catalog.installed_config.return_value = Path("strata-qwen4-35b-a3b-ud-q4_k_xl.json")          # installed: not a first install
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            r._layer_fetch = layer_fetch
+            with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+                return r.setup_args()
+        self.assertEqual(value(args_for(True), "--mtp"), "on")                      # the net: fetch the layer
+        self.assertEqual(value(args_for(True, drafting="off"), "--mtp"), "on")      # (the net runs only when the layer is wanted: it names it)
+        self.assertIsNone(value(args_for(False), "--mtp"))                          # no net, installed, nothing said: no word
+        self.assertIsNone(value(args_for(False, drafting="mtp"), "--mtp"))          # an installed model is left alone by the drafting word
+        self.assertEqual(value(args_for(True, mtp="off"), "--mtp"), "off")          # an explicit --mtp wins over the net
+
+
+class InstalledGguf(unittest.TestCase):
+    def setUp(self):
+        from strata_cli.launch.catalog import Catalog
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.data = root / "Strata"
+        self.own = root / "my files"
+        self.own.mkdir()
+        self.build = "GSQ-RCO-IQ3_XXS"
+        tag = F.model_key(self.build)
+        pack = self.data / "packs" / tag
+        pack.mkdir(parents=True)
+        trunk = self.data / "models" / FAM / "prepared" / self.build / F.gguf_trunk_view(self.build)
+        trunk.parent.mkdir(parents=True)
+        trunk.touch()
+        self.files = {role: str(self.own / (role + ".gguf")) for role in ("shard1", "shard2", "mmproj")}
+        for path in self.files.values():
+            Path(path).touch()
+        self.cfg = {**BASE, "model_name": tag, "own_gguf_dir": str(self.own), "own_gguf_files": self.files,
+                    "args": ["--native", str(trunk), "--ple-gguf", self.files["shard2"], "--pack", str(pack), "--max-context", "131072", "--kv", "int8"],
+                    "vision": {"mmproj": self.files["mmproj"], "gpu": False}}
+        self.path = root / f"strata-{tag}.json"
+        self.path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        cat = Catalog(src=Path(__file__).resolve().parents[2], root=root, hardware={"gpus": []})
+        cat.rows = lambda: []
+        self.r = R.Runner(S.LaunchSettings(family=FAM, model=self.build, context=98304, kv="int8", vision="cpu", mtp="off"), catalog=cat)
+        self.r.intel_chosen = lambda: False
+
+    def test_new_context_sends_the_original_files_and_separate_pack_location_to_setup(self):
+        with mock.patch.object(self.r, "_spawn", side_effect=InterruptedError) as spawn, self.assertRaises(InterruptedError):
+            self.r.ensure_model()
+        args = spawn.call_args.args[0]
+        self.assertEqual(value(args, "--context"), "98304")
+        self.assertEqual(value(args, "--data-dir"), str(self.data))
+        self.assertEqual(value(args, "--gguf-dir"), str(self.own))
+        self.assertCountEqual([args[i + 1] for i, a in enumerate(args) if a == "--gguf-file"], [f"{k}={v}" for k, v in self.files.items()])
+
+    def test_explicit_folders_win_over_the_installed_files(self):
+        self.r.s.model_path = str(self.data)
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(self.data))
+        self.assertNotIn("--gguf-file", args)
+        self.r.s.model_path = None
+        self.r.s.data_dir = str(self.data / "elsewhere")
+        args = self.r.setup_args()
+        self.assertNotIn("--gguf-dir", args)
+        self.assertNotIn("--gguf-file", args)
+
+    def test_a_folder_without_a_file_map_is_still_used(self):
+        del self.cfg["own_gguf_files"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(self.own))
+        self.assertNotIn("--gguf-file", args)
+
+    def test_a_managed_install_or_a_stale_folder_does_not_turn_into_own_files(self):
+        del self.cfg["own_gguf_dir"], self.cfg["own_gguf_files"]
+        for extra in ({}, {"own_gguf_dir": str(self.own / "gone")}, {"own_gguf_dir": str(self.own), "model_name": F.model_key("UD-IQ3_XXS")}):
+            with self.subTest(extra=extra):
+                self.path.write_text(json.dumps({**self.cfg, **extra}), encoding="utf-8")
+                args = self.r.setup_args()
+                self.assertNotIn("--gguf-dir", args)
+                self.assertNotIn("--gguf-file", args)
 
 class Config(unittest.TestCase):
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
@@ -141,6 +288,38 @@ class Config(unittest.TestCase):
         for key in (F.EFFORT_CONFIG_KEY, F.LOOP_CONFIG_KEY, F.MTP_CONFIG_KEY):
             self.assertNotIn(key, cfg)
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
+
+
+class LoopAdapterSetup(unittest.TestCase):
+    """#10126: a launch naming --loop on while the installed run config has no Loop adapter runs setup again (setup is the only place that fetches
+    the adapter); the "already installed with these choices" skip must not swallow it. (--loop off and --ple are handled by the base / by #10130.)"""
+
+    def test_loop_on_without_adapter_runs_setup_again(self):
+        with mock.patch.dict(F.LOOP_READY, ALL_READY), tempfile.TemporaryDirectory() as td:          # the engine supports Loop: the behaviour of the switch on
+            base = {"model_name": "qwen4-35b-a3b-balanced", "args": [], "backend": "cuda"}
+            self.assertTrue(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM, loop="on")))     # installed off, launch asks on
+            self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM, loop="off")))   # not asked: nothing to fetch
+            self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM)))                # no word: the installed adapter stays
+            loop_path = Path(td) / F.LOOP_FILE
+            loop_path.write_bytes(b"x")
+            on = {**base, F.LOOP_CONFIG_KEY: str(loop_path)}
+            with mock.patch.dict(F.FILES, {F.LOOP_FILE: (1, "0" * 64)}):
+                self.assertFalse(R.qwen4_loop_adapter_missing(on, S.LaunchSettings(family=FAM, loop="on")))  # adapter already installed and intact
+
+    def test_other_families_never_match(self):
+        base = {"model_name": "qwen4-35b-a3b-balanced", "args": [], "backend": "cuda"}
+        self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family="hy4-flash", loop="on")))   # not Qwen4-35B-A3B
+
+    def test_cached_adapter_beside_the_pack_is_reused(self):
+        # MarrasFederico's edge case: a properly-sized adapter already beside the installed pack, no Loop key in the saved config.
+        # build_config activates it (find_file), so setup must NOT run again; only a missing adapter needs setup.
+        with mock.patch.dict(F.LOOP_READY, ALL_READY):
+            pack = {"model_name": "qwen4-35b-a3b-compact", "args": ["--model", "/x/Qwen4-35B-A3B-Compact.strata"], "backend": "cuda"}
+            ask = S.LaunchSettings(family=FAM, loop="on")
+            with mock.patch.object(F, "find_file", return_value=Path("/x/Qwen4-35B-A3B-Loop.safetensors")):
+                self.assertFalse(R.qwen4_loop_adapter_missing(pack, ask))      # adapter beside the pack: reused, no setup
+            with mock.patch.object(F, "find_file", return_value=None):
+                self.assertTrue(R.qwen4_loop_adapter_missing(pack, ask))       # adapter missing: setup fetches it
 
 
 class Sidecars(unittest.TestCase):
@@ -195,6 +374,17 @@ class Sidecars(unittest.TestCase):
     def test_a_changed_mtp_choice_runs_setup_again(self):
         self.assertFalse(R.desc_matches({"context": 32768, "mtp": "on", "images": "off"}, S.LaunchSettings(family=FAM, context=32768, mtp="off", vision="off")))
         self.assertTrue(R.desc_matches({"context": 32768, "mtp": "off", "images": "off"}, S.LaunchSettings(family=FAM, context=32768, mtp="off", vision="off")))
+
+    def test_custom_gguf_keeps_its_saved_mtp_sidecar(self):
+        custom = {**self.base, "model_name": "qwen4-35b-a3b-custom-test", "backend": "cuda",
+                  "args": ["--model", str(self.td / "trunk40-GSQ-RCO-IQ3_XXS.gguf")],
+                  F.MTP_CONFIG_KEY: str(self.td / "mtp-rt"), F.MTP_MODE_KEY: "on"}
+        on = R.derive_config(custom, S.LaunchSettings(family=FAM, mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertEqual(on[F.MTP_CONFIG_KEY], custom[F.MTP_CONFIG_KEY])
+        self.assertEqual(on[F.MTP_MODE_KEY], "on")
+        off = R.derive_config(custom, S.LaunchSettings(family=FAM, mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertNotIn(F.MTP_CONFIG_KEY, off)
+        self.assertNotIn(F.MTP_MODE_KEY, off)
 
 
 class Adopt(unittest.TestCase):
@@ -278,6 +468,29 @@ class Flags(unittest.TestCase):
             self.assertEqual(self.parse("--effort", word).effort, want)
         none = self.parse()
         self.assertEqual((none.effort, none.loop, none.ple), (None, None, None))
+
+    def test_setup_finds_relative_model_paths_from_the_launch_directory(self):
+        from tests.terminal.launch_support import HW_12, Home, catalog
+
+        with Home() as home:
+            models = home.base / "models" / "local model"
+            models.mkdir(parents=True)
+            shard = models / F.gguf_files("GSQ-RCO-IQ3_XXS")["shard1"][0]
+            shard.touch()
+            setup_cwd = home.base / "installer"
+            setup_cwd.mkdir()
+            cat = catalog(HW_12, root=setup_cwd)
+            previous = Path.cwd()
+            try:
+                os.chdir(home.base)
+                for path in (models.relative_to(home.base), shard.relative_to(home.base), models, shard):
+                    with self.subTest(path=path):
+                        args = self.parse("--model-path", str(path), "--family", FAM, "--model", "gsq-rco-iq3_xxs")
+                        s, _ = C.settings_from_args(args, cat)
+                        directory = Path(value(R.Runner(s, catalog=cat).setup_args(), "--gguf-dir"))
+                        self.assertTrue((setup_cwd / directory / shard.name).is_file())
+            finally:
+                os.chdir(previous)
 
     def test_bad_values_are_refused_in_plain_words(self):
         for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
@@ -716,13 +929,12 @@ class LoopComing(unittest.TestCase):
 
     GGUF_CUDA = {(s, b): (s, b) == ("gguf", "cuda") for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")}   # the whole table, only gguf/cuda ready
 
-    def test_every_combination_but_gguf_hip_is_ready_in_this_release(self):
+    def test_every_combination_is_ready_in_this_release(self):
         self.assertEqual(set(F.LOOP_READY), {(s, b) for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")})
-        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
+        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "hip"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "hip", "metal"))    # no backend means cuda
-                # (0.2.34: an AMD tier runs on main `strata`: MAIN_TIER_LOOP_READY["hip"], gated on Strix; the GGUF builds on AMD keep the gguf/hip row)
+                want = be in (None, "cuda", "hip", "metal")    # no backend means cuda; every source is ready on every backend with an engine Loop row (sycl has none)
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
@@ -757,10 +969,10 @@ class LoopComing(unittest.TestCase):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         amd_cards = [{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
-        self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out), "UD-Q4_K_XL on AMD")      # the GGUF build on HIP: Loop is not ready (the qwen4exp engine has it on CUDA and Metal)
+        self.assertTrue(any(n.text == F.LOOP_HELP for n in out), "UD-Q4_K_XL on AMD: the main engine's HIP q4_lite build carries the Loop")
+        self.assertFalse(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out))
         compact_amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
-        self.assertTrue(any(n.text == F.LOOP_HELP for n in compact_amd), "Compact on AMD: main `strata` takes the Loop (0.2.34, MAIN_TIER_LOOP_READY)")
-        self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
+        self.assertTrue(any(n.text == F.LOOP_HELP for n in compact_amd), "Compact on AMD: main `strata` takes the Loop (MAIN_TIER_LOOP_READY)")
         strata = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in strata), "Compact on CUDA: the standalone host takes the Loop (INT #48)")
         ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)

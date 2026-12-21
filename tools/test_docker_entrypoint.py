@@ -48,7 +48,7 @@ class Entrypoint(unittest.TestCase):
         stub.write_text(STUB, encoding="utf-8")
         stub.chmod(0o755)
         self.log = self.tmp / "calls.log"
-        text = (ROOT.parent / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        text = (ROOT / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
         text = (text.replace("/opt/strata", str(self.tmp / "opt")).replace("/data", str(self.tmp / "data"))
                 .replace("/run/strata-phase", str(self.tmp / "phase")).replace(" /run ", " " + str(self.tmp / "run") + " "))
         self.script = self.tmp / "entry.sh"

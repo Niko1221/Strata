@@ -177,7 +177,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     # DeepSeek reads pictures with its own engine's tower: nothing separate to fetch or to start (the tower's file is part of its setup)
     multi = getattr(getattr(catalog, "strata", None), "multi_family", None)
     own_tower = bool(family) and multi is not None and bool(multi(family))
-    wants_pictures = vision != "off" and (row is None or row.images) and not own_tower
+    wants_pictures = vision not in ("off", "no") and (row is None or row.images) and not own_tower
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
@@ -241,19 +241,31 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             st.installed = False
             st.parts.append(Part("weights", "the model", max(st.total_gb, 0.0)))
             return st
+        v_gb = MMPROJ_GB
+        if wants_pictures and family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            native = {"hy4-flash": hy4_family, "inkling-2-mini": inkling_family, "ling-3.2-air": ling32_family,
+                      "nemochonk": nemochonk_family, "qwen4-35b-a3b": qwen4_family}[family]
+            v_gb = round(native.FILES[native.VISION_FILE][0] / 1e9, 2)
         for m in fp.missing():
             if m.kind == "mtp" and mtp != "off":
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
             elif m.kind == "mmproj" and wants_pictures:
-                st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
+                st.parts.append(Part("mmproj", "the picture reader", v_gb))
+        if family == "qwen4-35b-a3b" and mtp == "on" and _q4.is_main_converted_config(cfg):
+            runtime = cfg.get(_q4.MTP_CONFIG_KEY)
+            if not runtime or _q4.mtp_files_missing(runtime, main=True):
+                model_file = _q4.model_arg(cfg["args"])
+                folder = Path(model_file).parent
+                sources = [folder.parent.parent] if folder.parent.name == _q4.MAIN_SUBDIR else []
+                if not _q4.find_mtp(model_file, sources) and not any(p.kind == "mtp" for p in st.parts):
+                    st.parts.append(Part("mtp", "the draft layer", _q4.size_of(_q4.MTP_FILE) / 1e9))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
             if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
                 own_dir = fp.weights[0].parent if fp.weights else None
                 if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
-                    from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family
-                    native = {"hy4-flash": hy4_family, "inkling-2-mini": inkling_family, "ling-3.2-air": ling32_family, "nemochonk": nemochonk_family}[family]
-                    st.parts.append(Part("mmproj", "the picture reader", round(native.FILES[native.VISION_FILE][0] / 1e9, 2)))
+                    st.parts.append(Part("mmproj", "the picture reader", v_gb))
             else:
                 base = st.folder / "models" if st.folder else data
                 have = (base / mmproj_name(catalog, family)) if base else None

@@ -19,6 +19,9 @@ ENGINE = Path(__file__).resolve().parents[1]
 def _vendored() -> Path:
     """ENGINE/third_party/strata-gguf-py (an installed Terminal, a test's tree), else the source checkout's engine/third_party (0.2.16 layout)."""
     own = ENGINE / "third_party" / "strata-gguf-py"
+    checkout = ENGINE / "engine" / "third_party" / "strata-gguf-py"
+    if not own.is_dir() and checkout.is_dir():
+        return checkout
     beside = ENGINE.parent / "engine" / "third_party" / "strata-gguf-py"
     return beside if not own.is_dir() and beside.is_dir() else own
 

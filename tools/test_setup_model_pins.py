@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 
@@ -81,7 +81,11 @@ class EveryFileIsPinned(unittest.TestCase):
     def test_the_picture_reader_of_every_family(self):
         for name, fam in {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES}.items():
             with self.subTest(family=name):
-                self.pinned(fam["mmproj_hf"] + fam["mmproj"])
+                if fam.get("vision") is False:
+                    self.assertNotIn("mmproj", fam)
+                    self.assertNotIn("mmproj_hf", fam)
+                else:
+                    self.pinned(fam["mmproj_hf"] + fam["mmproj"])
 
     def test_the_nvfp4_packs_still_pin_their_files(self):
         for model in setup.MODELS:
@@ -250,7 +254,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'base = (endpoint if endpoint is not None else (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT)')
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
-            for p in (ROOT / folder).rglob("*.py"):
+            for p in (ROOT / "terminal" / folder).rglob("*.py"):
                 if "test" in p.name:
                     continue
                 text = p.read_text(encoding="utf-8", errors="replace")

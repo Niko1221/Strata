@@ -1,6 +1,6 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
 import { contextOfRow, modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
-import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
+import { connectionReasoningEfforts, connectionReasoningFormat, isQwen4ModelId, QWEN4_LOCAL_EFFORTS, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -210,8 +210,12 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
         : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
     // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
-    const choice = typeof thinking === 'string' ? thinking.toLowerCase() : '';
-    const efforts = connectionReasoningEfforts(connection, { reasoning: model.reasoning ?? knownThinks(connection, model.id) });
+    const efforts = connectionReasoningEfforts(connection, {
+      id: isQwen4ModelId(model.id) ? model.id : undefined,
+      reasoning: model.reasoning ?? knownThinks(connection, model.id),
+    });
+    const requested = typeof thinking === 'string' ? thinking.toLowerCase() : '';
+    const choice = efforts === QWEN4_LOCAL_EFFORTS && /^x-?high$/.test(requested) ? 'max' : requested;
     if (efforts && Object.hasOwn(efforts, choice)) {
       const effort = efforts[choice];
       switch (connectionReasoningFormat(connection)) {

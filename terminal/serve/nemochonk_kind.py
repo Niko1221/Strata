@@ -212,12 +212,25 @@ def _ram_now() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def _card_gib(index: int, amd: bool = False) -> float | None:
+def _hip_names_for(cfg: dict, exe: str | None = None) -> list[str] | None:
+    """On Windows with more than one AMD card, return card names in HIP runtime order so ADL2 / VRAM lookup matches
+    HIP device indices (e.g. R9700 as device 0 beside RX 9070 XT). Single-GPU PCs return None immediately (no-op)."""
+    if os.name != "nt" or str(cfg.get("backend") or "").lower() not in ("hip", "rocm"):
+        return None
+    try:
+        from serve.telemetry import windows_amd_cards
+        cards = windows_amd_cards(exe=exe)
+        return [c["name"] for c in cards] if len(cards) > 1 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _card_gib(index: int, amd: bool = False, *, hip_names: list[str] | None = None) -> float | None:
     """The video memory (GiB) of card `index` (NVML; the amdgpu files / the driver's ADL2 for an AMD card), None when it cannot be read."""
     try:
         from serve.telemetry import gpu_reader, monitor_reader
         for make in ((gpu_reader, monitor_reader) if amd else (gpu_reader,)):
-            g = make(index, amd=amd)
+            g = make(index, amd=amd, hip_names=hip_names) if (make is monitor_reader and hip_names is not None) else make(index, amd=amd)
             total = g.read().get("mem_total") if g.ok() else None
             if total:
                 return float(total) / (1 << 30)
@@ -251,12 +264,12 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == flag), None)
 
 
-def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False) -> float:
+def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False, *, hip_names: list[str] | None = None) -> float:
     """The GPU picture reader's room for a start WITHOUT the drafter (nemochonk_fit.plan vision_hold): when the plan keeps 40 % of the experts in VRAM the engine turns its speculative decoding on
     and allocates its state history after READY, and with the pool filling the card the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19).  0 when the card cannot be read."""
     try:
         from strata_control import nemochonk_fit
-        gib = _card_gib(_gpu_indices(cfg)[0], amd)
+        gib = _card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd)
         if not gib:
             return 0.0
         total, avail = _ram_now()
@@ -373,7 +386,7 @@ def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
     return n if n > 0 else None
 
 
-def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) -> list[str]:
+def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, exe: str | None = None) -> list[str]:
     """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
     * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
       person's own STRATA_RAM_KEEP_GIB wins over both), at most the experts' size.  Made at every start from the live figure; ncx's own default (the free RAM less 20 GiB) is the conservative rule.
@@ -403,6 +416,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
                                                   extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
+    hip_names = _hip_names_for(cfg, exe) if amd else None
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
     if drafting and "--dmtp5" not in mine:
         card = _lead_card(cfg, amd)
@@ -411,14 +425,16 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
-    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else (_plain_vision_hold(cfg, args, model, amd) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
+    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
     if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
-        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib, hold)
+        lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
+        lead = nemochonk_family.vram_cap_gib(lead_gib, reserve_mib, hold)
         if lead:
             args = [*args, "--vram-gib", f"{lead:g}"]
             if len(cards) > 1 and "--vram-gib1" not in args:
-                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1], amd), reserve_mib)
+                sec_gib = _card_gib(cards[1], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[1], amd)
+                second = nemochonk_family.vram_cap_gib(sec_gib, reserve_mib)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
     return args
@@ -451,15 +467,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
     if announce:
-        note = drafting_default_note(cfg, out)
+        note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)
     return out
 
 
-def drafting_default_note(cfg: dict, args: list[str]) -> str:
+def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None) -> str:
     """One line for a start (the app's Load, a plain `serve`) of a pack installed by 0.2.35, before drafting was a default (0.2.35.1, nemochonk_family.default_dmtp5): the card would draft but
     no DMTP5 shard is named, so it starts plain and says so.  "" when it drafts, was turned off (the app's mtp false), on a Mac, a community GGUF, or when the card cannot be read."""
     try:
@@ -471,8 +487,9 @@ def drafting_default_note(cfg: dict, args: list[str]) -> str:
             return ""
         unified = _amd_apu(cfg) or bool(cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma"))
         amd = backend in ("hip", "rocm")
+        hip_names = _hip_names_for(cfg, exe) if (amd and not unified) else None
         card = None if unified else _lead_card(cfg, amd=amd)
-        vram = None if unified else _card_gib(_gpu_indices(cfg)[0], amd)
+        vram = None if unified else (_card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd))
         return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified, vram_gib=vram) else ""
     except Exception:  # noqa: BLE001 - a line, never a reason not to start
         return ""

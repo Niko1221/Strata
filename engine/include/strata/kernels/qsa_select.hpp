@@ -16,6 +16,7 @@
 //
 // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -116,13 +117,21 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 /// build below sm_90, or a capacity whose keys do not fit one cluster's shared memory. Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
+inline constexpr int kSplitTopkMaxQueries = 16;
+inline constexpr int kSplitTopkChunk = 2048, kSplitTopkMaxChunks = 512;
+inline constexpr bool qsa_split_capacity(int64_t blocks) {
+    return blocks >= 16384 && blocks <= kSplitTopkChunk * kSplitTopkMaxChunks;
+}
+/// Split each decode query across multiple CTAs. CUDA only. False means to fall back to qsa_block_topk.
+bool qsa_try_split_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                        const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// STRATA_TOPK_OLD=1: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
-/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
-/// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
+/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds, on HIP the plain
+/// calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
 /// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
 /// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
@@ -146,7 +155,9 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq);
 /// 16-byte aligned) holds the key norms qsa_two_pass_keys wrote for this layer and chunk.  False (nothing launched):
 /// the switch is off, HIP, a card or STRATA_QSA_WARP where qsa_block_scores_tc would not run its tensor-core kernel,
 /// another geometry, nq > nq_cap, too little scratch.
-bool qsa_two_pass_on();             ///< STRATA_SELECT_TWO_PASS=1, read once (HIP: false; prints once where unused)
+bool qsa_two_pass_on();             ///< STRATA_SELECT_TWO_PASS=1 or STRATA_SELECT_F16_EXACT=1|2|3, read once (HIP: false; prints once where unused)
+bool qsa_two_pass_f16_on();         ///< STRATA_SELECT_F16_EXACT=1|2|3, read once (FP16 m16n8k16 Pass 1 + exact 3xTF32 band rescore; HIP: false)
+int qsa_two_pass_f16_mode();        ///< 0 off, 1 v1 exact FP16, 2 v2 fused 4-kernel + band top-k, 3 v2 scorer + stock top-k (HIP: 0)
 bool qsa_two_pass_check_on();       ///< STRATA_SELECT_TWO_PASS_CHECK=1, read once (a diagnostic, see qsa_two_pass_check)
 int64_t qsa_two_pass_min_blocks();  ///< STRATA_SELECT_TWO_PASS_MIN (blocks), read once; default two_pass::kMinBlocksDefault
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
@@ -155,7 +166,14 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
                        uint64_t scratch_bytes, void* stream);
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               const operations::SelectorOp& op = {});
+/// STRATA_SELECT_F16_EXACT=2: exact top-k resolved over the persisted definite-winner + rescored-band lists (skipping
+/// qsa_block_topk's full-row scan, with exact inline wide_v2 fallback for any fallback query).  Returns false (nothing
+/// launched; caller invokes qsa_block_topk) for all other modes or unsupported geometry/scratch.
+bool qsa_block_topk_two_pass(const float* scores, const int32_t* steps, int64_t nq, int64_t nq_cap,
+                             int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* scratch,
+                             uint64_t scratch_bytes, void* stream);
 /// STRATA_SELECT_TWO_PASS_CHECK: right after a two-pass call and its qsa_block_topk, against today's row and ids for
 /// the same queries (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries
 /// whose ids differ, the scored-again blocks whose score is not today's bit for bit, and the kept blocks whose
@@ -257,4 +275,83 @@ bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled,
                                int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
                                int64_t active_blocks = -1);
 
+/// STRATA_E12_DECODE=1 (opt-in, default off): preallocate/release per-(device, stream)
+/// graph-capturable scratch before CUDA graph capture (0 B when disabled).
+bool qsa_e12_decode_prepare_scratch(int device, void* stream, int64_t nq_cap, int64_t max_blocks);
+void qsa_e12_decode_release_scratch(int device, void* stream);
+/// Thread-local capture-key override for graphs captured on short-lived temporary streams
+/// (`session_capture`, `session_capture_token`), released when the owning graph set is freed.
+void* qsa_e12_decode_set_capture_key(void* key);
+
+/// B2 (STRATA_SHARED_IDX_POOL=1): Pooled CoW paged idx_pooled readers & prefill linear gather (0-ULP).
+/// Logical block `b < n_bid` indexes `pooled[page_table[b]]`; tail block `b == n_bid` reads `dead` directly.
+struct QsaScorePageTables {
+    const int32_t* pt[kScoreMaxGroups] = {};
+};
+static_assert(sizeof(QsaScorePageTables) <= 512, "sm_86 4KB kernel param limit");
+
+void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const int32_t* page_table,
+                          int64_t n_completed, const float* dead, void* stream);
+void qsa_block_scores_paged(const float* pooled, const float* dead, const int32_t* page_table,
+                            const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                            const QsaShapes& s, float* scores, void* stream, int64_t active_blocks = -1);
+bool qsa_block_scores_slot_groups_paged(const QsaScoreGroups& groups, const QsaScorePageTables& pts,
+                                        const float* q_idx, const int32_t* steps, int64_t max_blocks,
+                                        const QsaShapes& s, float* scores, void* stream);
+bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const* dead,
+                                  const int32_t* const* page_tables, const float* q_idx, const int32_t* steps,
+                                  int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+void qsa_block_scores_rows_paged(const QsaScoreRows& rows, const int32_t* const* page_tables,
+                                 const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                 const QsaShapes& s, float* scores, void* stream);
+
+struct QsaScoreKeysPaged {
+    const float* pooled;
+    const float* dead;
+    const int32_t* page_table;
+};
+
+template <class Keys>
+inline void qsa_block_scores_window_paged(int begin, int end, Keys keys, const float* q_idx, const int32_t* steps,
+                                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    for (int first = begin; first < end; ) {
+        QsaScoreRows rows;
+        constexpr int capacity = sizeof(rows.pooled) / sizeof(rows.pooled[0]);
+        const int32_t* pts[capacity] = {};
+        bool any_paged = false;
+        rows.n = end - first < capacity ? end - first : capacity;
+        for (int i = 0; i < rows.n; ++i) {
+            const auto key = keys(first + i);
+            rows.pooled[i] = key.pooled;
+            rows.dead[i] = key.dead;
+            pts[i] = key.page_table;
+            if (key.page_table != nullptr) any_paged = true;
+        }
+        if (any_paged) {
+            qsa_block_scores_rows_paged(rows, pts, q_idx + first * s.idx_n_head * s.idx_dim,
+                                        steps + first * kStepCount, rows.n, max_blocks, s,
+                                        scores + first * max_blocks, stream);
+        } else {
+            qsa_block_scores_rows(rows, q_idx + first * s.idx_n_head * s.idx_dim,
+                                  steps + first * kStepCount, rows.n, max_blocks, s,
+                                  scores + first * max_blocks, stream);
+        }
+        first += rows.n;
+    }
+}
+
 }  // namespace strata::kernels
+
+// The verifier supplies its own immutable choices before graph capture.
+namespace strata::kernels {
+void qsa_block_scores(const operations::SelectorOp&,const float*,const float*,const float*,const int32_t*,
+                      int64_t,int64_t,const QsaShapes&,float*,void*,int64_t=-1);
+void qsa_block_topk(const operations::SelectorOp&,const float*,const int32_t*,int64_t,int64_t,int64_t,
+                    const QsaShapes&,int32_t*,void*,int64_t=-1);
+bool qsa_block_scores_slot_groups(const operations::SelectorOp&,const QsaScoreGroups&,const float*,
+                                  const int32_t*,int64_t,const QsaShapes&,float*,void*);
+void qsa_block_scores_paged(const operations::SelectorOp&,const float*,const float*,const int32_t*,
+                            const float*,const int32_t*,int64_t,int64_t,const QsaShapes&,float*,void*,int64_t=-1);
+bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&,const QsaScoreGroups&,
+    const QsaScorePageTables&,const float*,const int32_t*,int64_t,const QsaShapes&,float*,void*);
+}

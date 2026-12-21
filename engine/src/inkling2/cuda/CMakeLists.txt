@@ -70,7 +70,9 @@ add_library(strata_inkling_cuda STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_cuda_backend.cu"
 )
 if(STRATA_UNIFIED_FAMILIES AND TARGET strata)
-  target_link_libraries(strata_inkling_cuda PRIVATE strata_engine)
+  # The CUDA backend calls the host SIMD kernels and VramGuard. Linking the
+  # dependency here orders its archive after the caller on ELF linkers.
+  target_link_libraries(strata_inkling_cuda PRIVATE strata_engine strata_inkling_core)
 else()
   # The standalone target needs its own copy of the elastic K/V virtual memory implementation.
   target_sources(strata_inkling_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp")

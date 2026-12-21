@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 from strata_control import dsv41_fit  # noqa: E402
@@ -336,7 +336,7 @@ class Catalog(unittest.TestCase):
 
     def test_the_mcp_catalog_lists_the_size(self):
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(ROOT / "terminal")
         fam = next(f for f in s.model_table({"ram_gb": 251.0, "gpus": [{**c, "usable": True} for c in FOUR], "engine_vendor": "amd"})
                    if f["family"] == "deepseek41")
         self.assertEqual([x["model"] for x in fam["sizes"]], ["IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "IST-DAS-1.75bpw", "ISTA-DAS-Coder", "UD-IQ1_S", "UD-IQ1_M", "UD-Q8_K_XL"])
@@ -354,7 +354,7 @@ class Catalog(unittest.TestCase):
     def test_each_set_states_the_free_disk_it_needs_from_the_set_itself(self):
         """The app's DeepSeek card says "Needs about N GB of free disk space": N is the set's whole download plus the pack and room to work, per set."""
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(ROOT / "terminal")
         table = s.model_table({"ram_gb": 251.0, "gpus": [{**c, "usable": True} for c in FOUR], "engine_vendor": "amd"})
         fam = next(f for f in table if f["family"] == "deepseek41")
         for size in fam["sizes"]:
@@ -369,7 +369,7 @@ class Catalog(unittest.TestCase):
 
     def test_the_install_plan(self):
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(ROOT / "terminal")
         s.hardware = lambda fresh=False: {"ram_gb": 251.0, "gpus": [{**c, "usable": True} for c in FOUR], "engine_vendor": "amd",
                                           "cpu": {"avx2": True}}
         s.disk_free = lambda p: 2000.0

@@ -12,14 +12,15 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-spec = importlib.util.spec_from_file_location("setup_coder", ROOT / "setup.py")
+TERMINAL = ROOT / "terminal"
+sys.path.insert(0, str(TERMINAL))
+spec = importlib.util.spec_from_file_location("setup_coder", TERMINAL / "setup.py")
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 
 from strata_control import dsv41_fit, dsv41_sets  # noqa: E402
 
-JSON = ROOT / "data" / "dsv41" / "coder-set.json"
+JSON = TERMINAL / "data" / "dsv41" / "coder-set.json"
 PIN = json.loads(JSON.read_text(encoding="utf-8"))
 NAME = "ISTA-DAS-Coder"
 R9700 = {"index": 0, "name": "Radeon AI PRO R9700", "vram_gb": 32, "vendor": "amd", "arch": "gfx1201"}
@@ -52,8 +53,8 @@ class OnePlace(unittest.TestCase):
     def test_nothing_else_names_the_repository(self):
         """A grep over the sources the packaged Terminal and the app ship: the id appears in the JSON only (tests and notes may quote it)."""
         hits = []
-        for p in list(ROOT.glob("*.py")) + list((ROOT / "strata_control").glob("*.py")) + list((ROOT / "strata_cli").rglob("*.py")) \
-                + list((ROOT / "tools").glob("*.py")) + list((ROOT / "serve").glob("*.py")) + list((ROOT / "apps" / "host" / "src").rglob("*.ts*")):
+        for p in list(TERMINAL.glob("*.py")) + list((TERMINAL / "strata_control").glob("*.py")) + list((TERMINAL / "strata_cli").rglob("*.py")) \
+                + list((TERMINAL / "tools").glob("*.py")) + list((TERMINAL / "serve").glob("*.py")) + list((ROOT / "app" / "host" / "src").rglob("*.ts*")):
             if p.name.startswith("test_") or p.name == "pin_coder.py":
                 continue
             if PIN["repo"] in p.read_text(encoding="utf-8", errors="replace"):
@@ -115,7 +116,7 @@ class Profile(unittest.TestCase):
 
     def test_the_profile_is_the_sets_own_and_its_hash_is_pinned(self):
         import hashlib
-        f = ROOT / "data" / "dsv41" / PIN["profile"]
+        f = TERMINAL / "data" / "dsv41" / PIN["profile"]
         data = f.read_bytes()
         self.assertEqual(len(data), (40 + 3) * 192 * 4)            # 40 layers and the drafter's 3 blocks, rows of 192
         self.assertEqual(hashlib.sha256(data).hexdigest(), f.with_name(f.name + ".sha256").read_text().split()[0])
@@ -126,8 +127,8 @@ class Profile(unittest.TestCase):
         """The same size gate as src/dsv41/ds4_experts_rule.hpp profile_size_fits (tests/dsv41/experts_rule_test.cpp runs the C++ one)."""
         def fits(n, layers, n_exp):
             return 4 * n_exp * layers <= n <= 4 * n_exp * (layers + 8)
-        mine = (ROOT / "data" / "dsv41" / PIN["profile"]).stat().st_size
-        other = (ROOT / "data" / "dsv41" / "profile-2.00.bin").stat().st_size
+        mine = (TERMINAL / "data" / "dsv41" / PIN["profile"]).stat().st_size
+        other = (TERMINAL / "data" / "dsv41" / "profile-2.00.bin").stat().st_size
         self.assertTrue(fits(mine, 40, 192))
         self.assertFalse(fits(other, 40, 192), "a profile counted on 384 experts a layer is not read by the 192-expert pack")
         self.assertTrue(fits(other, 40, 384))
@@ -215,7 +216,7 @@ class Plan(unittest.TestCase):
         self.assertIn("down to 16 GB", " ".join(slow["warnings"]))
         self.assertNotIn("46 GB and 64 GB", " ".join(slow["warnings"]))
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(TERMINAL)
         s.dsv41_plan = lambda hw, disk_free=None, only=None, model=None: slow
         self.assertEqual(s._dsv41_memory_words({}, NAME), "may run slower")          # (the plan's own warning above keeps the measured-down-to-16 GB words)
         # the other sets keep their words
@@ -241,7 +242,7 @@ class Plan(unittest.TestCase):
 
     def test_the_menu_row_is_there(self):
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(TERMINAL)
         fam = next(f for f in s.model_table({"ram_gb": 251.0, "gpus": [{**c, "usable": True} for c in FOUR], "engine_vendor": "amd"})
                    if f["family"] == "deepseek41")
         row = next(x for x in fam["sizes"] if x["model"] == NAME)
@@ -375,7 +376,7 @@ class EngramStaysOnTheSsd(unittest.TestCase):
             self.assertEqual(list(folder.iterdir()), [])
 
     def test_nothing_in_setup_copies_the_engram(self):
-        text = (ROOT / "setup.py").read_text(encoding="utf-8")
+        text = (TERMINAL / "setup.py").read_text(encoding="utf-8")
         for line in text.splitlines():
             if "shutil.copy" in line or "copyfile" in line or ".write_bytes(" in line:
                 self.assertNotIn("engram", line.lower(), line)

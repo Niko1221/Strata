@@ -15,7 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+ENGINE = ROOT / "engine"
 DATA = ROOT / "tools/image/gate/data"
 ORACLE = DATA / "sdcpp_rope_2988060"
 CXX = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
@@ -25,9 +26,9 @@ GLIBC = platform.system() == "Linux" and platform.libc_ver()[0] == "glibc"
 
 def build(td: Path) -> Path:
     exe = td / ("strata-dit-rope.exe" if os.name == "nt" else "strata-dit-rope")
-    r = subprocess.run([CXX, "-std=c++17", "-O2", "-I", str(ROOT / "include"),
-                        str(ROOT / "src" / "image" / "dit" / "qi21_rope.cpp"),
-                        str(ROOT / "src" / "image" / "dit" / "qi21_rope_main.cpp"), "-o", str(exe)],
+    r = subprocess.run([CXX, "-std=c++17", "-O2", "-I", str(ENGINE / "include"),
+                        str(ENGINE / "src" / "image" / "dit" / "qi21_rope.cpp"),
+                        str(ENGINE / "src" / "image" / "dit" / "qi21_rope_main.cpp"), "-o", str(exe)],
                        capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
         raise AssertionError("build failed:\n" + r.stderr[-3000:])
@@ -198,8 +199,8 @@ class RopeTableMatchesSdcpp(unittest.TestCase):
             (work / "oracle.cpp").write_text(upstream_source(), encoding="utf-8")
             (work / "main.cpp").write_text(HARNESS, encoding="utf-8")
             exe = work / ("rope.exe" if os.name == "nt" else "rope")
-            cmd = [CXX, "-std=c++17", "-O2", "-I", str(ROOT / "include"),
-                   str(ROOT / "src/image/dit/qi21_rope.cpp"), str(work / "oracle.cpp"),
+            cmd = [CXX, "-std=c++17", "-O2", "-I", str(ENGINE / "include"),
+                   str(ENGINE / "src/image/dit/qi21_rope.cpp"), str(work / "oracle.cpp"),
                    str(work / "main.cpp"), "-o", str(exe)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr[-6000:])

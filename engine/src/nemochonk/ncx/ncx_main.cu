@@ -4557,8 +4557,21 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+#if defined(STRATA_UNIFIED_ENTRYPOINT)
+int strata_ncx_run(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
+    if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
+#if defined(STRATA_USE_HIP)
+        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, HIP)\n", NCX_VERSION);
+#else
+        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
+#endif
+        return 0;
+    }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -4571,15 +4584,6 @@ int main(int argc, char** argv) {
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
-    // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
-    if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
-#if defined(STRATA_USE_HIP)
-        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, HIP)\n", NCX_VERSION);
-#else
-        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
-#endif
-        return 0;
-    }
     int arg_start = 2;
     std::string cmd = argv[1];
     if (cmd.rfind("--", 0) == 0) {

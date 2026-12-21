@@ -803,7 +803,7 @@ def gfx_from_name(name: str) -> str:
         return "gfx1103"
     if re.search(r"\b(?:880M|890M)\b", text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if re.search(r"\b8[46]0M\b", text):
         return "gfx1152"
     found = re.search(r"\bRX (6\d{3})\b", text)
     if found:
@@ -938,10 +938,8 @@ def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
             continue
         if device not in WIN_AMD_IGPU_IDS:
             guess = gfx_from_name(adapter.get("name", ""))              # a card whose id is not in the table: its name says
-            if guess in ("gfx1151", "gfx1150", "gfx1103"):
+            if guess in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
                 uma.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
-                continue
-            if guess == "gfx1152":                                      # Krackan Point: still unvalidated
                 continue
             if guess or float(adapter.get("vram_gb") or 0) >= 3.0:
                 discrete.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
@@ -1218,7 +1216,8 @@ def driver_notice(have: str | None, need: str) -> str:
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
 HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
-                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)))
+                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
 
 
 def hip_family(arch: str) -> str:
@@ -1532,6 +1531,27 @@ NATIVE_FAMILY = {
 }
 
 
+def nemochonk_dispatch(cfg: dict | None) -> str:
+    """The shape component installs ncx packs. GGUF and original weights use the other native reader."""
+    if not cfg:
+        return "ncx"
+    from strata_control import user_args
+    args = user_args.merge(cfg.get("args") or [], user_args.capture(cfg))
+    model = next((str(args[i + 1]) for i, flag in enumerate(args[:-1]) if flag in ("--model", "--native")), "")
+    if not model:
+        model = str(cfg.get("model") or "")
+    if model.lower().endswith(".gguf"):
+        return "nemochonk"
+    if not model or model.lower().endswith(".strata") or "--dmtp5" in args or cfg.get("nemochonk_dmtp5"):
+        return "ncx"
+    return "nemochonk"
+
+
+def native_family(cfg: dict) -> str | None:
+    arch = cfg.get("arch")
+    return nemochonk_dispatch(cfg) if arch == "nemochonk" else NATIVE_FAMILY.get(arch)
+
+
 def reference_arch(reference: str) -> str | None:
     """Keep older shape-only configs identifiable once their reference becomes a shared executable path."""
     from strata_control import shape_engine
@@ -1591,7 +1611,7 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         found = shape_engine.find(shape, root, backend=backend if backend in BACKEND_MATRIX else None, full=full,
                                   title=(cfg or {}).get("shape_title"), cuda_devices=cuda_devices_of_config(cfg),
-                                  allow_unified=not program)
+                                  allow_unified=not program, cfg=cfg)
         if not program:
             return str(found.exe)
         wanted = program_path(found.exe, program)
@@ -1602,6 +1622,10 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
     if program:
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     runner = (cfg or {}).get("native_runner")
+    if runner is None and cfg and native_family(cfg) == "ncx":
+        from strata_control import shape_engine
+        return str(shape_engine.find(shape_engine.NEMOCHONK_SHAPE, root, backend=backend if backend in BACKEND_MATRIX else None,
+                                     full=full, cuda_devices=cuda_devices_of_config(cfg), cfg=cfg).exe)
     if runner is not None and runner != "qwen38_dense":
         raise EngineIntegrityError("unknown dedicated native runner", root)
     if runner == "qwen38_dense":

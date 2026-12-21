@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "image"))
 import qimage as QI  # noqa: E402
@@ -158,7 +158,7 @@ class Config(unittest.TestCase):
             self.assertEqual(json.loads(p.read_text())["images"], {"exe": "sd-cli"})
 
     def test_flags(self):
-        src = (ROOT / "setup.py").read_text(encoding="utf-8")
+        src = (ROOT / "terminal" / "setup.py").read_text(encoding="utf-8")
         for flag in ("--images", "--image-quant", "--image-backend", "--image-gpu-policy"):
             self.assertRegex(src, re.escape(f'ap.add_argument("{flag}"'))
 
@@ -254,7 +254,7 @@ class Noise(unittest.TestCase):
             ImageGen({**c, "out_dir": d})                # serve accepts what setup writes
 
     def test_flags(self):
-        self.assertRegex((ROOT / "setup.py").read_text(encoding="utf-8"), re.escape('ap.add_argument("--image-noise"'))
+        self.assertRegex((ROOT / "terminal" / "setup.py").read_text(encoding="utf-8"), re.escape('ap.add_argument("--image-noise"'))
         self.assertRegex((ROOT / "tools" / "image" / "install.py").read_text(encoding="utf-8"),
                          re.escape('ap.add_argument("--noise"'))
 
@@ -342,10 +342,10 @@ class VaeDecoder(unittest.TestCase):
             ImageGen({**c, "out_dir": d})                # serve accepts what setup writes
 
     def test_flags(self):
-        self.assertRegex((ROOT / "setup.py").read_text(encoding="utf-8"), re.escape('ap.add_argument("--image-vae"'))
+        self.assertRegex((ROOT / "terminal" / "setup.py").read_text(encoding="utf-8"), re.escape('ap.add_argument("--image-vae"'))
         self.assertIn('warn(f"Strata\'s own picture decoder runs with CUDA or ROCm only; image generation on {backend} keeps "\n'
                       '             "stable-diffusion.cpp\'s decoder")',
-                      (ROOT / "setup.py").read_text(encoding="utf-8"))     # the owner's wording of 11-11
+                      (ROOT / "terminal" / "setup.py").read_text(encoding="utf-8"))     # the owner's wording of 11-11
         self.assertRegex((ROOT / "tools" / "image" / "install.py").read_text(encoding="utf-8"),
                          re.escape('ap.add_argument("--vae"'))
 

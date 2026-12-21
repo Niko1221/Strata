@@ -123,13 +123,16 @@ class Engine:
     """One `--serve` engine process on its line protocol (stdin lines in, stdout lines out)."""
 
     def __init__(self, exe: str, args: list[str], env: dict | None = None, cwd: str | None = None):
+        selector = []
         try:
             from strata_control.childenv import quiet_crash_env
+            from strata_control.engine_component import family_args
+            selector = family_args(exe, "inkling2")
             env = quiet_crash_env(dict(os.environ if env is None else env))      # no debugger on a user's machine
         except ImportError:                                                      # run by hand as a script outside the package
             env = dict(os.environ if env is None else env)
             env.setdefault("GGML_NO_BACKTRACE", "1")
-        self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        self.p = subprocess.Popen([exe, *selector, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   env=env, cwd=cwd, bufsize=0)
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()

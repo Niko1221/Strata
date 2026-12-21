@@ -80,6 +80,61 @@ class DriftedEnvelope(unittest.TestCase):
         self.assertEqual(calls(whole), [("shell", {"cmd": "ls"})])
         self.assertEqual(text(whole), "Let me run it.Done.")
 
+    def test_duplicate_tool_call_openers_do_not_leak_into_content(self):
+        call_body = "<function=shell>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>"
+        cases = [
+            ("I'll run it.<tool_call><tool_call>\n" + call_body, "I'll run it."),
+            ("I'll run it.\n\n<tool_call>\n<tool_call>\n" + call_body, "I'll run it."),
+            ("<tool_call><tool_call><tool_call>\n" + call_body, ""),
+        ]
+        for raw, want_text in cases:
+            for width in (0, 1, 2, 3, 7):
+                with self.subTest(raw=raw[:36], width=width):
+                    evs, p = run(raw, width, tools=TOOLS, recover=True)
+                    self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                    self.assertEqual(text(evs), want_text)
+                    self.assertEqual(p.unread, 0)
+        # recover=False preserves existing bare OutputParser behavior
+        evs, _ = run("I'll run it.<tool_call><tool_call>\n" + call_body, 0, tools=TOOLS, recover=False)
+        self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+        self.assertEqual(text(evs), "I'll run it.<tool_call>")
+
+    def test_duplicate_tool_call_prose_undeclared_and_cutoff_stay_verbatim(self):
+        for raw in (
+            "Use <tool_call><tool_call> as an example.",
+            "<tool_call> <tool_call> then prose",
+            "Prefix.<tool_call><tool",
+            "```\n<tool_call><tool_call>\n<function=shell>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>\n```",
+        ):
+            for width in (0, 1, 3, 7):
+                with self.subTest(raw=raw[:32], width=width):
+                    evs, p = run(raw, width, tools=TOOLS, recover=True)
+                    self.assertEqual(calls(evs), [])
+                    self.assertEqual(text(evs), raw)
+                    self.assertEqual(p.unread, 0)
+        # Undeclared tool after doubled opener stays verbatim and is counted once
+        undecl = "<tool_call><tool_call>\n<function=missing>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"
+        for width in (0, 1, 5):
+            with self.subTest(undecl_width=width):
+                evs, p = run(undecl, width, tools=TOOLS, recover=True)
+                self.assertEqual(calls(evs), [])
+                self.assertEqual(text(evs), undecl)
+                self.assertEqual(p.unread, 1)
+        # Cut-off mid-call restores the exact doubled opener when not streaming announced calls
+        cutoff = "Intro.<tool_call><tool_call>\n<function=shell>\n<parameter=cmd>\nls"
+        for width in (0, 1, 4):
+            with self.subTest(cutoff_width=width):
+                p = frontend.OutputParser(thinking=False, tools=TOOLS, stream_tools=False, recover=True)
+                evs = []
+                if width:
+                    for k in range(0, len(cutoff), width):
+                        evs += p.feed(cutoff[k:k + width])
+                else:
+                    evs += p.feed(cutoff)
+                evs += p.finish("length")
+                self.assertEqual(calls(evs), [])
+                self.assertEqual(text(evs), cutoff)
+
 
 class OnlyDeclaredTools(unittest.TestCase):
     def test_a_call_for_another_tool_stays_text(self):

@@ -171,4 +171,10 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
 
+/// Qwen4 Battlemage read-only verification. When xq_out is present, also emit the
+/// standalone quantizer's Q8_1 image. Returns false if the path is unavailable.
+bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
+                                 const float* beta, const float* z, const float* gamma, float eps,
+                                 float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out);
+
 }  // namespace strata::kernels

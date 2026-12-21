@@ -323,7 +323,7 @@ class VaeDecoder(unittest.TestCase):
             (Path(d) / mod.HIP_COMPAT).mkdir(parents=True, exist_ok=True)
             for f in (ROOT.parent / "engine" / mod.HIP_COMPAT).iterdir():
                 (Path(d) / mod.HIP_COMPAT / f.name).write_bytes(f.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))   # (CRLF already in a Windows checkout)
-            for f in (ROOT / mod.HIP_COMPAT).iterdir():
+            for f in (ROOT.parent / "engine" / mod.HIP_COMPAT).iterdir():
                 (Path(d) / mod.HIP_COMPAT / f.name).write_bytes(f.read_bytes().replace(b"\r\n", b"\n"))
             self.assertEqual(QI.vae_hash(Path(d)), h)                      # an LF checkout
             for f in (Path(d) / mod.HIP_COMPAT).iterdir():

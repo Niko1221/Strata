@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent
+ROOT = HERE.parent / "terminal"
 sys.path.insert(0, str(HERE))
 import gguf_reader as G  # noqa: E402
 import quant_formats as QF  # noqa: E402

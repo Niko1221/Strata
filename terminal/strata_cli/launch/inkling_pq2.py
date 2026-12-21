@@ -10,6 +10,8 @@ import tempfile
 
 from serve.server_parts.http_api import explicit_no_key
 from strata_cli.launch.settings import DEFAULT_PORT
+from strata_control.childenv import quiet_crash_env
+from strata_control.engine_component import family_args
 from strata_control.inkling_pq2 import inspect_model
 
 
@@ -72,8 +74,11 @@ def launch(a) -> int:
         raise ValueError("The foreground native launch has drafting off.")
     model = Path(a.model_path).expanduser().resolve()
     engine = Path(a.inkling_engine).expanduser().resolve()
-    if not model.is_file() or not engine.is_file() or engine.stem.lower() != "strata-inkling":
-        raise ValueError("Select a model file and the native Strata binary named strata-inkling.")
+    if not model.is_file() or not engine.is_file():
+        raise ValueError("Select a model file and the native Strata binary.")
+    selector = family_args(engine, "inkling2")
+    if engine.stem.lower() != "strata-inkling" and not selector:
+        raise ValueError("Select strata-inkling or a Strata engine with Inkling-2-Mini support.")
     manifest = None
     if model.suffix.lower() == ".strata":
         from tools.inkling_tokenizer import read_manifest
@@ -112,7 +117,7 @@ def launch(a) -> int:
     key = os.environ.get(a.api_key_env) if a.api_key_env else a.api_key
     if a.api_key_env and not key:
         raise ValueError(f"The API key environment variable {a.api_key_env} is empty.")
-    child_env = os.environ.copy()
+    child_env = quiet_crash_env(os.environ.copy())
     if key or a.no_api_key:
         child_env.pop("STRATA_API_KEY", None)
     effective_key = key or child_env.get("STRATA_API_KEY")
@@ -125,7 +130,7 @@ def launch(a) -> int:
                     model=model.stem, context_per_slot=context, slots=slots,
                     authenticated=bool(effective_key and not explicit_no_key(effective_key)),
                     cuda_visible_devices=placement.get("env", {}).get("CUDA_VISIBLE_DEVICES", child_env.get("CUDA_VISIBLE_DEVICES")),
-                    native_command=[str(engine), "--serve", *args, *card_args])
+                    native_command=[str(engine), *selector, "--serve", *args, *card_args])
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
     if a.output == "json":

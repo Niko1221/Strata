@@ -54,17 +54,19 @@ int main() {
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-        CHECK(ex_lin.size() == 24);
-        CHECK(ex_win.size() == 26);
+        CHECK(ex_lin.size() == 26);
+        CHECK(ex_win.size() == 28);
         CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
 #else
-        CHECK(ex_lin.size() == 23);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
-        CHECK(ex_win.size() == 25);
+        CHECK(ex_lin.size() == 25);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+        CHECK(ex_win.size() == 27);
         CHECK(!has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
 #endif
-        CHECK(wm.size() == 12);
+        CHECK(wm.size() == 13);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_V3", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_SELECT_LONG", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_HEAD_MIX_MULTI", "1"));
@@ -75,6 +77,7 @@ int main() {
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
         CHECK(has_kv(wm, "STRATA_HIP_WMMA", "1"));
         CHECK(has_kv(wm, "STRATA_SELECT_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_PF_HCDOWN", "1"));
         CHECK(!has_kv(wm, "STRATA_GDN_CHUNKED", "1"));
         CHECK(has_kv(wm, "STRATA_PF_F16", "2"));
         CHECK(has_kv(wm, "STRATA_PF_P1A", "1"));

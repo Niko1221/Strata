@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "terminal"
 sys.path.insert(0, str(ROOT))
 
 import setup  # noqa: E402

@@ -11,8 +11,20 @@ from threading import Timer
 
 if __package__:
     from . import muse_io_guard
+    from strata_control.childenv import quiet_crash_env
 else:
-    import muse_io_guard
+    # Installed GUI workers run under -I, with neither local directory on sys.path.
+    here = Path(__file__).resolve().parent
+    sys.path[:0] = [str(here), str(here.parent)]
+    try:
+        import muse_io_guard
+        from strata_control.childenv import quiet_crash_env
+    finally:
+        del sys.path[:2]
+
+
+def worker_environment(env=None):
+    return quiet_crash_env(dict(os.environ if env is None else env))
 
 
 PRESET = "dsv41-1214"
@@ -131,7 +143,7 @@ def probe(engine, pack):
             invalid = True
     result = subprocess.run([str(engine), "--dsv41", "--pack", str(pack), "--pack-info"],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                            timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            timeout=90, env=worker_environment(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     lines = [line.strip() for line in result.stdout.splitlines()]
     missing = max(sum(not p.is_file() for p in weights), sum(s.startswith("MISSING ") for s in lines))
     short = sum(s.startswith("SHORT ") for s in lines)
@@ -159,7 +171,7 @@ def checked_run(args, callback):
 def environment():
     # Match the ordinal space of the integrated --list-devices probe and the DS child.
     # DS otherwise changes the default CUDA order to PCI_BUS_ID on Windows.
-    env = os.environ.copy()
+    env = worker_environment()
     env.setdefault("CUDA_DEVICE_ORDER", "FASTEST_FIRST")
     return env
 

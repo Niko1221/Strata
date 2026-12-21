@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -66,6 +67,14 @@ struct Context::Impl {
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
+    struct LibArch {
+        id<MTLBinaryArchive> arch = nil;
+        std::string path;
+        bool dirty = false;
+    };
+    std::vector<LibArch> archs;
+    std::mutex arch_mu;
+    uint64_t arch_hits = 0, arch_misses = 0;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
@@ -81,8 +90,10 @@ struct Context::Impl {
     std::atomic<double> last_commit{0.0};
     std::atomic<bool> ka_stop{false};
     std::thread ka;
+    std::mutex ka_mu;    // held across in-flight keepalive command buffer (acquired before all_mu)
     std::mutex all_mu;
     NSMutableArray<id<MTLBuffer>>* all = [NSMutableArray new];
+    NSMutableArray<id<MTLBuffer>>* arena = [NSMutableArray new];
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
     bool residency_dirty = false;
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -149,6 +160,8 @@ struct Context::Impl {
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
                 @autoreleasepool {
+                    std::lock_guard<std::mutex> lk_ka(ka_mu);
+                    if (ka_stop.load()) break;
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -600,6 +613,40 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         return -1;
     }
     impl_->libs.push_back(lib);
+    Context::Impl::LibArch la;
+    const char* aenv = std::getenv("STRATA_METAL_ARCHIVE");
+    const bool arch_on = !(aenv && std::string(aenv) == "0");
+    if (arch_on) {
+        std::string dir;
+        if (const char* d = std::getenv("STRATA_METAL_ARCHIVE_DIR"); d && *d) dir = d;
+        else if (const char* h = std::getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/strata-metal";
+        if (!dir.empty()) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:dir.c_str()]
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            char osv[64] = {};
+            size_t osl = sizeof(osv) - 1;
+            (void) sysctlbyname("kern.osversion", osv, &osl, nullptr, 0);
+            std::string key = std::string([[impl_->dev name] UTF8String]) + "|" + osv + "|" + (fast_math ? "fast|" : "safe|");
+            uint64_t h = 14695981039346656037ull;
+            for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
+            for (unsigned char c : src) { h ^= c; h *= 1099511628211ull; }
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx.metallib", (unsigned long long) h);
+            la.path = dir + "/" + hex;
+            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+            NSString* ns_path = [NSString stringWithUTF8String:la.path.c_str()];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:ns_path]) ad.url = [NSURL fileURLWithPath:ns_path];
+            NSError* aerr = nil;
+            la.arch = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            if (!la.arch && ad.url != nil) {
+                ad.url = nil;
+                la.arch = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            }
+        }
+    }
+    impl_->archs.push_back(std::move(la));
     return (int)impl_->libs.size() - 1;
 }
 
@@ -742,10 +789,32 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f;
     d.supportIndirectCommandBuffers = YES;
-    id<MTLComputePipelineState> ps = [impl_->dev newComputePipelineStateWithDescriptor:d
-                                                                               options:MTLPipelineOptionNone
-                                                                            reflection:nil
-                                                                                 error:&err];
+    id<MTLComputePipelineState> ps = nil;
+    if ((size_t) lib < impl_->archs.size() && impl_->archs[lib].arch != nil) {
+        d.binaryArchives = @[impl_->archs[lib].arch];
+        NSError* merr = nil;
+        ps = [impl_->dev newComputePipelineStateWithDescriptor:d
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&merr];
+        if (ps != nil) {
+            std::lock_guard<std::mutex> lk(impl_->arch_mu);
+            ++impl_->arch_hits;
+        }
+    }
+    if (!ps) {
+        ps = [impl_->dev newComputePipelineStateWithDescriptor:d
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&err];
+        if (ps != nil && (size_t) lib < impl_->archs.size() && impl_->archs[lib].arch != nil) {
+            std::lock_guard<std::mutex> lk(impl_->arch_mu);
+            NSError* aerr = nil;
+            if ([impl_->archs[lib].arch addComputePipelineFunctionsWithDescriptor:d error:&aerr])
+                impl_->archs[lib].dirty = true;
+            ++impl_->arch_misses;
+        }
+    }
     if (!ps) {
         std::fprintf(stderr, "mtl: pipeline %s: %s\n", fn.c_str(), [[err localizedDescription] UTF8String]);
         std::exit(3);
@@ -821,8 +890,69 @@ Buffer Context::alloc(size_t bytes) {
 #endif
 }
 
+// buffers the kernels reach only through an address table: every encoder marks them used, or their pages are not
+// resident for the GPU (a queue residency set instead halved decode at a 30 GB arena)
+static inline void mark_arena(NSMutableArray* arena, id<MTLComputeCommandEncoder> enc) {
+    for (id<MTLBuffer> x in arena) [enc useResource:x usage:MTLResourceUsageRead];
+}
+
+uint64_t Context::gpu_address(const Buffer& b) const { return B(b).gpuAddress + b.bias; }
+uint64_t Context::gpu_address(const Buffer& b, size_t offset) const {
+    if (b.chunks && !b.chunks->empty()) {
+        if (b.starts && !b.starts->empty()) {
+            size_t k = 0;
+            while (k + 1 < b.starts->size() && (*b.starts)[k + 1] <= offset) ++k;
+            return [(__bridge id<MTLBuffer>)(*b.chunks)[k] gpuAddress] + (offset - (*b.starts)[k]);
+        }
+        const size_t k = b.stride > 0 ? std::min(offset / b.stride, b.chunks->size() - 1) : 0;
+        return [(__bridge id<MTLBuffer>)(*b.chunks)[k] gpuAddress] + (offset - k * b.stride);
+    }
+    return B(b).gpuAddress + b.bias + offset;
+}
+void Context::keep_resident(const Buffer& b, bool on) {
+    if (b.chunks && !b.chunks->empty()) {
+        for (void* h : *b.chunks) {
+            id<MTLBuffer> mb = (__bridge id<MTLBuffer>) h;
+            if (on) [impl_->arena addObject:mb];
+            else [impl_->arena removeObject:mb];
+        }
+        return;
+    }
+    if (on) [impl_->arena addObject:B(b)];
+    else [impl_->arena removeObject:B(b)];
+}
+
+bool Context::set_volatile(const Buffer& b, bool v) {
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>) b.handle;
+    return [buf setPurgeableState:v ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty;
+}
+
+bool Context::emptied(const Buffer& b) {
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>) b.handle;
+    return [buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty;
+}
+Buffer Context::wrap_map(void* p, size_t bytes) {
+    Buffer r;
+    @autoreleasepool {   // (see alloc: the engine's host threads have no pool of their own)
+        id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (!b) {
+            std::fprintf(stderr, "mtl: wrap_map %zu failed\n", bytes);
+            std::exit(4);
+        }
+        r.handle = (__bridge_retained void*)b;
+    }
+    r.ptr = p;
+    r.bytes = bytes;
+    return r;
+}
+
 Buffer Context::wrap(void* p, size_t bytes, size_t max_span) {
-    const size_t pg = 16384, maxlen = [impl_->dev maxBufferLength] / pg * pg;
+    const size_t pg = 16384;
+    size_t maxlen = [impl_->dev maxBufferLength] / pg * pg;
+    if (const char* ov = std::getenv("STRATA_METAL_TEST_MAXBUF_MB"); ov && *ov) {
+        const size_t lim = (size_t) std::strtoull(ov, nullptr, 10) * (1024ull * 1024ull) / pg * pg;
+        if (lim >= pg && lim < maxlen) maxlen = lim;
+    }
     if (bytes <= maxlen || std::getenv("STRATA_METAL_WRAP_SPLIT") && std::string(std::getenv("STRATA_METAL_WRAP_SPLIT")) == "0")
         return wrap(p, bytes);
     const size_t span = (max_span + pg - 1) / pg * pg;
@@ -917,25 +1047,30 @@ void Context::free(Buffer& b) {
     const bool hold = impl_->cb_def != nil || impl_->inflight != nil;
 #endif
     if (b.chunks) {
-#if defined(STRATA_DS4_RUNTIME)
         for (void* h : *b.chunks) {
-            if (hold) impl_->graveyard.push_back(h);
-            else { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; x = nil; }
-        }
-#else
-        for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; x = nil; }
+            impl_->untrack((__bridge id<MTLBuffer>)h);
+#if defined(STRATA_DS4_RUNTIME)
+            if (hold) { impl_->graveyard.push_back(h); continue; }
 #endif
+            id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h;
+            x = nil;
+        }
+        std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);   // wait out any in-flight keepalive CB before caller munmaps backing
         b = Buffer{};
         return;
     }
     if (b.handle) {
+        const bool tracked = !b.bias;
+        if (tracked) impl_->untrack((__bridge id<MTLBuffer>)b.handle);
 #if defined(STRATA_DS4_RUNTIME)
         if (hold) impl_->graveyard.push_back(b.handle);
-        else { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle; x = nil; }
-#else
-        id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
-        x = nil;
+        else
 #endif
+        {
+            id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
+            x = nil;
+        }
+        if (tracked) { std::lock_guard<std::mutex> lk_ka(impl_->ka_mu); }
     }
     b = Buffer{};
 }
@@ -1202,6 +1337,7 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+        mark_arena(impl_->arena, enc);
         for (int r = 0; r < reps; ++r)
             for (const auto& d : ds) {
                 encode(enc, d);
@@ -1255,6 +1391,7 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        mark_arena(impl_->arena, enc);
         id<MTLComputePipelineState> cur_pso = nil;
         for (size_t i = 0; i < count; ++i) {
             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -1286,6 +1423,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        mark_arena(impl_->arena, enc);
         const size_t nd = std::min(count, ds.size());
         for (size_t i = 0; i < nd; ++i) {
             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -1313,6 +1451,7 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        mark_arena(impl_->arena, enc);
         for (size_t i = 0; i < ds.size(); ++i) {
             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
@@ -1553,7 +1692,34 @@ void Context::reset_fill_stats() {
     fill_->gpu_ns = 0;
 }
 
+void Context::flush_archives() {
+    std::lock_guard<std::mutex> lk(impl_->arch_mu);
+    int saved = 0;
+    for (auto& la : impl_->archs) {
+        if (!la.dirty || la.arch == nil || la.path.empty()) continue;
+        @autoreleasepool {
+            const std::string tmp = la.path + ".tmp." + std::to_string((long long) getpid());
+            NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+            NSError* err = nil;
+            if ([la.arch serializeToURL:tmp_url error:&err]) {
+                if (std::rename(tmp.c_str(), la.path.c_str()) == 0) {
+                    la.dirty = false;
+                    ++saved;
+                } else {
+                    std::remove(tmp.c_str());
+                }
+            } else {
+                std::remove(tmp.c_str());
+            }
+        }
+    }
+    if (saved > 0)
+        std::fprintf(stderr, "mtl: binary archive cache updated (%d lib(s) saved; hits %llu, misses %llu)\n",
+                     saved, (unsigned long long) impl_->arch_hits, (unsigned long long) impl_->arch_misses);
+}
+
 Context::~Context() {
+    flush_archives();
     // the filler first: its thread uses a queue and buffers that must outlive it (see set_seg_fill)
     if (fill_ != nullptr) {
         {
@@ -1607,6 +1773,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             // is) gets no encoder at all
             if (i == end && !waits.empty()) return;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            mark_arena(impl_->arena, enc);
             const size_t first = i;
             for (; i < end; ++i) {
                 if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

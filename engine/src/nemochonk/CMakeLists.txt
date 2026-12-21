@@ -95,6 +95,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   set(_nc_is_x86 ON)
 endif()
 
+set(_nc_unified OFF)
+if(STRATA_UNIFIED_FAMILIES AND STRATA_BUILD_NEMOCHONK AND NOT _nc_standalone AND TARGET strata)
+  set(_nc_unified ON)
+  if(NOT STRATA_ENABLE_CUDA OR NOT TARGET strata_zstd_dec)
+    message(FATAL_ERROR "Unified NCX requires CUDA and the engine's bundled zstd decoder")
+  endif()
+endif()
+
 set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
@@ -114,7 +122,19 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+if(_nc_unified)
+  # NCX consumes only the NemoChonk GPU kernels. Keep the separate GGUF host,
+  # its own S_K dispatcher and its suffix drafter out of the integrated link.
+  set(_nc_cuda_sources nc_kernels.cu nc_kquant_kernels.cu)
+  list(REMOVE_ITEM _nc_core_srcs ${_nc_cuda_sources})
+  add_library(strata_ncx_cuda STATIC ${_nc_cuda_sources})
+  target_include_directories(strata_ncx_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include ${_engine_root})
+  target_link_libraries(strata_ncx_cuda PUBLIC CUDA::cudart CUDA::cublas Threads::Threads)
+endif()
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
+if(_nc_unified)
+  target_link_libraries(nemochonk_core PUBLIC strata_ncx_cuda)
+endif()
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include
@@ -159,14 +179,20 @@ set(_nc_cuda_extra_flags "")
 if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)(61)([-;]|$)")
   list(APPEND _nc_cuda_extra_flags -Wno-deprecated-gpu-targets)
 endif()
-target_compile_options(nemochonk_core PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr ${_nc_cuda_extra_flags}>
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
-  # nvcc --use_fast_math minus its finite-math assumption (softmax masks use -inf): the fused Q8_1 epilogues are bit-exact
-  # with the standalone quantizer only when x / 127.0f becomes x * (1 / 127.0f), as it does under nvcc.
-  $<$<COMPILE_LANGUAGE:HIP>:-O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-flush-denormals-to-zero>
-)
+function(_nc_core_options target)
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr ${_nc_cuda_extra_flags}>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
+    # nvcc --use_fast_math minus its finite-math assumption (softmax masks use -inf): the fused Q8_1 epilogues are bit-exact
+    # with the standalone quantizer only when x / 127.0f becomes x * (1 / 127.0f), as it does under nvcc.
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-flush-denormals-to-zero>
+  )
+endfunction()
+_nc_core_options(nemochonk_core)
+if(_nc_unified)
+  _nc_core_options(strata_ncx_cuda)
+endif()
 
 if(_nc_target_cuda_archs)
   set_target_properties(nemochonk_core PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
@@ -208,15 +234,20 @@ endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
 enable_language(C)
-set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
-add_library(ncx_zstd STATIC
-  ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
-  ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
-  ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
-  ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
-target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
-target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+if(_nc_unified)
+  add_library(ncx_zstd ALIAS strata_zstd_dec)
+else()
+  set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
+  add_library(ncx_zstd STATIC
+    ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
+    ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
+    ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
+    ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+  target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+  target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+endif()
+set(_ncx_sources ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+add_executable(ncx ${_ncx_sources})
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
@@ -279,6 +310,25 @@ elseif(NOT MSVC)
   target_compile_options(ncx_cpuexp PRIVATE -O3)
 endif()
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
+
+if(_nc_unified)
+  set_target_properties(ncx_cpuexp PROPERTIES OUTPUT_NAME strata_ncx_cpuexp)
+  add_library(strata_ncx STATIC ${_ncx_sources})
+  target_include_directories(strata_ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
+  # Use the actual pack runtime and keep its image decoder local to this translation unit.
+  target_compile_definitions(strata_ncx PRIVATE STRATA_UNIFIED_ENTRYPOINT=1 NCX_VERSION=STRATA_VERSION STB_IMAGE_STATIC)
+  target_compile_options(strata_ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+  if(MSVC)
+    target_compile_options(strata_ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+  endif()
+  target_link_libraries(strata_ncx PRIVATE strata_ncx_cuda ncx_cpuexp strata_zstd_dec)
+  target_link_libraries(strata PRIVATE strata_ncx)
+  target_compile_definitions(strata PRIVATE STRATA_HAVE_UNIFIED_NCX=1)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME unified_ncx_version COMMAND strata --family ncx --version)
+    set_tests_properties(unified_ncx_version PROPERTIES PASS_REGULAR_EXPRESSION "^strata-nemochonk ${PROJECT_VERSION} .*ncx runtime")
+  endif()
+endif()
 
 add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
 target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})

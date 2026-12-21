@@ -465,7 +465,7 @@ BACKEND_LISTS = {
     # metal/src/engine/iq_host.cpp (host helpers; the kernels are mac-kern's, metal/src/engine/window.cpp: not audited)
     # expert_only: types native_expert_supported takes for routed experts only (iq_host.cpp expert_only: Q2_K), not in is_iq
     "metal": {"gu": {16, 17, 18, 21, 22, 23, 29, 12, 13, 14, 42, 144, 145, 147, 148, 149, 8, 10, 11}, "expert_only": {10},
-              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 10},
+              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 10, 16, 17, 18, 22},
               "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 11, 12, 13, 14, 7, 6, 2, 3, 8, 144, 145, 146, 147, 148, 149},
               "mmvq": MMVQ, "embed_extra": {30}},
 }
@@ -619,6 +619,7 @@ KNOWN_TEMPLATES = {
     "55d4931433fe": "Qwen3.6-35B-A3B (Unsloth MTP files)",
     "50383841da44": "Qwen4-35B-A3B (Unsloth)",
     "06cada875e3a": "DeepSeek-V4.1-Flash (Unsloth)",
+    "d673296f198f": "Sharp Qwen4 v1.0.0 (peculiar-ragdoll; the Nail-Qwen4 files embed it)",
 }
 
 

@@ -60,10 +60,14 @@ class Catalog(unittest.TestCase):
 
     def test_every_size_names_the_shape_engine_and_not_the_strata_engine(self):
         for q in qwen4_35b.ORDER:
-            row = self.setup.MODELS[q]
+            row = self.setup.MODELS[self.setup.qwen4_model_key(q)]
             self.assertEqual(row["families"], (qwen4_35b.FAMILY,), q)
             self.assertNotIn("engine", row, q)
             self.assertTrue(row["budget"], q)
+
+    def test_q8_names_are_distinct(self):
+        self.assertNotEqual(self.setup.qwen4_model_key("Q8_0"), "Q8_0")
+        self.assertEqual(self.setup.MODELS["Q8_0"]["families"], ("unsloth",))
 
     def test_download_folder_is_the_pinned_commit(self):
         fam = self.setup.FAMILIES[qwen4_35b.FAMILY]

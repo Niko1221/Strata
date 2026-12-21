@@ -35,7 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(REPO, "ref"))
+REF = os.path.join(REPO, "terminal", "ref")
+sys.path.insert(0, REF if os.path.isdir(REF) else os.path.join(REPO, "ref"))
 
 import gguf_reader as G                                    # noqa: E402
 from gguf_writer import dequantize_q2_0                    # noqa: E402,F401  (kept: the packaged Control's bundle list follows this import)

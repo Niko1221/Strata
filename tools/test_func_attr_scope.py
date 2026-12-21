@@ -20,7 +20,7 @@ CALL = re.compile(r"\b(?:cuda|hip)FuncSetAttribute\s*\(")
 # a function-local static initialised by an immediately invoked lambda: `static [const] <type> name = [..](..) [-> T] {`
 STATIC_LAMBDA = re.compile(r"\bstatic\s+(?:const\s+|constexpr\s+)?(?:\w+(?:::\w+)*)\s+\w+\s*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*(?:->\s*[\w:<>\s*&]+)?\s*\{")
 CALL_ONCE = re.compile(r"\bstd::call_once\s*\(")
-SCAN_DIRS = ("src", "include")
+SCAN_DIRS = ("engine/src", "engine/include")
 SUFFIXES = {".cu", ".cuh", ".cpp", ".hpp", ".h", ".cc"}
 
 
@@ -94,8 +94,7 @@ def scan() -> list[str]:
     found = []
     for d in SCAN_DIRS:
         base = ROOT / d
-        if not base.exists():
-            continue
+        assert base.is_dir(), f"missing engine source directory: {base}"
         for p in sorted(base.rglob("*")):
             if p.suffix in SUFFIXES and p.is_file():
                 try:

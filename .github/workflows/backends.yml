@@ -69,8 +69,17 @@ env:
 jobs:
   hakua-ubuntu:
     if: github.repository == 'zapabob/Strata'
-    name: Hakua CUDA 13.5 / Ubuntu 24.04
+    name: Hakua CUDA 13.5 / Ubuntu 24.04${{ matrix.suffix }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { geometry: flash_next, suffix: '', q4s: 'OFF' }
+          - { geometry: q4_lite, suffix: '-q4-lite', q4s: 'ON' }
+    env:
+      STRATA_RELEASE_GEOMETRY: ${{ matrix.geometry }}
+      Q4S: ${{ matrix.q4s }}
     timeout-minutes: 180
     container:
       image: nvidia/cuda:13.5.1-devel-ubuntu24.04@sha256:eb219cfc50a7073426a21de46fdd8756394ca71ed115b6a33963536ceb199971
@@ -79,47 +88,136 @@ jobs:
       - name: Prepare the Ubuntu toolchain
         run: |
           apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git python3 ca-certificates cmake ninja-build ccache
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git python3 ca-certificates cmake ninja-build ccache g++ binutils
           nvcc --version | grep -F 'release 13.5,'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Check the packaging rules and Q38 host code
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-concurrency=1 app/host/tests/build-hakua-engine.test.mjs
+          for test in input_reader protocol resources; do
+            g++ -std=c++20 -pthread -Iengine/include "engine/q38/src/${test}_test.cpp" -o "$RUNNER_TEMP/q38_$test"
+            timeout 30 "$RUNNER_TEMP/q38_$test"
+          done
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: hakua-linux-cuda135-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/dsv41/**') }}
-          restore-keys: hakua-linux-cuda135-
+          key: hakua-linux-cuda135-${{ matrix.geometry }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/dsv41/**', 'engine/q38/**', 'terminal/data/spin8/reference.profile') }}
+          restore-keys: hakua-linux-cuda135-${{ matrix.geometry }}-
       - name: Build unified CUDA engine for SM86 and SM120
         shell: bash
         run: |
           set -euo pipefail
           cmake -S engine --preset cuda-compile -B build \
             '-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real' -DSTRATA_BUILD_ID="$GITHUB_SHA" \
-            -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON \
+            -DSTRATA_GEOMETRY="$STRATA_RELEASE_GEOMETRY" -DSTRATA_Q4S="$Q4S" \
+            -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON \
+            -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+            '-DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags' \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
           cmake --build build --target strata --parallel 5
-      - name: Check the binary without loading a model
+      - name: Verify the executable and collect the CUDA runtime
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/check_no_ggml.py build/strata
-          python3 tools/check_no_mmq.py build/strata
-          version=$(cat VERSION)
-          test "$(build/strata --version)" = "strata $version"
-          build/strata --dsv41 --version | grep -F "strata-dsv41 $version "
-          build/strata --families | tee build/families.txt
-          for family in muse-glimmer deepseek41 hy4 inkling2 ling32 ergo; do
-            grep -w "$family" build/families.txt
-            build/strata --family "$family" --families | cmp - build/families.txt
-          done
-          for family in hy4 inkling2 ling32 ergo; do
-            build/strata --family "$family" --version | grep -F " $version"
-          done
-          if build/strata --family unknown-test --families; then exit 1; fi
+          python3 -B tools/check_no_ggml.py build/strata
+          python3 -B tools/check_no_mmq.py build/strata
+          export TOOLKIT="${CUDA_HOME:-/usr/local/cuda}"
+          mkdir build/payload
+          cp build/strata build/payload/
+          node --input-type=module <<'JS'
+          import {execFileSync} from 'node:child_process';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {resolve} from 'node:path';
+          import {checkGeometryGraph,geometryProfile,probeUnified,stageNativeNotices} from './tools/build_hakua_engine.mjs';
+          import {sha256} from './app/host/scripts/release-integrity.mjs';
+          const {STRATA_RELEASE_GEOMETRY:geometry,GITHUB_SHA:commit,TOOLKIT}=process.env;
+          const version=readFileSync('VERSION','utf8').trim(),profile=geometryProfile(geometry);
+          const cache=new Map([...readFileSync('build/CMakeCache.txt','utf8').matchAll(/^(\w+):\w+=(.*)$/gm)].map(m=>[m[1],m[2]]));
+          for(const [key,value] of Object.entries({...profile.flags,STRATA_BUILD_ID:commit,CMAKE_CUDA_RUNTIME_LIBRARY:'Shared'}))
+            if(cache.get(key)!==value)throw Error('Unexpected release option '+key);
+          if(cache.get('STRATA_GEOMETRY_FILE')||cache.get('STRATA_ORACLE_GGML_DIR'))throw Error('Foreign build input');
+          const commands=execFileSync('ninja',['-C','build','-t','commands','strata'],{encoding:'utf8',maxBuffer:16*1024*1024});
+          checkGeometryGraph(commands,geometry);
+          const families=probeUnified(resolve('build/strata'),geometry,version,commit);
+          writeFileSync('build/families.txt',families.join(' ')+'\n');
+          stageNativeNotices('build/payload',TOOLKIT);
+          const record={version,sourceCommit:commit,geometry,families,archs:profile.flags.CMAKE_CUDA_ARCHITECTURES,
+            flags:profile.flags,sha256:sha256('build/strata'),cacheSHA256:sha256('build/CMakeCache.txt'),
+            nvcc:execFileSync('nvcc',['--version'],{encoding:'utf8'}).trim(),releaseQualified:false};
+          writeFileSync('build/payload/BUILD.json',JSON.stringify(record,null,2)+'\n');
+          JS
+          python3 -B tools/packaging/collect_libs.py --binary build/strata --out build/payload \
+            --search "$TOOLKIT/lib64" --search "$TOOLKIT/targets/x86_64-linux/lib" --also 'libcublasLt.so*'
           (cd build && sha256sum strata > SHA256SUMS)
+      - name: Verify and archive the Ubuntu component
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          shape_args=()
+          if [[ "$STRATA_RELEASE_GEOMETRY" == q4_lite ]]; then shape_args=(--shape q4_lite); fi
+          python3 -B tools/packaging/package_engine.py --src build/payload --tree --out build/packages \
+            --version "$version" --platform linux-x86_64 --variant cuda13 --backend cuda --build-id "$GITHUB_SHA" \
+            --arch sm_86 --arch sm_120 --min-driver nvidia=580.65 "${shape_args[@]}"
+          export COMPONENT="$PWD/build/packages/$version-linux-x86_64-cuda-cuda13"
+          python3 -B tools/packaging/package_engine.py --verify "$COMPONENT"
+          python3 -B tools/packaging/binary_deps.py "$COMPONENT"
+          python3 -B tools/packaging/elf_check.py "$COMPONENT"
+          env -u LD_LIBRARY_PATH node --input-type=module <<'JS'
+          import {execFileSync} from 'node:child_process';
+          import {appendFileSync,realpathSync,readFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          import {checkGeometryManifest,geometryProfile,probeUnified} from './tools/build_hakua_engine.mjs';
+          import {sha256,verifyEngine} from './app/host/scripts/release-integrity.mjs';
+          const {COMPONENT:folder,STRATA_RELEASE_GEOMETRY:geometry,GITHUB_SHA:commit,GITHUB_STEP_SUMMARY}=process.env;
+          const version=readFileSync('VERSION','utf8').trim(),profile=geometryProfile(geometry);
+          const manifest=verifyEngine(folder,version,profile.id);
+          checkGeometryManifest(manifest,geometry);
+          const exe=join(folder,'strata'),hash=sha256(exe);
+          if(manifest.entrypoint!=='strata'||manifest.platform!=='linux-x86_64'||manifest.backend!=='cuda'||
+             manifest.variant!=='cuda13'||manifest.build_id!==commit||manifest.archs.join(';')!=='sm_86;sm_120'||
+             hash!==sha256('build/strata'))throw Error('Incorrect Ubuntu component');
+          const ldd=execFileSync('ldd',[exe],{encoding:'utf8'});
+          if(ldd.includes('not found'))throw Error('Unresolved shared library\n'+ldd);
+          for(const name of ['libcudart.so.13','libcublas.so.13','libcublasLt.so.13']){
+            const copy=realpathSync(join(folder,name));
+            const row=ldd.split('\n').map(line=>line.trim().split(/\s+/)).find(row=>row[0]===name);
+            if((!row&&name!=='libcublasLt.so.13')||(row&&realpathSync(row[2])!==copy))
+              throw Error('Runtime did not resolve the bundled '+name);
+          }
+          probeUnified(exe,geometry,version,commit);
+          const summary=JSON.stringify({id:manifest.id,geometry,version,sourceCommit:commit,engineSHA256:hash,
+            manifestSHA256:sha256(join(folder,'engine-component.json'))});
+          console.log(summary);
+          appendFileSync(GITHUB_STEP_SUMMARY,summary+'\n');
+          JS
+          mkdir build/archives build/distribution
+          # Preserve the executable bit and put the manifest at the archive root, as Control expects.
+          python3 -B tools/packaging/feed_tool.py pack-engine "$COMPONENT" --format tar.gz --out build/archives
+          packed=(build/archives/*.tar.gz)
+          test "${#packed[@]}" -eq 1
+          archive="hakua-cuda-component-ubuntu${{ matrix.suffix }}.tar.gz"
+          mv -- "${packed[0]}" "build/distribution/$archive"
+          python3 -B tools/packaging/binary_deps.py "build/distribution/$archive"
+          (cd build/distribution && sha256sum "$archive" | tee SHA256SUMS && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: hakua-ubuntu-x64-cuda135-${{ github.sha }}
+          name: hakua-cuda-component-ubuntu${{ matrix.suffix }}
+          path: build/distribution/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hakua-ubuntu-x64-cuda135-${{ github.sha }}${{ matrix.suffix }}
           path: |
             build/strata
             build/SHA256SUMS
@@ -129,8 +227,17 @@ jobs:
 
   hakua-windows:
     if: github.repository == 'zapabob/Strata'
-    name: Hakua CUDA 13.5 / Windows x64
+    name: Hakua CUDA 13.5 / Windows x64${{ matrix.suffix }}
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { geometry: flash_next, suffix: '', q4s: 'OFF' }
+          - { geometry: q4_lite, suffix: '-q4-lite', q4s: 'ON' }
+    env:
+      STRATA_RELEASE_GEOMETRY: ${{ matrix.geometry }}
+      Q4S: ${{ matrix.q4s }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -142,6 +249,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
+      - name: Check the native release rules
+        run: node --test --test-concurrency=1 app/host/tests/build-hakua-engine.test.mjs
       - name: Prepare pinned CUDA 13.5.1 toolkit without a driver
         shell: pwsh
         run: |
@@ -186,7 +295,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           nvcc --version | findstr /C:"release 13.5," || exit /b 1
-          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON || exit /b 1
+          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" "-DSTRATA_GEOMETRY=%STRATA_RELEASE_GEOMETRY%" "-DSTRATA_Q4S=%Q4S%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON || exit /b 1
           node tools/build_hakua_engine.mjs build 5 --native-only "%RUNNER_TEMP%\hakua-native" || exit /b 1
       - name: Report the Windows link inputs for diagnosis
         if: failure()
@@ -200,31 +309,33 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $component = Join-Path $env:RUNNER_TEMP 'hakua-native'
-          $pin = (Get-FileHash -LiteralPath "$component/engine-component.json").Hash.ToLowerInvariant()
-          $runtimeHash = (Get-FileHash -LiteralPath "$component/strata.exe").Hash
-          if ((Get-FileHash -LiteralPath 'build/strata.exe').Hash -ne $runtimeHash) { throw 'Packaged binary differs' }
-          "Component manifest SHA-256 $pin" >> $env:GITHUB_STEP_SUMMARY
-          Write-Host "Component manifest SHA-256 $pin"
+          $manifest = Get-Content -LiteralPath "$component/engine-component.json" -Raw | ConvertFrom-Json
           $version = (Get-Content VERSION -Raw).Trim()
-          if ((& .\build\strata.exe --version) -cne "strata $version") { throw 'Wrong engine version' }
-          if ((& .\build\strata.exe --dsv41 --version) -cnotlike "strata-dsv41 $version *") { throw 'Wrong DeepSeek version' }
-          $families = & .\build\strata.exe --families
-          $families | Tee-Object -FilePath build/families.txt
-          foreach ($family in 'muse-glimmer','deepseek41','qwen35','hy4','inkling2','ling32','ergo') {
-            if ((& .\build\strata.exe --family $family --families) -cne $families) { throw "Dispatch rejected $family" }
-            if (($families -split '\s+') -cnotcontains $family) { throw "Missing family $family" }
+          $id = if ($env:STRATA_RELEASE_GEOMETRY -eq 'q4_lite') { 'strata-q4-lite' } else { 'strata-engine' }
+          if ($manifest.id -cne $id -or $manifest.version -cne $version -or $manifest.build_id -cne $env:GITHUB_SHA) {
+            throw 'Incorrect Windows component identity'
           }
+          $pin = (Get-FileHash -LiteralPath "$component/engine-component.json").Hash.ToLowerInvariant()
+          $runtimeHash = (Get-FileHash -LiteralPath "$component/strata.exe").Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath 'build/strata.exe').Hash -ne $runtimeHash) { throw 'Packaged binary differs' }
+          if ((& "$component/strata.exe" --version) -cne "strata $version") { throw 'Wrong engine version' }
+          if ((& "$component/strata.exe" --geometry) -cne $env:STRATA_RELEASE_GEOMETRY) { throw 'Wrong geometry' }
+          if ((& "$component/strata.exe" --dsv41 --version) -cnotlike "strata-dsv41 $version *") { throw 'Wrong DeepSeek version' }
+          & "$component/strata.exe" --families | Tee-Object -FilePath build/families.txt
+          $summary = [ordered]@{ id=$id; geometry=$env:STRATA_RELEASE_GEOMETRY; version=$version; sourceCommit=$env:GITHUB_SHA; engineSHA256=$runtimeHash; manifestSHA256=$pin } | ConvertTo-Json -Compress
+          Write-Host $summary
+          $summary >> $env:GITHUB_STEP_SUMMARY
           $sha = (Get-FileHash build/strata.exe).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$pwd/build/SHA256SUMS", "$sha  strata.exe`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: hakua-cuda-component-windows
+          name: hakua-cuda-component-windows${{ matrix.suffix }}
           path: ${{ runner.temp }}/hakua-native/
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: hakua-windows-x64-cuda135-${{ github.sha }}
+          name: hakua-windows-x64-cuda135-${{ github.sha }}${{ matrix.suffix }}
           path: |
             build/strata.exe
             build/SHA256SUMS

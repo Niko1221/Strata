@@ -26,7 +26,8 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(1, str(HERE.parent))   # strata_control, as pytest's rootdir gives it, also when the file is run directly (#4906)
+TERMINAL = HERE.parent / "terminal"
+sys.path.insert(1, str(TERMINAL))   # strata_control, as pytest's rootdir gives it, also when the file is run directly (#4906)
 import strata_mcp as M  # noqa: E402
 
 FAKE_SETUP = r'''
@@ -624,7 +625,7 @@ class Helpers(unittest.TestCase):
         self.assertNotIn("error", p)
 
     def test_builtin_table_matches_setup(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         S = s.setup_module()
         self.assertIsNotNone(S, "the repository's setup.py did not import")
         self.assertEqual(list(S.MODELS), list(M.FALLBACK_MODELS))
@@ -642,7 +643,7 @@ class Helpers(unittest.TestCase):
     def test_unsloth_sizes(self):
         """0.1.39: UD-IQ4_XS is a regular size, listed first; MODEL-UPDATE Phase 2: UD-Q4_K_XL is no longer experimental,
         and UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 follow by size."""
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         for models in (s.tables()[0], M.FALLBACK_MODELS):
             self.assertEqual(s.sizes_of(models, "unsloth"), ["UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0", "UD-IQ1_M", "UD-Q2_0",
                                                              "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31"])
@@ -667,7 +668,7 @@ class Helpers(unittest.TestCase):
     def test_qwen36_is_listed_with_its_three_sizes(self):
         """QA 2026-10-18: the Qwen3.6-35B-A3B page of the first-run setup showed no versions, because setup.py keeps the family
         in OWN_PATH_FAMILIES (not FAMILIES) and the model list only walked FAMILIES."""
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         self.assertIn("qwen36", s.tables()[1])
         fam = next(f for f in s.model_table({"ram_gb": 63.7, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True}]})
                    if f["family"] == "qwen36")
@@ -688,7 +689,7 @@ class Helpers(unittest.TestCase):
         self.assertEqual(s.sizes_of(s.tables()[0], "unsloth")[:5], ["UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"])      # the Unsloth Flash-Next sizes are untouched (round 0214 adds sizes after them)
 
     def test_qwen36_install_plan(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],
                                           "cpu": {"avx2": True}}
         s.disk_free = lambda p: 1000.0
@@ -712,7 +713,7 @@ class Helpers(unittest.TestCase):
 
     def test_the_apps_drafting_off_reaches_setup_as_mtp_off(self):
         # notes-ctrl-fix-2: the app's Off on a Mac still fetched the draft layer; the installer had no word for it (the Terminal's 1821f298d passes --mtp off)
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 16.0, "usable": True, "vendor": "nvidia"}],
                                           "cpu": {"avx2": True}}
         s.disk_free = lambda p: 1000.0
@@ -726,7 +727,7 @@ class Helpers(unittest.TestCase):
         self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
 
     def test_recommendation_follows_ram(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]
         cases = {96: ("qwen", "IQ3_S", 131072), 48: ("qwen", "IQ3_S", 131072), 32: ("qwen", "IQ3_XXS", 131072), 12: ("coder", "IQ1_M", 131072)}   # the owner's tiers count RAM + VRAM (24 GB card): 120, 72, 56 GB; the Coder where the older rules stand
         for ram, want in cases.items():
@@ -741,7 +742,7 @@ class Helpers(unittest.TestCase):
 
     def test_a_pick_that_reads_from_the_ssd_says_so(self):
         # #3425: 36 GB RAM + 16 GB VRAM - 5 GB is the 48 GB tier; about 8 GB of IQ3_XXS would come from the SSD
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         gpu = [{"index": 0, "name": "x", "vram_gb": 15.9, "usable": True, "vendor": "nvidia"}]
         r = s.recommend({"ram_gb": 36.0, "gpus": gpu, "cpu": {"avx2": True}})
         self.assertEqual((r["family"], r["model"]), ("qwen", "IQ3_XXS"))
@@ -751,7 +752,7 @@ class Helpers(unittest.TestCase):
 
     def test_3425_the_tiers_leave_5_gb_for_windows(self):
         # the reporter: RTX 5080 (16 GB) + 32 GB of RAM used to sum to 48 GB and get IQ3_XXS; now the 40 GB tier
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         gpu = [{"index": 0, "name": "x", "vram_gb": 15.9, "usable": True, "vendor": "nvidia"}]
         self.assertEqual(M.TIER_SYSTEM_RESERVE_GB, 5.0)
         r = s.recommend({"ram_gb": 31.9, "gpus": gpu, "cpu": {"avx2": True}})
@@ -790,7 +791,7 @@ class MacCatalog(unittest.TestCase):
 
     def hw(self, ram, macos="27.2", chip="Apple M4"):
         from strata_control import mac_fit
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         info = {"chip": chip, "ram_gb": float(ram), "macos": macos, "arm64": True, "clt": "", "perf_cores": 4}
         with mock.patch.object(M.sys, "platform", "darwin"), mock.patch.object(mac_fit, "mac_info", return_value=info):
             hw = s._hardware()
@@ -894,7 +895,7 @@ class MacCatalog(unittest.TestCase):
         self.assertEqual(args[args.index("--vision") + 1], "no")
 
     def test_a_pc_does_not_look_at_the_mac_marker(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         s.dsv41_engine_exe = lambda: self.engine(False)
         hw = {"ram_gb": 128, "gpus": [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}], "cpu": {"cores": 16}}
         rows = [x for f in s.model_table(hw) if f["family"] == "deepseek41" for x in f["sizes"]]
@@ -985,7 +986,7 @@ class MacCatalog(unittest.TestCase):
             M.Tools(s).install_plan("deepseek41", "IST-DAS-2.25bpw", None, "yes", None, None, None, None, None, None, None, None)
 
     def test_a_pc_is_unchanged(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         r = s.recommend({"ram_gb": 96, "gpus": [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}],
                          "cpu": {"avx2": True}})
         self.assertEqual((r["family"], r["model"]), ("qwen", "IQ3_S"))
@@ -994,7 +995,7 @@ class MacCatalog(unittest.TestCase):
 
 class MixedGraphics(unittest.TestCase):
     def test_an_integrated_amd_gpu_beside_an_nvidia_card_is_not_offered(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         S = s.setup_module()
         nv = [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.8, "arch": "120", "driver": "580.95"}]
         igpu = [{"index": 0, "name": "AMD Radeon Graphics", "vram_gb": 0.5, "arch": "gfx1036", "uma": True}]
@@ -1016,7 +1017,7 @@ class MixedGraphics(unittest.TestCase):
     def test_two_gtx_1080_are_a_working_pc_on_the_cuda_12_engine(self):
         """#3655: Pascal cards were flagged 'not supported' and both started Off, so the app said no card was usable. When Pascal is all the PC has
         (and no AMD card), setup runs them with the CUDA 12 engine, and the hardware report now says so; a newer card keeps the old behaviour."""
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         S = s.setup_module()
         pascal = [{"index": 0, "name": "NVIDIA GeForce GTX 1080", "vram_gb": 8.0, "arch": "61", "driver": "581.15"},
                   {"index": 1, "name": "NVIDIA GeForce GTX 1080", "vram_gb": 8.0, "arch": "61", "driver": "581.15"}]
@@ -1073,7 +1074,7 @@ class MixedGraphics(unittest.TestCase):
 
     @mock.patch("strata_control.engine_component.status", lambda: {"usable": False})   # not this PC's installed (CUDA) engine
     def test_windows_lists_an_amd_card_and_not_the_integrated_radeon(self):
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         S = s.setup_module()
         cards = [{"index": 0, "name": "AMD Radeon RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201", "driver": "32.0.1"},
                  {"index": 1, "name": "AMD Radeon(TM) Graphics", "vram_gb": 0.5, "arch": "unknown (PCI 164E)", "driver": "32.0.1"}]
@@ -1090,7 +1091,7 @@ class MixedGraphics(unittest.TestCase):
         """QAGUI-STRIX 11-09 (APP-WIN item 3): the app's Load on a unified-memory chip uses the reserve setup would write (setup_config.UMA_WIN_RESERVE_MIB, G16)
         when the run config has none; the report carries it on a Windows gfx1151 only, from the same constant."""
         from strata_control import setup_config
-        s = M.Strata(HERE.parent)
+        s = M.Strata(TERMINAL)
         S = s.setup_module()
         strix = [{"index": 0, "name": "AMD Radeon(TM) 8060S Graphics", "vram_gb": 95.8, "arch": "gfx1151", "driver": "32.0.1", "uma": True,
                   "dedicated_gb": 64.0, "shared_gb": 31.8}]

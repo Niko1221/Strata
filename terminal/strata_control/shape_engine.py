@@ -226,7 +226,7 @@ def newest_version(shape: str, components: Path | None = None) -> str | None:
 
 
 def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False,
-         title: str | None = None, cuda_devices=None, allow_unified: bool = True) -> ec.EngineComponent:
+         title: str | None = None, cuda_devices=None, allow_unified: bool = True, cfg: dict | None = None) -> ec.EngineComponent:
     """The engine of `shape` for this PC (`ShapeEngineMissing` / `EngineIntegrityError` when there is none that can start)."""
     try:
         return ec.resolve(root(shape, components), backend=backend, full=full, component_id=component_id(shape), cuda_devices=cuda_devices)
@@ -243,7 +243,8 @@ def find(shape: str, components: Path | None = None, *, backend: str | None = No
             except ec.EngineMissing:
                 pass
             else:
-                if ec.family_args(main.exe, shape):
+                family = ec.nemochonk_dispatch(cfg) if shape == NEMOCHONK_SHAPE else shape
+                if ec.family_args(main.exe, family):
                     return main
         raise ShapeEngineMissing(shape, exc.reason, root(shape, components), problems=exc.problems, title=title) from None
 

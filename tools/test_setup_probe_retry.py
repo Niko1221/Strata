@@ -10,7 +10,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "terminal"
 sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
 

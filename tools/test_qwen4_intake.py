@@ -444,7 +444,7 @@ class LiveHuggingFace(unittest.TestCase):
 
 # ================================================================================================ the tables against the sources
 def _read(rel: str) -> str:
-    return (ROOT.parent / "engine" / rel).read_text(encoding="utf-8")
+    return (ROOT / "engine" / rel).read_text(encoding="utf-8")
 
 
 def _ints(text: str, pat: str) -> set[int]:
@@ -588,7 +588,7 @@ class TablesMatchTheSources(unittest.TestCase):
 
 def serve_template_hash() -> str:
     import hashlib
-    return hashlib.sha256((ROOT / "serve" / "chat_template.jinja").read_bytes()).hexdigest()
+    return hashlib.sha256((ROOT / "terminal" / "serve" / "chat_template.jinja").read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":

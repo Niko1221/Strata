@@ -1,6 +1,6 @@
 ## Hakua 0.13.1 Windows (unpublished integration candidate)
 
-Current upstream documentation reference (app and Terminal 0.2.36, Control 0.1.87, engines 0.1.87).
+Current upstream documentation reference (app and Terminal 0.2.37, Control 0.1.89, engines 0.1.89).
 These are upstream versions, not Hakua build or installer versions.
 
 The app, Terminal, Control and native engines use the release number in `VERSION`.

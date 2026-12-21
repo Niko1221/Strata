@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
+sys.path.insert(0, str(ROOT / "tools" / "packaging"))
 import build_cuda_windows as B  # noqa: E402
 
 CUDA13 = Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0")
@@ -45,9 +45,9 @@ class ConfigureLine(unittest.TestCase):
         # the engine (Windows, Linux) and the Windows picture reader: package_engine.py refuses a reader that does not cover the engine
         want = ";".join(str(a) for a in B.VARIANTS["cuda12"][1])
         self.assertEqual(want, "60;61;70;75;80;86;120;89")
-        linux = (ROOT.parent / "tools" / "packaging" / "build_cuda_linux.sh").read_text(encoding="utf-8")
+        linux = (ROOT / "tools" / "packaging" / "build_cuda_linux.sh").read_text(encoding="utf-8")
         self.assertIn("cuda12) archs=${ARCHS:-%s};" % want, linux)
-        bat = (ROOT.parent / "tools" / "packaging" / "build_vision_windows.bat").read_text(encoding="utf-8")
+        bat = (ROOT / "tools" / "packaging" / "build_vision_windows.bat").read_text(encoding="utf-8")
         self.assertIn('set "ARCHS=%s"' % want, bat)
 
     def test_extra_arguments_come_last_and_the_override_is_named(self):

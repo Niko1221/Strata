@@ -1,6 +1,6 @@
 // src/quant/arm/dot_neon.cpp - the NEON tier's dot-kernel table and Strata's optimised kernels for Q8_0, Q4_K, Q5_K and IQ4_XS.
 //
-// Compiled with -march=armv8.2-a+dotprod+fp16+i8mm (no SVE), GCC or Apple Clang (cmake/backends/quant.cmake).  The namespace neon holds the
+// Compiled with -march=armv8.2-a+dotprod+fp16 (no SVE, no i8mm), GCC or Apple Clang (cmake/backends/quant.cmake).  The namespace neon holds the
 // reference kernels dot_<N> (arm_dots.inc, with arm_helpers.inc and arm_tables.inc: included here, not part of this file) which are the bit oracles
 // of the four optimised kernels below.  The optimised kernels give the oracle's bits exactly: the integer sums are exact, and the float steps are
 // the oracle's, found by probing it (tests/clean_p2/neon_probe_*.cpp, neon_model_*.cpp):

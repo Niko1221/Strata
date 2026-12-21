@@ -10,7 +10,7 @@ import sys
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'tools'), str(ROOT / 'terminal')]
 from serve.server import StrataEngine, child_env
 from serve.frontend import ChatTemplate
 import strata_tokenizer as ST

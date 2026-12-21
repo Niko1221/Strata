@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "terminal"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent / "engine" / "metal"))
 import setup  # noqa: E402
@@ -423,7 +423,7 @@ class ControlMode(unittest.TestCase):
         self.assertEqual(cfg["tokenizer"], str(self.data / "packs" / "q2_0" / "tokenizer"))
         self.assertEqual(len(ran), 1, "only the pack is made (tools/iq_pack.py): no draft layer, no build")
         self.assertTrue(ran[0][1].endswith("iq_pack.py"))
-        self.assertFalse((ROOT / "build-metal").exists() and any((ROOT / "build-metal").glob("*.stamp")))
+        self.assertFalse(M.BUILD_DIR.exists() and any(M.BUILD_DIR.glob("*.stamp")))
 
     def test_a_model_without_a_draft_layer_is_said_on_a_streaming_mac_too(self):
         # a feed model whose entry says "drafter: none" (mac_fit's no_mtp) on a Mac that streams (no draft layer there anyway): the model

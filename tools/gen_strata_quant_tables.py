@@ -19,7 +19,7 @@ import sys
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-HEADER = (ROOT if (ROOT / "third_party").is_dir() else ROOT.parent / "engine") / "third_party" / "strata-ggml" / "ggml" / "src" / "ggml-common.h"   # the reference (test oracle)
+HEADER = (ROOT if (ROOT / "third_party").is_dir() else ROOT / "engine") / "third_party" / "strata-ggml" / "ggml" / "src" / "ggml-common.h"   # the reference (test oracle)
 OUT = ROOT / "tools" / "strata_quant_tables.py"
 
 #: (C name, element bytes, signed) -> the name in the module

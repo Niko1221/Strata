@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NEW = ROOT.parent / "engine" / "include" / "strata" / "quant" / "strata-quant-common.h"
-OLD = ROOT.parent / "engine" / "third_party" / "ggml" / "ggml-common.h"
+NEW = ROOT / "engine" / "include" / "strata" / "quant" / "strata-quant-common.h"
+OLD = ROOT / "engine" / "third_party" / "ggml" / "ggml-common.h"
 
 
 class QuantHeaderNames(unittest.TestCase):
@@ -26,21 +26,21 @@ class QuantHeaderNames(unittest.TestCase):
         old = [ln for ln in OLD.read_text(encoding="utf-8").splitlines() if not ln.startswith("//") and ln.strip()]
         self.assertEqual(old, ['#include "../../include/strata/quant/strata-quant-common.h"'])
         # the SYCL build takes the shared header (sycl/CMakeLists.txt: ${STRATA_ROOT}/third_party/ggml), not a migrated copy of its own
-        self.assertFalse((ROOT.parent / "engine" / "sycl" / "third_party" / "ggml").exists(), "sycl/third_party/ggml is a dpct output copy no build reads")
-        self.assertIn("${STRATA_ROOT}/third_party/ggml", (ROOT.parent / "engine" / "sycl" / "CMakeLists.txt").read_text(encoding="utf-8"))
+        self.assertFalse((ROOT / "engine" / "sycl" / "third_party" / "ggml").exists(), "sycl/third_party/ggml is a dpct output copy no build reads")
+        self.assertIn("${STRATA_ROOT}/third_party/ggml", (ROOT / "engine" / "sycl" / "CMakeLists.txt").read_text(encoding="utf-8"))
 
     def test_the_metal_runtime_reads_the_new_name_and_the_old_one_second(self):
-        rp = (ROOT.parent / "engine" / "metal" / "src" / "resource_path.h").read_text(encoding="utf-8")
+        rp = (ROOT / "engine" / "metal" / "src" / "resource_path.h").read_text(encoding="utf-8")
         self.assertIn("resource2", rp)
-        rt = (ROOT.parent / "engine" / "metal" / "src" / "mtl_rt.mm").read_text(encoding="utf-8")
+        rt = (ROOT / "engine" / "metal" / "src" / "mtl_rt.mm").read_text(encoding="utf-8")
         self.assertIn('resource2("STRATA_GGML_COMMON", "strata-quant-common.h", "ggml-common.h", STRATA_GGML_COMMON_DEFAULT)', rt)
-        cm = (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
+        cm = (ROOT / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("${STRATA_ROOT}/include/strata/quant/strata-quant-common.h", cm)
 
     def test_the_repo_mac_qwen_package_script_stages_the_real_header_under_both_names(self):
         """packaging/mac/build_engine.sh is the repo version of the release scripts' Mac stage (rel213/scripts/mac_rel213.sh copied third_party/ggml/ggml-common.h,
         which is only a forwarder now: staged like that the Metal kernels would have no block layouts)."""
-        sh = (ROOT.parent / "tools" / "packaging" / "mac" / "build_engine.sh").read_text(encoding="utf-8")
+        sh = (ROOT / "tools" / "packaging" / "mac" / "build_engine.sh").read_text(encoding="utf-8")
         self.assertIn('QUANT=engine/include/strata/quant/strata-quant-common.h', sh)
         self.assertIn('cp "$QUANT" "$STAGE/metal/strata-quant-common.h"', sh)
         self.assertIn('cp "$QUANT" "$STAGE/metal/ggml-common.h"', sh)

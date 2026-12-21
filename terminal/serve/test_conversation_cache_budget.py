@@ -89,6 +89,18 @@ class EngineArgsBudget(unittest.TestCase):
                 out = server.engine_args(cfg, "strata", announce=False)
                 self.assertNotIn("--conversation-cache-mib", out, out)
 
+    def test_relative_model_paths_use_cfg_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            trunk = root / "rel.gguf"
+            with open(trunk, "wb") as h:
+                h.truncate(2 * (1 << 20))
+            cfg = {"cwd": str(root), "args": ["--native", "rel.gguf", "--max-context", "8192"]}
+            with mock.patch.object(C, "host_ram_mib", return_value=(64 * GIB, 48 * GIB)):
+                with mock.patch.object(C, "model_mib", wraps=C.model_mib) as spy:
+                    self.args(cfg)
+            self.assertEqual(spy.call_args.kwargs.get("cwd"), str(root))
+
 
 if __name__ == "__main__":
     unittest.main()

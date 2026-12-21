@@ -88,6 +88,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     red_o[rg][col] = o;
     __syncthreads();
     float oc = 0.0f, sq_part = 0.0f;
+    // Prefetch RMSNorm gamma and output gate z into registers before the reduction
+    // barrier to hide L2/DRAM latency behind the warp/block sum (100% bitwise identical).
+    const float g_col = (rg == 0) ? __ldg(gamma + col) : 0.0f;
+    const float zz = (rg == 0) ? __ldg(z + head * S + col) : 0.0f;
     if (rg == 0) {
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
         sq_part = oc * oc;
@@ -99,10 +103,9 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
         const float scale = rsqrtf(ss / (float) S + eps);
-        const float zz = z[head * S + col];
         float out_y;
-        if constexpr (SILU) out_y = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-        else out_y = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        if constexpr (SILU) out_y = oc * scale * g_col * (zz / (1.0f + __expf(-zz)));
+        else out_y = oc * scale * g_col * (1.0f / (1.0f + __expf(-zz)));
         y[head * S + col] = out_y;
         if constexpr (CHECK_FINITE) {
             if (!isfinite(out_y)) nonfinite = true;
@@ -129,7 +132,7 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_kernel(
     const int col4 = threadIdx.x;  // 0..31
     const int rg = threadIdx.y;    // 0..7
     const int tid = rg * 32 + col4;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     if (tid < 32) {
         reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + qh * S) + tid);
         reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + qh * S) + tid);
@@ -261,7 +264,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_kernel(
     const int col = threadIdx.x;
     const int rg = threadIdx.y;
     const int tid = rg * S + col;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     float s[RPG];
     float* base = state + ((size_t)(rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t)h_v * S;
@@ -501,7 +504,7 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_batch_kernel(
     const int col4 = threadIdx.x;
     const int rg = threadIdx.y;
     const int tid = rg * 32 + col4;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     float4 s[RPG4];
     float4* base = reinterpret_cast<float4*>(state + ((size_t)(rg * RPG4) * h_v + head) * S) + col4;
     const size_t row_stride4 = ((size_t)h_v * S) >> 2;

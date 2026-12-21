@@ -10,9 +10,23 @@ Linux and Windows are not touched. A test that wants darwin or arm64 patches it 
 import platform
 import sys
 from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
 import pytest
+
+# Root tools import the Terminal's setup and server modules.
+# Put the root tool directory first so both trees keep their own helpers.
+_REPO = Path(__file__).resolve().parents[1]
+_TERMINAL = _REPO / "terminal"
+sys.path[:0] = [str(_REPO / "tools"), str(_REPO), str(_TERMINAL)]
+
+# Reuse the Terminal's temporary settings, network guard and fixtures in
+# this separate pytest process before any test imports setup.
+from terminal.conftest import (  # noqa: E402,F401
+    _fresh_host_memory, _launch_keeps_no_feed_in_tests, _no_language_of_the_box,
+    _no_network, pytest_configure, pytest_terminal_summary,
+)
 
 LINUX_VIEW = ("setup", "strata_mcp")
 

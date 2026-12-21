@@ -133,9 +133,13 @@ def bare_vision(args: list) -> list:
 
 
 def draft_layer_off(cfg: dict) -> bool:
-    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off`."""
+    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off` (unless `"drafting": "dflash2"` explicitly chose DFlash2 over MTP)."""
     from strata_control import draft_layer, qwen4_family
-    return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
+    if draft_layer.is_off(cfg):
+        return True
+    if str((cfg or {}).get("drafting") or "").strip().lower() == "dflash2":
+        return False
+    return str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
 def mmproj_gone(cfg: dict) -> bool:
@@ -292,23 +296,27 @@ def auto_plain_cfg(cfg: dict, announce: bool = True) -> dict:
 
 
 def amd_main_cpu_reader(cfg: dict, announce: bool = False) -> dict:
-    """AMD (hip), 0.2.34 X3: a saved Qwen4 `.strata` tier on the main `strata` route whose "vision" section asks for the GPU reader ("gpu": true) reads on the CPU
-    (qwen4_family.MAIN_ROUTE_CPU_READER): "gpu" false and the CPU `strata-vision` (cpu_reader_of; a "cpu_exe" setup wrote is dropped).  Before, the plain
-    `strata-vision --gpu` failed at every start ("no GPU backend for the own tower") and the server fell back to the CPU with a note.  Any other config: cfg itself."""
+    """AMD (hip), #10504: a saved Qwen4 `.strata` tier on the main `strata` route whose "vision" section explicitly names `strata-vision-hip` with "gpu": true
+    keeps GPU vision (e.g. >= 24 GB / UMA cards like R9700 & Strix Halo, or explicit `--vision gpu`).  Only a legacy config that asks for "gpu": true on the
+    CPU-only `strata-vision` binary (which has no GPU tower on AMD and would fail at start) is downgraded cleanly to "gpu": false."""
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return cfg
     from strata_control import qwen4_family
     vis = cfg.get("vision")
     be = str(cfg.get("backend") or "cuda").strip().lower()
-    if be != "hip" or not isinstance(vis, dict) or vis.get("gpu") is not True or qwen4_family.main_reader_kind(be) != "cpu":
+    if be != "hip" or not isinstance(vis, dict) or vis.get("gpu") is not True:
         return cfg
     if not qwen4_family.is_main_converted_config(cfg, list(cfg.get("args") or [])):
+        return cfg
+    exe_str = str(vis.get("exe") or "")
+    exe_stem = Path(exe_str).stem.lower() if exe_str else ""
+    if exe_stem.endswith("strata-vision-hip"):
         return cfg
     new = {k: v for k, v in vis.items() if k not in ("gpu", "cpu_exe", "elastic")}
     new["exe"] = qwen4_family.cpu_reader_of(vis.get("exe"))
     new["gpu"] = False
     if announce:
-        print("[strata] Qwen4-35B-A3B: pictures are read on the processor on AMD for now (the picture reader on the card comes with a later update)", flush=True)
+        print("[strata] Qwen4-35B-A3B: legacy CPU strata-vision reader switched from gpu=true to CPU (use strata-vision-hip for GPU vision on AMD)", flush=True)
     return {**cfg, "vision": new}
 
 
@@ -341,7 +349,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = args[:i] + ["--kv-grow"] + args[i:]
     elif not main_conv and qwen4_family.is_gguf_build(build) and "--kv-grow" not in args and qwen4_family.gguf_kv_grow(be):
         # R9700-DEC: a GGUF config written before the GGUF builds grew their K/V (qwen4_family.gguf_kv_grow): the K/V grows on the card instead of streaming to RAM
-        args = qwen4_family._with_kv_grow(_without(args, ("--kv-resident",)))
+        # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) is requested, because the engine disables --kv-grow under --batch!
+        is_multi_slot = ("--batch" in args) or (int(cfg.get("parallel") or 1) >= 2)
+        if not is_multi_slot:
+            args = qwen4_family._with_kv_grow(_without(args, ("--kv-resident",)))
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
@@ -372,6 +383,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     df2_active = any(args[i] == "--draft" and i + 1 < len(args) and args[i + 1] == "dflash2" for i in range(len(args)))
+    if not mtp and main_conv and not draft_layer_off(cfg) and not df2_active and "--pack" in args[:-1]:
+        # #10362: recover existing main/<tier>/mtp/rt runtime on disk if an upgraded/Docker config omitted qwen4_mtp
+        cand = Path(str(args[args.index("--pack") + 1])).parent / "mtp" / "rt"
+        if cand.is_dir() and qwen4_family.mtp_files_missing(cand, main=True) is None:
+            mtp = str(cand)
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
         if df2_active:
@@ -419,13 +435,37 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
+            if gguf:
+                from strata_control import user_args
+                # Only an explicit depth overrides the sidecar. The generated plain --spec 2 is not a choice.
+                for group in user_args.groups(user_args.capture(cfg)):
+                    if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+                        spec_k = int(group[1])
+            min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
+                                                 min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None,
                                                  main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)
+            # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
+            if gguf and "--batch-mtp" not in args:
+                from strata_control import user_args
+                if "--batch-mtp" in user_args.capture(cfg):
+                    args.append("--batch-mtp")
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            if "--mtp-draft-vocab" not in args:
+                from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
+                choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
+                vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
+                if vocab is not None and vocab.is_file():                           # the shipped subset the config names
+                    args += ["--mtp-draft-vocab", str(vocab)]
+                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
+                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                    if vocab is not None:
+                        args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default
             if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
@@ -550,15 +590,26 @@ def memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: 
 def windows_card_gib(cfg: dict | None) -> float | None:
     """The video memory (GiB) of the discrete card this Windows start uses: NVIDIA from nvidia-smi, AMD from the display adapters' memory size; None when it cannot be read."""
     backend = str((cfg or {}).get("backend") or "cuda").lower()
+    gpus = (cfg or {}).get("gpu")
+    device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
     try:
         from strata_control import engine_component, qwen4_family
         if backend == "hip":
             adapters = engine_component.windows_display_adapters()
-            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            amd_cards = engine_component.windows_amd_cards(adapters)
+            devices = {c.get("device") for c in amd_cards}
             sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            if len(amd_cards) > 1:
+                try:
+                    from serve.telemetry import windows_amd_cards as hip_ordered_amd_cards
+                    exe = (cfg or {}).get("exe")
+                    ordered = hip_ordered_amd_cards(exe=exe if isinstance(exe, str) and not engine_component.is_reference(exe) else None)
+                    idx = device if device is not None else 0
+                    if 0 <= idx < len(ordered) and ordered[idx].get("vram_bytes"):
+                        return float(ordered[idx]["vram_bytes"]) / (1 << 30)
+                except Exception:  # noqa: BLE001 - fall back to max(sizes)
+                    pass
             return max(sizes) if sizes and max(sizes) > 0 else None
-        gpus = (cfg or {}).get("gpu")
-        device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
         return qwen4_family.card_vram_gib(device)
     except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
         return None

@@ -50,3 +50,11 @@ Windows 用候補の配布物を確認してから `docs/data/hakua-v0.13.1.SHA2
 
 - `c404380f2` の両OSで、Q4 Lite 形状のときだけ作成される zstd デコーダーに、統合版の .strata リーダーが依存する問題を確認した。共有リーダーとデコーダーの条件を拡張し、形状固有のカーネルは Q4 Lite に限定したままにする。
 - Control は通常の専用コンポーネントと利用者が明示した実行ファイルを尊重する。統合版を使うときは通常のファミリー列挙とセレクター経由の回答を照合する。旧版との違いを扱う模擬試験8件に合格。
+
+## v0.2.37 の3-way統合
+
+- [上流リリース](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) のコミットは `7c98495a367b22cd968bb46f0a474058dbaf377b`。共通祖先は `5e99cab09deed62e2628d2b5a710dfe99cee9ab8`。Hakua 側は `8fc9f91e4d1954f407291efbcdb273e24bf3262a`。別の作業ツリーで Git の3-way統合結果から競合60ファイルを処理した。
+- Qwen4 の更新、共有 KV、バッチ処理、Zen 3、ストリーミング、古い設定の更新を取り込み、専用パック、ネイティブキャッシュ、GPU ロール、独自の投機実行幅、停止時の状態管理を残した。構成の読み取り先と履歴情報を合わせた設定台帳は 2,670 項目。設定保存時は利用者の明示指定を優先する。
+- 上流とローカルで同名だった Q8_0 をファミリー別に管理する。Unsloth の6シャードと Qwen4 Lite の2シャードを混同しない。OS 用の24 GiBの余裕を維持し、公称 RAM の補正は上流のロジックを使う。
+- [HF モデルカード](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF/commit/9d19b2301ffdac5fcff928a1275d0b0c9941c921) と [課題別の履歴探索データ](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF/blob/main/benchmarks/ngram.json) に DSV4.1-Flash-1214 の DSE1 利用を明記した。重みの変更はない。
+- Windows と Ubuntu の CUDA 統合エンジンを Flash-Next と Q4 Lite の形状別に構成する。NemoChonk の GGUF と NCX 専用パックは異なる読み込み先を用いる。先行ビルドで発生した Ubuntu の Inkling リンク順と CPU 版 NemoChonk 検査の量子化ライブラリ依存を修正した。

@@ -1272,7 +1272,7 @@ __dpct_inline__ void coupled_merge_kernel(
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
-    if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
+    if (p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)) {   // never launched for greedy requests; the argmax, defensively
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
         sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, ex, prob);
@@ -1487,7 +1487,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             ? (unsigned)((n_vocab + 31) / 32) *
                   sizeof(unsigned) // the penalty bitmap
             : 0;
-    if (p.greedy || p.temperature <= 0.0f) {
+    if (p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)) {
         // Without penalties (shmem == 0: no window) on sm_90+, a cluster of CTAs per token - the same token; see
         // `sampler_greedy_cluster_kernel`.  STRATA_ARGMAX_MULTI=0: always the one-block kernel.
         static const bool multi = [] {

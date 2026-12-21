@@ -222,7 +222,7 @@ def _run(args):
         raise ValueError("Unexpected Muse BOS mapping")
     stops = {meta.get("tokenizer.ggml." + name + "_token_id") for name in ("eos", "eot")}
     cmd = engine_command(args, engine, model, selected)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=muse.deepseek.worker_environment(),
                             encoding="utf-8", bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         if not proc.stdout.readline().startswith("READY "):

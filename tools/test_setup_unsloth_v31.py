@@ -17,13 +17,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 import unsloth_v31_fixture as FX  # noqa: E402
 from test_setup_unsloth import Base, FakeGGUF  # noqa: E402
 
-DOC = FX.load()
+DOC = FX.load(ROOT / "terminal" / "tests" / "fixtures" / "unsloth_v31" / "headers.json.gz")
 REV31 = "d96201194f103c906994f283f504209dc8d2a10c"
 REV_OLD = "38bb39ee97821de2c9009abb7e93950eec396e66"
 NEW = ["UD-IQ1_M", "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31"]

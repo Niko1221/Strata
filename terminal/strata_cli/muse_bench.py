@@ -246,7 +246,7 @@ def completion(stdout, tokenizer, count):
 
 def cards(engine, selector, *, env=None):
     result = subprocess.run([str(engine), "--list-devices"], capture_output=True, text=True,
-                            check=True, timeout=45, errors="replace", env=env)
+                            check=True, timeout=45, errors="replace", env=deepseek.worker_environment(env))
     visible = {}
     for line in (result.stdout + result.stderr).splitlines():
         match = re.fullmatch(r"device (\d+): (.+) \(sm_\d+\) PCI ([\da-fA-F:.]+)", line.strip())
@@ -273,7 +273,7 @@ def gpu_flags(args):
     if args.gpus:
         return ["--gpus", args.gpus]
     devices = subprocess.run([str(args.engine.resolve(strict=True)), "--list-devices"],
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, timeout=30, env=deepseek.worker_environment())
     lines = (devices.stdout + devices.stderr).splitlines()
     ids = [str(i) for i in range(2) if any(s.startswith(f"device {i}:") for s in lines)]
     if len(ids) == 2:
@@ -380,7 +380,7 @@ def _run(args):
                 raise ValueError("Text must contain 1 to 8192 tokens")
             request = "GEN 32 temperature=0 " + ",".join(map(str, ids)) + "\n"
         proc = subprocess.run(cmd, input=request, text=True,
-                              stdout=subprocess.PIPE, timeout=1800, check=True)
+                              stdout=subprocess.PIPE, timeout=1800, check=True, env=deepseek.worker_environment())
         result = (parse_result(proc.stdout) if args.prompt is None
                   else completion(proc.stdout, tokenizer, len(ids)))
         result["device_args"] = flags

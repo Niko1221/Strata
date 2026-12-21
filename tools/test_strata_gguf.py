@@ -47,7 +47,7 @@ QUANT_TYPES = ("BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1")
 
 
 def load_gguf_py():
-    for c in (os.environ.get("STRATA_GGUF_PY"), ROOT.parent / "engine" / "third_party" / "strata-gguf-py"):
+    for c in (os.environ.get("STRATA_GGUF_PY"), ROOT / "engine" / "third_party" / "strata-gguf-py"):
         if c and (Path(c) / "gguf" / "__init__.py").is_file():
             if str(c) not in sys.path:
                 sys.path.insert(0, str(c))

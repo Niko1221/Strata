@@ -230,7 +230,7 @@ def family_from_engine(path: Path) -> tuple[str | None, dict]:
     programs = _engine_programs()
     hint = family_from_hints(Path(path).name, 0)
     programs.sort(key=lambda item: item[0] != hint)
-    dispatch = {INKLING: "inkling2", HY4: "hy4", LING32: "ling32", NEMOCHONK: "nemochonk"}
+    dispatch = {INKLING: "inkling2", HY4: "hy4", LING32: "ling32", NEMOCHONK: "ncx"}
     for family, exe in programs:
         if exe.name.lower() in ("strata", "strata.exe"):
             facts = parse_info(_run_info(exe, Path(path), family=dispatch.get(family)))

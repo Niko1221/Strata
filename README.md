@@ -2,14 +2,11 @@
 
 > The Windows build `Strata-0.13.1-windows-x64-setup.exe` is an unpublished test candidate.
 
-## Windows build and upstream changes
+## Windows and Ubuntu with CUDA
 
-Hakua uses one version for the app, Terminal, Control and native engines. The three-way merge
-uses [Strata v0.2.36.1](https://github.com/Niko1221/Strata/releases/tag/v0.2.36.1)
-and its [v0.2.36 app and Terminal](https://github.com/Niko1221/Strata/releases/tag/v0.2.36).
-Find model packs and hardware requirements in the [model list](docs/MODELS.md),
-[NemoChonk guide](docs/NEMOCHONK.md) and [upstream setup guide](docs/INSTALL.md).
-The local tests below cover the listed devices and builds only.
+Hakua combines the [Strata v0.2.37 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
+
+Run `strata.exe --families` on Windows or `./strata --families` on Ubuntu. Pass one of the reported names to `--family`. NemoChonk uses `nemochonk` for GGUF files and `ncx` for its .strata packs. Qwen4 Lite requires a build that reports `q4_lite` for `--geometry`. The Windows distribution does not include model weights.
 
 ## Local Windows CUDA build
 
@@ -49,6 +46,17 @@ All [12,181 output IDs](docs\bench-results\muse-20261222/generated-ids.json) inc
 2,293 output tokens at 23.44 tok/s decode. A white bird with a long orange bill sits on a red bicycle. Both wheels are visible. The front basket floats beside the handlebars. The SVG contains 76 elements.
 
 [SVG](docs/bench-results/muse-20261222/pelican.svg) · [Raw response](docs/bench-results/muse-20261222/pelican-raw.txt)
+
+### DSV4.1 Flash 1214 n-gram proposals
+
+Both Dense and MoE-4 used [the DSV4.1 Flash 1214 DSE1 hash](engine/src/muse_glimmer/muse_dse1.hpp) via [Qwen4’s C implementation](tools/ds4_to_qwen4_engram/d4q4_qwen4_ngram.h). The index contains only the Muse token history of the current request. The runtime checks the exact ID sequence and asks Muse to verify continuations. This step needs no DeepSeek weights or tokenizer.
+
+| Task | Verification batches | Predictions returned by verification |
+| --- | ---: | ---: |
+| Pagoda | 1,326 | 2,818 |
+| Pelican on a bicycle | 422 | 1,446 |
+
+Each row describes one run per model. These counters do not establish an acceptance rate or speedup. Lookup was off for the separate 64-position perplexity measurement.
 
 ### Load DeepSeek V4.1 Flash 1214 from Muse MoE
 
@@ -124,54 +132,15 @@ python tools/hakua/muse_moe4_split.py --restore shards/model.split.json restored
 
 The CUDA candidates for Muse, Q38 and the NemoChonk reference runner can select a single token on the GPU. Set the corresponding environment variable to `1` for the full-score baseline, then remove it to compare. Use `STRATA_MUSE_FULL_LOGITS`, `STRATA_Q38_FULL_LOGITS` or `STRATA_NEMO_FULL_LOGITS`. For Muse, set `STRATA_MUSE_SERIAL_PREFILL=1` to disable overlap between the two cards. Compare token IDs with the same prompts before timing. See [engine coverage](docs/GREEDY_READBACK.md).
 
-## Published Windows builds
+## Previous Windows downloads
 
-> **Hakua 0.13.0 is published as an unsigned Windows x64 manual release, and so is the 0.13.0a All-Engines all-in-one package.**
+[0.13.0 installer](https://github.com/zapabob/Strata/releases/tag/v0.13.0) · [0.13.0a CUDA bundle](https://github.com/zapabob/Strata/releases/tag/v0.13.0a) · [Installer checksum](docs/data/hakua-v0.13.0.SHA256SUMS)
 
-[English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
-
-![Hakua / はくあ · 0.12.6](docs/assets/strata_hakua_v0_12_6_banner.jpg)
-
-Hi, I’m Hakua (はくあ), the cat-eared guide in this Windows-focused fork of Strata. Want to chat locally or connect a coding assistant? Start with a model that fits your machine.
-
-## Windows x64 · manual installation only (unsigned)
-
-**Hakua 0.13.0 is published.** The [v0.13.0 release](https://github.com/zapabob/Strata/releases/tag/v0.13.0) has the Windows x64 setup and `SHA256SUMS`; the All-Engines packages of the 0.12.7 line are on [v0.12.7a](https://github.com/zapabob/Strata/releases/tag/v0.12.7a) and [v0.12.7b](https://github.com/zapabob/Strata/releases/tag/v0.12.7b), and the 0.13.0 All-in-One package on [v0.13.0a](https://github.com/zapabob/Strata/releases/tag/v0.13.0a).
-
-**The All-Engines all-in-one packages are published.** v0.12.7a and v0.12.7b carry the engine executables with the CUDA 13.5 runtime; v0.13.0a is the 0.13.0 All-in-One with the 0.1.84 engine component, the desktop installer and the portable ZIP.
-
-What this release adds:
-
-- **One engine for every family.** `strata.exe --families` prints `qwen4exp qwen35moe nemochonk muse-glimmer`. NemoChonk and Muse-Glimmer dispatch inside the one engine; the separate `strata-nemochonk` executable is gone.
-- **Muse-Glimmer 1.5 30B.** A new family: 52 blocks, 6656 hidden, 32 query and 2 KV heads at head size 128, RoPE 500000, three sliding-window layers (window 2048) to one full-attention layer, and soft-capped logits. On the tiny test model, the CUDA forward (C++20, CUDA 13.5) matches the CPU reference with a worst relative logit difference of 2.74e-09 on the RTX 5060 Ti (sm_120) and 2.79e-09 on the RTX 3080 (sm_86). Quantized matrices stay in their GGUF blocks through `iq_mmvq`: 0.00303 worst relative difference on the Q8_0/Q5_K fixture, on both cards. A real Q4_K model of 15.69 GB ran on both cards.
-- **Big models on smaller cards.** Muse-Glimmer and NemoChonk spread weights over VRAM, pinned RAM, RAM and an NVMe spill file. `--print-placement` shows the decision table: matrices, bytes, cost per GiB and modeled ms per token for each tier. The NemoChonk planner also prices a CPU lane. The prices come from measured tier costs: 25 GB/s over PCIe, 6 GB/s for a sequential NVMe read, and a CPU expert lane measured waiting 19.1 s per token while copies run.
-- **A first-load planner.** The shared knapsack planner chooses a placement once and saves it in `knapsack_profile.bin` beside the model. Later loads read it back; `STRATA_KNAPSACK_REFRESH=1` recomputes it.
-- **MXFP4 weights.** The CUDA quant kernels read ggml type 39 (MXFP4), with a software path for RTX 30 cards. The parity test found 0 bad values on the RTX 5060 Ti and on the RTX 3080, and dequantization is bit-exact for all 256 E8M0 exponent bytes.
-- **Model-file tools.** Streaming GGUF splitters cut DSV41 files into trunk, Engram and MTP parts (resumable) and NemoChonk files into dense, experts, shared, MTP and DFlash2 parts; `--delete-consumed` removes a shard once all its bytes are written. An exact dense-to-MoE expertifier turns a dense GGUF's feed-forward blocks into expert stacks for placement.
-- **Finding models.** `strata models remote` and the Models screen's "Browse HF Hub" dialog list Hugging Face GGUF repositories the engine can run. Nothing is downloaded; the list is cached.
-
-Also in this line:
-
-- Control 0.8.2 with hakua-memory 0.5.1, the latest PyPI release (Memory45 scopes and the Ebbinghaus schema the harness reads are unchanged from 0.4.0).
-- Irodori TTS for Windows v0.2.0, built from source at `208be31a` with clang 22.1.8 (the worker answers JSONL protocol 4).
-- The certified-KV planner in `strata::plan`: a plan is accepted only when `2 * joint bound` is below the margin observed on the recomputed table (the hypotheses of the Lean `KVReload` proofs). The production Qwen4 path still fetches every selected page.
-- Opt-in 16-expert routing from `research/moe-routing`: `moe_topk_select` and `moe_topk_denom` in the model config select more experts and may divide by the first N. The default stays 8 selected, divided by 8.
-- A CUDA 13.5 Windows engine built without ggml. llama.cpp is used only as an external oracle in tests, never linked or copied into the engine. It covers `sm_70` to `sm_121`: `sm_70`, `sm_86`, `sm_120` and `sm_121` have measured default switch tables of their own, and this Windows engine is built for `sm_86` and `sm_120`. On the PQ2 sweep (9 layouts, 8 repetitions each, exact Wilcoxon signed-rank test with Holm correction), the best layout `2x8x1` took 98.9 us on the RTX 5060 Ti against 214.7 us for the default `4x4x1`, and 91.0 us against 114.0 us on the RTX 3080 (p = 0.0078); four invalid layouts were excluded.
-- Volta (V100): CUDA 12 is the official engine. CUDA 13.5 works only through the community `volta-forever` workaround, which is unsupported (one user report, not independently reproduced).
-
-0.13.0 is a manual release: updates come from its release page, not from an automatic update feed. The [Hakua install guide](docs/HAKUA_INSTALL.md) still describes older versions.
-
-Before you install:
-
-1. Use only the Hakua 0.13.0 Windows x64 installer or portable ZIP. In PowerShell, replace the example filename in `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'`. Compare the full SHA-256 with the value published by Hakua for that file. Stop if the value is missing or differs.
-2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
-3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
-
-Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.36.
+These are earlier unsigned builds. Check the installer SHA-256 before starting an update. Keep your model files, settings and chat history separate from the program files.
 
 ## Desktop or terminal?
 
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.36](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.37](docs/INSTALL.md)
 
 With Strata Terminal installed, preview the plan before downloading anything. Check the GPU, free disk space and context size. The last command lists client connections; it does not start a server.
 
@@ -191,7 +160,7 @@ Choose a compatible pack. For local GGUF files, check the engine as well as the 
 
 ## Earlier work
 
-The illustration is from 0.12.6. That version described CUDA 13.5 and DeepSeek Q8_0 Engram streaming. The two-GPU chart below covers Qwen4 only. Neither establishes speed or hardware support for this release line.
+The earlier two-GPU chart below covers Qwen4 only.
 
 [Qwen4 · 2 GPU · **0.11.21**](docs/images/qwen4-v01121-2gpu-benchmark.jpg) · [Hakua](docs/HAKUA_RELEASE.md)
 

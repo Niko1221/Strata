@@ -26,6 +26,23 @@
 #include <set>
 #include <vector>
 
+#if defined(__linux__) && defined(__GLIBC__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// A MADV_WILLNEED hint cannot change a value, so on Linux with glibc the test counts the calls (#2281, #7930): this
+// definition replaces libc's madvise in this binary and passes every call on to the kernel.
+static std::atomic<long> g_willneed{0};
+extern "C" int madvise(void* addr, size_t len, int advice) noexcept {
+    if (advice == MADV_WILLNEED) g_willneed.fetch_add(1, std::memory_order_relaxed);
+    return (int) syscall(SYS_madvise, addr, len, advice);
+}
+#define PLE_HINTS_COUNTED 1
+#endif
+
 namespace ng = strata::ngram;
 namespace k = strata::kernels;
 using strata::platform::now_us;
@@ -128,10 +145,16 @@ void bf16_widening_is_exact() {
 /// and the type lookup all have to be right for every format, not only for IQ4_NL.
 uint32_t gguf_type_id(const char* name) {
     static const struct { const char* name; uint32_t id; } ids[] = {
-        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}, {"NVFP4", 24}};
+        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}, {"NVFP4", 24}, {"NGQ2", 24}};
     for (const auto& e : ids)
         if (std::strcmp(e.name, name) == 0) return e.id;
     return 0xFFFFFFFFu;
+}
+
+// NGQ2's codebook in the test tables and the golden check: 512 pairs, the first value of pair i is (i - 255.5) / 256
+float ngq2_test_codebook(int k) {
+    const int i = k / 2;
+    return k % 2 == 0 ? (float) ((i - 255.5) / 256) : (float) ((((i * 37) % 512) - 255.5) / 512);
 }
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
@@ -145,8 +168,9 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         return s;
     };
     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
-    const uint64_t n_kv = f.needs_scale ? 3 : 1;
-    std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(n_kv, 8);
+    const bool ngq2 = f.id == k::PleFormat::NGQ2;
+    const uint64_t n_kv = f.needs_scale ? 3 : ngq2 ? 2 : 1;
+    std::string head = "GGUF" + le(3u, 4) + le(ngq2 ? 2ull : 1ull, 8) + le(n_kv, 8);
     head += str("general.architecture") + le(8u, 4) + str("strata-ple");
     if (f.needs_scale) {
         const float scale = 0.75f;
@@ -155,15 +179,31 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         head += str("strata.ple.format") + le(8u, 4) + str(f.id == k::PleFormat::NVFP4 ? "nvfp4x16" : "f8_e4m3");
         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
+    if (ngq2) {
+        head += str("strata.ple.format") + le(8u, 4) + str("ngq2");
+    }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
-    head += le(f.id == k::PleFormat::NVFP4 ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+    head += le(f.id == k::PleFormat::NVFP4 || ngq2 ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
     head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
+    const auto align32 = [](uint64_t n) { return (n + 31) / 32 * 32; };
+    if (ngq2) {   // the codebook tensor, F32 [2, 512], right after the table the header claims
+        head += str("strata.ple.codebook") + le(2u, 4) + le(2ull, 8) + le(512ull, 8) + le(0u, 4);   // 0 = F32
+        head += le(align32((claimed_rows != 0 ? claimed_rows : (uint64_t) rows) * f.row_bytes), 8);
+    }
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
     std::vector<uint8_t> r(f.row_bytes);
     for (uint32_t i = 0; i < rows; ++i) {
         expected_row(i, f.row_bytes, r.data());
         out.write((const char*) r.data(), (std::streamsize) f.row_bytes);
+    }
+    if (ngq2) {   // after the rows actually written, so a lying header leaves a file whose sizes do not add up
+        const std::string pad(align32((uint64_t) rows * f.row_bytes) - (uint64_t) rows * f.row_bytes, '\0');
+        out.write(pad.data(), (std::streamsize) pad.size());
+        for (int i = 0; i < 1024; ++i) {
+            const float v = ngq2_test_codebook(i);
+            out.write((const char*) &v, 4);
+        }
     }
     out.close();
     return out ? path : std::string();
@@ -589,8 +629,172 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     std::filesystem::remove(path, rm_ec);
 }
 
+// #2281, #7930: gather_batch sends no row hints for a locked table, and keeps them on the threaded path (2048 rows
+// or more) for a table that --ple-io ram touched but could not lock, whose pages can be reclaimed. A plain mapping
+// gets them on both paths. The refused lock runs in a child with RLIMIT_MEMLOCK at 0, soft and hard, because open()
+// raises the soft limit to the hard one.
+void row_hints_follow_the_lock(const std::string& dir) {
+#ifdef PLE_HINTS_COUNTED
+    const auto vmlck_kb = [] {
+        long kb = -1;
+        if (std::FILE* s = std::fopen("/proc/self/status", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof line, s))
+                if (std::sscanf(line, "VmLck: %ld", &kb) == 1) break;
+            std::fclose(s);
+        }
+        return kb;
+    };
+    {   // ASan and TSan replace mlock with a call that locks nothing and returns 0
+        alignas(4096) static char page[4096];
+        const long vm0 = vmlck_kb();
+        if (vm0 >= 0 && mlock(page, sizeof page) == 0) {
+            const bool real = vmlck_kb() > vm0;
+            munlock(page, sizeof page);
+            if (!real) {
+                std::fprintf(stderr, "note: mlock locks nothing here (a sanitizer?), the row hints are not tested\n");
+                return;
+            }
+        }
+    }
+    const k::PleFormatInfo& fmt = k::ple_format_info(k::PleFormat::IQ4_NL);
+    const uint32_t rows = 512;   // 45 KiB: lockable under the 64 KiB RLIMIT_MEMLOCK of older kernels and Docker
+    const std::string path = write_format_table(dir, fmt, rows);
+    if (path.empty()) { CHECK(false, "cannot write the hint table"); return; }
+    const bool threaded = std::thread::hardware_concurrency() > 1;
+    // the row hints of one gather_batch of `tokens` tokens, whose values are checked too; -1 when it fails
+    const auto hints = [&](k::PleTable& t, size_t tokens) -> long {
+        std::vector<uint32_t> br(tokens * (size_t) k::PLE_N_HEADS);
+        for (size_t i = 0; i < br.size(); ++i) br[i] = (uint32_t) (i * 13 % rows);
+        std::vector<float> out(br.size() * k::PLE_HEAD_DIM, -12345.5f);
+        std::string err;
+        const long h0 = g_willneed.load();
+        if (!t.gather_batch(br.data(), tokens, out.data(), err)) return -1;
+        const long n = g_willneed.load() - h0;
+        std::vector<uint8_t> raw(fmt.row_bytes);
+        float ref[k::PLE_HEAD_DIM];
+        for (size_t i = 0; i < br.size(); ++i) {
+            expected_row(br[i], fmt.row_bytes, raw.data());
+            fmt.dequant(raw.data(), 1.0f, ref);
+            if (std::memcmp(out.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0) return -1;
+        }
+        return n;
+    };
+    const size_t small = 4, large = 2048 / k::PLE_N_HEADS;   // the small-batch path, the threaded path
+    k::PleIoOptions io;
+    io.mode = k::PleIo::Mmap;
+    io.lock = true;
+    std::string err;
+    std::string done;
+    // locked() must say what VmLck says: the table's pages are locked, or none are
+    const long table_kb = (long) ((uint64_t) rows * fmt.row_bytes / 1024);
+    const auto lock_is_true = [&](const k::PleTable& t, long vm0) {
+        const long vm = vmlck_kb();
+        return vm0 < 0 || (t.locked() ? vm >= vm0 + table_kb : vm == vm0);
+    };
+    k::PleTable t;   // one table, opened with the lock and then again without it (close() must drop the lock)
+    const long vm_before = vmlck_kb();
+    {
+        const long vm0 = vm_before;
+        CHECK(t.open(path, err, io), "open with the lock: %s", err.c_str());
+        CHECK(lock_is_true(t, vm0), "locked() %d, but VmLck went from %ld to %ld kB", (int) t.locked(), vm0, vmlck_kb());
+        if (!t.locked()) {
+            std::fprintf(stderr, "note: mlock refused (raise `ulimit -l`), a locked table is not tested\n");
+        } else {
+            const long a = hints(t, small), b = hints(t, large);
+            CHECK(a == 0 && b == 0, "a locked table: gather_batch made %ld and %ld row hints, not 0", a, b);
+            done = "none on a locked table";
+        }
+    }
+    {
+        t.close();
+        CHECK(!t.locked() && (vm_before < 0 || vmlck_kb() == vm_before), "closed: locked() %d, VmLck %ld kB, was %ld",
+              (int) t.locked(), vmlck_kb(), vm_before);
+        io.lock = false;
+        CHECK(t.open(path, err, io), "open without the lock: %s", err.c_str());
+        CHECK(!t.locked() && lock_is_true(t, vm_before), "opened without the lock: locked() %d, VmLck %ld kB, was %ld",
+              (int) t.locked(), vmlck_kb(), vm_before);
+        const long a = hints(t, small), b = hints(t, large);
+        CHECK(a > 0 && b > 0, "a mapped table: gather_batch made %ld and %ld row hints", a, b);
+        done += std::string(done.empty() ? "" : ", ") + "some on a mapped one";
+    }
+    t.close();
+    if (!threaded) {
+        std::fprintf(stderr, "note: one hardware thread, a refused lock on the threaded path is not tested\n");
+    } else {
+        std::fflush(nullptr);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            struct rlimit zero {};
+            if (::setrlimit(RLIMIT_MEMLOCK, &zero) != 0) ::_exit(10);
+            k::PleTable c;
+            k::PleIoOptions rio;
+            rio.mode = k::PleIo::Mmap;
+            rio.lock = true;
+            std::string e;
+            const long vm0 = vmlck_kb();
+            if (!c.open(path, e, rio)) ::_exit(11);
+            if (!lock_is_true(c, vm0)) ::_exit(14);
+            if (c.locked()) ::_exit(3);   // CAP_IPC_LOCK locks past the limit: nothing to test
+            const long b = hints(c, large);
+            ::_exit(b < 0 ? 12 : b == 0 ? 13 : 0);
+        }
+        int status = 0;
+        CHECK(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status), "the refused-lock child did not run");
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (code == 3) {
+            std::fprintf(stderr, "note: locked with RLIMIT_MEMLOCK at 0 (CAP_IPC_LOCK), a refused lock is not tested\n");
+        } else {
+            CHECK(code == 0, "a refused lock: %s", code == 13 ? "gather_batch made no row hints on the threaded path"
+                                                  : code == 12 ? "gather_batch failed or gave other values"
+                                                  : code == 14 ? "locked() does not say what VmLck says"
+                                                               : "the child could not set the limit or open the table");
+            if (code == 0) done += ", some on a table whose lock was refused (threaded path)";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (g_fail == 0) std::printf("ple row hints (Linux): %s: OK\n", done.c_str());
+#else
+    (void) dir;
+#endif
+}
+
+/// NGQ2 against an independent decoder (numpy, the checkpoint's reference decoder) on one fixed row with the test
+/// codebook, which the round trip above has installed: 8 values (the wrap of the state window included) and an
+/// FNV-1a hash of all 160 bit patterns.
+void ngq2_golden() {
+    uint8_t row[k::PLE_ROW_BYTES_NGQ2];
+    constexpr int sb = k::PLE_ROW_BYTES_NGQ2 - 2;   // symbol bytes: 40 (Flash-Next), 32 (q4_lite)
+    for (int i = 0; i < sb; ++i) row[i] = (uint8_t) ((i * 29 + 7) & 255);
+    row[sb] = 0x9A;   // gain bf16 0x3E9A = 0.30078125
+    row[sb + 1] = 0x3E;
+    float out[k::PLE_HEAD_DIM];
+    k::ple_format_info(k::PleFormat::NGQ2).dequant(row, 1.0f, out);
+    uint32_t bits[k::PLE_HEAD_DIM];
+    std::memcpy(bits, out, sizeof bits);
+    // the values for both row widths the geometries have (the same row bytes and codebook, numpy's decoder)
+    struct At { int j; uint32_t want; };
+    constexpr bool flash = k::PLE_HEAD_DIM == 160;
+    static_assert(k::PLE_HEAD_DIM == 160 || k::PLE_HEAD_DIM == 128, "NGQ2 golden: no golden row for this PLE_HEAD_DIM");
+    const At at160[] = {{0, 0xbe310000u}, {1, 0x3dbc0000u}, {2, 0x3dac0000u}, {3, 0xbd790000u},
+                        {78, 0xbd4d0000u}, {79, 0xbd030000u}, {158, 0xbc950000u}, {159, 0xbd3f0000u}};
+    const At at128[] = {{0, 0xbc820000u}, {1, 0xbb540000u}, {2, 0xbe4a0000u}, {3, 0xbd2c0000u},
+                        {62, 0x3d2b0000u}, {63, 0xbe110000u}, {126, 0xbc9f0000u}, {127, 0xbd8c0000u}};
+    for (int i = 0; i < 8; ++i) {
+        const At& e = flash ? at160[i] : at128[i];
+        CHECK(bits[e.j] == e.want, "NGQ2 golden: value %d is %08x, not %08x", e.j, bits[e.j], e.want);
+    }
+    uint32_t h = 2166136261u;
+    for (uint32_t w : bits) h = (h ^ w) * 16777619u;
+    const uint32_t want_h = flash ? 0x21b17e45u : 0x307837c5u;
+    CHECK(h == want_h, "NGQ2 golden: hash %08x, not %08x", h, want_h);
+    if (g_fail == 0) std::printf("ngq2 golden row vs the numpy decoder: OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir) {
     ram_decode_batch_matches_mmap(dir);
+    row_hints_follow_the_lock(dir);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
@@ -600,12 +804,14 @@ void all_formats_round_trip(const std::string& dir) {
     for (int i = 0; i < k::ple_format_count(); ++i) {
         const k::PleFormatInfo& f = k::ple_formats()[i];
         CHECK((int) f.id == i, "%s: the table is not in PleFormat order", f.name);
-        // NVFP4 and F8_E4M3 are both I8 bytes: the type finds the FP8 entry, `strata.ple.format` picks NVFP4 in PleTable::open
-        const k::PleFormatInfo* want = f.id == k::PleFormat::NVFP4 ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
+        // NVFP4, NGQ2 and F8_E4M3 are all I8 bytes: the type finds the FP8 entry, `strata.ple.format` picks the others in PleTable::open
+        const bool marked = f.id == k::PleFormat::NVFP4 || f.id == k::PleFormat::NGQ2;
+        const k::PleFormatInfo* want = marked ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
         CHECK(k::ple_format_for_type(f.gguf_type) == want, "%s: type lookup", f.name);
         format_round_trip(dir, f, 2000);
     }
     CHECK(k::ple_format_for_type("Q6_K") == nullptr, "Q6_K must not be a PLE format");
+    ngq2_golden();
     if (g_fail == 0) {
         std::printf("ple formats, both readers vs their dequantizers:");
         for (int i = 0; i < k::ple_format_count(); ++i) std::printf(" %s", k::ple_formats()[i].name);
@@ -766,6 +972,56 @@ int selftest(const std::string& dir, uint32_t rb) {
         check_rows(rd, rows, N, rb, "keep-alive, caller thread");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(rd.snapshot().keepalive_reads == 0, "keep-alive without the worker thread");
+    }
+    // Regression: a re-open that opens the file but fails the size check must not wait forever in close() for reads of
+    // the previous open (close() kept max_inflight, so its drain loop waited on slots that were never in flight: file.wait(-1)
+    // on an empty completion queue).  A watchdog turns the hang into a failure instead of a ctest timeout.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr, rb), "open: %s", err.c_str());
+        rd.close();
+        std::atomic<bool> done{false};
+        std::thread watchdog([&done, thr] {
+            for (int i = 0; i < 300 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!done.load()) {
+                std::fprintf(stderr, "FAIL: a failed re-open hung in close() for 30 s (io_thread=%d)\n", (int) thr);
+                std::fflush(stderr);
+                std::_Exit(1);
+            }
+        });
+        const bool reopened = rd.open(path, HEADER, (uint64_t) N * 1000, 16, 0, err, thr, rb);
+        rd.close();                                        // returned: no hang
+        done = true;
+        watchdog.join();
+        CHECK(!reopened, "a table past the end of the file opened");
+    }
+    // 8-way LRU retention: with cache_rows = 8 (1 set of 8 ways), filling ways 0..7, re-reading row 0
+    // (promoting it to MRU), and then streaming 7 cold rows 8..14 must evict 1..7 while keeping row 0 hot.
+    // Round-robin/FIFO would have evicted row 0 on row 8.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 8, err, thr, rb), "lru open: %s", err.c_str());
+        CHECK(rd.cache_capacity() == 8, "lru cache_capacity %llu, want 8", (unsigned long long) rd.cache_capacity());
+        for (uint32_t r = 0; r < 8; ++r) check_rows(rd, {r}, N, rb, "lru fill");
+        CHECK(rd.cache_size() == 8, "lru cache_size %llu, want 8", (unsigned long long) rd.cache_size());
+        const uint64_t hits_before_touch = rd.snapshot().cache_hits;
+        const uint64_t reads_before_touch = rd.snapshot().reads;
+        check_rows(rd, {0}, N, rb, "lru touch row 0");
+        CHECK(rd.snapshot().cache_hits == hits_before_touch + 1 && rd.snapshot().reads == reads_before_touch,
+              "lru touch row 0 missed (rb=%u, thr=%d)", rb, (int) thr);
+        for (uint32_t r = 8; r < 15; ++r) check_rows(rd, {r}, N, rb, "lru cold stream");
+        const uint64_t hits_after_stream = rd.snapshot().cache_hits;
+        const uint64_t reads_after_stream = rd.snapshot().reads;
+        check_rows(rd, {0}, N, rb, "lru retain hot row 0");
+        CHECK(rd.snapshot().cache_hits == hits_after_stream + 1 && rd.snapshot().reads == reads_after_stream,
+              "lru failed to retain hot row 0 after 7 cold misses (rb=%u, thr=%d)", rb, (int) thr);
+        // Row 1 was the true LRU victim and must now be evicted (miss -> new SSD read).
+        const uint64_t reads_before_victim = rd.snapshot().reads;
+        check_rows(rd, {1}, N, rb, "lru victim row 1");
+        CHECK(rd.snapshot().reads == reads_before_victim + 1,
+              "lru victim row 1 unexpectedly hit (rb=%u, thr=%d)", rb, (int) thr);
     }
     std::filesystem::remove(path);
     std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");

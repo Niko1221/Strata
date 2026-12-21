@@ -699,10 +699,12 @@ def download_gib(build: str, *, vision: bool = True, dmtp5: bool = True, have=()
 
 def engine_plan(exe, model, vram_gib: float, ram_gib: float, *, tier: str = "auto", kv: str = F.DEFAULT_KV, slots: int = 1, ctx: int = F.DEFAULT_CONTEXT, timeout: float = 30.0) -> dict | None:
     """Ask the installed engine for its placement.  None when the engine has no such command (ENGINE_FLAGS["gpu_plan"] is None: today's), cannot be asked or fails."""
-    flag = ENGINE_FLAGS.get("gpu_plan")
+    flag = engine_flags(model).get("gpu_plan")
     if not flag or not exe or not model or not Path(str(exe)).is_file() or not Path(str(model)).is_file():
         return None
-    cmd = [str(exe), flag, "--json", "--model", str(model), "--vram-gib", f"{float(vram_gib):.2f}", "--ram-gib", f"{float(ram_gib):.2f}", "--kv", kv, "--ctx", str(int(ctx))]
+    from strata_control.engine_component import family_args
+    family = "ncx" if str(model).lower().endswith(".strata") else "nemochonk"
+    cmd = [str(exe), *family_args(exe, family), flag, "--json", "--model", str(model), "--vram-gib", f"{float(vram_gib):.2f}", "--ram-gib", f"{float(ram_gib):.2f}", "--kv", kv, "--ctx", str(int(ctx))]
     try:
         from strata_control.childenv import quiet_crash_env
         done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(str(exe)).parent), env=quiet_crash_env(dict(os.environ)))

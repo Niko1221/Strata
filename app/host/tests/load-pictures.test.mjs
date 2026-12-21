@@ -442,6 +442,30 @@ test('settings_epoch: a Control answer with stale and refresh arrives in the ins
   try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
 });
 
+test('settings_epoch: direct load auto-refreshes an untouched stale config and leaves a hand-edited one untouched', async () => {
+  // 1. Untouched stale config (refresh: true) -> load triggers strata_install once to re-plan before starting
+  let f = fixture({ epoch: { stale: true, refresh: true, why: 'its engine options were planned by an older Strata' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 1, 'untouched stale config auto-refreshes via strata_install before load');
+    assert.equal(installs[0].arguments.model, 'IQ3_S');
+    assert.equal(f.saved.length, 1, 'model still loads after refresh');
+  } finally { await f.native.close(); f.cleanup(); }
+  // 2. Hand-edited stale config (refresh: false) -> load NEVER runs strata_install behind the user's back
+  f = fixture({ epoch: { stale: true, refresh: false, why: 'changed by hand' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 0, 'hand-edited stale config is never overwritten');
+    assert.equal(f.saved.length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 // A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic
 test('download source: Automatic until chosen; the choice is written where Control reads it, in its words; anything else is refused', async () => {
   const f = fixture();

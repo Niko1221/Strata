@@ -7,10 +7,100 @@
 
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
+
+#ifdef STRATA_Q4S_BMG_AOT
+struct FusedGrArgs;
+namespace q4s_hc {
+// BF16 exponent packing for the verifier only. Keep the source BF16 image for wide exponent groups.
+inline constexpr size_t hc_up_rows = 8192;
+inline constexpr size_t hc_up_columns = 256;
+inline constexpr size_t hc_up_elements = hc_up_rows * hc_up_columns;
+inline constexpr size_t hc_up_lanes = 16;
+inline constexpr size_t hc_exponent_group = 64;
+inline constexpr size_t hc_down_exponent_group = 32;
+inline constexpr size_t hc_streams = 4;
+inline constexpr size_t hc_inject_elements = hc_streams * hc_up_rows;
+
+inline constexpr size_t hc_packed_bytes(size_t elements, size_t group = hc_exponent_group) {
+    return elements + elements / 2 + elements / group;
+}
+inline constexpr size_t hc_up_packed_bytes = hc_packed_bytes(hc_up_elements);
+inline constexpr size_t hc_down_packed_bytes = hc_packed_bytes(hc_up_elements, hc_down_exponent_group);
+inline constexpr size_t hc_down_inject_packed_bytes =
+    hc_down_packed_bytes + hc_packed_bytes(hc_inject_elements, hc_down_exponent_group);
+// Store sign/fraction bytes, paired exponent deltas, then one exponent base per 64 values.
+// The up layout stripes sign/fraction words across a subgroup and uses
+// delta 15 for signed zero.
+// The striped down layout stores the low BF16 byte and a nibble holding the
+// sign and high-exponent delta. Delta 7 encodes signed zero in this layout.
+template<bool Striped>
+inline bool pack_hc_weight(const uint16_t* bf16, size_t elements, uint8_t* packed, size_t* raw_groups = nullptr) {
+    constexpr size_t Group = Striped ? hc_down_exponent_group : hc_exponent_group;
+    constexpr unsigned Zero = Striped ? 7 : 15;
+    constexpr size_t tile = Striped ? 512 : 8 * hc_up_lanes;
+    if (!elements || elements % tile != 0) return false;
+    auto* deltas = packed + elements;
+    auto* bases = deltas + elements / 2;
+    for (size_t block = 0; block < elements; block += Group) {
+        unsigned low = 255, high = 0;
+        for (size_t i = block; i < block + Group; ++i) {
+            const unsigned exponent = (bf16[i] >> 7) & 255u;
+            if (exponent == 255 || (exponent == 0 && (bf16[i] & 127u))) return false;
+            if (exponent != 0) {
+                const unsigned upper = Striped ? exponent / 2 : exponent;
+                low = std::min(low, upper);
+                high = std::max(high, upper);
+            }
+        }
+        if (low != 255 && high - low >= Zero) {
+            // 255 cannot be a finite BF16 exponent. Mark just this group
+            // to read the original instead of discarding the whole layer.
+            if (!raw_groups) return false;
+            ++*raw_groups;
+            bases[block / Group] = 255;
+            continue;
+        }
+        bases[block / Group] = low == 255 ? 0 : low;
+        for (size_t i = block; i < block + Group; ++i) {
+            const unsigned value = bf16[i], exponent = (value >> 7) & 255u;
+            unsigned code = exponent ? (Striped ? exponent / 2 : exponent) - low : Zero;
+            unsigned low_byte = (value & 127u) | ((value >> 8) & 128u);
+            size_t sign_byte, delta_byte = i / 2;
+            if constexpr (Striped) {
+                // A SIMD16 subgroup handles four 128-value slices. In each
+                // load, put the four lanes of each slice next to each other.
+                // Each stripe contains one word for every lane.
+                code |= (value >> 12) & 8u;
+                low_byte = value & 255u;
+                const size_t chunk = i / 8, within_tile = chunk % 64;
+                const size_t stripe = chunk - within_tile + (within_tile % 16 / 4) * 16;
+                const size_t lane = (within_tile / 16) * 4 + within_tile % 4;
+                sign_byte = stripe * 8 + (i % 8 / 4) * 64 + lane * 4 + i % 4;
+                delta_byte = stripe * 4 + lane * 4 + i % 8 / 2;
+            } else {
+                const size_t chunk = i / 8, lane = chunk % hc_up_lanes;
+                sign_byte = (chunk - lane) * 8 + (i % 8 / 4) * (4 * hc_up_lanes) + lane * 4 + i % 4;
+            }
+            packed[sign_byte] = low_byte;
+            if (i % 2) deltas[delta_byte] |= code << 4;
+            else deltas[delta_byte] = code;
+        }
+    }
+    return true;
+}
+inline constexpr size_t bank_bytes = hc_down_inject_packed_bytes + hc_up_packed_bytes;
+
+// Single-request verifier only. All rows in each input and output plane
+// are contiguous. The first row supplies the base addresses and weights.
+bool read(const FusedGrArgs& first, int rows, float* xn, sycl::queue* q, const uint8_t* packed = nullptr,
+          bool has_raw_groups = false);
+}
+#endif
 
 /// Initializes the device-side 256x8 E8P codebook table on `q`'s device/context.
 /// Idempotent and thread-safe; call before SYCL command-graph capture so capture performs zero allocation or memcpy.
@@ -78,5 +168,34 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          int64_t n_ff,
                          void* stream,
                          bool force_exact = false);
+
+#if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_QWEN4_GDN_C16)
+// Per-layer cache offsets in 64-byte units. The prompt path checks residency
+// again when the context grows and slots can be reclaimed by the KV cache.
+struct Q4sResidentLayer {
+    const uint8_t* cache;
+    uint32_t lines[256];
+};
+
+// Existing prompt buffers. Sorted rows are contiguous within each expert.
+// slots[token * 8 + rank] is the inverse map needed for ordered combine.
+struct Q4sDeviceRows {
+    const uint8_t** weights;  // [256]
+    int32_t* offsets;         // [257]
+    int32_t* tokens;          // [T * 8]
+    int32_t* experts;         // [T * 8]
+    int32_t* slots;           // [T * 8]
+};
+
+bool q4s_group_routes(sycl::queue& q, const Q4sResidentLayer& layer, const int32_t* ids, int tokens,
+                      Q4sDeviceRows rows, void* scratch, size_t scratch_bytes, int64_t* active);
+
+// Q4S 2048 x 512 prompt projections. Rotate the input with FWHT-128 once per token.
+// Use the upper FP16 component of each scaled activation, FP32 accumulation
+// and a compact FP16 output in sorted order for the rank-ordered combine.
+void q4s_project_routes(sycl::queue& q, Q4sDeviceRows rows, int groups, int entries,
+                        const float* input, int tokens, float* rotated, float* gate_up, float* hidden,
+                        sycl::half* down);
+#endif
 
 }  // namespace strata::kernels

@@ -47,6 +47,7 @@ class VersionBump(unittest.TestCase):
             self.assertEqual((locked["version"], locked["packages"][""]["version"]), (product, product))
 
     def test_readmes_link_the_current_fork_installer(self):
+        self.assertIn("Version 0.2.37, engine 0.1.89.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
         for name in ("README.md", "README.de.md", "README.es.md", "README.fr.md", "README.ja.md",
                      "README.pl.md", "README.pt-BR.md", "README.zh-CN.md"):
             text = (ROOT.parent / name).read_text(encoding="utf-8")

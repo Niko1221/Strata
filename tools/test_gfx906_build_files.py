@@ -6,9 +6,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # CMakeLists.txt is cut into cmake/*.cmake macros (cleanup 5.4): the text checks read all of them
-HIP_TEXT = (ROOT.parent / "engine" / "cmake" / "backends" / "hip.cmake").read_text(encoding="utf-8").replace("\r\n", "\n")
+HIP_TEXT = (ROOT / "engine" / "cmake" / "backends" / "hip.cmake").read_text(encoding="utf-8").replace("\r\n", "\n")
 TEXT = "\n".join(p.read_text(encoding="utf-8").replace("\r\n", "\n")
-                 for p in [ROOT.parent / "engine" / "CMakeLists.txt", *sorted((ROOT.parent / "engine" / "cmake").glob("*.cmake")), *sorted((ROOT.parent / "engine" / "cmake" / "backends").glob("*.cmake"))])
+                 for p in [ROOT / "engine" / "CMakeLists.txt", *sorted((ROOT / "engine" / "cmake").glob("*.cmake")), *sorted((ROOT / "engine" / "cmake" / "backends").glob("*.cmake"))])
 
 
 class Gfx906CMake(unittest.TestCase):
@@ -21,7 +21,7 @@ class Gfx906CMake(unittest.TestCase):
         self.assertIn("target_link_libraries(strata PRIVATE strata_qwen35)", block.group(0))
 
     def test_every_use_of_qwen35_in_the_engine_is_guarded(self):
-        text = (ROOT.parent / "engine" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+        text = (ROOT / "engine" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
         for match in re.finditer(r"qwen35::|strata/qwen35/engine\.hpp", text):
             before = text[:match.start()]
             self.assertGreater(before.rfind("#if defined(STRATA_HAVE_QWEN35)"), before.rfind("#endif"), match.group(0))

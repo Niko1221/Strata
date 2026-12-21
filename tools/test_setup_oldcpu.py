@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 
@@ -84,7 +84,7 @@ class DefsTest(unittest.TestCase):
 class McpTest(unittest.TestCase):
     def test_no_avx2_is_a_note_not_a_refusal(self):
         import strata_mcp as M
-        s = M.Strata(ROOT)
+        s = M.Strata(ROOT / "terminal")
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]
         r = s.recommend({"ram_gb": 64, "gpus": gpu, "cpu": {"avx2": False}})
         self.assertIsNotNone(r["model"])

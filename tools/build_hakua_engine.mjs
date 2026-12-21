@@ -1,5 +1,6 @@
 /** Windows release builder. Use <build> 5 --native-only <new-component-dir>
  * in a VS x64 developer shell after configuring the unified cuda-compile preset.
+ * STRATA_RELEASE_GEOMETRY selects the expected geometry (default flash_next).
  * The output digest is for review. It never supplies the review pin to the gate.
  */
 import {execFileSync,spawnSync} from 'node:child_process';
@@ -27,13 +28,86 @@ const flags={
   STRATA_PORTABLE:'ON',STRATA_ENABLE_CUDA:'ON',STRATA_NATIVE_EXPERTS:'ON',STRATA_OWN_CPU_QUANT:'ON',
   STRATA_BUILD_TESTS:'OFF',STRATA_BUILD_CONVERSATION_TESTS:'OFF',STRATA_CUDA_RUBIN_DIST:'OFF',
   STRATA_BUILD_HY4_FLASH:'ON',STRATA_ENABLE_Q38:'ON',STRATA_BUILD_DSV41:'ON',
-  STRATA_BUILD_MUSE_GLIMMER:'ON',STRATA_BUILD_NEMOCHONK:'ON',STRATA_UNIFIED_FAMILIES:'ON',STRATA_GEOMETRY:'flash_next'
+  STRATA_BUILD_MUSE_GLIMMER:'ON',STRATA_BUILD_NEMOCHONK:'ON',STRATA_UNIFIED_FAMILIES:'ON'
 };
 
-export function checkNativeConfig(get,commit){
+const commonFamilies=['qwen4exp','qwen35moe','hy_v4_flash','qwen35','nemochonk','muse-glimmer',
+  'deepseek41','ncx','ling32','hy4','inkling2','ergo'];
+const q4Features=['strata_on_main','strata_q4s_tier','strata_spec_long_ctx'];
+
+export function geometryProfile(geometry){
+  if(geometry!=='flash_next'&&geometry!=='q4_lite')throw Error('Unsupported release geometry: '+geometry);
+  const isQ4=geometry==='q4_lite';
+  return {geometry,isQ4,id:isQ4?'strata-q4-lite':'strata-engine',
+    shapeArgs:isQ4?['--shape',geometry]:[],
+    families:isQ4?[...commonFamilies,geometry]:[...commonFamilies],
+    flags:{...flags,STRATA_GEOMETRY:geometry,...(isQ4?{STRATA_Q4S:'ON'}:{})}};
+}
+
+export function checkGeometryManifest(manifest,geometry){
+  const profile=geometryProfile(geometry);
+  if(manifest.id!==profile.id||manifest.shape!==(profile.isQ4?geometry:undefined))
+    throw Error('Incorrect component identity for '+geometry);
+  const features=manifest.features??[];
+  if(!Array.isArray(features)||q4Features.some(name=>features.includes(name)!==profile.isQ4))
+    throw Error('Incorrect Q4 capabilities for '+geometry);
+  if(manifest.files?.some(entry=>/^strata-q4-lite(?:\.exe)?$/i.test(entry.path)))
+    throw Error('Unexpected standalone Q4 executable');
+}
+
+export function checkFamilySet(line,geometry){
+  const expected=geometryProfile(geometry).families;
+  const reported=line.trim().split(/\s+/);
+  if(reported.length!==expected.length||expected.some(family=>!reported.includes(family)))
+    throw Error('Wrong unified family set for '+geometry+': '+reported.join(' '));
+  return reported;
+}
+
+// Probe the packaged entry point as well as the build. These checks need no
+// model, no driver service and no command that performs inference.
+export function probeUnified(exe,geometry,version,commit){
+  const probe=(...args)=>output(exe,args);
+  const {isQ4}=geometryProfile(geometry);
+  if(probe('--version')!=='strata '+version||probe('--geometry')!==geometry)
+    throw Error('Incorrect engine version or compiled geometry: '+geometry);
+  const families=checkFamilySet(probe('--families'),geometry);
+  for(const family of families)checkFamilySet(probe('--family',family,'--families'),geometry);
+  for(const family of isQ4?['unknown-test']:['unknown-test','q4_lite']){
+    const rejected=spawnSync(exe,['--family',family,'--families'],{cwd:root,encoding:'utf8',timeout:15000,windowsHide:true});
+    if(rejected.status!==2||!rejected.stderr?.includes('not compiled in this engine'))
+      throw Error('Unexpected dispatch response for '+family);
+  }
+  if(probe('--family',isQ4?'q4_lite':'qwen4exp','--geometry')!==geometry)
+    throw Error('Selector does not reach '+geometry);
+  const runners={ling32:'ling32',hy4:'hy4',inkling2:'inkling',ergo:'ergo','muse-glimmer':'muse-glimmer'};
+  for(const [family,prefix] of Object.entries(runners)){
+    if(probe('--family',family,'--version')!=='strata-'+prefix+' '+version)
+      throw Error('Wrong unified entry point or version: '+family);
+  }
+  if(probe('--family','nemochonk','--version')!=='strata '+version||
+     probe('--family','ncx','--version')!=='strata-nemochonk '+version+' (ncx runtime, NemoChonk .strata v3.1, CUDA)')
+    throw Error('Missing or stale NemoChonk GGUF/NCX runner');
+  if(!probe('--family','qwen35','--version').startsWith('strata-q38 '+version+' (own-native CUDA, headers cudart=13050 cublas='))
+    throw Error('Missing or stale dense Q38 runner');
+  const deepseek='strata-dsv41 '+version+' build '+commit;
+  if(probe('--dsv41','--version')!==deepseek||probe('--family','deepseek41','--version')!==deepseek)
+    throw Error('Wrong DeepSeek source identity');
+  return families;
+}
+
+export function checkGeometryGraph(commands,geometry){
+  const {isQ4}=geometryProfile(geometry);
+  for(const file of ['q4s_expert.cu','loop_adapter.cu']){
+    if(slash(commands).includes('/src/kernels/cuda/'+file)!==isQ4)
+      throw Error('Incorrect geometry-specific CUDA input: '+file);
+  }
+}
+
+export function checkNativeConfig(get,commit,geometry='flash_next'){
+  const profile=geometryProfile(geometry);
   if(!/^[a-f0-9]{40}$/.test(commit)||get('STRATA_BUILD_ID')!==commit)
     throw Error('STRATA_BUILD_ID must be the complete source commit');
-  for(const [key,value] of Object.entries(flags))if(get(key)!==value)throw Error('Native build requires '+key+'='+value);
+  for(const [key,value] of Object.entries(profile.flags))if(get(key)!==value)throw Error('Native build requires '+key+'='+value);
   for(const key of ['STRATA_GGML_DIR','STRATA_ORACLE_GGML_DIR','STRATA_GEOMETRY_FILE','CMAKE_TOOLCHAIN_FILE',
     'CMAKE_C_COMPILER_LAUNCHER','CMAKE_CXX_COMPILER_LAUNCHER','CMAKE_CUDA_COMPILER_LAUNCHER'])
     if(get(key))throw Error('Unexpected native build override: '+key);
@@ -66,10 +140,11 @@ function sourceIdentity(get){
 
 // Only examine commands reachable from the requested executable. The project
 // has optional downloads for tests that are not part of the release graph.
-function commandDigest(build,get){
+function commandDigest(build,get,geometry){
   const commands=output(get('CMAKE_MAKE_PROGRAM'),['-C',build,'-t','commands','strata.exe']);
   if(!commands||/https?:\/\/|fetchcontent|externalproject|[\\/]_deps[\\/]|[\\/]strata-ggml[\\/]|\b(?:git(?:\.exe)?\s+clone|curl|wget|invoke-webrequest)\b/i.test(commands))
     throw Error('Unexpected dependency in the active Ninja graph');
+  checkGeometryGraph(commands,geometry);
   return createHash('sha256').update(commands).digest('hex');
 }
 
@@ -91,6 +166,7 @@ export function linkPlan(build,toolkit,graph){
   }
   for(const name of ['generate.cpp.obj','strata_engine.lib','strata_quant.lib','strata_pf_own.lib','strata_hy4_flash.lib',
     'strata_dsv41.lib','strata_q38.lib','strata_muse_glimmer.lib','strata_nemochonk.lib',
+    'strata_ncx.lib','strata_ncx_cuda.lib','strata_ncx_cpuexp.lib',
     'strata_ling32.lib','strata_hy4.lib','strata_inkling.lib','strata_inkling_core.lib','strata_inkling_cuda.lib',
     'strata_inkling_ep_cuda.lib','strata_inkling_cuda_sm120.lib','strata_ergo.lib','strata_ergo_cuda.lib','strata_zstd_dec.lib',
     'cudart.lib','cublas.lib'])
@@ -146,7 +222,8 @@ function prepareNative(build,component,get){
   if(existsSync(join(build,'strata.exe'))||existsSync(join(build,'strata_engine.lib'))||
     (existsSync(history)&&/\.(?:obj|lib|exe)\t/i.test(text(history))))
     throw Error('Native provenance requires a freshly configured Ninja build');
-  const source=sourceIdentity(get),archs=checkNativeConfig(get,source.sourceCommit);
+  const profile=geometryProfile(process.env.STRATA_RELEASE_GEOMETRY??'flash_next');
+  const source=sourceIdentity(get),archs=checkNativeConfig(get,source.sourceCommit,profile.geometry);
   for(const name of ['LINK','_LINK_','CL','_CL_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS'])
     if(process.env[name])throw Error('Unexpected compiler or linker environment: '+name);
   const toolkit=realpathSync(get('CUDAToolkit_ROOT'));
@@ -162,16 +239,11 @@ function prepareNative(build,component,get){
   if(!systemDirs.length)throw Error('Run under the x64 MSVC developer shell');
   const repro=join(build,'hakua-link');
   mkdirSync(repro);
-  return {source,archs,toolkit,repro,systemDirs,compiler,commandsSHA256:commandDigest(build,get)};
+  return {source,archs,toolkit,repro,systemDirs,compiler,profile,commandsSHA256:commandDigest(build,get,profile.geometry)};
 }
 
-function stageNative(build,component,record,native){
-  const {toolkit,archs}=native;
-  const payload=join(build,'hakua-payload');
-  mkdirSync(payload);
-  mkdirSync(join(payload,'licenses'));
-  copyFileSync(join(build,'strata.exe'),join(payload,'strata.exe'));
-  writeJSON(join(payload,'native-build.json'),record);
+export function stageNativeNotices(payload,toolkit){
+  mkdirSync(join(payload,'licenses'),{recursive:true});
   const licenses={
     'Strata-MIT.txt':'LICENSE',
     'quantization-layouts-MIT.txt':'engine/third_party/ggml/LICENSE',
@@ -196,24 +268,35 @@ function stageNative(build,component,record,native){
     const path=join(toolkit,name),dest=join(payload,'licenses','NVIDIA-'+name.replace(/\.txt$/i,'')+'.txt');
     if(existsSync(path)&&!existsSync(dest))copyFileSync(path,dest);
   }
+}
+
+function stageNative(build,component,record,native){
+  const {toolkit,archs,profile}=native;
+  const payload=join(build,'hakua-payload');
+  mkdirSync(payload);
+  copyFileSync(join(build,'strata.exe'),join(payload,'strata.exe'));
+  writeJSON(join(payload,'native-build.json'),record);
+  stageNativeNotices(payload,toolkit);
   const search=[join(toolkit,'bin','x64'),join(toolkit,'bin')];
   if(process.env.VCToolsRedistDir)search.push(join(process.env.VCToolsRedistDir,'x64','Microsoft.VC143.CRT'));
   const staging=mkdtempSync(join(dirname(component),'.hakua-'));
   run('python',['-B','tools/packaging/package_engine.py','--src',payload,'--tree','--out',staging,'--version',record.version,
     '--platform','windows-x86_64','--backend','cuda','--variant','cuda13','--build-id',record.sourceCommit,
-    '--min-driver','nvidia=580.65',...archs.flatMap(a=>['--arch','sm_'+a]),...search.flatMap(dir=>['--search',dir])]);
+    '--min-driver','nvidia=580.65',...profile.shapeArgs,...archs.flatMap(a=>['--arch','sm_'+a]),...search.flatMap(dir=>['--search',dir])]);
   const folder=join(staging,record.version+'-windows-x86_64-cuda-cuda13');
-  const manifest=verifyEngine(folder,record.version);
+  run('python',['-B','tools/packaging/package_engine.py','--verify',folder]);
+  const manifest=verifyEngine(folder,record.version,profile.id);
+  checkGeometryManifest(manifest,profile.geometry);
   verifyNativeBuild(folder,engine,manifest);
   checkLane(manifest,record.recipe,'cuda13');
   if(process.env.STRATA_NATIVE_MANIFEST_SHA256)
     auditNative(folder,manifest,record,process.env.STRATA_NATIVE_MANIFEST_SHA256);
   if(manifest.build_id!==record.sourceCommit||sha256(join(folder,'native-build.json'))!==sha256(join(payload,'native-build.json')))
     throw Error('Staged proof does not match the build');
-  if(output(join(folder,'strata.exe'),['--version'])!=='strata '+record.version)throw Error('Wrong packaged version');
+  probeUnified(join(folder,'strata.exe'),profile.geometry,record.version,record.sourceCommit);
   renameSync(folder,component);
   rmdirSync(staging);
-  console.log(JSON.stringify({folder:component,version:record.version,sourceCommit:record.sourceCommit,
+  console.log(JSON.stringify({folder:component,id:manifest.id,geometry:profile.geometry,version:record.version,sourceCommit:record.sourceCommit,
     engineSHA256:record.sha256,manifestSHA256:sha256(join(component,'engine-component.json'))}));
 }
 
@@ -264,20 +347,13 @@ function main(args){
   }
   const record={schema:1,version,entrypoint:relative(folder,exe),sha256:sha256(exe),sources:before};
   if(nativeOnly){
-    const families=output(exe,['--families']).split(/\s+/);
-    const runners={ling32:'ling32',hy4:'hy4',inkling2:'inkling',ergo:'ergo'};
-    for(const name of ['qwen35moe','qwen35','hy_v4_flash','nemochonk','muse-glimmer','deepseek41',...Object.keys(runners)])
-      if(!families.includes(name))throw Error('Missing unified engine family: '+name);
-    for(const [family,prefix] of Object.entries(runners)){
-      if(output(exe,['--family',family,'--version'])!=='strata-'+prefix+' '+version)
-        throw Error('Wrong unified entry point or version: '+family);
-    }
+    const families=probeUnified(exe,native.profile.geometry,version,native.source.sourceCommit);
     const graph=output(get('CMAKE_MAKE_PROGRAM'),['-C',build,'-t','query','strata.exe']);
     const plan=linkPlan(build,native.toolkit,graph);
     record.linkProvenance=linkEvidence(native.repro,plan,native.systemDirs,native.toolkit);
     for(const check of ['check_no_ggml.py','check_no_mmq.py'])run('python',['-B',join('tools',check),exe]);
     Object.assign(record,native.source,{recipe:{nativeOnly:true,autoAcquire:false,externalDependencies:false,
-      portable:true,cudaArchs:native.archs.join(';'),cudaToolkit:'13.5',nvcc:native.compiler,flags,
+      portable:true,cudaArchs:native.archs.join(';'),cudaToolkit:'13.5',nvcc:native.compiler,flags:native.profile.flags,
       jobs:parallel,families,cacheSHA256:cacheHash,ninjaSHA256:planHash,commandsSHA256:native.commandsSHA256,...(cudaSpillBaseline?{cudaSpillBaseline}:{})}});
     stageNative(build,component,record,native);
   }else{

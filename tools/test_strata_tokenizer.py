@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 import strata_tokenizer as ST  # noqa: E402
 
 ADDED = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
@@ -28,7 +28,7 @@ ADDED = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"
 
 
 def vocab_gguf() -> Path | None:
-    cands = [os.environ.get("STRATA_GGUF_PY"), ROOT.parent / "engine" / "third_party" / "llama.cpp" / "gguf-py" / "opt" / "llama.cpp" / "gguf-py"]
+    cands = [os.environ.get("STRATA_GGUF_PY"), ROOT / "engine" / "third_party" / "llama.cpp" / "gguf-py", Path("/opt/llama.cpp/gguf-py")]
     for c in cands:
         if c and (Path(c).parent / "models" / "ggml-vocab-qwen35.gguf").is_file():
             return Path(c).parent / "models" / "ggml-vocab-qwen35.gguf"
@@ -184,13 +184,13 @@ class Prompts(unittest.TestCase):
         if cls.tk is None:
             raise unittest.SkipTest("no tokenizer (set STRATA_TOKENIZER or STRATA_GGUF_PY)")
         from serve.frontend import ChatTemplate
-        cls.template = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
+        cls.template = ChatTemplate(ROOT / "terminal" / "serve" / "chat_template.jinja")
 
     def check(self, enc, text):
         self.assertEqual(enc.encode(text), self.tk.encode(text, parse_special=True))
 
     def test_chat_golden(self):
-        cases = json.loads((ROOT / "serve" / "chat_golden.json").read_text(encoding="utf-8"))
+        cases = json.loads((ROOT / "terminal" / "serve" / "chat_golden.json").read_text(encoding="utf-8"))
         enc = ST.PromptEncoder(self.tk)
         for c in cases + cases:                         # the second round finds its own earlier prompts
             if c.get("rendered"):

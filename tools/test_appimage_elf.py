@@ -1,4 +1,4 @@
-"""Tests for apps/desktop/scripts/appimage_elf.py (#4337: the bundled ripgrep, a static PIE, crashed in the Linux AppImage).
+"""Tests for app/desktop/scripts/appimage_elf.py (#4337: the bundled ripgrep, a static PIE, crashed in the Linux AppImage).
 
 A static PIE relocates itself at start-up by reading its own `.dynamic` section. linuxdeploy's RPATH rewrite moves that section and fills the old
 place; the program then does not start. The checks here: ELF files built in memory (run everywhere), and, on Linux with gcc and -static-pie, a real
@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT.parent / "app" / "desktop" / "scripts"))
+sys.path.insert(0, str(ROOT / "app" / "desktop" / "scripts"))
 import appimage_elf as E  # noqa: E402
 
 
@@ -231,7 +231,7 @@ class RealStaticPie(unittest.TestCase):
         """The shell function of repack-appimage.sh --check, run on a fixture AppDir whose `rg` is a real static PIE."""
         if sys.platform != "linux" or os.uname().machine != "x86_64" or not shutil.which("bash") or not shutil.which("python3"):
             self.skipTest("the check runs the bundled rg: x86-64 Linux with bash and python3")
-        script = ROOT.parent / "app" / "desktop" / "scripts" / "repack-appimage.sh"
+        script = ROOT / "app" / "desktop" / "scripts" / "repack-appimage.sh"
         src = Path(self.tmp, "rg.c")
         src.write_text(chr(10).join(["#include <stdio.h>", "#include <string.h>",
                                      'int main(int c, char **v) { for (int i = 1; i < c; i++) if (!strcmp(v[i], "--version")) { puts("ripgrep 0"); return 0; }',

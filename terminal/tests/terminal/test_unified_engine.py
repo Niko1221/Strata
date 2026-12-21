@@ -45,7 +45,7 @@ class UnifiedEngine(unittest.TestCase):
             select.side_effect = lambda exe, shape: ["--family", shape] if shape != "q4_lite" else []
             for shape in ("hy4", "ling32", "inkling2", "nemochonk", "ergo"):
                 self.assertEqual(ec.expand(shapes.reference(shape), {"backend": "cuda"}, root=self.root), str(self.exe))
-                select.assert_called_with(self.exe, shape)
+                select.assert_called_with(self.exe, "ncx" if shape == "nemochonk" else shape)
                 self.assertEqual(ec.NATIVE_FAMILY[ec.reference_arch(shapes.reference(shape))], shape)
             with self.assertRaises(shapes.ShapeEngineMissing):
                 ec.expand(shapes.reference("q4_lite"), {"backend": "cuda"}, root=self.root)
@@ -55,6 +55,20 @@ class UnifiedEngine(unittest.TestCase):
             for ref in ("component:strata-q4-lite/strata-q4-lite", "component:strata-q4-mid"):
                 with self.assertRaises(shapes.ShapeEngineMissing):
                     ec.expand(ref, {"backend": "cuda"}, root=self.root)
+
+    def test_nemochonk_pack_does_not_use_a_gguf_only_dispatcher(self):
+        cfg = {"arch": "nemochonk", "args": ["--model", "Compact.strata", "--dmtp5", "DMTP5.strata"]}
+        self.assertEqual(ec.native_family(cfg), "ncx")
+        with patch.object(ec, "resolve", side_effect=[ec.EngineMissing("missing shape"), self.main]), \
+                patch.object(ec, "family_args", side_effect=lambda exe, family: ["--family", family] if family == "nemochonk" else []):
+            with self.assertRaises(shapes.ShapeEngineMissing):
+                ec.expand("component:strata-nemochonk", cfg, root=self.root)
+        gguf = {"arch": "nemochonk", "args": ["--model", "local.gguf"]}
+        self.assertEqual(ec.native_family(gguf), "nemochonk")
+        with patch.object(ec, "resolve", side_effect=[ec.EngineMissing("missing shape"), self.main]), \
+                patch.object(ec, "family_args", return_value=["--family", "nemochonk"]) as select:
+            self.assertEqual(ec.expand("component:strata-nemochonk", gguf, root=self.root), str(self.exe))
+            select.assert_called_once_with(self.exe, "nemochonk")
 
     def test_existing_and_corrupt_dedicated_packages_never_fall_through(self):
         exe = self.exe.with_name("strata-inkling.exe")

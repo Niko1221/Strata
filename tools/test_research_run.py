@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))
 sys.path.insert(0, str(ROOT / "tools"))
 import research_run  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -30,7 +30,7 @@ class ResearchRun(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = Recorder(tok, "an answer", max_context=8192)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "terminal" / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
         cls.dir = tempfile.TemporaryDirectory()

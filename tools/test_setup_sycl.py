@@ -15,8 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[1] / "terminal"
+sys.path[:0] = [str(ROOT), str(ROOT.parent)]
 import setup  # noqa: E402
 
 
@@ -109,7 +109,7 @@ class CMakeOption(unittest.TestCase):
 
 class SyclVersion(unittest.TestCase):
     def setUp(self):
-        from sycl import setup_intel
+        from engine.sycl import setup_intel
         self.mod = setup_intel
 
     def test_version_matches_the_source_and_satisfies_native_models(self):

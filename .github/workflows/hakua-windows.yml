@@ -2,6 +2,15 @@ name: Hakua Windows application
 
 on:
   workflow_dispatch:
+    inputs:
+      native_run:
+        description: 'Verified CUDA workflow run ID. Leave empty to compile the desktop and stage its dependencies only.'
+        type: string
+        default: ''
+      native_manifest:
+        description: 'Independently reviewed SHA-256 of engine-component.json. Required for NSIS and portable packaging.'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -13,7 +22,7 @@ concurrency:
 
 jobs:
   windows:
-    if: github.repository == 'zapabob/Strata' && github.ref == 'refs/heads/main'
+    if: github.repository == 'zapabob/Strata' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/hakua-0131-0237-release')
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -24,6 +33,8 @@ jobs:
       PYTHONUTF8: '1'
       STRATA_PUBLIC_PACKAGE: '1'
       STRATA_NATIVE_ONLY: '1'
+      STRATA_NATIVE_MANIFEST_SHA256: ${{ inputs.native_manifest }}
+      NATIVE_RUN: ${{ inputs.native_run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,11 +54,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:NATIVE_RUN -or $env:STRATA_NATIVE_MANIFEST_SHA256) {
+            if ($env:NATIVE_RUN -notmatch '^[1-9][0-9]+$' -or $env:STRATA_NATIVE_MANIFEST_SHA256 -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'The native run ID and reviewed component manifest digest are both required.'
+            }
+          }
           python tools/bump_hakua_product_version.py --check
           python tools/release/manual_windows_gate.py --manifest docs/data/release.json --candidate
           "PRODUCT_VERSION=$((Get-Content VERSION -Raw).Trim())" >> $env:GITHUB_ENV
           "STRATA_PUBLIC_ASSETS=$env:RUNNER_TEMP\public-assets" >> $env:GITHUB_ENV
           "STRATA_PUBLIC_ASSETS_RECEIPT=$env:RUNNER_TEMP\asset-sources\provenance.json" >> $env:GITHUB_ENV
+          "STRATA_NATIVE_COMPONENT_DIR=$env:RUNNER_TEMP\hakua-native" >> $env:GITHUB_ENV
           git config --global core.longpaths true
           rustc --version
           cargo --version
@@ -130,3 +147,80 @@ jobs:
           $control = (Get-Content 'app/desktop/src-tauri/resources/control/VERSION' -Raw).Trim()
           if ($control -ne $env:PRODUCT_VERSION) { throw 'Incorrect Control build' }
           "Windows shell $($app.VersionInfo.ProductVersion), Control $control, source $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+      - name: Check the selected engine source and run
+        if: inputs.native_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $engine = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:NATIVE_RUN" | ConvertFrom-Json
+          if ($engine.path -ne '.github/workflows/backends.yml' -or $engine.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or $engine.event -notin @('push','workflow_dispatch')) { throw 'Unexpected engine workflow' }
+          $jobs = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:NATIVE_RUN/jobs?per_page=100" | ConvertFrom-Json).jobs
+          if (@($jobs | Where-Object { $_.name -eq 'Hakua CUDA 13.5 / Windows x64' -and $_.conclusion -eq 'success' }).Count -ne 1) { throw 'Expected a successful verified Windows build' }
+          "EXPECTED_NATIVE_COMMIT=$($engine.head_sha)" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@v4
+        if: inputs.native_run != ''
+        with:
+          name: hakua-cuda-component-windows
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.native_run }}
+          path: ${{ runner.temp }}/hakua-native
+      - name: Validate the independently pinned engine and build NSIS
+        if: inputs.native_run != ''
+        working-directory: app/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:STRATA_NATIVE_COMPONENT_DIR 'engine-component.json'
+          if ((Get-FileHash -LiteralPath $manifest).Hash -ne $env:STRATA_NATIVE_MANIFEST_SHA256) { throw 'Unreviewed native component' }
+          $record = Get-Content "$env:STRATA_NATIVE_COMPONENT_DIR/native-build.json" -Raw | ConvertFrom-Json
+          if ($record.sourceCommit -ne $env:EXPECTED_NATIVE_COMMIT) { throw 'Engine source does not match the requested run' }
+          if ($record.engineTree -ne (git rev-parse 'HEAD:engine')) { throw 'The native source tree changed since verification' }
+          node scripts/verify-release.mjs --native-only
+          npm run tauri -- build --bundles nsis --features native-only
+      - name: Assemble and check the Windows downloads
+        if: inputs.native_run != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = (Resolve-Path "app/desktop/src-tauri/target/release/bundle/nsis/Strata_$($env:PRODUCT_VERSION)_x64-setup.exe").Path
+          $dest = Join-Path $env:USERPROFILE "Hakua-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT\Strata"
+          if (Test-Path -LiteralPath $dest) { throw 'Expected a fresh Windows test location' }
+          $env:STRATA_DESKTOP_DATA_DIR = Join-Path $env:RUNNER_TEMP 'desktop-profile'
+          $env:STRATA_HOME = Join-Path $env:RUNNER_TEMP 'control-home'
+          $env:STRATA_NO_ACQUIRE = '1'
+          $env:STRATA_NO_DIALOG = '1'
+          foreach ($round in 1,2) {
+            $result = Start-Process -FilePath $installer -ArgumentList @('/S',"/D=$dest") -WindowStyle Hidden -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "NSIS failed on run $round with $($result.ExitCode)" }
+            $shell = Get-Item -LiteralPath "$dest/strata-desktop.exe"
+            if ($shell.VersionInfo.ProductVersion -ne $env:PRODUCT_VERSION) { throw 'Wrong application file after installation' }
+            if ($round -eq 1) { [IO.File]::WriteAllText("$dest/keep-local.txt",'preserve-local-file') }
+          }
+          if ([IO.File]::ReadAllText("$dest/keep-local.txt") -cne 'preserve-local-file') { throw 'Overwrite affected user files' }
+          $preserved = Join-Path $env:RUNNER_TEMP "preserved-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.txt"
+          if (Test-Path -LiteralPath $preserved) { throw 'Expected a new verification record' }
+          Move-Item -LiteralPath "$dest/keep-local.txt" -Destination $preserved
+          python -B tools/release/manual_windows_gate.py --build-stage "$env:RUNNER_TEMP\downloads" --manifest docs/data/release.json --installed "$dest"
+          $report = Join-Path $env:RUNNER_TEMP 'installed-check.json'
+          $test = Start-Process -FilePath $shell.FullName -ArgumentList "--self-test=$report" -WindowStyle Hidden -PassThru
+          if (!$test.WaitForExit(240000)) { throw 'Installed self-test timed out' }
+          $data = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($test.ExitCode -ne 0 -or $data.ok -ne $true -or $data.kind -ne 'strata-desktop-self-test') {
+            $data.steps | Where-Object { !$_.ok } | Select-Object name,ok
+            throw 'Installed desktop self-test failed'
+          }
+          Write-Host "Installed self-test passed with $($data.steps.Count) steps"
+          Get-Content "$env:RUNNER_TEMP/downloads/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        if: inputs.native_run != ''
+        with:
+          name: hakua-windows-${{ env.PRODUCT_VERSION }}-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

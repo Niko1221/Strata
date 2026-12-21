@@ -28,6 +28,17 @@ inline bool env_flag(const char* name) {
 }
 
 inline bool env_requested() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KQP_B70");
+        // Default ON on matched Intel Arc Pro B70 (Xe2 BMG-G31, >= 28 GiB VRAM) with zero env vars;
+        // STRATA_KQP_B70=0 explicitly disables for A/B verification.
+        if (v == nullptr || v[0] == '\0') return true;
+        return v[0] != '0';
+    }();
+    return on;
+}
+
+inline bool env_explicitly_set() {
     static const bool on = env_flag("STRATA_KQP_B70");
     return on;
 }
@@ -77,10 +88,10 @@ inline bool enabled(const sycl::device& d) {
     try { cus = d.get_info<sycl::info::device::max_compute_units>(); } catch (...) {}
     if (ok) {
         std::fprintf(stderr,
-                     "strata: STRATA_KQP_B70=1 active on %s (%.2f GiB VRAM, %u CUs, %s)\n",
+                     "strata: Arc Pro B70 Xe2 optimizations active on %s (%.2f GiB VRAM, %u CUs, %s)\n",
                      name.c_str(), (double) vram / 1073741824.0, (unsigned) cus,
                      exact_requested() ? "STRATA_KQP_B70_EXACT=1" : "default exact");
-    } else {
+    } else if (env_explicitly_set()) {
         std::fprintf(stderr,
                      "strata: STRATA_KQP_B70=1 ignored on %s (%.2f GiB VRAM, %u CUs; "
                      "requires Intel Arc Pro B70 / Xe2 BMG-G31 with >= 28 GiB VRAM)\n",

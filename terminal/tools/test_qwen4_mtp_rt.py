@@ -304,6 +304,89 @@ class Qwen4MtpRtTest(unittest.TestCase):
                 np.testing.assert_allclose(u_got, refs["mtp.layers.0.mlp.experts.gate_up_proj"][e, FF:], rtol=2e-2, atol=5e-3)
                 np.testing.assert_allclose(d_got, refs["mtp.layers.0.mlp.experts.down_proj"][e], rtol=2e-2, atol=5e-3)
 
+    def test_bf16_blk40_mtp_experts_quantize_to_q8_0(self):
+        """Unsloth UD-Q8_K_XL stores blk.40 MTP experts as BF16 (type=30), which native_expert_supported rejects.
+        Both qwen4_mtp_rt (experts_fmt='native') and qwen4_direct.write_mtp must quantize BF16 experts cleanly to Q8_0."""
+        import qwen4_direct as QD
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "ud-q8-k-xl.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            for k, v in {
+                "qwen4exp.block_count": TRUNK + 1,
+                "qwen4exp.nextn_predict_layers": 1,
+                "qwen4exp.embedding_length": N,
+                "qwen4exp.expert_feed_forward_length": FF,
+                "qwen4exp.expert_shared_feed_forward_length": FF,
+                "qwen4exp.expert_count": NE,
+                "qwen4exp.expert_used_count": 2,
+                "qwen4exp.hyper_connection.count": HC,
+                "qwen4exp.hyper_connection.low_rank": LR,
+                "qwen4exp.attention.head_count": NH,
+                "qwen4exp.attention.head_count_kv": NKV,
+                "qwen4exp.attention.key_length": HD,
+            }.items():
+                w.add_key_value(k, v, gguf.GGUFValueType.UINT32)
+            b = f"blk.{TRUNK}."
+            for name, shape in (
+                ("nextn.enorm.weight", (N,)), ("nextn.hnorm.weight", (HC_DIM,)),
+                ("hc_attn_norm.weight", (HC_DIM,)), ("hc_ffn_norm.weight", (HC_DIM,)),
+                ("attn_q_norm.weight", (HD,)), ("attn_k_norm.weight", (HD,)),
+                ("nextn.hc_head_norm.weight", (HC_DIM,)),
+                ("ffn_gate_inp.weight", (NE, N)), ("ffn_gate_inp_shexp.weight", (N,)),
+            ):
+                w.add_tensor(b + name, np.ones(shape, dtype=np.float32))
+            for name, shape in (
+                ("nextn.eh_proj.weight", (N, 2 * N)),
+                ("hc_attn_down_inject.weight", (LR + HC, HC_DIM)), ("hc_attn_up.weight", (HC_DIM, LR)),
+                ("hc_ffn_down_inject.weight", (LR + HC, HC_DIM)), ("hc_ffn_up.weight", (HC_DIM, LR)),
+                ("nextn.hc_head_down.weight", (LR, HC_DIM)), ("nextn.hc_head_up.weight", (HC_DIM, LR)),
+                ("attn_q.weight", (NH * 2 * HD, N)), ("attn_k.weight", (NKV * HD, N)),
+                ("attn_v.weight", (NKV * HD, N)), ("attn_output.weight", (N, NH * HD)),
+                ("ffn_gate_shexp.weight", (FF, N)), ("ffn_up_shexp.weight", (FF, N)), ("ffn_down_shexp.weight", (N, FF)),
+            ):
+                w.add_tensor(b + name, _make_q8(rng.standard_normal(shape).astype(np.float32) * 0.1), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+            g_f32 = rng.standard_normal((NE, FF, N)).astype(np.float32) * 0.2
+            u_f32 = rng.standard_normal((NE, FF, N)).astype(np.float32) * 0.2
+            d_f32 = rng.standard_normal((NE, N, FF)).astype(np.float32) * 0.2
+            for name, arr in (("ffn_gate_exps.weight", g_f32), ("ffn_up_exps.weight", u_f32), ("ffn_down_exps.weight", d_f32)):
+                bf16 = quants.quantize(np.ascontiguousarray(arr, dtype=np.float32), "BF16")
+                w.add_tensor(b + name, bf16, raw_dtype=gguf.GGMLQuantizationType.BF16)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            # 1. Direct build_mtp_rt(..., experts_fmt='native') auto-promotes BF16 (type=30) -> Q8_0 (type=8)
+            out_rt = Path(td) / "rt"
+            info = MTP_RT.build_mtp_rt(src, out_rt, experts_fmt="native")
+            self.assertEqual(info["gu_type"], MTP_RT.Q8_0_ID)
+            self.assertEqual(info["d_type"], MTP_RT.Q8_0_ID)
+            exp_txt = (out_rt / "experts.txt").read_text(encoding="utf-8")
+            self.assertIn(f"gu_type {MTP_RT.Q8_0_ID}\n", exp_txt)
+            self.assertIn(f"d_type {MTP_RT.Q8_0_ID}\n", exp_txt)
+            exp_bin = (out_rt / "experts.bin").read_bytes()
+            gu_bytes = FF * (N // 32) * 34
+            dn_bytes = N * (FF // 32) * 34
+            blob_sz = 2 * gu_bytes + dn_bytes
+            self.assertEqual(len(exp_bin), NE * blob_sz)
+            g0 = quants.dequantize(np.frombuffer(exp_bin[:gu_bytes], dtype=np.uint8), "Q8_0").reshape(FF, N)
+            np.testing.assert_allclose(g0, g_f32[0], rtol=3e-2, atol=1e-2)
+
+            # 2. qwen4_direct.write_mtp also produces Q8_0 experts.txt and valid experts.bin map + literal bytes
+            out_direct = Path(td) / "direct-mtp"
+            out_direct.mkdir()
+            mm = np.memmap(src, dtype=np.uint8, mode="r")
+            try:
+                QD.write_mtp(src, mm, out_direct)
+            finally:
+                del mm
+            d_txt = (out_direct / "experts.txt").read_text(encoding="utf-8")
+            self.assertIn(f"gu_type {MTP_RT.Q8_0_ID}\n", d_txt)
+            self.assertIn(f"d_type {MTP_RT.Q8_0_ID}\n", d_txt)
+            self.assertTrue((out_direct / "experts.literal.bin").is_file())
+            self.assertEqual((out_direct / "experts.literal.bin").stat().st_size, NE * blob_sz)
+
 
 if __name__ == "__main__":
     unittest.main()

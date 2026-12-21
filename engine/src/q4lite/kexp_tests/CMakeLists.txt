@@ -3,7 +3,7 @@
 #   cmake -S engine/src/q4lite/kexp_tests -B build-q4k [-DQ4K_CUDA=ON] [-DQ4K_CUDA_ARCH="60;61;70;75;80;86;89"]
 #   cmake --build build-q4k -j && ctest --test-dir build-q4k --output-on-failure
 #
-# Q4K_CUDA=OFF builds the CPU parts only (q4_codec_test).  Environment for the file tests: Q4_COMPACT_FILE=<Qwen4-35B-A3B-Compact.strata> (skipped when unset).
+# Q4K_CUDA=OFF builds the CPU parts only (q4_codec_test, q4_file_test).  Environment for the file tests: Q4_COMPACT_FILE=<Qwen4-35B-A3B-Compact.strata> (skipped when unset).
 cmake_minimum_required(VERSION 3.24)
 project(q4_kexp LANGUAGES C CXX)
 
@@ -56,6 +56,15 @@ if(MSVC)
   target_compile_options(q4_codec_test PRIVATE /fp:precise)
 endif()
 add_test(NAME q4_codec_test COMMAND q4_codec_test ${tests_dir}/data/golden_codec.bin $ENV{Q4_COMPACT_FILE})
+
+# Q4File (src/q4lite/q4_file.cpp) and the .strata reader on a file the test writes: what a malformed manifest may not make
+# them read or allocate (no model)
+add_executable(q4_file_test ${tests_dir}/q4_file_test.cpp ${q4_src}/q4_file.cpp ${engine_root}/src/quant/sk_codecs.cpp)
+target_link_libraries(q4_file_test PRIVATE q4k_core)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+  set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+endif()
+add_test(NAME q4_file_test COMMAND q4_file_test)
 
 if(Q4K_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES ${Q4K_CUDA_ARCH})

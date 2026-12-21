@@ -1,7 +1,7 @@
-"""0.2.17 RAMMODE (owner 11-19): setup writes two RAM budgets for UD-Q4_K_XL / UD-IQ4_XS.  `--resident-budget-gib` in "args" is the new rule (the RAM less 17 GB: 47 on
-64 GB), used by "Full performance" and by the Terminal; "ui_budget_work_gib" is the old rule (the RAM less 24 GB: 40 on 64 GB) that the app's "Leave 20% for my work"
-swaps in (app/host/server/native-resources.mjs, tests/resource-rammode.test.mjs).  The rule lives in one place, setup.resident_budget_gib(work=...).  The person's own
-budget wins in every mode: the key is left out when setup was asked for a budget, when the config keeps one of the person's, and where both rules give the same number.
+"""Hakua keeps 24 GiB free in the Terminal, Full performance and Leave 20% for my work.
+On a 64 GiB PC setup writes one 40 GiB budget. Existing configurations with separate work
+budgets remain readable. Rounding a RAM reading to its nominal size can change a budget
+that setup wrote. Explicit choices must survive both migration and setup reruns.
 Every outside effect is mocked (tools/test_setup_golden.py's install()).
 
     python -m unittest tools.test_setup_rammode
@@ -34,20 +34,19 @@ def value(args, flag):
 
 
 class Rule(unittest.TestCase):
-    def test_the_two_numbers_for_every_ram_size(self):
-        # ram_gb() reads a little under the label.  new = the RAM less 17 (Terminal, Full performance), work = the RAM less 24 (Leave 20% for my work)
-        for label, new, work in ((32, 15, 8), (48, 31, 24), (64, 47, 40), (96, 71, 71), (128, 71, 71)):
+    def test_all_profiles_keep_the_same_reserve_for_every_ram_size(self):
+        for label, expected in ((32, 8), (48, 24), (64, 40), (96, 71), (128, 71)):
             ram = label - 0.3
-            self.assertEqual(setup.resident_budget_gib(M, ram), new, label)
-            self.assertEqual(setup.resident_budget_gib(M, ram, work=True), work, label)
-            self.assertEqual(setup.resident_budget_gib(M, ram, uma=True), work, label)     # a unified-memory GPU: 24 in both
-            self.assertEqual(setup.resident_budget_gib(M, ram, uma=True, work=True), work, label)
-        self.assertEqual(setup.resident_budget_gib(M, 63.7, 1.7), 45)                      # a streamed KV cache comes out of both
+            self.assertEqual(setup.resident_budget_gib(M, ram), expected, label)
+            self.assertEqual(setup.resident_budget_gib(M, ram, work=True), expected, label)
+            self.assertEqual(setup.resident_budget_gib(M, ram, uma=True), expected, label)     # a unified-memory GPU: 24 in both
+            self.assertEqual(setup.resident_budget_gib(M, ram, uma=True, work=True), expected, label)
+        self.assertEqual(setup.resident_budget_gib(M, 63.7, 1.7), 38)                      # a streamed KV cache comes out of both
         self.assertEqual(setup.resident_budget_gib(M, 63.7, 1.7, work=True), 38)
         self.assertEqual(setup.UNSLOTH_RAM_LEFT_GB, 24)
-        self.assertEqual(setup.UNSLOTH_BUDGET_LEFT_GB, 17)
+        self.assertEqual(setup.UNSLOTH_BUDGET_LEFT_GB, 24)
         # the other set that has a budget: UD-IQ4_XS (its cap is 55 GiB)
-        self.assertEqual((setup.resident_budget_gib("UD-IQ4_XS", 63.7), setup.resident_budget_gib("UD-IQ4_XS", 63.7, work=True)), (47, 40))
+        self.assertEqual((setup.resident_budget_gib("UD-IQ4_XS", 63.7), setup.resident_budget_gib("UD-IQ4_XS", 63.7, work=True)), (40, 40))
 
     def test_the_key_helper(self):
         def cfg(*extra):
@@ -66,7 +65,7 @@ class Rule(unittest.TestCase):
 
 
 class Nominal(unittest.TestCase):
-    """The reading is rounded UP to the size the PC is sold with, within 3% under it (Windows reads 63.1 on a 64 GB PC, and gave 46 where Linux gave 47)."""
+    """The reading is rounded UP to the size the PC is sold with, within 3% under it (Windows reads 63.1 on a 64 GB PC, and gave 39 where Linux gave 40)."""
 
     def test_rounds_up_to_the_size(self):
         for reading, size in ((63.1, 64), (63.11, 64), (63.7, 64), (62.5, 64), (62.1, 64), (64.0, 64), (31.6, 32), (47.6, 48), (47.0, 48), (95.7, 96), (127.8, 128),
@@ -78,9 +77,9 @@ class Nominal(unittest.TestCase):
             self.assertEqual(setup.nominal_ram_gb(reading), reading, reading)
 
     def test_the_budget_rule_uses_it(self):
-        for reading, new, work in ((63.1, 47, 40), (63.7, 47, 40), (62.5, 47, 40), (31.6, 15, 8), (47.6, 31, 24), (60.0, 43, 36)):
-            self.assertEqual(setup.resident_budget_gib(M, reading), new, reading)
-            self.assertEqual(setup.resident_budget_gib(M, reading, work=True), work, reading)
+        for reading, expected in ((63.1, 40), (63.7, 40), (62.5, 40), (31.6, 8), (47.6, 24), (60.0, 36)):
+            self.assertEqual(setup.resident_budget_gib(M, reading), expected, reading)
+            self.assertEqual(setup.resident_budget_gib(M, reading, work=True), expected, reading)
         self.assertEqual(setup.resident_budget_gib(M, 63.1, uma=True), 40)            # a unified-memory PC: the same reading, 24 left
 
 
@@ -91,31 +90,35 @@ def old_config(budget, **extra):
 
 
 class Move(unittest.TestCase):
-    """0.2.17 (owner 11-19): an installed 0.2.16 config moves to the new rule without a setup run; what the person set stays."""
+    """Only a setup-written budget can move to the nominal RAM size. User choices stay in place."""
 
-    def move(self, cfg, ram=63.7, uma=False):
+    def move(self, cfg, ram=63.1, uma=False):
         return setup.migrate_ram_budget(cfg, ram=ram, uma=uma)
 
-    def test_a_0216_config_moves_and_work_mode_keeps_the_old_number(self):
-        for ram, old, new in ((31.7, 8, 15), (47.7, 24, 31), (63.7, 40, 47), (62.6, 40, 47)):
+    def test_a_0216_config_moves_only_when_the_nominal_size_changes_the_budget(self):
+        for ram, budget in ((31.7, 8), (47.7, 24), (63.7, 40), (62.6, 40)):
+            self.assertIsNone(self.move(old_config(budget), ram), ram)
+        for ram, old, new in ((47.2, 23, 24), (63.1, 39, 40), (62.5, 38, 40), (62.6, 39, 40)):
             cfg = old_config(old)
             before = json.dumps(cfg)
             moved = self.move(cfg, ram)
             self.assertEqual(value(moved["args"], "--resident-budget-gib"), str(new), ram)
-            self.assertEqual(moved[KEY], old, ram)                                    # "Leave 20% for my work" keeps the old amount
+            self.assertNotIn(KEY, moved, ram)
             self.assertEqual(moved["args_written"], moved["args"], ram)               # setup's own change, not the person's
             self.assertEqual(json.dumps(cfg), before, "the input is not changed")
-            self.assertEqual({k: v for k, v in moved.items() if k not in ("args", "args_written", KEY)}, {k: v for k, v in cfg.items() if k not in ("args", "args_written")})
+            self.assertEqual({k: v for k, v in moved.items() if k not in ("args", "args_written")}, {k: v for k, v in cfg.items() if k not in ("args", "args_written")})
 
     def test_the_owner_pc_on_windows(self):
         moved = self.move(old_config(39), ram=63.11)                                  # 0.2.16 read 63.11 and wrote 39
-        self.assertEqual((value(moved["args"], "--resident-budget-gib"), moved[KEY]), ("47", 40))
+        self.assertEqual(value(moved["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, moved)
 
     def test_a_second_run_changes_nothing(self):
-        moved = self.move(old_config(40))
+        moved = self.move(old_config(39))
         self.assertIsNone(self.move(moved))
-        self.assertIsNone(self.move(old_config(47)))                                  # already the new number
-        self.assertIsNone(self.move({**old_config(40), KEY: 40}))                     # the second number is there
+        self.assertIsNone(self.move(old_config(40)))  # already at the nominal budget
+        self.assertIsNone(self.move(old_config(47)))  # a different budget stays untouched
+        self.assertIsNone(self.move({**old_config(39), KEY: 39}))
 
     def test_every_expert_in_ram_and_no_budget(self):
         cfg = old_config(40)
@@ -126,18 +129,18 @@ class Move(unittest.TestCase):
         self.assertIsNone(self.move(old_config(71), ram=95.7))                        # 96 GB: 71 in both rules
 
     def test_what_the_person_set_is_never_touched(self):
-        mine = old_config(40)
-        mine["user_args"] = ["--resident-budget-gib", "40"]
-        edited = old_config(40)
+        mine = old_config(39)
+        mine["user_args"] = ["--resident-budget-gib", "39"]
+        edited = old_config(39)
         edited["args"][-1] = "36"                                                     # a hand edit of args: differs from what setup wrote
-        edited_same = old_config(40)
+        edited_same = old_config(39)
         edited_same["args_written"][-1] = "36"                                        # (a budget the person edited back to setup's number is theirs too)
-        keep = old_config(40, env={"STRATA_RAM_KEEP_GIB": "12"})
-        headroom = old_config(40, env={"STRATA_RESIDENT_HEADROOM_GIB": "20"})
-        flag = old_config(40)
+        keep = old_config(39, env={"STRATA_RAM_KEEP_GIB": "12"})
+        headroom = old_config(39, env={"STRATA_RESIDENT_HEADROOM_GIB": "20"})
+        flag = old_config(39)
         flag["args"] += ["--ram-keep-gib", "12"]
         flag["args_written"] += ["--ram-keep-gib", "12"]
-        no_copy = old_config(40)
+        no_copy = old_config(39)
         del no_copy["args_written"]                                                   # an older config: setup's number cannot be told from the person's
         not_the_rule = old_config(36)                                                 # not what the old rule gives for this PC
         for label, cfg in (("user_args", mine), ("args edited", edited), ("written differs", edited_same), ("STRATA_RAM_KEEP_GIB", keep),
@@ -145,30 +148,32 @@ class Move(unittest.TestCase):
             self.assertIsNone(self.move(cfg), label)
 
     def test_an_env_setting_the_app_wrote_is_not_the_persons(self):
-        cfg = old_config(40, env={"STRATA_RAM_KEEP_GIB": "8"}, ui_resource_baseline={"workers": 6, "ramKeep": True})
-        self.assertEqual(value(self.move(cfg)["args"], "--resident-budget-gib"), "47")
-        app_budget = old_config(40, ui_resource_baseline={"workers": 6, "ramBudget": True})      # the 0.2.9 app's 80% rule wrote it
+        cfg = old_config(39, env={"STRATA_RAM_KEEP_GIB": "8"}, ui_resource_baseline={"workers": 6, "ramKeep": True})
+        self.assertEqual(value(self.move(cfg)["args"], "--resident-budget-gib"), "40")
+        app_budget = old_config(39, ui_resource_baseline={"workers": 6, "ramBudget": True})      # the 0.2.9 app's 80% rule wrote it
         self.assertIsNone(self.move(app_budget))
 
     def test_unified_memory_and_the_layer_split_stay_at_24(self):
-        self.assertIsNone(self.move(old_config(40), uma=True))
-        self.assertIsNone(self.move({**old_config(40), "gpu": [0, 1], "layer_split": "auto"}))
+        self.assertIsNone(self.move(old_config(39), uma=True))
+        self.assertIsNone(self.move({**old_config(39), "gpu": [0, 1], "layer_split": "auto"}))
 
     def test_a_streamed_kv_cache_comes_out_of_both(self):
-        cfg = old_config(38)
+        cfg = old_config(37)
         cfg["args"][cfg["args"].index("--max-context") + 1] = "131072"
         cfg["args"] += ["--kv-resident", "32768"]
         cfg["args_written"] = list(cfg["args"])
         moved = self.move(cfg)
-        self.assertEqual((value(moved["args"], "--resident-budget-gib"), moved[KEY]), ("45", 38))
+        self.assertEqual(value(moved["args"], "--resident-budget-gib"), "38")
+        self.assertNotIn(KEY, moved)
 
     def test_iq4_xs(self):
-        cfg = old_config(40)
+        cfg = old_config(39)
         cfg["args"][1] = "/models/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
         cfg["args_written"] = list(cfg["args"])
         self.assertEqual(setup.budget_model(cfg), "UD-IQ4_XS")
         moved = self.move(cfg)
-        self.assertEqual((value(moved["args"], "--resident-budget-gib"), moved[KEY]), ("47", 40))
+        self.assertEqual(value(moved["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, moved)
 
 
 class MoveFiles(unittest.TestCase):
@@ -178,7 +183,7 @@ class MoveFiles(unittest.TestCase):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.patches = [mock.patch.object(setup, "ram_gb", lambda: 63.7), mock.patch.object(setup, "_unified_memory_pc", lambda: False)]
+        self.patches = [mock.patch.object(setup, "ram_gb", lambda: 63.1), mock.patch.object(setup, "_unified_memory_pc", lambda: False)]
         for p in self.patches:
             p.start()
         from strata_cli import ram_budget_move
@@ -193,8 +198,8 @@ class MoveFiles(unittest.TestCase):
         (self.dir / name).write_text(json.dumps(cfg, indent=1), encoding="utf-8")
 
     def test_moves_once_and_leaves_the_rest_alone(self):
-        self.write("strata-unsloth-ud-q4_k_xl.json", old_config(40))
-        mine = {**old_config(40), "user_args": ["--resident-budget-gib", "40"]}
+        self.write("strata-unsloth-ud-q4_k_xl.json", old_config(39))
+        mine = {**old_config(39), "user_args": ["--resident-budget-gib", "39"]}
         self.write("strata-mine.json", mine)
         self.write("strata-iq3_s.json", {"exe": "x", "args": ["--max-context", "8192"], "args_written": ["--max-context", "8192"]})
         self.write("strata-unsloth-ud-q4_k_xl.shared-settings.json", {"temperature": 0.7})
@@ -202,7 +207,8 @@ class MoveFiles(unittest.TestCase):
         done = self.mod.run([self.dir], setup_module=setup, say=lambda t: None)
         self.assertEqual(done, {str(self.dir): ["strata-unsloth-ud-q4_k_xl.json"]})
         moved = json.loads((self.dir / "strata-unsloth-ud-q4_k_xl.json").read_text())
-        self.assertEqual((value(moved["args"], "--resident-budget-gib"), moved[KEY]), ("47", 40))
+        self.assertEqual(value(moved["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, moved)
         self.assertEqual((self.dir / "strata-unsloth-ud-q4_k_xl.json.bak").read_bytes(), before["strata-unsloth-ud-q4_k_xl.json"])
         for name in ("strata-mine.json", "strata-iq3_s.json", "strata-unsloth-ud-q4_k_xl.shared-settings.json"):
             self.assertEqual((self.dir / name).read_bytes(), before[name], name)                # byte-identical
@@ -212,7 +218,7 @@ class MoveFiles(unittest.TestCase):
         self.assertEqual((self.dir / "strata-unsloth-ud-q4_k_xl.json").read_bytes(), after)
 
     def test_even_without_the_mark_a_moved_config_is_not_moved_again(self):
-        self.write("strata-unsloth-ud-q4_k_xl.json", old_config(40))
+        self.write("strata-unsloth-ud-q4_k_xl.json", old_config(39))
         self.mod.run([self.dir], setup_module=setup, say=lambda t: None)
         (self.dir / self.mod.MARK).unlink()
         after = (self.dir / "strata-unsloth-ud-q4_k_xl.json").read_bytes()
@@ -243,11 +249,11 @@ class Written(unittest.TestCase):
         return install(ram, self.found, ["--family", "unsloth", "--model", model, "--no-start", "--context", "8192", *extra], configs=configs)
 
     def test_each_ram_size(self):
-        for label, new, work in ((32, 15, 8), (48, 31, 24), (64, 47, 40)):
+        for label, expected in ((32, 8), (48, 24), (64, 40)):
             code, out, cfg, _ = self.run_setup(label - 0.3)
             self.assertEqual(code, 0, out[-2000:])
-            self.assertEqual(value(cfg["args"], "--resident-budget-gib"), str(new), label)
-            self.assertEqual(cfg[KEY], work, label)
+            self.assertEqual(value(cfg["args"], "--resident-budget-gib"), str(expected), label)
+            self.assertNotIn(KEY, cfg, label)
         for label in (96, 128):       # every expert in RAM: no budget to swap
             code, out, cfg, _ = self.run_setup(label - 0.3)
             self.assertEqual(code, 0, out[-2000:])
@@ -264,7 +270,8 @@ class Written(unittest.TestCase):
         code, out, cfg, _ = install(63.7, self.found, ["--family", "unsloth", "--model", M, "--no-start", "--context", "131072"])
         self.assertEqual(code, 0, out[-2000:])
         self.assertIn("--kv-resident", cfg["args"])
-        self.assertEqual((value(cfg["args"], "--resident-budget-gib"), cfg[KEY]), ("45", 38))
+        self.assertEqual(value(cfg["args"], "--resident-budget-gib"), "38")
+        self.assertNotIn(KEY, cfg)
 
     def test_a_budget_the_person_asked_for_has_no_second_number(self):
         for asked in ("52", "40", "30"):
@@ -274,24 +281,28 @@ class Written(unittest.TestCase):
             self.assertNotIn(KEY, cfg, asked)
 
     def test_a_setup_run_again_over_a_0216_config(self):
-        code, out, first, _ = self.run_setup(63.7)
+        code, out, first, _ = self.run_setup(63.1)
         old = [*first["args"]]
-        old[old.index("--resident-budget-gib") + 1] = "40"                              # what 0.2.16 wrote: setup's 40, its copy, no second number
+        old[old.index("--resident-budget-gib") + 1] = "39"  # 0.2.16 rounded 63.1 down to 63 before the 24 GiB reserve
         old_cfg = {k: v for k, v in first.items() if k != KEY}
-        code, out, cfg, _ = self.run_setup(63.7, configs=[(NAME, {**old_cfg, "args": old, "args_written": old})])
+        code, out, cfg, _ = self.run_setup(63.1, configs=[(NAME, {**old_cfg, "args": old, "args_written": old})])
         self.assertEqual(code, 0, out[-2000:])
-        self.assertEqual((value(cfg["args"], "--resident-budget-gib"), cfg[KEY]), ("47", 40))
-        code, out, again, _ = self.run_setup(63.7, configs=[(NAME, cfg)])               # and once more: the same
-        self.assertEqual((value(again["args"], "--resident-budget-gib"), again[KEY]), ("47", 40))
+        self.assertEqual(value(cfg["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, cfg)
+        code, out, again, _ = self.run_setup(63.1, configs=[(NAME, cfg)])               # and once more: the same
+        self.assertEqual(code, 0, out[-2000:])
+        self.assertEqual(value(again["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, again)
 
     def test_a_setup_run_again_over_a_config_the_app_put_in_work_mode(self):
         code, out, first, _ = self.run_setup(63.7)
         swapped = [*first["args"]]
         swapped[swapped.index("--resident-budget-gib") + 1] = "40"                       # the app wrote its work budget and recorded it as written
-        code, out, cfg, _ = self.run_setup(63.7, configs=[(NAME, {**first, "args": swapped, "args_written": swapped, "ui_resource_profile": "work",
+        code, out, cfg, _ = self.run_setup(63.7, configs=[(NAME, {**first, KEY: 40, "args": swapped, "args_written": swapped, "ui_resource_profile": "work",
                                                                    "ui_resource_baseline": {"workers": 6, "reserve": 0, "setupBudget": 47}})])
         self.assertEqual(code, 0, out[-2000:])
-        self.assertEqual((value(cfg["args"], "--resident-budget-gib"), cfg[KEY]), ("47", 40))
+        self.assertEqual(value(cfg["args"], "--resident-budget-gib"), "40")
+        self.assertNotIn(KEY, cfg)
         self.assertNotIn("user_args", cfg)                                                # the app's swap is not taken for the person's
 
     def test_a_budget_the_person_set_stays_and_leaves_no_second_number(self):

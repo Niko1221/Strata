@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "terminal"
 sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("setup_udlow", ROOT / "setup.py")
 setup = importlib.util.module_from_spec(spec)

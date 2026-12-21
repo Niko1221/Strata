@@ -81,7 +81,11 @@ class EveryFileIsPinned(unittest.TestCase):
     def test_the_picture_reader_of_every_family(self):
         for name, fam in {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES}.items():
             with self.subTest(family=name):
-                self.pinned(fam["mmproj_hf"] + fam["mmproj"])
+                if fam.get("vision") is False:
+                    self.assertNotIn("mmproj", fam)
+                    self.assertNotIn("mmproj_hf", fam)
+                else:
+                    self.pinned(fam["mmproj_hf"] + fam["mmproj"])
 
     def test_the_nvfp4_packs_still_pin_their_files(self):
         for model in setup.MODELS:
@@ -125,7 +129,7 @@ class DownloadChecksThePin(unittest.TestCase):
                 return Response(b"", length=length)
             return Response(body, status=200)
 
-        return seen, mock.patch.object(setup.netpolicy, "urlopen", urlopen)
+        return seen, mock.patch.object(setup, "_network_open", urlopen)
 
     def run_download(self, name, served, pinned, length=None):
         seen, patch = self.serve(served, length if length is not None else len(served))
@@ -177,7 +181,7 @@ class NotFoundOnThePinnedCommit(unittest.TestCase):
     def test_it_stops_with_a_plain_message(self):
         seen = []
         out = io.StringIO()
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", self.urlopen(seen)), \
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", self.urlopen(seen)), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}), contextlib.redirect_stdout(out):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
             dst = Path(d) / "t.gguf"
@@ -190,7 +194,7 @@ class NotFoundOnThePinnedCommit(unittest.TestCase):
 
     def test_the_opt_out_takes_the_current_file_and_says_so(self):
         seen = []
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", self.urlopen(seen)), \
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", self.urlopen(seen)), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}), \
                 mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
@@ -214,7 +218,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise AssertionError("network used for an installed file: " + req.full_url)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", urlopen), \
                 mock.patch.dict(setup.os.environ, {"HF_ENDPOINT": "http://127.0.0.1:9", "STRATA_SOURCE": "auto"}):
             dst = Path(d) / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
             dst.write_bytes(b"installed by an earlier setup")       # no hash in its mark (installed before the pins)
@@ -227,7 +231,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise urllib.error.URLError("no route to host")
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", urlopen), \
                 mock.patch.object(setup.time, "sleep", lambda s: None), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
             with self.assertRaises(SystemExit):
@@ -260,12 +264,24 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     # inkling_family._own_url: the address of OUR planned DFlash 2 copy (strata-engine/Inkling-2-Mini-DFlash2 at a pinned commit; empty until the upload and the
                     # owner's choice). Like DFLASH2_URL above it is only read by setup's and `strata drafting fetch`'s download, behind acquisition.require.
                     'return f"https://huggingface.co/{DFLASH2_REPO}/resolve/{DFLASH2_OWN_COMMIT}/{file}" if (DFLASH2_OWN_COMMIT and DFLASH2_OWN_COPY == kind) else ""')
+        # These two catalog credits are display text. The metadata endpoint belongs to the explicit
+        # remote model search. Keep discovery imports out of the launch, monitor and server paths.
+        catalog = {
+            "strata_control/muse_glimmer_family.py": 'LICENSE_NOTE = "Apache 2.0: https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"',
+            "strata_control/qwen4_35b.py": 'LICENCE = "Apache 2.0: https://huggingface.co/MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF"',
+            "strata_control/hf_discovery.py": 'HF_API = "https://huggingface.co/api"',
+        }
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
             for p in (ROOT / folder).rglob("*.py"):
                 if "test" in p.name:
                     continue
                 text = p.read_text(encoding="utf-8", errors="replace")
+                relative = p.relative_to(ROOT).as_posix()
+                if relative in catalog:
+                    text = text.replace(catalog[relative], "")
+                if relative != "strata_cli/hf_models_cmd.py":
+                    self.assertNotIn("hf_discovery", text, relative)
                 for line in harmless:
                     text = text.replace(line, "")
                 if hosts.search(text):

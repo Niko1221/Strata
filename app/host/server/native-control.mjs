@@ -1260,6 +1260,22 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
+ /* Untouched stale run config (settings_epoch.refresh === true, never hand-edited): automatically re-plan from current Strata defaults
+    reusing the files on disk (0 model re-downloads, preserving user_args, context, vision, data folder and chats) so auto-load, post-update
+    resume and direct loads pick up new release defaults without requiring uninstall/reinstall. Hand-edited configs (refresh !== true) stay untouched. */
+ async function refreshStaleUntouched(job,args,entry,config){
+  if(entry?.settings_epoch?.refresh!==true||entry?.custom===true||args?.firstLoad===true||args?.skipEpochRefresh===true)return false;
+  const fam=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model));
+  const size=fam?.sizes?.find(s=>s.id===args.model);
+  if(!fam||!size)return false;
+  const visionChoice=args.vision??(config.ui_vision_enabled===false?'no':(config.ui_vision_device??(config.vision||nativeStrataVisionShard(config)?'yes':'no')));
+  const ctxChoice=entry.context>0?entry.context:undefined;
+  job.summary='Updating saved model settings to Strata defaults…';job.details=undefined;emit();
+  try{
+   await install(job,{family:fam.family,model:size.model,...(ctxChoice?{context:ctxChoice}:{}),...(visionChoice?{vision:visionChoice}:{}),...(entry.kv?{kv:entry.kv}:{}),...(entry.lowRamMode&&entry.lowRamMode!=='auto'?{low_ram:entry.lowRamMode}:{}),...(config.ui_context_chosen===true?{contextChosen:true}:{}),loadAfter:false});
+   return true;
+  }catch{return false;}
+ }
  async function loadEngine(job,args,captured=null){
   /* A Control call in the load's own preparation (the refresh, the drafter plan, the unload before the start) never answering used to hang the load job for good before any instance was even registered (job 53a17bb0: ten minutes at the install marker, no instance and no engine on the card). Thirty minutes sits above every legitimate wait here — the start itself is capped at startWait+two minutes and the server ends its own engine a minute earlier; the bulk downloads belong to the install phase, which has its own stall deadline — so only a never-answering call reaches this. */
   let cap=null;
@@ -1274,9 +1290,18 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  }
  async function loadEngineNow(job,args,captured){
   let observedIdentity;
-  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);
+  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;let {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);
   if(captured&&captured.path!==configFile)throw new Error('Model configuration path changed before launch. Try again.');
   let config=captured?.config??checkedSettingsConfig(readFileSync(configFile,'utf8'));// Recheck after refresh; resolve only the launch copy, never rewrite the saved path.
+  const unchanged=!captured||JSON.stringify(checkedSettingsConfig(readFileSync(configFile,'utf8')))===JSON.stringify(captured.config);
+  if(unchanged && await refreshStaleUntouched(job,args,entry,config)){
+   if(job.state!=='running')return;
+   ({entry,path:configFile}=recordFile(args.model));
+   if(entry.retired)throw new Error(entry.retired.refusal);
+   if(captured && captured.path!==configFile)throw new Error('Model configuration path changed before launch. Try again.');
+   config=checkedSettingsConfig(readFileSync(configFile,'utf8'));
+   job.summary='Loading the model…';job.details=undefined;emit();
+  }
   const runtime=requireRuntime(config,configFile,entry);
   if(runtime){config={...config,exe:runtime.exe};observedIdentity={executable:runtime.exe};}
   else if(packaged&&(denseConfig(config)||!isNativeStrata(config))){const engine=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});observedIdentity={executable:engine.engine?.exe,version:engine.engine?.version};if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}

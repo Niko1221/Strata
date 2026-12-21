@@ -34,6 +34,10 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+/// Pre-pack a Q8_0 / Q6_K dense trunk matrix into row-scaled INT8 (int8_t* wi8, float* wsc) for zero-inner-loop-scale
+/// verify TC execution (must be called outside CUDA Graph capture; safe no-op if VRAM headroom is tight).
+bool dense_i8_tc_w8a8_prepare(int ggml_type, const void* weights, int n_in, int n_out, void* stream);
+
 /// CUDA sm_80+ 0.000000-ULP exact-tree INT8 Tensor Core GEMM (Q8_0 & Q6_K, T=1..128):
 /// bit-identical IEEE-754 output to T=1 native_mmvq (SmallTraits<Q80Block, 8> / Q6KTraits).
 bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void* x_q8_1, float* y,

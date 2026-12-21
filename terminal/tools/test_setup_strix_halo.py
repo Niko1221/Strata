@@ -91,13 +91,14 @@ class ExactArch(unittest.TestCase):
 
     def test_matches_the_engines_header(self):
         """include/strata/kernels/gfx_arch.hpp is the reference: gfx1151 has the WMMA kernels and the gfx1151 defaults;
-        gfx1103 (Radeon 780M/760M, 0.1.44) shares the gfx11 WMMA kernels; gfx1152 is outside the list."""
+        gfx1103 (Radeon 780M/760M, 0.1.44) shares the gfx11 WMMA kernels; gfx1152 (Krackan Point) shares the WMMA
+        kernels too (same RDNA 3.5 ISA, checked on a Radeon 840M) but has no defaults."""
         hpp = (ROOT.parent / "engine" / "include" / "strata" / "kernels" / "gfx_arch.hpp").read_text(encoding="utf-8")
         wmma = re.search(r"gfx_arch_is_gfx11_wmma.*?\n}", hpp, re.S).group(0)
         listed = set(re.findall(r'"(gfx\d+)"', wmma))
         self.assertIn("gfx1151", listed)
         self.assertIn("gfx1103", listed)          # 0.1.44: the 780M runs the gfx11 WMMA kernels (decode x1.53)
-        self.assertNotIn("gfx1152", listed)
+        self.assertIn("gfx1152", listed)     # Krackan Point: the same RDNA 3.5 WMMA kernels (verified on a Radeon 840M)
         self.assertIn('gfx_arch_is(gcn, "gfx1151")', hpp)
         self.assertEqual(setup.STRIX_HALO_ARCH, "gfx1151")
 
@@ -105,9 +106,10 @@ class ExactArch(unittest.TestCase):
         self.assertIn("gfx1151", setup.AMD_ARCHS)
         self.assertIn("gfx1151", setup.ROCM_INDEXES)
         self.assertTrue(setup.ROCM_INDEXES["gfx1151"].endswith("/gfx1151/"))
-        for a in ("gfx1150", "gfx1103"):                                             # first-class supported UMA APUs
+        for a in ("gfx1150", "gfx1152", "gfx1103"):                                             # first-class supported UMA APUs
             self.assertIn(a, setup.AMD_ARCHS)
-        self.assertNotIn("gfx1152", setup.AMD_ARCHS)                                 # Krackan: never supported by accident
+        self.assertIn("gfx1152", setup.ROCM_INDEXES)                                            # Krackan: its own TheRock index
+        self.assertTrue(setup.ROCM_INDEXES["gfx1152"].endswith("/gfx1152/"))
         self.assertIn("docs/STRIX_HALO.md", setup.AMD_CARDS)
 
 # gfx1151 arch defaults that setup does not copy to gfx1103 / gfx1150: HCD_EXACT copies the gfx1151 hipBLASLt table's
@@ -285,8 +287,9 @@ class OtherChips(LinuxBase):
     def test_krackan(self):
         g = self.one(110502, 0x1114, 512 << 20, 30 * GIB)
         self.assertEqual(g["arch"], "gfx1152")
-        self.assertFalse(g.get("uma"))
-        self.assertIn("gfx1152", setup.amd_problem(g))
+        self.assertFalse(setup.is_strix_halo(g))
+        self.assertTrue(g.get("uma"))
+        self.assertIsNone(setup.amd_problem(g))
         self.assertIn("860M", g["name"])
 
     def test_phoenix_hawk_point(self):
@@ -385,7 +388,7 @@ class WindowsDetection(unittest.TestCase):
 
     def test_other_integrated_radeons(self):
         for did, name, arch, supported in ((0x150E, "AMD Radeon(TM) 890M Graphics", "gfx1150", True),
-                                           (0x1114, "AMD Radeon(TM) 860M Graphics", "gfx1152", False),
+                                           (0x1114, "AMD Radeon(TM) 860M Graphics", "gfx1152", True),
                                            (0x15BF, "AMD Radeon(TM) 780M Graphics", "gfx1103", True)):
             ad = [{"name": name, "pnp": rf"PCI\VEN_1002&DEV_{did:04X}&REV_C1\4&2", "ram": 512 << 20}]
             g = setup.amd_gpus_windows(ad, [])[0]
@@ -422,7 +425,7 @@ class WindowsZip(unittest.TestCase):
                   mock.patch.object(setup, "say", lambda *a, **k: None), mock.patch.object(setup, "ok", lambda *a, **k: None),
                   mock.patch.object(setup, "download", self.fake_download),
                   mock.patch.object(setup, "engine_digest", self.fake_digest),
-                  mock.patch.object(setup.netpolicy, "urlopen", lambda *a, **k: io.BytesIO(b"")),
+                  mock.patch.object(setup, "_network_open", lambda *a, **k: io.BytesIO(b"")),
                   mock.patch.object(setup, "hip_runtime_beside_exe", lambda eng: None)):
             p.start()
             self.addCleanup(p.stop)
@@ -561,12 +564,17 @@ class IgpuTextIsArchExact(unittest.TestCase):
         self.assertNotIn("gfx1103", text)
 
     def test_other_chips_get_nothing(self):
-        for a in ("gfx1152", "gfx1100", "gfx1201"):
+        for a in ("gfx1100", "gfx1201"):
             self.assertEqual(setup.igpu_notes(self.gpu(a, "x"), 64.0), [])
         strix_pt = chr(10).join(setup.igpu_notes(self.gpu("gfx1150", "AMD Radeon 890M Graphics"), 64.0))
         self.assertIn("gfx1150", strix_pt)
         self.assertIn("890M", strix_pt)
         self.assertNotIn("gfx1151", strix_pt)
+        krack = chr(10).join(setup.igpu_notes(self.gpu("gfx1152", "AMD Radeon 860M Graphics"), 64.0))
+        self.assertIn("gfx1152", krack)          # Krackan Point gets its own text, never another chip's
+        self.assertIn("860M", krack)
+        self.assertNotIn("gfx1151", krack)
+        self.assertNotIn("890M", krack)
 
     def test_gfx1150_windows_engine_line_follows_the_package(self):
         """QA34-890-01: the "build one yourself, experimental" line only when the PC's verified feed has no Windows package for gfx1150."""

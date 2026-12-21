@@ -48,8 +48,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
+TERMINAL = ROOT / "terminal"
+sys.path.insert(0, str(TERMINAL))
+sys.path.insert(0, str(ROOT / "tools" / "packaging"))
 
 REV = "0123456789abcdef0123456789abcdef01234567"
 REPO = "gate-test/Qwen4-Gate-GGUF"
@@ -302,9 +303,9 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 def run_setup(env: dict, data: Path, extra: list[str], timeout: int = SETUP_TIMEOUT) -> tuple[int, str]:
     """setup.py in the app's mode. A run that does not end in `timeout` seconds (a fetch of something the model list did not name keeps retrying) is killed and reported."""
-    cmd = [sys.executable, str(ROOT / "setup.py"), "--family", MODEL_ID, "--model", QUANT, "--data-dir", str(data), "--feed", env["STRATA_UPDATE_FEED"],
+    cmd = [sys.executable, str(TERMINAL / "setup.py"), "--family", MODEL_ID, "--model", QUANT, "--data-dir", str(data), "--feed", env["STRATA_UPDATE_FEED"],
            "--yes", "--no-start", "--vision", "no", "--context", "32768", "--no-browser", *extra]
-    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+    proc = subprocess.Popen(cmd, cwd=str(TERMINAL), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                             start_new_session=(os.name != "nt"))
     try:
         out, _ = proc.communicate(timeout=timeout)

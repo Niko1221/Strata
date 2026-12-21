@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
     int fail = 0;
     struct K { const char* name; Type w; int wb, ab, elems; int maxnt; } ks[] = {
         {"q4_K x q8_K", Type::Q4_K, 144, 292, 256, 8},
+        {"q6_K x q8_K", Type::Q6_K, 210, 292, 256, 8},
         {"q5_1 x q8_1", Type::Q5_1, 24, 36, 32, 13},
         {"q8_0 x q8_0", Type::Q8_0, 34, 34, 32, 13},
     };
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
                 put_half(&w[(size_t)b * k.wb], rand_half(rng, -10, 4));
                 if (k.w == Type::Q4_K) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
                 if (k.w == Type::Q5_1) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                if (k.w == Type::Q6_K) put_half(&w[(size_t)b * k.wb + 208], rand_half(rng, -10, 4));   // d lives at the block's end
             }
             std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>((size_t)nb * k.ab));
             std::vector<const void*> ap(nt);
@@ -48,12 +50,12 @@ int main(int argc, char** argv) {
                     std::vector<float> x(n);
                     std::normal_distribution<float> nd(0.f, 1.f);
                     for (auto& v : x) v = nd(rng);
-                    act_kernel(k.w == Type::Q4_K ? Type::Q8_K : (k.w == Type::Q5_1 ? Type::Q8_1 : Type::Q8_0), Arith::Avx2)->fn(x.data(), acts[t].data(), n);
+                    act_kernel((k.w == Type::Q4_K || k.w == Type::Q6_K) ? Type::Q8_K : (k.w == Type::Q5_1 ? Type::Q8_1 : Type::Q8_0), Arith::Avx2)->fn(x.data(), acts[t].data(), n);
                 } else {
                     for (auto& b : acts[t]) b = (uint8_t)rng();
                     for (int b = 0; b < nb; ++b) {
                         uint8_t* p = &acts[t][(size_t)b * k.ab];
-                        if (k.w == Type::Q4_K) {
+                        if (k.w == Type::Q4_K || k.w == Type::Q6_K) {
                             const float d = std::ldexp(0.5f + (float)(rng() % 1000) / 1000.f, (int)(rng() % 12) - 12);
                             std::memcpy(p, &d, 4);
                             for (int g = 0; g < 16; ++g) { int16_t s = 0; for (int i = 0; i < 16; ++i) s = (int16_t)(s + (int8_t)p[4 + 16 * g + i]); std::memcpy(p + 260 + 2 * g, &s, 2); }
@@ -67,6 +69,7 @@ int main(int argc, char** argv) {
             }
             std::vector<float> res(nt, 0.f);
             if (k.w == Type::Q4_K) kq::q4k_dot(w.data(), nb, ap.data(), nt, res.data());
+            else if (k.w == Type::Q6_K) kq::q6k_dot(w.data(), nb, ap.data(), nt, res.data());
             else if (k.w == Type::Q5_1) kq::q5_1_dot_nt(w.data(), nb, ap.data(), nt, res.data());
             else kq::q8_0_dot_nt(w.data(), nb, ap.data(), nt, res.data());
             for (int t = 0; t < nt; ++t) {

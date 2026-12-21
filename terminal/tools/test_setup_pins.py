@@ -55,7 +55,12 @@ class HuggingFacePins(unittest.TestCase):
         for name, fam in setup.FAMILIES.items():
             if fam.get("ready"):                       # ready-made packs: pinned per file (test_ready_packs_pinned)
                 continue
-            for key in ("hf", "mmproj_hf"):
+            keys = ("hf", "mmproj_hf")
+            if fam.get("vision") is False:
+                self.assertNotIn("mmproj", fam, name)
+                self.assertNotIn("mmproj_hf", fam, name)
+                keys = ("hf",)
+            for key in keys:
                 with self.subTest(family=name, key=key):
                     self.assertRegex(fam[key], SHA)
                     self.assertNotIn("/resolve/main/", fam[key])
@@ -102,7 +107,7 @@ class HuggingFacePins(unittest.TestCase):
             seen.append((req.get_method(), req.full_url))
             raise not_found(req.full_url)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
             dst = Path(d) / "m.gguf"
             with self.assertRaises(SystemExit):
@@ -122,7 +127,7 @@ class HuggingFacePins(unittest.TestCase):
             return Response(b"model bytes", status=200)
 
         # the pinned Hugging Face path itself (setup's --source huggingface; auto may pick ModelScope)
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}),                 mock.patch.object(setup, "_unpinned_said", []):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}),                 mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "m.gguf"
             _, out = quiet(setup.download, setup.FAMILIES["qwen"]["mmproj_hf"] + "m.gguf", dst)
             self.assertEqual(dst.read_bytes(), b"model bytes")
@@ -142,7 +147,7 @@ class HuggingFacePins(unittest.TestCase):
                 return Response(b"model bytes")
             raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {}, None)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "_network_open", urlopen), \
                 mock.patch.object(setup.time, "sleep", lambda s: None):
             dst = Path(d) / "m.gguf"
             dst.with_name("m.gguf.part").write_bytes(b"model bytes")
@@ -265,7 +270,7 @@ class Engine(unittest.TestCase):
                 raise not_found(req.full_url)
             return Response()
 
-        with mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with mock.patch.object(setup, "_network_open", urlopen), \
                 mock.patch.object(setup, "download", self.fake_download(got, wrote)), \
                 mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
             eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
@@ -316,7 +321,7 @@ class Engine(unittest.TestCase):
                         z.writestr(setup.EXE, b"engine")
                     setup.mark(dst)
 
-                with mock.patch.object(setup.netpolicy, "urlopen", lambda req, timeout=None: Response()), \
+                with mock.patch.object(setup, "_network_open", lambda req, timeout=None: Response()), \
                         mock.patch.object(setup, "download", download), \
                         mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
                     eng, _ = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
@@ -348,7 +353,7 @@ class Engine(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise AssertionError("asked the network for an installed engine")
 
-        with mock.patch.object(setup.netpolicy, "urlopen", urlopen):
+        with mock.patch.object(setup, "_network_open", urlopen):
             eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"old")
@@ -443,7 +448,10 @@ class Requirements(unittest.TestCase):
         legacy = sorted(setup.PY_PACKAGES) + ["nvidia-cublas==13.0.2.14"]
         deps = {"markupsafe", "certifi", "charset-normalizer", "idna", "urllib3", "colorama"}
         # the packages it has stay as they are; only what is new and wanted is installed: zstandard (the Mac converters read the .strata manifest with it, 0.2.26)
-        # and truststore (#3722: the operating system's certificates)
+        # plus Hakua's memory package and truststore (#3722: the operating system's certificates)
+        self.assertEqual(self.pip(legacy, lines, installed=deps)[0],
+                         ['zstandard==0.25.0', 'hakua-memory==0.5.1', 'truststore==0.10.5; python_version >= "3.10"'])
+        deps.add("hakua-memory")
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0', 'truststore==0.10.5; python_version >= "3.10"'])
         deps.add("truststore")
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0'])

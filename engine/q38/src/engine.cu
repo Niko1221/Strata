@@ -19,6 +19,7 @@
 #include "cvec_kernels.cuh"
 #include "startup.cuh"
 #include "sampler.hpp"
+#include <cublas_v2.h>
 #include <memory>
 #include <cstdio>
 #include <fstream>
@@ -57,6 +58,7 @@ struct Engine {
     size_t prefill_tile_bytes=20ull*1024*1024;
     std::unique_ptr<Q::Orthography> orthography;
     bool japanese=false;
+    const std::filesystem::path model_volume;
     strata::GgufFile file;Q::Admission admission;const Q::Geometry& G;int ctx;Stream stream;
     // Prefill scratch sub-buffer offsets (floats per token), derived from geometry.
     size_t o_qkv=0,o_z=0,o_gdn=0,o_al=0,o_be=0,o_qg=0,o_bk=0,o_bv=0,o_bq=0,o_bgate=0,o_batt=0,o_bfg=0,o_bfu=0,o_sub=0;
@@ -114,6 +116,7 @@ struct Engine {
     }
     Engine(const std::string& path,int context,const Q::KvConfig& config,bool reference=false,bool ja=false,int draft_n_max=0,
            const std::string& cvec_path="",float cvec_scale=1.f,int cvec_first=1,int cvec_last=-1,int cvec_mode=0):
+        model_volume(Q::checked_model_volume(path)),
         file(path,Q::retained_metadata(),true,65536,64*1024*1024),admission(Q::inspect(file)),G(admission.geometry),ctx(context),conservative(reference),
         fp32_decode(reference||std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr),fp32_prefill(reference||std::getenv("STRATA_Q38_FP32_PREFILL")!=nullptr),rh_opt(!reference&&Q::rh_opt_enabled()),spec_draft_n_max(draft_n_max){
         if(!cvec_path.empty()){
@@ -133,11 +136,11 @@ struct Engine {
             orthography=std::make_unique<Q::Orthography>(tokens,types);
         }
         const int device_id=stream.device;
-        Q::host_resources();cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
+        Q::host_resources(model_volume);cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
         Q::require(prop.major>=8,"this build requires CUDA SM80+ device");
         sm=10*prop.major+prop.minor;
         size_t before_preload=0,after_preload=0,preload_total=0;
-        Q::ck(cudaMemGetInfo(&before_preload,&preload_total));Q::warmup_runtime(stream.s);
+        Q::ck(cudaMemGetInfo(&before_preload,&preload_total));Q::warmup_runtime(stream.s,model_volume);
         Q::ck(cudaMemGetInfo(&after_preload,&preload_total));
         std::fprintf(stderr,"kernel_preload_free_before=%zu free_after=%zu\n",before_preload,after_preload);
         const uint64_t recurrent_bytes=uint64_t(G.rank)*(uint64_t(G.gdn_qkv_channels())*3+uint64_t(G.rank)*uint64_t(G.state)*uint64_t(G.state))*4;
@@ -249,11 +252,11 @@ struct Engine {
         Q::UploadReader reader(path,file.file_size());
         std::fprintf(stderr,"weight_upload=bounded_file_read host_staging_bytes=%zu\n",reader.staging_bytes());
         auto upload=[&](const strata::TensorInfo& t,Q::WeightSpan dest,const std::string& name){
-            reader.read(file.data_start()+t.offset,dest.bytes,[&]{Q::host_resources();gpu_resources(0,"weight_upload",name);},
+            reader.read(file.data_start()+t.offset,dest.bytes,[&]{Q::host_resources(model_volume);gpu_resources(0,"weight_upload",name);},
                 [&](uint64_t offset,const uint8_t* bytes,size_t n){Q::ck(cudaMemcpy(dest.as<uint8_t>()+offset,bytes,n,cudaMemcpyHostToDevice));});
         };
         size_t weight_index=0;for(const auto& name:admission.required){
-            if(name=="token_embd.weight")continue;Q::host_resources();const auto& t=*file.find(name);Weight w;
+            if(name=="token_embd.weight")continue;Q::host_resources(model_volume);const auto& t=*file.find(name);Weight w;
             w.b=weight_arena->view(weight_index++);
             w.n=int(t.shape[0]);w.rows=t.shape.size()==2?int(t.shape[1]):1;w.type=t.type;
             if(Q::convert_auxiliary(t)&&t.type!=0){
@@ -339,7 +342,7 @@ struct Engine {
                     const auto& t=*file.find(name);Weight w;
                     w.b=mtp_arena->view(wi++);w.n=int(t.shape[0]);w.rows=t.shape.size()==2?int(t.shape[1]):1;w.type=t.type;
                     auto up=[&](const strata::TensorInfo& ti,Q::WeightSpan dst){
-                        mtp_reader.read(file.data_start()+ti.offset,dst.bytes,[&]{Q::host_resources();gpu_resources(0,"mtp_upload",name);},
+                        mtp_reader.read(file.data_start()+ti.offset,dst.bytes,[&]{Q::host_resources(model_volume);gpu_resources(0,"mtp_upload",name);},
                             [&](uint64_t off,const uint8_t* bytes,size_t n){Q::ck(cudaMemcpy(dst.as<uint8_t>()+off,bytes,n,cudaMemcpyHostToDevice));});
                     };
                     if(Q::convert_auxiliary(t)&&t.type!=0){
@@ -355,7 +358,7 @@ struct Engine {
                 mtp_ready=true;
             }
         }
-        reset();if(!conservative)ensure_decode_graphs();gpu_resources();Q::host_resources();
+        reset();if(!conservative)ensure_decode_graphs();gpu_resources();Q::host_resources(model_volume);
         std::fprintf(stderr,"native_execution=%s layer_fence_interval=%d prefill_gemm=%s prefill_chunk=%d prefill_tile_bytes=%zu mtp_present=%d mtp_ready=%d spec_draft_n_max=%d fp16_gemv=%d\n",conservative?"conservative":"grouped",conservative?1:8,conservative?"off":"cublas_tensor_op",conservative?1:prefill_chunk,conservative?size_t(0):prefill_tile_bytes,mtp_present?1:0,mtp_ready?1:0,spec_draft_n_max,fp16_gemv?1:0);
     }
     const float* f(const std::string& name){return weights.at(name).b.as();}
@@ -588,7 +591,7 @@ struct Engine {
     void step(int token,std::atomic<bool>& stop,bool head){
         Q::require(token>=0&&token<G.vocab&&position<ctx,"token or context out of range");
         if(!conservative&&!fp32_decode&&!graphs_ready)ensure_decode_graphs();
-        Q::host_resources();gpu_resources();error.zero(stream.s);
+        Q::host_resources(model_volume);gpu_resources();error.zero(stream.s);
         upload_emb_row(token,0);
         Q::decode(embedding->type,embrow.data,x.as(),G.hidden,stream.s);
         if(admission.inverse_embedding){Q::hadamard(x.as(),signs.at(G.hidden).as(),rotated.as(),G.hidden,true,false,stream.s);Q::ck(cudaMemcpyAsync(x.data,rotated.data,size_t(G.hidden)*4,cudaMemcpyDeviceToDevice,stream.s));}
@@ -597,7 +600,7 @@ struct Engine {
         const Q::LayerFence fences(conservative?1:8);
         auto check=[&]{
             auto t0=prof?Clock::now():Clock::time_point{};
-            Q::host_resources();gpu_resources();
+            Q::host_resources(model_volume);gpu_resources();
             if(conservative){
                 *pinned_error=0;Q::ck(cudaMemcpyAsync(pinned_error,error.data,4,cudaMemcpyDeviceToHost,stream.s));
                 kv->check();Q::require(!*pinned_error,"non-finite activation/state/logit");
@@ -649,7 +652,7 @@ struct Engine {
     }
     void run_prefill_chunk(const int32_t* tokens,int n_tokens,std::atomic<bool>& stop,bool head){
         Q::require(n_tokens>0&&n_tokens<=prefill_chunk&&position+n_tokens<=ctx,"prefill chunk out of range");
-        Q::host_resources();gpu_resources();error.zero(stream.s);
+        Q::host_resources(model_volume);gpu_resources();error.zero(stream.s);
         float* const bx_p=bx_ptr();
         float* const bh_p=bh_ptr();
         float* const by_p=by_ptr();
@@ -694,7 +697,7 @@ struct Engine {
         int fence_bad=0;
         auto check=[&]{
             auto t0=prof?Clock::now():Clock::time_point{};
-            Q::host_resources();gpu_resources();
+            Q::host_resources(model_volume);gpu_resources();
             fence_bad=0;Q::ck(cudaMemcpyAsync(&fence_bad,error.data,4,cudaMemcpyDeviceToHost,stream.s));
             kv->check();Q::require(!fence_bad,"non-finite activation/state/logit");
             if(prof)prof_fence+=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
@@ -976,7 +979,7 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
 }
 static void serve(Engine& e){
     Q38Protocol state;
-    Q38InputReader reader(GetStdHandle(STD_INPUT_HANDLE),state);
+    Q38InputReader reader(Q38InputReader::standard_input(),state);
     // All INFO values are fixed ASCII tokens or numbers, never file metadata.
     const auto& c=e.kv->config();
     std::printf("INFO output_language=%s orthography=%s session_reset=every_request private_kv=unsupported\n",e.japanese?"ja":"model-default",e.japanese?Q::orthography_version:"off");
@@ -1008,9 +1011,12 @@ int run(int argc,char** argv){try{
 #ifdef STRATA_Q38_STANDALONE
         if(a=="--geometry"){std::puts("qwen38_dense");return 0;}
         if(a=="--version"){std::printf("strata-q38 own-native 0.11.15 CUDA13 cudart=%d cublas=%d\n",CUDART_VERSION,Q::PrefillGemmWorkspace::cublas_version());return 0;}
+#else
+        // Version probes run on packaging hosts without an attached CUDA device.
+        if(a=="--version"){std::printf("strata-q38 %s (own-native CUDA, headers cudart=%d cublas=%d)\n",STRATA_VERSION,CUDART_VERSION,CUBLAS_VERSION);return 0;}
 #endif
         if(a=="--help"||a=="-h"){std::puts("strata-q38 own-native CUDA\n--model FILE --ctx-size N (4096) --serve\n--tokens IDS --n N [--force IDS] [--dump-full-logits FILE]\n--kv auto|f16|k8v4|spin8_k8v4|f16_turbo2|f16_turbo3|f16_turbo4 (auto default)\nAuto order: f16, f16_turbo4, spin8_k8v4; context and weights unchanged.\n--spin8-view vector|plus|minus --spin8-profile FILE (compiled reference default)\n--output-language ja|model-default (standalone default: model-default)\n--spec-draft-n-max N (0..3, MTP draft cap when declared MTP tensors are present)\n--control-vector-scaled FILE:SCALE --control-vector-layer-range START END (1-based inclusive, default: all trunk layers) --cvec-mode project|add --cvec-dir per-layer\n--conservative-sync (diagnostic reference execution)\n--inspect (CPU only) --version");return 0;}
-        if(a=="--version"){std::printf("strata-q38 own-native 0.6.3 CUDA13 SM120 cudart=%d cublas=%d\n",CUDART_VERSION,Q::PrefillGemmWorkspace::cublas_version());return 0;}
+
         if(a=="--model")model=value();else if(a=="--ctx-size")ctx=integer(value(),1,262144);else if(a=="--tokens")tokens=value();else if(a=="--n")count=integer(value(),0,262144);
         else if(a=="--force")forced=value();else if(a=="--dump-full-logits")dump=value();else if(a=="--serve")resident=true;else if(a=="--inspect")inspection=true;
         else if(a=="--kv")kv_mode=value();else if(a=="--spin8-view")spin_view=value();else if(a=="--spin8-profile")spin_profile=value();
@@ -1039,7 +1045,7 @@ int run(int argc,char** argv){try{
     Q::require(resident!=!tokens.empty(),"choose exactly one of --serve or --tokens");Q::require(!resident||(forced.empty()&&dump.empty()),"force/logits are standalone options");
     auto prompt=tokens.empty()?std::vector<int32_t>{}:ids(tokens);auto force=forced.empty()?std::vector<int32_t>{}:ids(forced);if(!force.empty())count=int(force.size()+1);
     if(!forced.empty()||!dump.empty())std::fprintf(stderr,"diagnostic output_language=model-default orthography=off\n");
-    Q::host_resources();Engine e(model,ctx,kv_config,conservative,japanese,draft_n_max,cvec_path,cvec_scale,cvec_first,cvec_last,cvec_mode);if(resident)serve(e);else{std::atomic<bool> stop{false};run(e,prompt,count,sampling,stop,nullptr,force,dump);}return 0;
+    Engine e(model,ctx,kv_config,conservative,japanese,draft_n_max,cvec_path,cvec_scale,cvec_first,cvec_last,cvec_mode);if(resident)serve(e);else{std::atomic<bool> stop{false};run(e,prompt,count,sampling,stop,nullptr,force,dump);}return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"strata-q38: %s\n",e.what());return 1;}}
 }  // namespace qwen38
 }  // namespace strata

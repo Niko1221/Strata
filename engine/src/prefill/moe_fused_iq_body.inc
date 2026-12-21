@@ -53,10 +53,29 @@
     const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLDX + 16 * (lm >> 1);
     const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
     // this thread's decode unit (the first 2 WR threads): local weight row ur, sub-block uj of each stage
-    const bool dec = tid < 2 * WR;
-    const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool halves = scheduled && SWT && WT == T_Q6_K && !GU;
+    constexpr bool rotate = scheduled && SWT && (WT == T_Q4_K || WT == T_Q5_K);
+#else
+    constexpr bool halves = false, rotate = false;
+#endif
+    static_assert(!halves || (4 * WR == NT && SW_ROW == 160));
+    const bool dec = halves || tid < 2 * WR;
+    const int ur = halves ? tid >> 2 : (dec ? tid >> 1 : 0);
+    const int uj = halves ? ((tid >> 1) & 1) : (tid & 1);
+    const int piece = tid & 1;
+    // Put extra activation and raw window copies on warps without a decode unit.
+    const int copy_tid = rotate ? (tid ^ (NT / 2)) : tid;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
-    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+    for (int w = blockIdx.x; scheduled || w < nwork; w += gridDim.x) {
+        if constexpr (scheduled) {
+            __shared__ int granted;
+            __syncthreads();
+            if (tid == 0) granted = atomicAdd(tb.fill, 1);
+            __syncthreads();
+            w = granted;
+            if (w >= nwork) break;
+        }
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y;
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
@@ -95,7 +114,7 @@
             if constexpr (SWT) {
                 if (j >= NS / SW_SPB) return;
                 uint8_t* d = sraw + (j & 1) * (WR * SW_ROW);
-                for (int c = tid; c < WR * SW_NCH; c += NT) {
+                for (int c = copy_tid; c < WR * SW_NCH; c += NT) {
                     const int rr = c / SW_NCH, k = c - SW_NCH * rr;       // weight row rr of the item (the numbering of ur above)
                     const uint8_t* rp = GU ? blob + ((rr & 8) ? geo.up_off : 0) + (size_t) (fb * (WR / 2) + 8 * (rr >> 4) + (rr & 7)) * geo.gu_row
                                            : blob + geo.down_off + (size_t) (rbase + rr) * geo.d_row;
@@ -145,6 +164,22 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                 const unsigned oa = (unsigned) ((uintptr_t) bb & 15u);
                 const unsigned sh = (oa & 3u) << 3;
+                if constexpr (halves) {
+                    const uint8_t* p = slot + 16 * piece + (oa & ~3u);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const uint32_t* src = (const uint32_t*) (p + (i ? 80 : 32 * (r & 1)));
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t low = src[k];
+                            w[4*i+k] = sh ? __funnelshift_r(low, src[k+1], sh) : low;
+                        }
+                    }
+                    const uint8_t* scales = slot + 128 + ((oa + 8 * n) & 15);
+                    w[8] = ld16(scales + 16 - 8 * n) | (uint32_t(scales[2*r+piece]) << 16);
+                    w[9] = r;
+                    return;
+                }
                 const uint32_t* pa32 = reinterpret_cast<const uint32_t*>(slot + 32 * (r & 1) + (oa & ~3u));
                 const uint32_t* pb32 = reinterpret_cast<const uint32_t*>(slot + 80 + 16 * uj + (oa & ~3u));
                 if (sh == 0u) {
@@ -259,7 +294,7 @@
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && defined(STRATA_CUDA_IQ_CUR_SLOT)))
         auto load_act = [&](int s, int slot) {
             uint8_t* st = stages + slot * ACT_STAGE;
-            for (int c = tid; c < TR * 5; c += NT) {
+            for (int c = copy_tid; c < TR * 5; c += NT) {
                 const int r = c / 5, q = c % 5;
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
@@ -275,6 +310,47 @@
 #endif
         auto put = [&](const uint32_t (&raw)[RAW], int buf) {
             if (!dec) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            if constexpr (halves) {
+                const int r = raw[9];
+                uint32_t q[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t a = ((raw[k] >> (4*(r>>1))) & 0x0f0f0f0fu)
+                                     | (((raw[4+k] >> (2*r)) & 0x03030303u) << 4);
+                    q[k] = ((a | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                const int part = 2 * uj + piece;
+                *(uint4*)(wt + buf * WT_BYTES + ur * WLD + 16*part) = make_uint4(q[0],q[1],q[2],q[3]);
+                ws[buf * WS_FLOATS + ur * 4 + part] = half_at(raw[8]) * (float)(int8_t)(raw[8] >> 16);
+                return;
+            }
+            if constexpr (scheduled && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+                // Each lane owns 16 adjacent bytes. Write both nibbles locally.
+                // The two lanes still publish the original pair of scale/minimum records.
+                const uint32_t h = raw[5], ib = h >> 24;
+                const uint32_t sc = ib < 4 ? h & 63u : (h & 15u) | ((h >> 10) & 48u);
+                const uint32_t mn = ib < 4 ? (h >> 8) & 63u : ((h >> 4) & 15u) | ((h >> 18) & 48u);
+                const float scale = half_at(raw[4]) * (float) sc;
+                const float minimum = -(half_at(raw[4] >> 16) * (float) mn);
+                uint32_t lo[4], hi[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    lo[k] = raw[k] & 0x0f0f0f0fu;
+                    hi[k] = (raw[k] >> 4) & 0x0f0f0f0fu;
+                    if constexpr (WT == T_Q5_K) {
+                        const uint32_t upper = raw[6+k] >> (ib & 6u);
+                        lo[k] |= (upper & 0x01010101u) << 4;
+                        hi[k] |= (upper & 0x02020202u) << 3;
+                    }
+                }
+                uint4* dest = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 16 * uj);
+                dest[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                dest[2] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+                *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(scale, minimum);
+                return;
+            }
+#endif
             uint32_t q[8];
             float s0, s1;
             if constexpr (KLEAN) {   // load_unit's words back from the lean ones (a shuffle with the row's other thread)
