@@ -634,7 +634,10 @@ int run(int argc, char** argv) {
         else if (a == "--mmproj") mmproj_path = next();
         else if (a == "--image") image_path = next();
         else if (a == "--dflash") assistant = next();
-        else if (a == "--draft-tokens") draft_tokens = std::atoi(next().c_str());
+        else if (a == "--draft-tokens") {
+            const std::string v = next();
+            draft_tokens = v == "auto" ? 0 : std::atoi(v.c_str());
+        }
         else if (a == "--serve") serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--max-new") n_gen = std::atoi(next().c_str());
@@ -759,7 +762,7 @@ int run(int argc, char** argv) {
         std::error_code ec;
         if (const auto dsz = std::filesystem::file_size(assistant, ec); !ec && dsz > 0)
             draft_need = dsz + (size_t(72) << 20);
-        if (chunk < 16 || chunk > 65535 || draft_tokens < 1 || draft_tokens > 15 ||
+        if (chunk < 16 || chunk > 65535 || draft_tokens < 0 || draft_tokens > 15 ||
             m.n_ff != df::F || free_b < draft_need + size_t(chunk) * 2 * df::N * sizeof(float)) {
             std::fprintf(stderr, "DFlash needs --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and %zu MiB free (drafter + workspace; %zu MiB free now)\n",
                          draft_need >> 20, free_b >> 20);
@@ -768,7 +771,7 @@ int run(int argc, char** argv) {
         try {
             draft.reset(new DFlash(m, assistant));
             g_dflash = draft.get();
-            verify.init(m, draft_tokens);
+            verify.init(m, draft_tokens ? draft_tokens : 4);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "DFlash: %s\n", e.what());
             return 1;
@@ -828,6 +831,39 @@ int run(int argc, char** argv) {
         return 0;
     }
 
+    if (draft && draft_tokens == 0) {
+        // --draft-tokens auto: time draft lengths 2..7 on a short fixed prompt and keep the best. The state is
+        // rewound to position 0 after tuning; every KV cell the sweep wrote is overwritten by the real prompt.
+        static const int calib[] = {9707, 11, 1879, 13, 576, 6821, 13, 677, 1122, 336, 6072, 13};
+        int best_n = 4;
+        double best_tps = -1.0;
+        std::vector<float> tlg((size_t) m.n_vocab);
+        for (int n = 2; n <= 7; ++n) {
+            verify.init(m, n);
+            s.pos = 0;
+            g_dflash->span.end = 0;   // the sweep rewinds between arms
+            forward_batch(m, s, calib, (int) (sizeof(calib) / sizeof(calib[0])), true);
+            std::mt19937_64 tune_rng(0);
+            const auto t0 = std::chrono::steady_clock::now();
+            int got = 0;
+            for (int g = 0; g < 24 && s.pos < s.ctx; ++g) {
+                CK(cudaMemcpy(tlg.data(), s.logits, tlg.size() * 4, cudaMemcpyDeviceToHost));
+                const int id = (int) (std::max_element(tlg.begin(), tlg.end()) - tlg.begin());
+                const auto blk = verify.step(m, s, id, 24 - g, tune_rng);
+                got += (int) blk.size();
+                g += (int) blk.size() - 1;
+            }
+            const double ms = ms_since(t0);
+            const double tps = 1000.0 * (double) got / std::max(1.0, ms);
+            std::fprintf(stderr, "draft-tune: n=%d %.2f t/s\n", n, tps);
+            if (tps > best_tps) { best_tps = tps; best_n = n; }
+        }
+        verify.init(m, best_n);
+        draft_tokens = best_n;
+        s.pos = 0;
+        g_dflash->span.end = 0;
+        std::fprintf(stderr, "draft-tune: chose n=%d (%.2f t/s)\n", best_n, best_tps);
+    }
     std::vector<int> ids = parse_ids(tokens_s);
     if (ids.empty()) {
         std::fprintf(stderr, "strata-muse: --tokens or --ids-file needs at least one id\n");
