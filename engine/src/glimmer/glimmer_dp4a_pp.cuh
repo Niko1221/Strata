@@ -7,8 +7,8 @@
 // Single unified BK=64 double-buffered kernel family (k_dp4a_prefill_q4k_bk64_v2):
 //   - Running global pointers eliminate 64-bit address math in the main K-loop.
 //   - Cross-barrier global prefetch (W, X, and Q4_K header) hides DRAM/L2 stalls.
-//   - Pre-converted FP32 activation scales/sums (s_d8, s_sumx) and negated mins (s_ndmin)
-//     keep half-to-float conversions out of the inner DP4A loop.
+//   - Pre-converted FP32 activation scales (s_d8), quantized subgroup sums (s_qsum),
+//     and negated mins (s_ndmin) keep half-to-float conversions out of the inner DP4A loop.
 //   - 2D L2 CTA swizzle (GROUP_Y = 8) keeps weight row-tiles L2-resident across T tiles.
 //   - Q8_1 blocks are 36 bytes (__align__(4), qs at offset +4): all qs reads use 4-byte
 //     aligned int32_t __ldg loads.
@@ -16,6 +16,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdint>
 
 namespace strata::glimmer::dp4a_sm61 {
@@ -69,6 +70,7 @@ __device__ __forceinline__ void decode_q4k_group_scales(
     ndmin1 = ndmin * static_cast<float>(m1);
 }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
 __device__ __forceinline__ void accum_col4_f32(
     float& a0, float& a1, float& a2, float& a3,
     int32_t d0, int32_t d1, int32_t d2, int32_t d3,
@@ -88,7 +90,8 @@ __device__ __forceinline__ void mma_4x4_sb(
     const float* __restrict__ s_dsc_ptr,
     const float* __restrict__ s_ndmin_ptr,
     const float* __restrict__ s_d8_ptr,
-    const float* __restrict__ s_sumx_ptr) {
+    const int32_t* __restrict__ s_qsum0_ptr,
+    const int32_t* __restrict__ s_qsum1_ptr) {
     int32_t d00 = 0, d01 = 0, d02 = 0, d03 = 0;
     int32_t d10 = 0, d11 = 0, d12 = 0, d13 = 0;
     int32_t d20 = 0, d21 = 0, d22 = 0, d23 = 0;
@@ -119,17 +122,24 @@ __device__ __forceinline__ void mma_4x4_sb(
     const float4 dsc4   = *reinterpret_cast<const float4*>(s_dsc_ptr);
     const float4 ndmin4 = *reinterpret_cast<const float4*>(s_ndmin_ptr);
     const float4 d8_4   = *reinterpret_cast<const float4*>(s_d8_ptr);
-    const float4 sumx_4 = *reinterpret_cast<const float4*>(s_sumx_ptr);
+    const int4 qs0_4    = *reinterpret_cast<const int4*>(s_qsum0_ptr);
+    const int4 qs1_4    = *reinterpret_cast<const int4*>(s_qsum1_ptr);
+
+    const float sx0 = d8_4.x * static_cast<float>(qs0_4.x + qs1_4.x);
+    const float sx1 = d8_4.y * static_cast<float>(qs0_4.y + qs1_4.y);
+    const float sx2 = d8_4.z * static_cast<float>(qs0_4.z + qs1_4.z);
+    const float sx3 = d8_4.w * static_cast<float>(qs0_4.w + qs1_4.w);
 
     accum_col4_f32(acc_sub[0][0], acc_sub[1][0], acc_sub[2][0], acc_sub[3][0],
-                   d00, d10, d20, d30, dsc4, ndmin4, d8_4.x, sumx_4.x);
+                   d00, d10, d20, d30, dsc4, ndmin4, d8_4.x, sx0);
     accum_col4_f32(acc_sub[0][1], acc_sub[1][1], acc_sub[2][1], acc_sub[3][1],
-                   d01, d11, d21, d31, dsc4, ndmin4, d8_4.y, sumx_4.y);
+                   d01, d11, d21, d31, dsc4, ndmin4, d8_4.y, sx1);
     accum_col4_f32(acc_sub[0][2], acc_sub[1][2], acc_sub[2][2], acc_sub[3][2],
-                   d02, d12, d22, d32, dsc4, ndmin4, d8_4.z, sumx_4.z);
+                   d02, d12, d22, d32, dsc4, ndmin4, d8_4.z, sx2);
     accum_col4_f32(acc_sub[0][3], acc_sub[1][3], acc_sub[2][3], acc_sub[3][3],
-                   d03, d13, d23, d33, dsc4, ndmin4, d8_4.w, sumx_4.w);
+                   d03, d13, d23, d33, dsc4, ndmin4, d8_4.w, sx3);
 }
+#endif
 
 template <int BM, int BN, int PAD_WORDS>
 struct alignas(16) Bk64Stage {
@@ -138,7 +148,7 @@ struct alignas(16) Bk64Stage {
     float   s_dsc[2][BM];
     float   s_ndmin[2][BM];
     float   s_d8[2][BN];
-    float   s_sumx[2][BN];
+    int32_t s_qsum[2][2][BN];
     int32_t _pad[PAD_WORDS];
 };
 
@@ -149,7 +159,7 @@ struct alignas(16) Bk64Stage<BM, BN, 0> {
     float   s_dsc[2][BM];
     float   s_ndmin[2][BM];
     float   s_d8[2][BN];
-    float   s_sumx[2][BN];
+    int32_t s_qsum[2][2][BN];
 };
 
 template <int BM, int BN, int TM, int TN, int MIN_BLOCKS, bool PAD_POW2>
@@ -179,7 +189,7 @@ k_dp4a_prefill_q4k_bk64_v2(
     static_assert(W_LOADERS <= THREADS, "W_LOADERS must not exceed THREADS");
 
     constexpr size_t RAW_STAGE_BYTES =
-        (16 * BM + 16 * BN + 4 * BM + 4 * BN) * sizeof(int32_t);
+        (16 * BM + 16 * BN + 4 * BM + 6 * BN) * sizeof(int32_t);
     constexpr int PAD_WORDS =
         (PAD_POW2 && RAW_STAGE_BYTES < 16384u)
             ? static_cast<int>((16384u - RAW_STAGE_BYTES) / sizeof(int32_t))
@@ -242,7 +252,7 @@ k_dp4a_prefill_q4k_bk64_v2(
         uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
             w0 = __ldg(reinterpret_cast<const uint4*>(w_ptr));
-            w_ptr += 32;
+            if (1 < n_tiles) w_ptr += 32;
         }
         st[0].sW[k_lo + 0][w_row] = static_cast<int32_t>(w0.x & 0x0F0F0F0Fu);
         st[0].sW[k_lo + 1][w_row] = static_cast<int32_t>(w0.y & 0x0F0F0F0Fu);
@@ -256,7 +266,7 @@ k_dp4a_prefill_q4k_bk64_v2(
         if (do_hdr) {
             if (w_valid) {
                 hdr_reg = __ldg(reinterpret_cast<const uint4*>(h_ptr));
-                h_ptr += 144;
+                if (4 < n_tiles) h_ptr += 144;
             }
             float dsc0, dsc1, ndmin0, ndmin1;
             decode_q4k_group_scales(hdr_reg, 0, dsc0, dsc1, ndmin0, ndmin1);
@@ -275,15 +285,18 @@ k_dp4a_prefill_q4k_bk64_v2(
 #pragma unroll
             for (int v = 0; v < X_VEC; ++v) q[v] = __ldg(q32 + v);
             if (x_half == 0) ds_raw = __ldg(reinterpret_cast<const uint32_t*>(&x_ptr->ds));
-            x_ptr += 2;
+            if (1 < n_tiles) x_ptr += 2;
         }
+        int32_t qsum_h = 0;
 #pragma unroll
-        for (int v = 0; v < X_VEC; ++v) st[0].sX[xk + v][x_tok] = q[v];
+        for (int v = 0; v < X_VEC; ++v) {
+            st[0].sX[xk + v][x_tok] = q[v];
+            qsum_h = __dp4a(0x01010101, q[v], qsum_h);
+        }
+        st[0].s_qsum[x_sb][x_half][x_tok] = qsum_h;
         if (x_half == 0) {
             st[0].s_d8[x_sb][x_tok] =
                 __half2float(__ushort_as_half(static_cast<uint16_t>(ds_raw & 0xFFFFu)));
-            st[0].s_sumx[x_sb][x_tok] =
-                __half2float(__ushort_as_half(static_cast<uint16_t>(ds_raw >> 16)));
         }
     }
 
@@ -294,14 +307,14 @@ k_dp4a_prefill_q4k_bk64_v2(
     if (1 < n_tiles) {
         if (w_valid) {
             w_reg = __ldg(reinterpret_cast<const uint4*>(w_ptr));
-            w_ptr += 32;
+            if (2 < n_tiles) w_ptr += 32;
         }
         if (x_valid) {
             const int32_t* q32 = reinterpret_cast<const int32_t*>(x_ptr->qs) + x_half * 4;
 #pragma unroll
             for (int v = 0; v < X_VEC; ++v) xq_r[v] = __ldg(q32 + v);
             if (x_half == 0) xds_r = __ldg(reinterpret_cast<const uint32_t*>(&x_ptr->ds));
-            x_ptr += 2;
+            if (2 < n_tiles) x_ptr += 2;
         }
     }
     __syncthreads();
@@ -327,7 +340,8 @@ k_dp4a_prefill_q4k_bk64_v2(
                           &sc.sW[0][m_off], BM,
                           &sc.sX[0][n_off], BN,
                           &sc.s_dsc[0][m_off], &sc.s_ndmin[0][m_off],
-                          &sc.s_d8[0][n_off], &sc.s_sumx[0][n_off]);
+                          &sc.s_d8[0][n_off], &sc.s_qsum[0][0][n_off],
+                          &sc.s_qsum[0][1][n_off]);
         }
 
         // Step 2: Unpack tile+1 from registers into stage[nxt].
@@ -343,13 +357,16 @@ k_dp4a_prefill_q4k_bk64_v2(
                 sn.sW[k_hi + 2][w_row] = static_cast<int32_t>((w_reg.z >> 4) & 0x0F0F0F0Fu);
                 sn.sW[k_hi + 3][w_row] = static_cast<int32_t>((w_reg.w >> 4) & 0x0F0F0F0Fu);
             }
+            int32_t qsum_h = 0;
 #pragma unroll
-            for (int v = 0; v < X_VEC; ++v) sn.sX[xk + v][x_tok] = xq_r[v];
+            for (int v = 0; v < X_VEC; ++v) {
+                sn.sX[xk + v][x_tok] = xq_r[v];
+                qsum_h = __dp4a(0x01010101, xq_r[v], qsum_h);
+            }
+            sn.s_qsum[x_sb][x_half][x_tok] = qsum_h;
             if (x_half == 0) {
                 sn.s_d8[x_sb][x_tok] =
                     __half2float(__ushort_as_half(static_cast<uint16_t>(xds_r & 0xFFFFu)));
-                sn.s_sumx[x_sb][x_tok] =
-                    __half2float(__ushort_as_half(static_cast<uint16_t>(xds_r >> 16)));
             }
             if (do_hdr) {
                 float dsc0, dsc1, ndmin0, ndmin1;
@@ -366,10 +383,10 @@ k_dp4a_prefill_q4k_bk64_v2(
             const int t2_g = t2 & 3;
             if (w_valid) {
                 w_reg = __ldg(reinterpret_cast<const uint4*>(w_ptr));
-                w_ptr += (t2_g == 3) ? 48 : 32;
+                if (t2 + 1 < n_tiles) w_ptr += (t2_g == 3) ? 48 : 32;
                 if (do_hdr && t2_g == 0) {
                     hdr_reg = __ldg(reinterpret_cast<const uint4*>(h_ptr));
-                    h_ptr += 144;
+                    if (t2 + 4 < n_tiles) h_ptr += 144;
                 }
             }
             if (x_valid) {
@@ -377,7 +394,7 @@ k_dp4a_prefill_q4k_bk64_v2(
 #pragma unroll
                 for (int v = 0; v < X_VEC; ++v) xq_r[v] = __ldg(q32 + v);
                 if (x_half == 0) xds_r = __ldg(reinterpret_cast<const uint32_t*>(&x_ptr->ds));
-                x_ptr += 2;
+                if (t2 + 1 < n_tiles) x_ptr += 2;
             }
         }
 
@@ -389,7 +406,8 @@ k_dp4a_prefill_q4k_bk64_v2(
                           &sc.sW[8][m_off], BM,
                           &sc.sX[8][n_off], BN,
                           &sc.s_dsc[1][m_off], &sc.s_ndmin[1][m_off],
-                          &sc.s_d8[1][n_off], &sc.s_sumx[1][n_off]);
+                          &sc.s_d8[1][n_off], &sc.s_qsum[1][0][n_off],
+                          &sc.s_qsum[1][1][n_off]);
         }
 
         if constexpr (!PAD_POW2) {
@@ -453,32 +471,38 @@ inline bool launch_dp4a_prefill_q4k(
     const auto* w_ptr = static_cast<const uint8_t*>(weights);
     const auto* x_ptr = static_cast<const detail::Q81Block*>(x_q8_1);
 
-    // Narrow matrices (T <= 32 or N <= 512): <64, 32> (128 threads, 15 KiB SMEM).
+    // Narrow matrices (T <= 32 or N <= 512): <64, 32> (128 threads, 15.5 KiB SMEM).
     if (T <= 32 || N <= 512) {
-        const int gx = (N + 63) / 64;
-        const int gy = (T + 31) / 32;
+        const int64_t gx64_i = (static_cast<int64_t>(N) + 63) / 64;
+        const int64_t gy32_i = (static_cast<int64_t>(T) + 31) / 32;
+        const int64_t grid_i = gx64_i * gy32_i;
+        if (gx64_i <= 0 || gy32_i <= 0 || grid_i <= 0 || grid_i > INT_MAX) return false;
         detail::k_dp4a_prefill_q4k_bk64_v2<64, 32, 4, 4, 4, false>
-            <<<static_cast<unsigned>(gx * gy), 128, 0, stream>>>(
-                w_ptr, x_ptr, y, K, N, T, gx, gy);
-        return cudaGetLastError() == cudaSuccess;
+            <<<static_cast<unsigned>(grid_i), 128, 0, stream>>>(
+                w_ptr, x_ptr, y, K, N, T, static_cast<int>(gx64_i), static_cast<int>(gy32_i));
+        return true;
     }
 
-    // Large prefill grids: <128, 64> (256 threads, 32 KiB SMEM, 2 blks/SM, ~23.3 TOPS on TITAN Xp).
-    const int gx128 = (N + 127) / 128;
-    const int gy64  = (T + 63) / 64;
-    if (T >= 64 && gx128 * gy64 >= 30) {
+    // Large prefill grids: <128, 64> (256 threads, 32 KiB SMEM, 2 blks/SM).
+    const int64_t gx128_i = (static_cast<int64_t>(N) + 127) / 128;
+    const int64_t gy64_i  = (static_cast<int64_t>(T) + 63) / 64;
+    const int64_t grid128 = gx128_i * gy64_i;
+    if (gx128_i <= 0 || gy64_i <= 0 || grid128 <= 0 || grid128 > INT_MAX) return false;
+    if (T >= 64 && grid128 >= 30) {
         detail::k_dp4a_prefill_q4k_bk64_v2<128, 64, 8, 4, 2, true>
-            <<<static_cast<unsigned>(gx128 * gy64), 256, 0, stream>>>(
-                w_ptr, x_ptr, y, K, N, T, gx128, gy64);
-        return cudaGetLastError() == cudaSuccess;
+            <<<static_cast<unsigned>(grid128), 256, 0, stream>>>(
+                w_ptr, x_ptr, y, K, N, T, static_cast<int>(gx128_i), static_cast<int>(gy64_i));
+        return true;
     }
 
-    // Medium grids (T in 33..63 or <30 CTAs): <64, 64> (256 threads, 20 KiB SMEM, 2 blks/SM).
-    const int gx64 = (N + 63) / 64;
+    // Medium grids (T in 33..63 or <30 CTAs): <64, 64> (256 threads, 21 KiB SMEM, 2 blks/SM).
+    const int64_t gx64_i = (static_cast<int64_t>(N) + 63) / 64;
+    const int64_t grid64 = gx64_i * gy64_i;
+    if (gx64_i <= 0 || grid64 <= 0 || grid64 > INT_MAX) return false;
     detail::k_dp4a_prefill_q4k_bk64_v2<64, 64, 4, 4, 2, false>
-        <<<static_cast<unsigned>(gx64 * gy64), 256, 0, stream>>>(
-            w_ptr, x_ptr, y, K, N, T, gx64, gy64);
-    return cudaGetLastError() == cudaSuccess;
+        <<<static_cast<unsigned>(grid64), 256, 0, stream>>>(
+            w_ptr, x_ptr, y, K, N, T, static_cast<int>(gx64_i), static_cast<int>(gy64_i));
+    return true;
 }
 
 } // namespace strata::glimmer::dp4a_sm61
