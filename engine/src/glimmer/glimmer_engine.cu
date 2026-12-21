@@ -364,7 +364,7 @@ struct GlimmerEngine::Impl {
     NcImageCache image_cache;
     static int init_max_chunk() {
         const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
-        if (!e || !*e) return 512;
+        if (!e || !*e) return 1024;
         return std::max(256, std::min(8192, std::atoi(e)));
     }
     const int kMaxChunk = init_max_chunk();
