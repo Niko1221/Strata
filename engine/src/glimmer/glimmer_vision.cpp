@@ -70,12 +70,13 @@ inline float gelu_f32(float x) {
 }
 
 inline size_t ggml_row_bytes(int type, int n_in) {
+    if (n_in <= 0) return 0;
     switch (type) {
     case 0:  return static_cast<size_t>(n_in) * 4;              // F32
     case 1:  return static_cast<size_t>(n_in) * 2;              // F16
     case 30: return static_cast<size_t>(n_in) * 2;              // BF16
-    case 3:  return static_cast<size_t>(n_in / 32) * 20;        // Q4_1
-    case 8:  return static_cast<size_t>(n_in / 32) * 34;        // Q8_0
+    case 3:  return ((n_in % 32) == 0) ? (static_cast<size_t>(n_in / 32) * 20) : 0; // Q4_1
+    case 8:  return ((n_in % 32) == 0) ? (static_cast<size_t>(n_in / 32) * 34) : 0; // Q8_0
     default: return 0;
     }
 }
@@ -568,8 +569,13 @@ GlimmerVision::GlimmerVision() : impl_(std::make_unique<Impl>()) {}
 GlimmerVision::~GlimmerVision() = default;
 
 bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
-    FILE* f = std::fopen(mmproj_gguf.c_str(), "rb");
-    if (!f) { err = "cannot open mmproj: " + mmproj_gguf; return false; }
+    auto next = std::make_unique<Impl>();
+
+    FILE* raw_f = std::fopen(mmproj_gguf.c_str(), "rb");
+    if (!raw_f) { err = "cannot open mmproj: " + mmproj_gguf; return false; }
+    struct FileCloser { void operator()(FILE* p) const noexcept { if (p) std::fclose(p); } };
+    std::unique_ptr<FILE, FileCloser> f_owner(raw_f);
+    FILE* f = f_owner.get();
 #ifdef _WIN32
     _fseeki64(f, 0, SEEK_END);
     const int64_t fsz = _ftelli64(f);
@@ -579,17 +585,23 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     const int64_t fsz = ftello(f);
     fseeko(f, 0, SEEK_SET);
 #endif
-    if (fsz <= 24) { std::fclose(f); err = "mmproj too small"; return false; }
-    impl_->file_buf.resize(static_cast<size_t>(fsz));
-    const size_t nread = std::fread(impl_->file_buf.data(), 1, static_cast<size_t>(fsz), f);
-    std::fclose(f);
-    if (nread != static_cast<size_t>(fsz)) { err = "short read on mmproj"; return false; }
+    if (fsz <= 24) { err = "mmproj too small"; return false; }
+    const size_t fsz_u = static_cast<size_t>(fsz);
+    next->file_buf.resize(fsz_u);
+    const size_t nread = std::fread(next->file_buf.data(), 1, fsz_u, f);
+    f_owner.reset();
+    if (nread != fsz_u) { err = "short read on mmproj"; return false; }
 
     size_t p = 0;
     auto rd_bytes = [&](void* dst, size_t n) -> bool {
-        if (p + n > impl_->file_buf.size()) return false;
-        std::memcpy(dst, impl_->file_buf.data() + p, n);
+        if (n > next->file_buf.size() - p) return false;
+        std::memcpy(dst, next->file_buf.data() + p, n);
         p += n;
+        return true;
+    };
+    auto rd_skip = [&](uint64_t n) -> bool {
+        if (n > static_cast<uint64_t>(next->file_buf.size() - p)) return false;
+        p += static_cast<size_t>(n);
         return true;
     };
     auto rd_u32 = [&](uint32_t& v) { return rd_bytes(&v, 4); };
@@ -598,8 +610,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     auto rd_u64 = [&](uint64_t& v) { return rd_bytes(&v, 8); };
     auto rd_str = [&](std::string& s) -> bool {
         uint64_t n = 0;
-        if (!rd_u64(n) || p + n > impl_->file_buf.size()) return false;
-        s.assign(reinterpret_cast<const char*>(impl_->file_buf.data() + p), static_cast<size_t>(n));
+        if (!rd_u64(n) || n > static_cast<uint64_t>(next->file_buf.size() - p)) return false;
+        s.assign(reinterpret_cast<const char*>(next->file_buf.data() + p), static_cast<size_t>(n));
         p += static_cast<size_t>(n);
         return true;
     };
@@ -634,96 +646,249 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
             uint64_t n = 0;
             if (!rd_u32(et) || !rd_u64(n)) { err = "truncated mmproj array"; return false; }
             if (et == 8) {
-                for (uint64_t j = 0; j < n; ++j) { std::string s; if (!rd_str(s)) return false; }
+                for (uint64_t j = 0; j < n; ++j) {
+                    std::string s;
+                    if (!rd_str(s)) { err = "truncated mmproj string array"; return false; }
+                }
             } else if (et == 6 && n == 3 && (k == "clip.vision.image_mean" || k == "clip.vision.image_std")) {
                 float arr[3] = {};
-                if (!rd_bytes(arr, 12)) return false;
-                if (k == "clip.vision.image_mean") std::memcpy(impl_->mean, arr, 12);
-                else std::memcpy(impl_->std_v, arr, 12);
+                if (!rd_bytes(arr, 12)) { err = "truncated mmproj float array"; return false; }
+                if (k == "clip.vision.image_mean") std::memcpy(next->mean, arr, 12);
+                else std::memcpy(next->std_v, arr, 12);
             } else {
-                p += static_cast<size_t>(n) * val_sz(et);
+                const size_t esz = val_sz(et);
+                if (esz == 0) { err = "unsupported mmproj array element type"; return false; }
+                const size_t rem = next->file_buf.size() - p;
+                if (n > static_cast<uint64_t>(rem / esz)) { err = "truncated mmproj array payload"; return false; }
+                p += static_cast<size_t>(n) * esz;
             }
         } else if (ty == 4) {
-            uint32_t v = 0; rd_u32(v);
-            if (k == "clip.vision.projection_dim") impl_->proj_dim = static_cast<int>(v);
-            else if (k == "clip.vision.image_size") impl_->image_size = static_cast<int>(v);
-            else if (k == "clip.vision.patch_size") impl_->patch_size = static_cast<int>(v);
-            else if (k == "clip.vision.embedding_length") impl_->n_embd = static_cast<int>(v);
-            else if (k == "clip.vision.feed_forward_length") impl_->n_ff = static_cast<int>(v);
-            else if (k == "clip.vision.block_count") impl_->n_layers = static_cast<int>(v);
-            else if (k == "clip.vision.attention.head_count") impl_->n_head = static_cast<int>(v);
-            else if (k == "clip.vision.spatial_merge_size") impl_->merge_size = static_cast<int>(v);
+            uint32_t v = 0;
+            if (!rd_u32(v)) { err = "truncated mmproj u32"; return false; }
+            if (k == "clip.vision.projection_dim") next->proj_dim = static_cast<int>(v);
+            else if (k == "clip.vision.image_size") next->image_size = static_cast<int>(v);
+            else if (k == "clip.vision.patch_size") next->patch_size = static_cast<int>(v);
+            else if (k == "clip.vision.embedding_length") next->n_embd = static_cast<int>(v);
+            else if (k == "clip.vision.feed_forward_length") next->n_ff = static_cast<int>(v);
+            else if (k == "clip.vision.block_count") next->n_layers = static_cast<int>(v);
+            else if (k == "clip.vision.attention.head_count") next->n_head = static_cast<int>(v);
+            else if (k == "clip.vision.spatial_merge_size") next->merge_size = static_cast<int>(v);
         } else if (ty == 5) {
-            int32_t v = 0; rd_i32(v);
+            int32_t v = 0;
+            if (!rd_i32(v)) { err = "truncated mmproj i32"; return false; }
         } else if (ty == 6) {
-            float v = 0.0f; rd_f32(v);
-            if (k == "clip.vision.attention.layer_norm_epsilon") impl_->eps = v;
+            float v = 0.0f;
+            if (!rd_f32(v)) { err = "truncated mmproj f32"; return false; }
+            if (k == "clip.vision.attention.layer_norm_epsilon") next->eps = v;
         } else {
-            p += val_sz(ty);
+            const size_t esz = val_sz(ty);
+            if (esz == 0 || !rd_skip(esz)) { err = "truncated or unsupported mmproj metadata value"; return false; }
         }
     }
 
-    impl_->tensors.clear();
+    next->tensors.clear();
     for (uint64_t i = 0; i < nt; ++i) {
         std::string name;
         uint32_t nd = 0, tt = 0;
         uint64_t off = 0;
         if (!rd_str(name) || !rd_u32(nd)) { err = "truncated mmproj tensor info"; return false; }
+        if (nd == 0 || nd > 4) { err = "mmproj invalid tensor rank"; return false; }
+        const size_t rem = next->file_buf.size() - p;
+        if (static_cast<uint64_t>(nd) > static_cast<uint64_t>(rem / 8u)) {
+            err = "truncated mmproj tensor dims";
+            return false;
+        }
         TensorInfo ti;
         ti.dims.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) {
             uint64_t dv = 0;
-            if (!rd_u64(dv)) return false;
+            if (!rd_u64(dv)) { err = "truncated mmproj tensor dim"; return false; }
             ti.dims[d] = static_cast<int64_t>(dv);
         }
-        if (!rd_u32(tt) || !rd_u64(off)) return false;
+        if (!rd_u32(tt) || !rd_u64(off)) { err = "truncated mmproj tensor footer"; return false; }
         ti.type = static_cast<int>(tt);
         ti.offset = off;
-        impl_->tensors.emplace(std::move(name), std::move(ti));
+        next->tensors.emplace(std::move(name), std::move(ti));
     }
 
     // GGUF data section starts aligned to 32 bytes
-    impl_->data_offset = (static_cast<uint64_t>(p) + 31ULL) & ~31ULL;
+    if (p > std::numeric_limits<size_t>::max() - 31u) { err = "mmproj data offset overflow"; return false; }
+    next->data_offset = (static_cast<uint64_t>(p) + 31ULL) & ~31ULL;
 
+    Impl* cur = next.get();
     try {
-        impl_->patch_w0 = impl_->get_tensor("v.patch_embd.weight");
-        impl_->patch_w1 = impl_->get_tensor("v.patch_embd.weight.1", false);
-        impl_->pos_embd = impl_->get_tensor("v.position_embd.weight");
-        impl_->pre_ln_w = impl_->get_tensor("v.pre_ln.weight");
-        impl_->pre_ln_b = impl_->get_tensor("v.pre_ln.bias");
-        impl_->post_ln_w = impl_->get_tensor("v.post_ln.weight");
-        impl_->post_ln_b = impl_->get_tensor("v.post_ln.bias");
-        impl_->mm0 = impl_->get_tensor("mm.0.weight");
-        impl_->mm1 = impl_->get_tensor("mm.1.weight");
-        impl_->mm2 = impl_->get_tensor("mm.2.weight");
-        impl_->layers.resize(impl_->n_layers);
-        for (int l = 0; l < impl_->n_layers; ++l) {
+        constexpr int64_t kMaxDim = 65536;
+        if (cur->image_size <= 0 || cur->image_size > kMaxDim ||
+            cur->patch_size <= 0 || cur->patch_size > 1024 ||
+            cur->merge_size <= 0 || cur->merge_size > 64 ||
+            cur->n_embd <= 0 || cur->n_embd > kMaxDim ||
+            cur->n_ff <= 0 || cur->n_ff > 262144 ||
+            cur->n_layers <= 0 || cur->n_layers > 512 ||
+            cur->n_head <= 0 || cur->n_head > 1024 ||
+            cur->proj_dim <= 0 || cur->proj_dim > kMaxDim) {
+            throw std::runtime_error("mmproj invalid vision geometry dimensions");
+        }
+        if ((cur->n_embd % cur->n_head) != 0) {
+            throw std::runtime_error("mmproj embedding_length must be divisible by head_count");
+        }
+        const int head_dim = cur->n_embd / cur->n_head;
+        if (head_dim <= 0 || (head_dim % 4) != 0) {
+            throw std::runtime_error("mmproj head_dim must be positive and divisible by 4");
+        }
+        if (cur->patch_size > std::numeric_limits<int>::max() / cur->merge_size) {
+            throw std::runtime_error("mmproj align overflow");
+        }
+        const int align = cur->patch_size * cur->merge_size;
+        const int64_t max_grid = static_cast<int64_t>(cur->image_size) / cur->patch_size;
+        if (max_grid <= 0 || max_grid > 1024 || max_grid * max_grid > (1LL << 20)) {
+            throw std::runtime_error("mmproj patch grid exceeds safe limit");
+        }
+        if (static_cast<size_t>(cur->patch_size) >
+            std::numeric_limits<size_t>::max() / (static_cast<size_t>(3) * cur->patch_size)) {
+            throw std::runtime_error("mmproj patch element count overflow");
+        }
+        const size_t patch_k = static_cast<size_t>(3) * cur->patch_size * cur->patch_size;
+        const int mm = cur->merge_size * cur->merge_size;
+        if (static_cast<size_t>(mm) > std::numeric_limits<size_t>::max() / static_cast<size_t>(cur->n_embd)) {
+            throw std::runtime_error("mmproj merged_dim overflow");
+        }
+        const int merged_dim = mm * cur->n_embd;
+
+        auto elem_count = [&](const std::string& name, const RawTensor& t) -> size_t {
+            auto it = cur->tensors.find(name);
+            if (it == cur->tensors.end()) {
+                throw std::runtime_error("mmproj missing tensor: " + name);
+            }
+            size_t total = 1;
+            for (int64_t d : it->second.dims) {
+                if (d <= 0) throw std::runtime_error("mmproj invalid dim in " + name);
+                const size_t ds = static_cast<size_t>(d);
+                if (ds > std::numeric_limits<size_t>::max() / total) {
+                    throw std::runtime_error("mmproj tensor element count overflow: " + name);
+                }
+                total *= ds;
+            }
+            (void)t;
+            return total;
+        };
+        auto check_vec = [&](const RawTensor& t, const std::string& name, int expected_len) {
+            if (t.type != 0 || elem_count(name, t) != static_cast<size_t>(expected_len) ||
+                t.n_in != expected_len || t.n_out != 1) {
+                throw std::runtime_error("mmproj vector shape/type mismatch for " + name +
+                                         " (expected F32[" + std::to_string(expected_len) + "])");
+            }
+        };
+        auto check_mat = [&](const RawTensor& t, const std::string& name, int expected_in, int expected_out) {
+            auto it = cur->tensors.find(name);
+            if (it == cur->tensors.end() || it->second.dims.size() != 2 ||
+                t.n_in != expected_in || t.n_out != expected_out || t.row_bytes == 0) {
+                throw std::runtime_error("mmproj matrix shape/type mismatch for " + name +
+                                         " (expected [" + std::to_string(expected_in) + ", " +
+                                         std::to_string(expected_out) + "])");
+            }
+        };
+
+        cur->patch_w0 = cur->get_tensor("v.patch_embd.weight");
+        cur->patch_w1 = cur->get_tensor("v.patch_embd.weight.1", false);
+        if (static_cast<size_t>(cur->n_embd) > std::numeric_limits<size_t>::max() / patch_k) {
+            throw std::runtime_error("mmproj patch weight size overflow");
+        }
+        const size_t want_patch_elems = static_cast<size_t>(cur->n_embd) * patch_k;
+        if (cur->patch_w0.type != 0 || elem_count("v.patch_embd.weight", cur->patch_w0) != want_patch_elems) {
+            throw std::runtime_error("mmproj v.patch_embd.weight shape/type mismatch");
+        }
+        if (cur->patch_w1.data &&
+            (cur->patch_w1.type != 0 || elem_count("v.patch_embd.weight.1", cur->patch_w1) != want_patch_elems)) {
+            throw std::runtime_error("mmproj v.patch_embd.weight.1 shape/type mismatch");
+        }
+        if (cur->image_size < align * 8) {
+            throw std::runtime_error("mmproj image_size too small for patch*merge*8");
+        }
+
+        cur->pos_embd = cur->get_tensor("v.position_embd.weight");
+        {
+            auto it = cur->tensors.find("v.position_embd.weight");
+            if (it == cur->tensors.end() || it->second.dims.size() != 2 ||
+                cur->pos_embd.type != 0 || cur->pos_embd.n_in != cur->n_embd) {
+                throw std::runtime_error("mmproj v.position_embd.weight shape/type mismatch");
+            }
+            const int64_t pos_n = cur->pos_embd.n_out;
+            const int64_t pos_g = static_cast<int64_t>(std::llround(std::sqrt(static_cast<double>(pos_n))));
+            if (pos_g <= 0 || pos_g * pos_g != pos_n) {
+                throw std::runtime_error("mmproj v.position_embd.weight row count is not an exact square: " +
+                                         std::to_string(pos_n));
+            }
+        }
+
+        cur->pre_ln_w = cur->get_tensor("v.pre_ln.weight");
+        cur->pre_ln_b = cur->get_tensor("v.pre_ln.bias");
+        cur->post_ln_w = cur->get_tensor("v.post_ln.weight");
+        cur->post_ln_b = cur->get_tensor("v.post_ln.bias");
+        check_vec(cur->pre_ln_w, "v.pre_ln.weight", cur->n_embd);
+        check_vec(cur->pre_ln_b, "v.pre_ln.bias", cur->n_embd);
+        check_vec(cur->post_ln_w, "v.post_ln.weight", cur->n_embd);
+        check_vec(cur->post_ln_b, "v.post_ln.bias", cur->n_embd);
+
+        cur->mm0 = cur->get_tensor("mm.0.weight");
+        cur->mm1 = cur->get_tensor("mm.1.weight");
+        cur->mm2 = cur->get_tensor("mm.2.weight");
+        if (cur->mm0.n_in != merged_dim || cur->mm0.row_bytes == 0 ||
+            cur->mm1.n_in != cur->mm0.n_out || cur->mm1.row_bytes == 0 ||
+            cur->mm2.n_in != cur->mm1.n_out || cur->mm2.row_bytes == 0 ||
+            cur->mm2.n_out != cur->proj_dim) {
+            throw std::runtime_error("mmproj projector matrix dimension mismatch (mm.0/mm.1/mm.2)");
+        }
+        check_mat(cur->mm0, "mm.0.weight", merged_dim, cur->mm0.n_out);
+        check_mat(cur->mm1, "mm.1.weight", cur->mm0.n_out, cur->mm1.n_out);
+        check_mat(cur->mm2, "mm.2.weight", cur->mm1.n_out, cur->proj_dim);
+
+        cur->layers.resize(cur->n_layers);
+        for (int l = 0; l < cur->n_layers; ++l) {
             const std::string pfx = "v.blk." + std::to_string(l) + ".";
-            auto& lw = impl_->layers[l];
-            lw.ln1_w = impl_->get_tensor(pfx + "ln1.weight");
-            lw.ln1_b = impl_->get_tensor(pfx + "ln1.bias");
-            lw.ln2_w = impl_->get_tensor(pfx + "ln2.weight");
-            lw.ln2_b = impl_->get_tensor(pfx + "ln2.bias");
-            lw.q_w = impl_->get_tensor(pfx + "attn_q.weight");
-            lw.q_b = impl_->get_tensor(pfx + "attn_q.bias");
-            lw.k_w = impl_->get_tensor(pfx + "attn_k.weight");
-            lw.k_b = impl_->get_tensor(pfx + "attn_k.bias");
-            lw.v_w = impl_->get_tensor(pfx + "attn_v.weight");
-            lw.v_b = impl_->get_tensor(pfx + "attn_v.bias");
-            lw.out_w = impl_->get_tensor(pfx + "attn_out.weight");
-            lw.out_b = impl_->get_tensor(pfx + "attn_out.bias");
-            lw.ffn_up_w = impl_->get_tensor(pfx + "ffn_up.weight");
-            lw.ffn_up_b = impl_->get_tensor(pfx + "ffn_up.bias");
-            lw.ffn_down_w = impl_->get_tensor(pfx + "ffn_down.weight");
-            lw.ffn_down_b = impl_->get_tensor(pfx + "ffn_down.bias");
+            auto& lw = cur->layers[l];
+            lw.ln1_w = cur->get_tensor(pfx + "ln1.weight");
+            lw.ln1_b = cur->get_tensor(pfx + "ln1.bias");
+            lw.ln2_w = cur->get_tensor(pfx + "ln2.weight");
+            lw.ln2_b = cur->get_tensor(pfx + "ln2.bias");
+            lw.q_w = cur->get_tensor(pfx + "attn_q.weight");
+            lw.q_b = cur->get_tensor(pfx + "attn_q.bias");
+            lw.k_w = cur->get_tensor(pfx + "attn_k.weight");
+            lw.k_b = cur->get_tensor(pfx + "attn_k.bias");
+            lw.v_w = cur->get_tensor(pfx + "attn_v.weight");
+            lw.v_b = cur->get_tensor(pfx + "attn_v.bias");
+            lw.out_w = cur->get_tensor(pfx + "attn_out.weight");
+            lw.out_b = cur->get_tensor(pfx + "attn_out.bias");
+            lw.ffn_up_w = cur->get_tensor(pfx + "ffn_up.weight");
+            lw.ffn_up_b = cur->get_tensor(pfx + "ffn_up.bias");
+            lw.ffn_down_w = cur->get_tensor(pfx + "ffn_down.weight");
+            lw.ffn_down_b = cur->get_tensor(pfx + "ffn_down.bias");
+            check_vec(lw.ln1_w, pfx + "ln1.weight", cur->n_embd);
+            check_vec(lw.ln1_b, pfx + "ln1.bias", cur->n_embd);
+            check_vec(lw.ln2_w, pfx + "ln2.weight", cur->n_embd);
+            check_vec(lw.ln2_b, pfx + "ln2.bias", cur->n_embd);
+            check_mat(lw.q_w, pfx + "attn_q.weight", cur->n_embd, cur->n_embd);
+            check_vec(lw.q_b, pfx + "attn_q.bias", cur->n_embd);
+            check_mat(lw.k_w, pfx + "attn_k.weight", cur->n_embd, cur->n_embd);
+            check_vec(lw.k_b, pfx + "attn_k.bias", cur->n_embd);
+            check_mat(lw.v_w, pfx + "attn_v.weight", cur->n_embd, cur->n_embd);
+            check_vec(lw.v_b, pfx + "attn_v.bias", cur->n_embd);
+            check_mat(lw.out_w, pfx + "attn_out.weight", cur->n_embd, cur->n_embd);
+            check_vec(lw.out_b, pfx + "attn_out.bias", cur->n_embd);
+            check_mat(lw.ffn_up_w, pfx + "ffn_up.weight", cur->n_embd, cur->n_ff);
+            check_vec(lw.ffn_up_b, pfx + "ffn_up.bias", cur->n_ff);
+            check_mat(lw.ffn_down_w, pfx + "ffn_down.weight", cur->n_ff, cur->n_embd);
+            check_vec(lw.ffn_down_b, pfx + "ffn_down.bias", cur->n_embd);
         }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
     }
 
+    impl_ = std::move(next);
     proj_dim_ = impl_->proj_dim;
     image_size_ = impl_->image_size;
+    patch_size_ = impl_->patch_size;
+    merge_size_ = impl_->merge_size;
     loaded_ = true;
     return true;
 }
@@ -731,21 +896,6 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
-    int img_w = 0, img_h = 0, img_c = 0;
-    unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
-    if (!raw) { err = "failed to decode image: " + image_path; return false; }
-
-    const int P = impl_->patch_size;
-    const int H = impl_->n_embd;
-    const int I = impl_->n_ff;
-    const int n_head = impl_->n_head;
-    const int head_dim = H / n_head;
-    const int M = impl_->merge_size;
-    const int align = P * M; // 28 for P=14, M=2
-    const int req = std::max(img_w, img_h);
-    const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
-    const int grid = S / P;
-    const int n_patches = grid * grid;
     int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     if (const char* lim = std::getenv("NCXV_THREADS")) {
         char* end = nullptr;
@@ -757,6 +907,32 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         const long max_i = static_cast<long>(std::numeric_limits<int>::max());
         n_threads = std::min(n_threads, static_cast<int>(std::min(v, max_i)));
     }
+
+    int img_w = 0, img_h = 0, img_c = 0;
+    unsigned char* raw_ptr = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
+    if (!raw_ptr) { err = "failed to decode image: " + image_path; return false; }
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw_owner(raw_ptr, &stbi_image_free);
+    const unsigned char* raw = raw_owner.get();
+
+    const int P = impl_->patch_size;
+    const int H = impl_->n_embd;
+    const int I = impl_->n_ff;
+    const int n_head = impl_->n_head;
+    const int head_dim = H / n_head;
+    const int M = impl_->merge_size;
+    const int align = P * M; // 28 for P=14, M=2
+    const int64_t req64 = static_cast<int64_t>(std::max(img_w, img_h));
+    const int64_t aligned_req = ((req64 + align - 1) / align) * align;
+    const int64_t S64 = std::max<int64_t>(static_cast<int64_t>(align) * 8,
+                                          std::min<int64_t>(impl_->image_size, aligned_req));
+    const int64_t grid64 = S64 / P;
+    if (S64 <= 0 || grid64 <= 0 || grid64 > 1024 || grid64 * grid64 > (1LL << 20)) {
+        err = "vision image grid exceeds safe limit";
+        return false;
+    }
+    const int S = static_cast<int>(S64);
+    const int grid = static_cast<int>(grid64);
+    const int n_patches = static_cast<int>(grid64 * grid64);
 
     // Bilinear resize to S x S and normalize with (x/255 - mean) / std
     std::vector<float> pix(static_cast<size_t>(3) * S * S);
@@ -782,7 +958,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             }
         }
     }
-    stbi_image_free(raw);
+    raw_owner.reset();
 
     // Patch embedding: [n_patches, H]
     const int patch_k = 3 * P * P;

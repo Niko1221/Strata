@@ -32,6 +32,8 @@ public:
     bool loaded() const { return loaded_; }
     int proj_dim() const { return proj_dim_; }
     int image_size() const { return image_size_; }
+    int patch_size() const { return patch_size_; }
+    int merge_size() const { return merge_size_; }
 
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings (WebP is not decoded).
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
@@ -43,6 +45,8 @@ private:
     VisionGemm gemm_ = nullptr;
     int proj_dim_ = 0;
     int image_size_ = 896;
+    int patch_size_ = 14;
+    int merge_size_ = 2;
 };
 
 } // namespace strata::glimmer

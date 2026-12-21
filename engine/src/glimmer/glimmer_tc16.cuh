@@ -630,12 +630,26 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
 #endif
 }
 
+inline bool tc16_device_supported() {
+    thread_local int8_t cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int8_t st = cached[dev];
+    if (st == 0) {
+        int maj = 0;
+        st = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) ? 1 : -1;
+        cached[dev] = st;
+    }
+    return st > 0;
+}
+
 inline bool launch_tc16_q4k_multi(
     const void* w0, float* y0, int n0,
     const void* w1, float* y1, int n1,
     const void* w2, float* y2, int n2,
     const void* w3, float* y3, int n3,
     const void* x_q8_1, int K, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || T <= 0 || T > 16) return false;
     if ((n0 & 15) != 0 || (n1 & 15) != 0 || (n2 & 15) != 0 || (n3 & 15) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(w0) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 15u) != 0) return false;
@@ -664,6 +678,7 @@ inline bool launch_tc16_q4k_multi(
 
 inline bool launch_tc16_q4k(const void* weights, const void* x_q8_1, float* y,
                             int K, int N, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || (reinterpret_cast<uintptr_t>(weights) & 15u) != 0) return false;
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
     if (T <= 8) {
@@ -680,6 +695,7 @@ inline bool launch_tc16_q4k(const void* weights, const void* x_q8_1, float* y,
 
 inline bool launch_tc16_iq3(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                             int K, int N, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || (ggml_type != 18 && ggml_type != 21) ||
         (reinterpret_cast<uintptr_t>(weights) & 3u) != 0 ||
         ((static_cast<size_t>(N) * (K >> 8)) & 1u) != 0) return false;
@@ -1035,6 +1051,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
 
 inline bool launch_tc16_q5k(const void* weights, const void* x_q8_1, float* y,
                             int K, int N, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || (reinterpret_cast<uintptr_t>(weights) & 15u) != 0) return false;
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
     if (T <= 8) k_tc16_q5k_cpasync<1><<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, K, N, T);
@@ -1045,6 +1062,7 @@ inline bool launch_tc16_q5k(const void* weights, const void* x_q8_1, float* y,
 
 inline bool launch_tc16_iq2s(const void* weights, const void* x_q8_1, float* y,
                              int K, int N, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || (reinterpret_cast<uintptr_t>(weights) & 3u) != 0 ||
         ((static_cast<size_t>(N) * (K >> 8)) & 1u) != 0) return false;
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
@@ -1366,6 +1384,7 @@ __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
 
 inline bool launch_tc_prefill_smem(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                    int T, int N, int K, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0) return false;
     const dim3 grid(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 31) / 32));
     if (ggml_type == 12 && (reinterpret_cast<uintptr_t>(weights) & 15u) == 0) {

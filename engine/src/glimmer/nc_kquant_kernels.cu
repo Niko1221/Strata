@@ -1320,25 +1320,41 @@ k_f16_gemv_vec(const __nv_bfloat16* __restrict__ A,
     const int lane    = threadIdx.x & 31;
     const int row     = blockIdx.x * 4 + warp_id;
     if (row >= N) return;
-    const int K8 = K >> 3;
-    const uint4* wr = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+    const __half* wr_s = W + (int64_t)row * K;
+    const bool vec_ok = ((K & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(W) & 15u) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(A) & 15u) == 0);
     float acc[6] = {0, 0, 0, 0, 0, 0};
-    for (int i = lane; i < K8; i += 32) {
-        uint4 wv = __ldg(wr + i);
-        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
-        float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
-        float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
-        #pragma unroll
-        for (int m = 0; m < 6; ++m) {
-            if (m < M) {
-                uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + i);
-                const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
-                float s = acc[m];
-                s = fmaf(kq_bf16_to_f32(ab[0]), w0.x, s); s = fmaf(kq_bf16_to_f32(ab[1]), w0.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[2]), w1.x, s); s = fmaf(kq_bf16_to_f32(ab[3]), w1.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[4]), w2.x, s); s = fmaf(kq_bf16_to_f32(ab[5]), w2.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[6]), w3.x, s); s = fmaf(kq_bf16_to_f32(ab[7]), w3.y, s);
-                acc[m] = s;
+    if (vec_ok) {
+        const int K8 = K >> 3;
+        const uint4* wr = reinterpret_cast<const uint4*>(wr_s);
+        for (int i = lane; i < K8; i += 32) {
+            uint4 wv = __ldg(wr + i);
+            const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+            float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
+            float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
+            #pragma unroll
+            for (int m = 0; m < 6; ++m) {
+                if (m < M) {
+                    uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + i);
+                    const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+                    float s = acc[m];
+                    s = fmaf(kq_bf16_to_f32(ab[0]), w0.x, s); s = fmaf(kq_bf16_to_f32(ab[1]), w0.y, s);
+                    s = fmaf(kq_bf16_to_f32(ab[2]), w1.x, s); s = fmaf(kq_bf16_to_f32(ab[3]), w1.y, s);
+                    s = fmaf(kq_bf16_to_f32(ab[4]), w2.x, s); s = fmaf(kq_bf16_to_f32(ab[5]), w2.y, s);
+                    s = fmaf(kq_bf16_to_f32(ab[6]), w3.x, s); s = fmaf(kq_bf16_to_f32(ab[7]), w3.y, s);
+                    acc[m] = s;
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            const float wf = __half2float(__ldg(wr_s + i));
+            #pragma unroll
+            for (int m = 0; m < 6; ++m) {
+                if (m < M) {
+                    acc[m] = fmaf(kq_bf16_to_f32(__ldg(A + (int64_t)m * K + i)), wf, acc[m]);
+                }
             }
         }
     }
@@ -1363,22 +1379,38 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     const int lane    = threadIdx.x & 31;
     const int row     = blockIdx.x * 4 + warp_id;
     if (row >= N) return;
-    const int K4 = K >> 2;
-    const float4* wr = reinterpret_cast<const float4*>(W + (int64_t)row * K);
+    const float* wr_s = W + (int64_t)row * K;
+    const bool vec_ok = ((K & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(W) & 15u) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(A) & 7u) == 0);
     float acc[6] = {0, 0, 0, 0, 0, 0};
-    for (int i = lane; i < K4; i += 32) {
-        float4 wv = __ldg(wr + i);
-        #pragma unroll
-        for (int m = 0; m < 6; ++m) {
-            if (m < M) {
-                uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
-                const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
-                float s = acc[m];
-                s = fmaf(kq_bf16_to_f32(ab[0]), wv.x, s);
-                s = fmaf(kq_bf16_to_f32(ab[1]), wv.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[2]), wv.z, s);
-                s = fmaf(kq_bf16_to_f32(ab[3]), wv.w, s);
-                acc[m] = s;
+    if (vec_ok) {
+        const int K4 = K >> 2;
+        const float4* wr = reinterpret_cast<const float4*>(wr_s);
+        for (int i = lane; i < K4; i += 32) {
+            float4 wv = __ldg(wr + i);
+            #pragma unroll
+            for (int m = 0; m < 6; ++m) {
+                if (m < M) {
+                    uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
+                    const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+                    float s = acc[m];
+                    s = fmaf(kq_bf16_to_f32(ab[0]), wv.x, s);
+                    s = fmaf(kq_bf16_to_f32(ab[1]), wv.y, s);
+                    s = fmaf(kq_bf16_to_f32(ab[2]), wv.z, s);
+                    s = fmaf(kq_bf16_to_f32(ab[3]), wv.w, s);
+                    acc[m] = s;
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            const float wf = __ldg(wr_s + i);
+            #pragma unroll
+            for (int m = 0; m < 6; ++m) {
+                if (m < M) {
+                    acc[m] = fmaf(kq_bf16_to_f32(__ldg(A + (int64_t)m * K + i)), wf, acc[m]);
+                }
             }
         }
     }
@@ -2259,7 +2291,9 @@ void launch_kquant_gemv_any(NcQuantType qt, const uint8_t* W, const uint8_t* act
         case NcQuantType::Q4_1:      launch_kquant_gemv_t<NcQuantType::Q4_1, OutT>(W, act_img, C, M, N, K, stream); break;
         case NcQuantType::Q5_0:      launch_kquant_gemv_t<NcQuantType::Q5_0, OutT>(W, act_img, C, M, N, K, stream); break;
         case NcQuantType::Q5_1:      launch_kquant_gemv_t<NcQuantType::Q5_1, OutT>(W, act_img, C, M, N, K, stream); break;
-        default: break;
+        default:
+            std::fprintf(stderr, "[nc] ERROR: launch_kquant_gemv_any unsupported qtype=%d\n", (int)qt);
+            break;
     }
 }
 
@@ -2405,7 +2439,7 @@ void nc_kquant_linear(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    if (M <= 6 && W.qtype != NcQuantType::Q2_0) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -2432,7 +2466,9 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            default: break;
+            default:
+                std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear unsupported qtype=%d\n", (int)W.qtype);
+                break;
         }
         return;
     }
@@ -2495,7 +2531,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         const size_t need_f16 = fp32_pf
             ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
             : (size_t)M * (size_t)K;
-        if (out_ld == N && (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16))) {
+        const bool scratch_ok = (deq_scratch != nullptr) && (scratch_elems == 0 || scratch_elems >= need_f16);
+        if (!scratch_ok || (out_ld == N && M <= 6)) {
+            if (out_ld != N) {
+                std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 F16 scratch undersized for strided ldc=%d (have=%zu need=%zu ptr=%p)\n",
+                             out_ld, scratch_elems, need_f16, (const void*)deq_scratch);
+                return;
+            }
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
                 k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -2524,7 +2566,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     }
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
-        if (out_ld == N && (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32))) {
+        const bool scratch_ok = (deq_scratch != nullptr) && (scratch_elems == 0 || scratch_elems >= need_f32);
+        if (!scratch_ok || (out_ld == N && M <= 6)) {
+            if (out_ld != N) {
+                std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 F32 scratch undersized for strided ldc=%d (have=%zu need=%zu ptr=%p)\n",
+                             out_ld, scratch_elems, need_f32, (const void*)deq_scratch);
+                return;
+            }
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
                 k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -2544,10 +2592,10 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
 
     // Safety net: types without a native launch_dequant_t kernel must not fall through to the
     // no-op dequant + cublasGemmEx path; chunk M into <=6-row GEMV tiles instead.
-    if (M > 6 && !nc_dequant_t_supports(W.qtype)) {
+    if (!nc_dequant_t_supports(W.qtype)) {
         if (out_ld != N) {
-            std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 strided ldc=%d != N=%d unsupported for GEMV fallback\n",
-                         out_ld, N);
+            std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 strided ldc=%d != N=%d unsupported for GEMV fallback (qtype=%d)\n",
+                         out_ld, N, (int)W.qtype);
             return;
         }
         const uint8_t* img = A_act_img;
@@ -2564,7 +2612,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6 && out_ld == N) {
+    if (M <= 6 && out_ld == N && W.qtype != NcQuantType::Q2_0) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -2591,7 +2639,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream); break;
-            default: break;
+            default:
+                std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 unsupported qtype=%d\n", (int)W.qtype);
+                break;
         }
         return;
     }
@@ -2604,7 +2654,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         const bool tc16_qt = (W.qtype == NcQuantType::Q4_K || W.qtype == NcQuantType::Q5_K ||
                               W.qtype == NcQuantType::IQ3_XXS || W.qtype == NcQuantType::IQ3_S ||
                               W.qtype == NcQuantType::IQ2_S);
-        if (tc16_qt) {
+        const size_t q81_bytes_need = static_cast<size_t>(M) * static_cast<size_t>(K >> 5) *
+                                      sizeof(strata::glimmer::tc16::Q81Block);
+        const bool q81_fits = (scratch_elems == 0) ||
+                              (scratch_elems * sizeof(__nv_bfloat16) >= q81_bytes_need);
+        if (tc16_qt && q81_fits) {
             const int total_blks = M * (K >> 5);
             auto* q8_buf = reinterpret_cast<strata::glimmer::tc16::Q81Block*>(deq_scratch);
             k_kq_bf16_to_q8_1_blk<<<(total_blks + 3) / 4, 128, 0, stream>>>(A, q8_buf, total_blks);
@@ -3074,7 +3128,14 @@ bool nc_kquant_grouped_tc_supported(NcQuantType w1_qt, NcQuantType w2_qt, int la
     (void)w1_qt; (void)w2_qt; (void)latent_dim; (void)inter_dim;
     return false;
 #else
-    return kq_tc_type(w1_qt) && kq_tc_type(w2_qt) && (latent_dim & 31) == 0 && (inter_dim & 31) == 0;
+    if (!kq_tc_type(w1_qt) || !kq_tc_type(w2_qt) || (latent_dim & 31) != 0 || (inter_dim & 31) != 0) {
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    int maj = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return maj >= 8;
 #endif
 }
 
