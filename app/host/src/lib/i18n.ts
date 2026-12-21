@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-002: string concatenation feeds a regular expression or display text, not SQL
 export const LANGUAGES=[{value:'en',label:'English'},{value:'zh',label:'中文（简体）'},{value:'ja',label:'日本語'},{value:'de',label:'Deutsch'},{value:'fr',label:'Français'},{value:'es',label:'Español'},{value:'ru',label:'Русский'},{value:'pt',label:'Português'},{value:'ko',label:'한국어'},{value:'he',label:'עברית'}] as const;
 export type Language=typeof LANGUAGES[number]['value'];
 type Catalog=Record<string,string>;

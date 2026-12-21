@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-003: runtime session tokens and their serialization; no credential literal
 //! Linux: the process that owns the host, and what it does when the app window cannot run.
 //!
 //! WebKitGTK can crash the process that shows the window (a null pointer deep inside libwebkit2gtk was seen on Ubuntu 26.04 with

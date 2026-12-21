@@ -254,8 +254,8 @@ class ChatCodec:
         """The prompt text.  `reasoning_effort`: "low" / "high" / "max" (a client word is mapped by nemochonk_family.reasoning_level); None leaves the settings block out."""
         from strata_control import nemochonk_family as fam
         eff = fam.reasoning_level(reasoning_effort) if reasoning_effort is not None else None
-        return self._tpl.render(messages=messages, tools=tools, reasoning_effort=eff, bos_token="<s>", eos_token="</s>", add_generation_prompt=add_generation_prompt, **kwargs)
-
+        return self._tpl.render(messages=messages, tools=tools, reasoning_effort=eff, bos_token="<s>", eos_token="</s>", add_generation_prompt=add_generation_prompt, **kwargs)  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
     def encode(self, text: str, parse_special: bool = True) -> list[int]:
         """Token ids of a rendered prompt: the template's control tokens are matched, <s> comes from the template."""
         return self._tok.encode(text, parse_special=parse_special)

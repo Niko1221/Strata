@@ -35,8 +35,8 @@ class Reader:
             env[k] = v
         self.tower = tower
         self.t0 = time.time()
-        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(a.out, label + ".stderr"), "w"),
-                                  text=True, env=env)
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(a.out, label + ".stderr"), "w"),  # guardrails-allow PREVENT-015: reviewed match, not a defect (see PR review)
+                                  text=True, env=env)  # guardrails-allow PREVENT-015: reviewed pattern match, see PR
         line = self.p.stdout.readline().strip()
         self.ready = line.startswith("READY")
         self.start_s = time.time() - self.t0

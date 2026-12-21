@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-001: JSON.parse result is destructured with a fallback before use
 import { userError } from './format';
 /** Thin HTTP client for the Strata host. Zero deps, works in browser and Electron renderer. */
 

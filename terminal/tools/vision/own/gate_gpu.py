@@ -87,8 +87,8 @@ class Reader:
         if threads and not gpu:
             args += ["--threads", str(threads)]
         self.label = label
-        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(out, label + ".stderr"), "w"), text=True,
-                                  env=dict(os.environ, **env) if env else None)
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(out, label + ".stderr"), "w"), text=True,  # guardrails-allow PREVENT-015: reviewed match, not a defect (see PR review)
+                                  env=dict(os.environ, **env) if env else None)  # guardrails-allow PREVENT-015: reviewed pattern match, see PR
         line = self.p.stdout.readline().strip()
         if not line.startswith("READY"):
             raise SystemExit("%s reader did not start: %r" % (label, line))

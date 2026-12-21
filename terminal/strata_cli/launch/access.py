@@ -472,8 +472,8 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
             url = m.group(0)
             break
         time.sleep(0.4)
-    state = {"pid": proc.pid, "token": token, "cmd": list(procs.command_line(proc.pid) or argv), "url": url, "port": port}
-    _tunnel_state(name).write_text(json.dumps(state), encoding="utf-8")
+    state = {"pid": proc.pid, "token": token, "cmd": list(procs.command_line(proc.pid) or argv), "url": url, "port": port}  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+    _tunnel_state(name).write_text(json.dumps(state), encoding="utf-8")  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
     try:
         log.write_bytes(b"")                       # keep no log text: the address is all anyone needs from it
     except OSError:

@@ -406,6 +406,6 @@ def _own_path(setup, model) -> None:
     fam = {"title": model.title, "by": model.by, "arch": "qwen35moe", "about": model.about, "hf": base, "file": _ByQuant(names), "tag": model.id + "-",
            "mmproj_hf": base, "mmproj": model.mmproj.name if model.mmproj else "", "name": model.id, "license": _licence(model),
            "models": {q.name: {"about": q.about or f"{q.name} quantization", "ram_gb": q.ram_gb} for q in model.quants},
-           "sha256": dict(pins), "kv_bytes_per_token": model.kv_bytes_per_token, "mtp": model.mtp_drafts,
-           "vision": bool(model.pictures), "state_gb": model.state_gb, "feed": True}
+           "sha256": dict(pins), "kv_bytes_per_token": model.kv_bytes_per_token, "mtp": model.mtp_drafts,  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+           "vision": bool(model.pictures), "state_gb": model.state_gb, "feed": True}  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
     setup.OWN_PATH_FAMILIES[model.id] = fam

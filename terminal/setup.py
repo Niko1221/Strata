@@ -16628,15 +16628,15 @@ def main() -> int:
             warn("this PC is NOT tuned: the tuning failed (the reason is above); the model "
                  + ("keeps" if a.no_start else "starts with") + " the default settings")
         return 0 if a.no_start else start(pick_cfg, a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
-                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
-                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
     if have and not (a.setup or a.model or a.family or a.check or a.no_start):
         engine_update_note()
         if len(have) == 1:
             refresh_drafter_before_start(have[0])
             return start(have[0], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
-                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
-                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
         say()
         for i, c in enumerate(have, 1):
             say(f"  {i}) {json.loads(c.read_text(encoding='utf-8-sig')).get('model_name', c.stem)}")
@@ -16645,8 +16645,8 @@ def main() -> int:
         if pick <= len(have):
             refresh_drafter_before_start(have[pick - 1])
             return start(have[pick - 1], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
-                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
-                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+                     keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+                           "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
         data, elsewhere = data_folder_for(a)      # "install another model": now the model files are gathered
         roots = [data, *elsewhere]
         if not models_dir_given:

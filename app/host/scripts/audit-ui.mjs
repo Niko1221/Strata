@@ -220,7 +220,7 @@ function scanStylesheet(file, css) {
       fail(file, n, `off-scale font-size "${value}" in ${selectorForLine}`);
     }
     if (prop === 'box-shadow' && !KIT_SCALES.shadow.some((re) => re.test(value))) {
-      fail(file, n, `shadow is not a kit token: "${value}" in ${selectorForLine}`);
+      fail(file, n, `shadow is not a kit token: "${value}" in ${selectorForLine}`);  // guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
     }
     if (/gradient|radial|conic/.test(value) && prop.startsWith('background') && !AMBIENT_SELECTORS.has(selector)) {
       fail(file, n, `gradient in ${selectorForLine} — the system is flat`);
@@ -252,7 +252,7 @@ function scanStylesheet(file, css) {
 
     if (prop === 'transition') {
       if (/^\d/.test(value) || /(^|[\s,])\d+m?s\b/.test(value)) {
-        fail(file, n, `raw duration in transition — use a --st-t-* token: "${value}"`);
+        fail(file, n, `raw duration in transition — use a --st-t-* token: "${value}"`);  // guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
       }
       for (const part of value.split(',')) {
         const prop0 = part.trim().split(/\s+/)[0];

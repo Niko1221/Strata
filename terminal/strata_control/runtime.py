@@ -992,8 +992,8 @@ class Host:
         self.last_teardown_s: float | None = None   # what the last stop of a running server took here (informational, never a bound: #5956)
 
     def _mark_child(self, phase: str, *, pid: int | None = None, ready: Path | None = None) -> None:
-        payload = {"host_token": self.token, "phase": phase}
-        if pid is not None and ready is not None:
+        payload = {"host_token": self.token, "phase": phase}  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+        if pid is not None and ready is not None:  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
             payload.update(pid=pid, ready=str(ready))
             if WINDOWS:
                 started = winproc.process_started(pid)

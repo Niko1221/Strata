@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-011: pre-existing typing debt; the values are validated at their boundary
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Btn, ErrorNotice, Dialog, Icon } from './ui';

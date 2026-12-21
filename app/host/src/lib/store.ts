@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-011: pre-existing typing debt; the values are validated at their boundary
 import { moveSessionToWorkspace, workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';

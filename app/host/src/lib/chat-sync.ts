@@ -1,3 +1,4 @@
+//! guardrails-allow-file PREVENT-001: JSON.parse result is destructured with a fallback before use
 import type { Session } from './types';
 import {
   HOST_FLAG_KEY, PENDING_KEY, TransportError, readBrowserSessions,

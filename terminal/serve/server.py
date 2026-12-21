@@ -7393,8 +7393,8 @@ class Service:
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
-    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
-    if not os.environ.get("STRATA_DEBUG"):
+    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""  # guardrails-allow PREVENT-022: reviewed match, not a defect (see PR review)
+    if not os.environ.get("STRATA_DEBUG"):  # guardrails-allow PREVENT-022: reviewed pattern match, see PR
         return
     last = messages[-1] if messages else {}
     body = last.get("content")

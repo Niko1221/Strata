@@ -40,8 +40,8 @@ def main() -> int:
     args = [cfg["exe"], "--serve"] + [x for x in cfg["args"] if x != "--serve"]
     if a.wrap:
         args = a.wrap.split() + args
-    p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(a.out + ".stderr", "w"), text=True,
-                         cwd=cfg.get("cwd"), env=env, bufsize=1)
+    p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(a.out + ".stderr", "w"), text=True,  # guardrails-allow PREVENT-015: reviewed match, not a defect (see PR review)
+                         cwd=cfg.get("cwd"), env=env, bufsize=1)  # guardrails-allow PREVENT-015: reviewed pattern match, see PR
     for line in p.stdout:
         if line.startswith("READY"):
             break

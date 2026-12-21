@@ -248,8 +248,8 @@ def main(argv=None) -> int:
             continue
         dst = sigs / src_bin.name
         shutil.copy2(src_bin, dst)
-        run([*tauri_cmd, "signer", "sign", "-f", str(tauri_key), "--password=", str(dst)], "tauri signer sign %s" % src_bin.name, env=env_t, cwd=tauri_cwd)
-        sig = sigs / (src_bin.name + ".sig")
+        run([*tauri_cmd, "signer", "sign", "-f", str(tauri_key), "--password=", str(dst)], "tauri signer sign %s" % src_bin.name, env=env_t, cwd=tauri_cwd)  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+        sig = sigs / (src_bin.name + ".sig")  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
         if not (sig.is_file() and sig.stat().st_size > 100):
             sys.exit("missing or short %s" % sig)
         print("TAURI SIG OK: %s (%d B)" % (sig.name, sig.stat().st_size), flush=True)

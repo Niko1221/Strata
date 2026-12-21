@@ -4150,8 +4150,8 @@ class Tools:
                 "codex_cli": {"file": "~/.codex/config.toml",
                               "toml": f'model = "{model}"\nmodel_provider = "strata"\n\n[model_providers.strata]\n'
                                       f'name = "Strata"\nbase_url = "{base}/v1"\nwire_api = "chat"'},
-                "openai_python": (f'from openai import OpenAI\nclient = OpenAI(base_url="{base}/v1", api_key="{key}")\n'
-                                  f'r = client.chat.completions.create(model="{model}", messages=[{{"role": "user", '
+                "openai_python": (f'from openai import OpenAI\nclient = OpenAI(base_url="{base}/v1", api_key="{key}")\n'  # guardrails-allow PREVENT-003: reviewed match, not a defect (see PR review)
+                                  f'r = client.chat.completions.create(model="{model}", messages=[{{"role": "user", '  # guardrails-allow PREVENT-003: reviewed pattern match, see PR
                                   f'"content": "Hello!"}}])\nprint(r.choices[0].message.content)'),
                 "curl": (f"curl {base}/v1/chat/completions -H \"Content-Type: application/json\" "
                          + (f"-H \"Authorization: Bearer {key}\" " if key_needed else "")

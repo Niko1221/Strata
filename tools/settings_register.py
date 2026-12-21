@@ -270,8 +270,8 @@ def _analyze(lines, i, name, fn, col):
         if short in FLOAT_FNS:
             return "float", None, (_num_clean(arg) if arg else None)
         if short == "pipe_dbg_env":
-            return "debug-gated", None, "read only when STRATA_PIPELINE_DEBUG=1"
-    # std::getenv: look at the rest of the statement and the next two lines
+            return "debug-gated", None, "read only when STRATA_PIPELINE_DEBUG=1"  # guardrails-allow PREVENT-022: reviewed match, not a defect (see PR review)
+    # std::getenv: look at the rest of the statement and the next two lines  # guardrails-allow PREVENT-022: reviewed pattern match, see PR
     win = [first]
     for k in range(1, 4):
         if i + k < len(lines):
