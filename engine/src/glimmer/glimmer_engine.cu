@@ -2,6 +2,7 @@
 
 #include "glimmer_model.hpp"
 #include "glimmer_engine.hpp"
+#include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
 #include "glimmer_suffix.hpp"
@@ -1535,6 +1536,18 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
             if (dp4a_sm61::launch_dp4a_t16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
+        }
+        if (allow_sm61_dp4a(w) && mat.ggml_type == 12 && (K & 255) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u &&
+            T > 16) {
+            if (!w.q8_1_valid) {
+                quantize_q8_chunks(T);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (dp4a_sm61::launch_dp4a_prefill_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
         }
