@@ -52,7 +52,8 @@ struct DraftSpan {
 
     void record(int exclusive_end) { written = std::max(written, exclusive_end); }
 
-    int required_oldest(int target_oldest, int first_query, int window, int ring) const {
+    // Deliberate alternative ordering rule for the window bound, kept for the rewind policy.
+    [[maybe_unused]] int required_oldest(int target_oldest, int first_query, int window, int ring) const {
         const int oldest = std::max(0, written - ring);
         return std::max(0, first_query + 1 - window) < oldest
             ? std::max(target_oldest, oldest) : target_oldest;
@@ -82,7 +83,7 @@ int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
 void dump3(const char* tag, int l, const float* d) {
     if (!g_dump) return;
     float v[3];
-    cudaMemcpy(v, d, sizeof v, cudaMemcpyDeviceToHost);
+    (void) cudaMemcpy(v, d, sizeof v, cudaMemcpyDeviceToHost);   // MUSE_DUMP: best-effort diagnostic dump
     std::fprintf(stderr, "muse-ref: %s l=%d %.6f %.6f %.6f\n", tag, l, v[0], v[1], v[2]);
 }
 
@@ -197,6 +198,7 @@ constexpr int kThreads = 128;
 /// y[o] = W[o] . x for row o (grid.x = n_out): one block per row.
 template <int T>
 __global__ void k_gemv(const uint8_t* W, size_t row_bytes, int n_in, const float* x, float* y, int n_out) {
+    (void) n_out;   // grid.x is n_out; the kernel never indexes past it
     __shared__ float sh[kThreads];
     const int o = blockIdx.x;
     const uint8_t* row = W + (size_t) o * row_bytes;
@@ -247,6 +249,7 @@ __global__ void k_gemm(const uint8_t* W, size_t row_bytes, int n_in, const float
 
 /// x as int8 with a scale per 32 values, for the dp4a gemv (grid = n / 32 blocks of 32 threads).
 __global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n) {
+    (void) n;   // grid.x covers the chunks
     const int c = blockIdx.x;
     float amax = 0.f;
     for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[(size_t) c * 32 + i]));
@@ -378,7 +381,7 @@ __global__ void k_qk_norm(float* qk, const float* w, int D, float eps) {
 __global__ void k_rope(float* qk, int D, int n_rot, int pos, float base) {
     float* h = qk + (size_t) blockIdx.x * D;
     const int half = n_rot / 2;
-    if (threadIdx.x < half) {
+    if ((int) threadIdx.x < half) {
         const int i = threadIdx.x;
         const float theta = (float) pos * powf(base, -2.0f * (float) i / (float) n_rot);
         const float cs = cosf(theta), sn = sinf(theta);
@@ -391,6 +394,7 @@ __global__ void k_rope(float* qk, int D, int n_rot, int pos, float base) {
 
 /// k and v of this position into the cache.
 __global__ void k_append(float* kc, float* vc, const float* k, const float* v, int pos, int ctx, int HKV, int D) {
+    (void) ctx;   // the cache is indexed by position, not bounded here
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= HKV * D) return;
     ((float*) kc)[(size_t) pos * HKV * D + i] = k[i];
@@ -422,7 +426,7 @@ __global__ void k_rope_b(float* qk, int D, int n_rot, int H, int pos0, float bas
     const int t = blockIdx.y;
     float* h = qk + ((size_t) t * H + blockIdx.x) * D;
     const int half = n_rot / 2;
-    if (threadIdx.x < half) {
+    if ((int) threadIdx.x < half) {
         const int i = threadIdx.x;
         const float theta = (float) (pos0 + t) * powf(base, -2.0f * (float) i / (float) n_rot);
         const float cs = cosf(theta), sn = sinf(theta);
@@ -474,12 +478,13 @@ __device__ float block_max(float v, float* sh) {
 /// p % ring); 0 reads linearly.
 __global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
                        int D, int pos, int p0, int ctx, int ring, float scale) {
+    (void) ctx;   // the cache is indexed by position, not bounded here
     extern __shared__ float sc[];   // one tile of scores
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;   // the running max, the running denominator, this thread's output element
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -515,12 +520,13 @@ __global__ void k_attn(const float* q, const float* kc, const float* vc, const f
 
 __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, const float* gate, float* out, int H,
                          int HKV, int D, int pos, int p0, int ctx, int ring, float scale) {
+    (void) ctx;   // the cache is indexed by position, not bounded here
     extern __shared__ float sc[];
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -608,12 +614,13 @@ __global__ void k_append8_b(int8_t* kc, int8_t* vc, const float* k, const float*
 /// k_attn16 for the q8 cache.
 __global__ void k_attn8(const float* q, const int8_t* kc, const int8_t* vc, const float* gate, float* out, int H,
                         int HKV, int D, int pos, int p0, int ctx, int ring, float scale) {
+    (void) ctx;   // the cache is indexed by position, not bounded here
     extern __shared__ float sc[];
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV), nv = HKV * D;
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -658,7 +665,7 @@ __global__ void k_attn8_b(const float* q, const int8_t* kc, const int8_t* vc, co
     const int p0 = swa && pos + 1 > swa ? pos + 1 - swa : 0;
     const float* qh = q + ((size_t) t * H + h) * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -703,7 +710,7 @@ __global__ void k_attn_b(const float* q, const KV* kc, const KV* vc, const float
     const int p0 = swa && pos + 1 > swa ? pos + 1 - swa : 0;
     const float* qh = q + ((size_t) t * H + h) * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -791,12 +798,13 @@ __global__ void k_append4_b(uint8_t* kc, uint8_t* vc, const float* k, const floa
 /// k_attn16 for the q4 cache.
 __global__ void k_attn4(const float* q, const uint8_t* kc, const uint8_t* vc, const float* gate, float* out, int H,
                         int HKV, int D, int pos, int p0, int ctx, int ring, float scale) {
+    (void) ctx;   // the cache is indexed by position, not bounded here
     extern __shared__ float sc[];
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV), nv = HKV * D, st = kv4_stride(HKV, D);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -841,7 +849,7 @@ __global__ void k_attn4_b(const float* q, const uint8_t* kc, const uint8_t* vc, 
     const int p0 = swa && pos + 1 > swa ? pos + 1 - swa : 0;
     const float* qh = q + ((size_t) t * H + h) * D;
     const int n_pos = pos + 1 - p0;
-    const bool has = threadIdx.x < D;
+    const bool has = (int) threadIdx.x < D;
     float m = -INFINITY, l = 0.f, a = 0.f;
     for (int beg = 0; beg < n_pos; beg += kTile) {
         const int n = min(kTile, n_pos - beg);
@@ -1004,6 +1012,7 @@ __device__ __forceinline__ void q6_deq_i(const uint8_t* row, int c, int8_t* wv, 
 
 /// x as int8 for many rows (the batched gemm): grid = (rows * n / 32) blocks of 32 threads.
 __global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n) {
+    (void) n;   // grid.x covers the chunks
     const size_t c = blockIdx.x;
     float amax = 0.f;
     for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[c * 32 + i]));
@@ -1027,14 +1036,14 @@ __global__ void k_gemm_iq4(const uint8_t* W, size_t row_bytes, int n_in, const i
     const int tok = threadIdx.x & 63, r = (threadIdx.x >> 6) * 8;
     const bool live = t0 + tok < nt;
     const int nc = n_in / 32;
-    if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out)
+    if (threadIdx.x < kGemmRows && o0 + (int) threadIdx.x < n_out)
         iq4_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, n_in, 0, ws[0][threadIdx.x], wsp[0][threadIdx.x], rp);
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const int8_t* xbase = xq + (size_t) (t0 + tok) * n_in;
     const float* dbase = dx + (size_t) (t0 + tok) * nc;
     for (int c = 0; c < nc; ++c) {
         __syncthreads();
-        if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out && c + 1 < nc)
+        if (threadIdx.x < kGemmRows && o0 + (int) threadIdx.x < n_out && c + 1 < nc)
             iq4_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, n_in, c + 1, ws[(c + 1) & 1][threadIdx.x],
                       wsp[(c + 1) & 1][threadIdx.x], rp);
         if (live) {
@@ -1068,7 +1077,7 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
     const int tok = threadIdx.x & 63, r = (threadIdx.x >> 6) * 8;
     const bool live = t0 + tok < nt;
     const int nc = n_in / 32;
-    if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out)
+    if (threadIdx.x < kGemmRows && o0 + (int) threadIdx.x < n_out)
         q6_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, 0, ws[0][threadIdx.x], ws0[0][threadIdx.x],
                  ws1[0][threadIdx.x]);
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1076,7 +1085,7 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
     const float* dbase = dx + (size_t) (t0 + tok) * nc;
     for (int c = 0; c < nc; ++c) {
         __syncthreads();
-        if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out && c + 1 < nc)
+        if (threadIdx.x < kGemmRows && o0 + (int) threadIdx.x < n_out && c + 1 < nc)
             q6_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, c + 1, ws[(c + 1) & 1][threadIdx.x],
                      ws0[(c + 1) & 1][threadIdx.x], ws1[(c + 1) & 1][threadIdx.x]);
         if (live) {
@@ -1203,9 +1212,10 @@ void gemv(const Model& m, const Tensor& w, const float* x, float* y) {
     gemv_rows(r, x, y);
 }
 
-static const int8_t kvalues_iq4nl_host[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// Host mirror of the device IQ4_XS codebook, kept for offline dumps and comparisons.
+[[maybe_unused]] static const int8_t kvalues_iq4nl_host[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
-uint16_t f2h_host(float f) {
+[[maybe_unused]] uint16_t f2h_host(float f) {
     __half h = __float2half(f);
     uint16_t u;
     std::memcpy(&u, &h, 2);
@@ -1638,7 +1648,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     const bool bt = btime_on();
     cudaEvent_t ev[5];
     double tacc[4] = {0, 0, 0, 0};
-    if (bt) for (auto& e : ev) cudaEventCreate(&e);
+    if (bt) for (auto& e : ev) (void) cudaEventCreate(&e);   // MUSE_BTIME: best-effort timing instrumentation
     auto seg = [&](int i, int j, int k) {
         if (!bt) return;
         float ms = 0;
@@ -1649,14 +1659,14 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     dump3("embd_norm", -1, s.x);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         const bool btl = bt && l == m.n_layers - 1;   // one layer's sections stand for all (read after the sync)
-        if (btl) cudaEventRecord(ev[0]);
+        if (btl) (void) cudaEventRecord(ev[0]);   // MUSE_BTIME: best-effort timing
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "attn_norm.weight")), s.h, N, m.eps);
         dump3("attn_norm", (int) l, s.h);
         gemv(m, m.W(L(l, "attn_q.weight")), s.h, s.q);
         gemv(m, m.W(L(l, "attn_k.weight")), s.h, s.k);
         gemv(m, m.W(L(l, "attn_v.weight")), s.h, s.v);
         gemv(m, m.W(L(l, "attn_gate.weight")), s.h, s.gate);
-        if (btl) cudaEventRecord(ev[1]);
+        if (btl) (void) cudaEventRecord(ev[1]);
         dump3("Qcur", (int) l, s.q);
         dump3("Kcur", (int) l, s.k);
         dump3("Vcur", (int) l, s.v);
@@ -1698,13 +1708,13 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             k_attn<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const float*) s.kc[l], (const float*) s.vc[l],
                                               s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
         dump3("attn_raw", (int) l, s.att);
-        if (btl) cudaEventRecord(ev[2]);
+        if (btl) (void) cudaEventRecord(ev[2]);
         gemv(m, m.W(L(l, "attn_output.weight")), s.att, s.y);
         dump3("attn_out", (int) l, s.y);
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_attention_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("ffn_inp", (int) l, s.x);
-        if (btl) cudaEventRecord(ev[3]);
+        if (btl) (void) cudaEventRecord(ev[3]);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "ffn_norm.weight")), s.h, N, m.eps);
         const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
         const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % (size_t) m.kSlots) : 0;
@@ -1733,7 +1743,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
 #if defined(STRATA_MUSE_DFLASH)
         if (g_dflash) g_dflash->tap((int) l, s.x, s.pos, 1);
 #endif
-        if (btl) cudaEventRecord(ev[4]);
+        if (btl) (void) cudaEventRecord(ev[4]);
         CK(cudaGetLastError());
     }
     if (want_logits) {
@@ -1758,17 +1768,17 @@ struct BTime {
     cudaEvent_t e[4];
     BTime() {
         if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
-        if (g_btime) for (auto& x : e) cudaEventCreate(&x);
+        if (g_btime) for (auto& x : e) (void) cudaEventCreate(&x);   // MUSE_BTIME: best-effort timing
     }
-    void mark(int i) { if (g_btime) cudaEventRecord(e[i]); }
+    void mark(int i) { if (g_btime) (void) cudaEventRecord(e[i]); }
     void report(int n) {
         if (!g_btime) return;
-        cudaEventSynchronize(e[3]);
+        (void) cudaEventSynchronize(e[3]);   // MUSE_BTIME: timing is diagnostic only
         float a = 0, b = 0, c = 0, t = 0;
-        cudaEventElapsedTime(&a, e[0], e[1]);
-        cudaEventElapsedTime(&b, e[1], e[2]);
-        cudaEventElapsedTime(&c, e[2], e[3]);
-        cudaEventElapsedTime(&t, e[0], e[3]);
+        (void) cudaEventElapsedTime(&a, e[0], e[1]);
+        (void) cudaEventElapsedTime(&b, e[1], e[2]);
+        (void) cudaEventElapsedTime(&c, e[2], e[3]);
+        (void) cudaEventElapsedTime(&t, e[0], e[3]);
         std::fprintf(stderr, "muse-ref: batch %d rows: %.1f ms total, last layer attn %.2f, ffn %.2f, rest %.2f\n", n,
                      t, a, b, c);
     }

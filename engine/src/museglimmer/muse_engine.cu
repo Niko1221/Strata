@@ -704,14 +704,14 @@ int run(int argc, char** argv) {
             CK(cudaMalloc(&y, (size_t) w.shape[1] * 4));
             for (int i = 0; i < 3; ++i) {
                 cudaEvent_t a, b;
-                cudaEventCreate(&a), cudaEventCreate(&b);
-                cudaEventRecord(a);
+                (void) cudaEventCreate(&a), (void) cudaEventCreate(&b);   // MUSE_RAW: best-effort timing
+                (void) cudaEventRecord(a);
                 k_gemv_iq4_raw<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, (int) w.shape[0], y,
                                                                                  (int) w.shape[1], g_iq4rp);
-                cudaEventRecord(b), cudaEventSynchronize(b);
+                (void) cudaEventRecord(b), (void) cudaEventSynchronize(b);
                 if (cudaError_t e = cudaGetLastError()) std::fprintf(stderr, "muse-raw: %s\n", cudaGetErrorString(e));
                 float ms = 0;
-                cudaEventElapsedTime(&ms, a, b);
+                (void) cudaEventElapsedTime(&ms, a, b);
                 std::fprintf(stderr, "muse-raw: %-22s %.1f MB in %.3f ms = %.0f GB/s\n", nm,
                              (double) w.bytes() / 1e6, ms, (double) w.bytes() / (ms * 1e6));
             }
@@ -781,14 +781,14 @@ int run(int argc, char** argv) {
                 gemm_rows(w, s.hb, nt == 1 ? ydst : s.fgb, nt);
                 CK(cudaDeviceSynchronize());
                 cudaEvent_t a, b;
-                cudaEventCreate(&a);
-                cudaEventCreate(&b);
-                cudaEventRecord(a);
+                (void) cudaEventCreate(&a);   // MUSE_GBENCH: best-effort timing
+                (void) cudaEventCreate(&b);
+                (void) cudaEventRecord(a);
                 for (int i = 0; i < it; ++i) gemm_rows(w, s.hb, nt == 1 ? ydst : s.fgb, nt);
-                cudaEventRecord(b);
-                cudaEventSynchronize(b);
+                (void) cudaEventRecord(b);
+                (void) cudaEventSynchronize(b);
                 float ms = 0;
-                cudaEventElapsedTime(&ms, a, b);
+                (void) cudaEventElapsedTime(&ms, a, b);
                 ms /= (float) it;
                 const double gb = (double) w.bytes() * ((nt + kGemvT - 1) / kGemvT) / (1 << 30);
                 std::fprintf(stderr, "gbn %-22s nt=%3d %7.2f ms  %6.1f GB/s weight\n", tn, nt, ms, gb / (ms / 1e3));
@@ -801,14 +801,14 @@ int run(int argc, char** argv) {
             gemv_rows(w, s.hb, ydst);
             CK(cudaDeviceSynchronize());
             cudaEvent_t a, b;
-            cudaEventCreate(&a);
-            cudaEventCreate(&b);
-            cudaEventRecord(a);
+            (void) cudaEventCreate(&a);   // MUSE_GBENCH: best-effort timing
+            (void) cudaEventCreate(&b);
+            (void) cudaEventRecord(a);
             for (int i = 0; i < 60; ++i) gemv_rows(w, s.hb, ydst);
-            cudaEventRecord(b);
-            cudaEventSynchronize(b);
+            (void) cudaEventRecord(b);
+            (void) cudaEventSynchronize(b);
             float ms = 0;
-            cudaEventElapsedTime(&ms, a, b);
+            (void) cudaEventElapsedTime(&ms, a, b);
             ms /= 60.f;
             std::fprintf(stderr, "gbv %-22s %7.3f ms  %6.1f GB/s weight\n", tn, ms, (double) w.bytes() / (1 << 30) / (ms / 1e3));
         }
