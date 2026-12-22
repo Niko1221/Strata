@@ -155,6 +155,8 @@ enum class BuildError : std::uint8_t {
     verification_unavailable,
     invalid_nvfp4_contract,
     model_geometry_mismatch,
+    backend_unsupported_nvfp4,
+    sensitive_tensor_nvfp4,
 };
 
 struct BuiltExecutionPlan {
