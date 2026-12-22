@@ -179,8 +179,9 @@ void test_defaults() {
     assert(f.ncxv_threads == 0 && !f.ncxv_threads_invalid);
 
     // Opt-in perf flags default OFF
-    assert(!f.q4k_group_repack);
-    assert(!f.kvq_tc_split);
+    assert(!f.q4k_group_repack && f.q4k_group_repack_override == -1);
+    assert(!f.kvq_tc_split && f.kvq_tc_split_override == -1);
+    assert(!f.sm86_int8_prefill);
     assert(!f.batch_sync_consolidate);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
@@ -222,6 +223,7 @@ void test_all_env_vars_parsed() {
         {"NCXV_THREADS", "6"},
         {"GLIMMER_Q4K_GROUP_REPACK", "1"},
         {"GLIMMER_KVQ_TC_SPLIT", "true"},
+        {"GLIMMER_SM86_INT8_PREFILL", "1"},
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
@@ -258,8 +260,9 @@ void test_all_env_vars_parsed() {
     assert(f.muse_vision_cpu);
     assert(f.ncxv_threads == 6 && !f.ncxv_threads_invalid);
 
-    assert(f.q4k_group_repack);
-    assert(f.kvq_tc_split);
+    assert(f.q4k_group_repack && f.q4k_group_repack_override == 1);
+    assert(f.kvq_tc_split && f.kvq_tc_split_override == 1);
+    assert(f.sm86_int8_prefill);
     assert(f.batch_sync_consolidate);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
@@ -391,6 +394,38 @@ void test_prefill_mxfp8_tristate() {
     assert(fb.prefill_mxfp8_override == -1 && !fb.prefill_mxfp8);
 }
 
+void test_sm86_tristate_and_int8_prefill() {
+    const EnvEntry env_zero[] = {
+        {"GLIMMER_Q4K_GROUP_REPACK", "0"},
+        {"GLIMMER_KVQ_TC_SPLIT", "false"},
+        {"GLIMMER_SM86_INT8_PREFILL", "0"},
+    };
+    const GlimmerRuntimeFlags f0 = GlimmerRuntimeFlags::from_env(make_lookup(env_zero));
+    assert(f0.q4k_group_repack_override == 0 && !f0.q4k_group_repack);
+    assert(f0.kvq_tc_split_override == 0 && !f0.kvq_tc_split);
+    assert(!f0.sm86_int8_prefill);
+
+    const EnvEntry env_one[] = {
+        {"GLIMMER_Q4K_GROUP_REPACK", "true"},
+        {"GLIMMER_KVQ_TC_SPLIT", "1"},
+        {"GLIMMER_SM86_INT8_PREFILL", "true"},
+    };
+    const GlimmerRuntimeFlags f1 = GlimmerRuntimeFlags::from_env(make_lookup(env_one));
+    assert(f1.q4k_group_repack_override == 1 && f1.q4k_group_repack);
+    assert(f1.kvq_tc_split_override == 1 && f1.kvq_tc_split);
+    assert(f1.sm86_int8_prefill);
+
+    const EnvEntry env_bad[] = {
+        {"GLIMMER_Q4K_GROUP_REPACK", "maybe"},
+        {"GLIMMER_KVQ_TC_SPLIT", ""},
+        {"GLIMMER_SM86_INT8_PREFILL", "maybe"},
+    };
+    const GlimmerRuntimeFlags fb = GlimmerRuntimeFlags::from_env(make_lookup(env_bad));
+    assert(fb.q4k_group_repack_override == -1 && !fb.q4k_group_repack);
+    assert(fb.kvq_tc_split_override == -1 && !fb.kvq_tc_split);
+    assert(!fb.sm86_int8_prefill);
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -409,6 +444,7 @@ int main() {
     test_normalize_clamping();
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
+    test_sm86_tristate_and_int8_prefill();
     test_from_process_env_smoke();
     std::puts("glimmer_runtime_flags_test passed");
     return 0;

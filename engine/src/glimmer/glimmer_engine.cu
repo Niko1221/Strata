@@ -1846,10 +1846,10 @@ struct GlimmerEngine::Impl {
             enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1);
         }
         if (preq.sm_major == 8 && preq.sm_minor == 6) {
-            if (std::getenv("GLIMMER_Q4K_GROUP_REPACK") == nullptr) {
+            if (flags.q4k_group_repack_override < 0) {
                 use_q4k_group_repack = true;
             }
-            if (std::getenv("GLIMMER_KVQ_TC_SPLIT") == nullptr) {
+            if (flags.kvq_tc_split_override < 0) {
                 use_kvq_tc_split = true;
             }
         }
@@ -3819,11 +3819,7 @@ struct GlimmerEngine::Impl {
         //   Opt-in GLIMMER_SM86_INT8_PREFILL=1: Hybrid Direct Q4_K->INT8 IMMA (284 TOPS, K<=8192) + Scaled FP16-16F (ffn_down).
         if (use_sm86_fast_prefill && w.sm_major == 8 && w.sm_minor == 6 &&
             T >= 16 && T <= 16384 && (K & 7) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
-            static bool sm86_i8_optin = []() {
-                const char* e = std::getenv("GLIMMER_SM86_INT8_PREFILL");
-                return e != nullptr && std::atoi(e) != 0;
-            }();
-            const bool want_i8 = sm86_i8_optin && (K <= 8192);
+            const bool want_i8 = flags.sm86_int8_prefill && (K <= 8192);
             const bool want_f16 = !want_i8;
             if (want_i8) {
                 auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
@@ -4331,11 +4327,22 @@ struct GlimmerEngine::Impl {
                                 12, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
                                 ff_dim, lw.wffn_down.n_out, T, w.stream, eff_bm, true);
                         }
+                        if (!dn_ok && lw.wffn_down.d_repack != nullptr && lw.wffn_down.repack_mode >= 0) {
+                            dn_ok = r4::launch_r4_tc(
+                                lw.wffn_down.repack_mode, lw.wffn_down.d_repack, w.ffn_q8_1, w.branch,
+                                w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T,
+                                w.sm_major, w.sm_minor, w.sm_count, w.stream);
+                        }
                         if (!dn_ok) {
                             const int eff_bm = (tc16_bm_mode != 0) ? tc16_bm_mode : 32;
                             dn_ok = glimmer_tc16_dispatch(
                                 lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
                                 ff_dim, lw.wffn_down.n_out, T, eff_bm, w.stream);
+                        }
+                        if (!dn_ok) {
+                            dn_ok = glimmer_gemv_q8_1(
+                                lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                                ff_dim, lw.wffn_down.n_out, T, w.stream);
                         }
                         if (!dn_ok) {
                             throw std::runtime_error("tc16 zero-copy ffn_down failed on layer " + std::to_string(l));
@@ -6111,6 +6118,9 @@ struct GlimmerEngine::Impl {
                         }
                         if (!d_ok) {
                             d_ok = glimmer_tc16_dispatch(12, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, tc16_bm_mode, w.stream);
+                        }
+                        if (!d_ok) {
+                            d_ok = glimmer_gemv_q8_1(12, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream);
                         }
                         if (!d_ok) throw std::runtime_error("draft zero-copy ffn_down failed");
                         w.q8_1_valid = false;

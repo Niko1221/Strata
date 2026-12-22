@@ -282,9 +282,12 @@ struct GlimmerRuntimeFlags {
     int ncxv_threads = 0;                                 // NCXV_THREADS (0=auto, else >= 1)
     bool ncxv_threads_invalid = false;
 
-    // ---- Opt-in perf flags (default OFF) ----
+    // ---- Opt-in perf flags (default OFF; sm_86 defaults ON when unset) ----
     bool q4k_group_repack = false;        // GLIMMER_Q4K_GROUP_REPACK
+    int q4k_group_repack_override = -1;   // GLIMMER_Q4K_GROUP_REPACK (-1=auto, 0=off, 1=on)
     bool kvq_tc_split = false;            // GLIMMER_KVQ_TC_SPLIT
+    int kvq_tc_split_override = -1;       // GLIMMER_KVQ_TC_SPLIT (-1=auto, 0=off, 1=on)
+    bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
@@ -417,8 +420,11 @@ struct GlimmerRuntimeFlags {
         }
 
         // Opt-in perf flags
-        f.q4k_group_repack = parse_env_bool(lookup("GLIMMER_Q4K_GROUP_REPACK"), false);
-        f.kvq_tc_split = parse_env_bool(lookup("GLIMMER_KVQ_TC_SPLIT"), false);
+        f.q4k_group_repack_override = parse_env_tristate(lookup("GLIMMER_Q4K_GROUP_REPACK"));
+        f.q4k_group_repack = (f.q4k_group_repack_override == 1);
+        f.kvq_tc_split_override = parse_env_tristate(lookup("GLIMMER_KVQ_TC_SPLIT"));
+        f.kvq_tc_split = (f.kvq_tc_split_override == 1);
+        f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
