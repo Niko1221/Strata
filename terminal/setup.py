@@ -5694,6 +5694,15 @@ def engine_arch_problem(g) -> str | None:
     return c if "not an architecture" in c else None
 
 
+def own_engine(a) -> bool:
+    """This run brings its own engine: `--prebuilt <folder or URL>` or STRATA_PREBUILT_URL named by the person, so the
+    installed engine's "not an architecture" verdict is the OLD engine's and a card check may look past it.  False with
+    --prebuilt left at its default (the run fetches the same engine any other run does), which keeps the default path
+    strict: a plain start of an installed model still stops on a card its engine cannot run."""
+    value = str(getattr(a, "prebuilt", None) or "").strip()
+    return bool(value) and value != PREBUILT_URL
+
+
 def amd_gpus_win() -> list[dict]:
     """Windows: the AMD GPUs as the HIP runtime numbers them once the HIP engine is installed (hip_devices), else in
     the display-adapter order (amd_gpus_windows)."""
@@ -5751,9 +5760,10 @@ def amd_parse_gpus(text, amd, *, shape: bool = False, permissive: bool = False) 
 
 def previous_amd_split(amd) -> list:
     """A setup run again with no --gpu/--gpus: the cards an installed model's config already shares the model across,
-    when every one of them is still here and usable (the newest config wins).  Setup used to write a single card back
-    over a working layer split - and on a PC whose model does not fit one card, that config dies at start (the expert
-    cache, the KV and the head exhaust the VRAM: "the embedding buffer failed").  []: no installed split to keep."""
+    when every one of them is still here and usable.  The newest config that names cards decides: a run never reaches
+    past it to another model's split, so a one-card newest config keeps one card.  Setup used to write a single card
+    back over a working layer split - and on a PC whose model does not fit one card, that config dies at start (the
+    expert cache, the KV and the head exhaust the VRAM: "the embedding buffer failed").  []: no installed split."""
     for c in installed_configs():
         try:
             g = json.loads(c.read_text(encoding="utf-8-sig")).get("gpu")
@@ -5765,7 +5775,7 @@ def previous_amd_split(amd) -> list:
         except ValueError:
             continue
         if len(sel) < 2:
-            continue
+            return []                                    # this config names one card: stop, do not inherit a split
         byid = {x["index"]: x for x in amd}
         cards = [byid.get(i) for i in sel]
         if all(x is not None and amd_problem(x) is None for x in cards):
@@ -6150,8 +6160,10 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
         try:
             built = set(arch_names(json.loads((component.root / "BUILD.json").read_text(encoding="utf-8-sig")).get("archs")))
         except (OSError, ValueError):
-            built = set()
-        miss = sorted(split_archs(gpu) - built)
+            built = None                                 # no readable arch list: the rule used elsewhere is that a
+            #                                            # build naming no architecture covers, and refusing here would
+            #                                            # stop installs that work today
+        miss = sorted(split_archs(gpu) - built) if built is not None else []
         if miss:
             warn("the engine from the update feed is built for " + ", ".join(sorted(built)) + " and has no code for "
                  + " and ".join(miss) + ": the feed ships one card family per package, and a layer split needs one "
@@ -6186,8 +6198,14 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
 def split_archs(gpu) -> set:
     """Every AMD architecture a run needs engine code for: the whole layer split when setup chose several cards
     (main() writes gpu["archs"]), else the one card.  The Windows zip and the update feed each carry one card family,
-    so a split across families (for example gfx1030 + gfx1201) needs one self-built engine with code for all of them."""
-    return set(gpu.get("archs") or [gpu["arch"]])
+    so a split across families (for example gfx1030 + gfx1201) needs one self-built engine with code for all of them.
+    Empty when nothing is known about the run's cards - the rule used elsewhere, that a build naming no architecture
+    covers.  Takes the list form and the string form ("gfx1030;gfx1201") arch_names tolerates."""
+    archs = gpu.get("archs") or []
+    if isinstance(archs, str):
+        archs = archs.replace(",", ";").split(";")
+    known = {str(x).strip() for x in archs if str(x).strip()}
+    return known or ({str(gpu["arch"])} if gpu.get("arch") else set())
 
 
 def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
@@ -10905,7 +10923,9 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
                 sel.append(m["index"])
             if sel != gpu["chosen"]:
                 ok("HIP numbers the split's cards " + ", ".join(map(str, sel)) + " (an integrated Radeon comes first)")
-            gpu["chosen"] = sel
+            gpu["chosen"][:] = sel                       # IN PLACE: main() and each install_* hold this very list as
+            #                                            # `multi` and write it to the config's "gpu" - a new list would
+            #                                            # leave them on the pre-renumbering (display) numbers
     else:
         eng = None if a.build or hip else get_prebuilt(a.prebuilt, gpu, vision, **({"toolkit": 12} if cuda_tk == 12
                                                                                     else {}))
@@ -17966,7 +17986,7 @@ def main() -> int:
     # starting an installed model: --gpus 0,2 (or all) saves those cards for it and starts on them (it used to start
     # on the first one alone unless given with --setup), --gpu N runs this start on one card; neither: the saved
     # choice, and asked once when the PC has cards that could share the model
-    run_gpu = start_gpus(a.gpus, permissive=bool(a.prebuilt)) or a.gpu
+    run_gpu = start_gpus(a.gpus, permissive=own_engine(a)) or a.gpu
     port = a.port or 8080                              # a new install's port (issue #32: --port for an existing one)
     if a.calibrate and (a.setup or a.check or not have):    # #2036: said, not dropped
         why = ("--setup" if a.setup else "--check" if a.check else "no model is installed yet")
@@ -18071,7 +18091,10 @@ def main() -> int:
     if hip:                                            # AMD: compiled here; Windows: ready-made
         # setup's --gpus works on Windows too: the ready-made engine carries code for every supported card, and
         # the engine splits the layers across two HIP devices there (docs/MULTI_GPU.md, docs/AMD_HIP.md).
-        replace = bool(a.prebuilt)                     # this run brings its own engine: the installed engine's "not an architecture" verdict on a supported card is the OLD engine's - step 4 replaces it before it is used
+        # only a named --prebuilt / STRATA_PREBUILT_URL counts as "this run brings its own engine" (own_engine): the
+        # installed engine's "not an architecture" verdict on a supported card is the OLD engine's, so such a run may
+        # look past it - step 4 replaces that engine before it is used.  With the default, the strict verdict stays.
+        replace = own_engine(a)
         def problem(g):   # upstream's arch check (shape-aware) + our --prebuilt pass over the installed engine's arch verdict
             p = amd_check(g)
             return None if (replace and p is not None and g["arch"] in AMD_ARCHS and engine_arch_problem(g) is not None) else p

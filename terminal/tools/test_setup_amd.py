@@ -559,6 +559,54 @@ class WindowsDetection(unittest.TestCase):
         with self.assertRaises(SystemExit):
             setup.amd_parse_gpus("1,0", cards)                                      # without --prebuilt: the old verdict stands
 
+    def test_only_a_named_prebuilt_bring_its_own_engine(self):
+        """The relaxed card check is opt-in: --prebuilt left at its default (or absent) keeps the strict verdict, only
+        a folder or URL the person named means "this run brings its own engine" (a plain start must not be told a
+        card its installed engine cannot run is fine)."""
+        import types
+        self.assertFalse(setup.own_engine(types.SimpleNamespace(prebuilt=setup.PREBUILT_URL)))
+        self.assertFalse(setup.own_engine(types.SimpleNamespace(prebuilt=None)))
+        self.assertFalse(setup.own_engine(types.SimpleNamespace()))
+        self.assertTrue(setup.own_engine(types.SimpleNamespace(prebuilt="D:/my-engine")))
+
+    def test_previous_amd_split_stops_at_the_newest_config(self):
+        """The newest config that names cards decides: a kept split stays (setup used to write one card back over it),
+        and a one-card newest config keeps one card - setting up another model never inherits an older model's split."""
+        import json
+        import tempfile
+        from pathlib import Path
+        cards = [{"index": 0, "name": "AMD Radeon RX 6800 XT", "arch": "gfx1030", "vram_gb": 16.0},
+                 {"index": 1, "name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 32.0}]
+        old_configs, old_problem = setup.installed_configs, setup.amd_problem
+        try:
+            setup.amd_problem = lambda g: None
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+
+                def cfg(name, gpu):
+                    p = root / name
+                    p.write_text(json.dumps({"gpu": gpu}), encoding="utf-8")
+                    return p
+
+                newest_split, older_split = cfg("new.json", [1, 0]), cfg("old.json", "0,1")
+                setup.installed_configs = lambda: [newest_split, older_split]
+                self.assertEqual([g["index"] for g in setup.previous_amd_split(cards)], [1, 0])
+                newest_one = cfg("newest.json", 1)                    # one card named: stop here, do not reach back
+                setup.installed_configs = lambda: [newest_one, older_split]
+                self.assertEqual(setup.previous_amd_split(cards), [])
+                setup.installed_configs = lambda: []                  # nothing installed yet
+                self.assertEqual(setup.previous_amd_split(cards), [])
+        finally:
+            setup.installed_configs, setup.amd_problem = old_configs, old_problem
+
+    def test_split_archs_forms(self):
+        """Every card of the split, from the list main() writes or the string form arch_names tolerates; empty when
+        nothing is known, which is the rule used elsewhere: a build naming no architecture covers."""
+        self.assertEqual(setup.split_archs({"arch": "gfx1201", "archs": ["gfx1030", "gfx1201"]}), {"gfx1030", "gfx1201"})
+        self.assertEqual(setup.split_archs({"arch": "gfx1201"}), {"gfx1201"})
+        self.assertEqual(setup.split_archs({"arch": "gfx1201", "archs": "gfx1030;gfx1201"}), {"gfx1030", "gfx1201"})
+        self.assertEqual(setup.split_archs({}), set())
+
     def test_feed_package_is_checked_before_it_lands_in_engine(self):
         """A one-family feed package must not become the installed engine of a split that spans two families:
         engine_from_feed checks the component BEFORE copying, so engine/ never holds an engine whose card probe
