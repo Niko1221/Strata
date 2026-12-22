@@ -3,6 +3,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/kernels/cpu/cpu_warm.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -1984,7 +1985,17 @@ struct Drive {
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
+    /// STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming on parked workers,
+    /// compatible with STRATA_POOL_DEP=1 (unlike STRATA_L3_PF, which needs static slices)
+    strata::kernels::cpu::CpuWarm cpu_warm;
 };
+
+static const uint8_t* warm_blob_file(void* ctx, int layer, int expert) {
+    return ((strata::core::FileExpertSource*) ctx)->resident_blob(layer, expert);
+}
+static const uint8_t* warm_blob_arena(void* ctx, int layer, int expert) {
+    return ((const strata::core::ArenaExpertSource*) ctx)->blob_at(layer, expert);
+}
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
@@ -2041,6 +2052,11 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
+    } else if (t->cpu_warm.enabled() && !t->d.failed && t->d.host_res != nullptr && layer + 1 < t->cpu_warm.n_layers) {
+        const int64_t nl = layer + 1;
+        const auto& nfmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
+        t->cpu_warm.trigger((int) nl, x_f, (int) n_tok, (int) k,
+                            t->d.host_res + (size_t) nl * (size_t) t->d.n_expert, nfmt.down_off, nfmt.bytes);
     }
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
@@ -14129,6 +14145,64 @@ int main(int argc, char** argv) {
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
+            }
+        }
+        // STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming on parked workers.
+        // Works with STRATA_POOL_DEP=1 (unlike STRATA_L3_PF, which needs static slices).
+        if (const char* warm_env = std::getenv("STRATA_CPU_WARM"); warm_env != nullptr && std::atoi(warm_env) > 0) {
+            const int warm_top = std::clamp(std::atoi(warm_env), 1, strata::kernels::cpu::CpuWarm::kMaxTop);
+            auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
+            auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
+            bool ok = !o.no_pool && !pool.static_slices() && strata::kernels::cpu::expert_layout().native &&
+                      stages.empty() && pool.workers() > 1 && (fsrc != nullptr || asrc != nullptr) &&
+                      g.n_expert <= strata::kernels::cpu::CpuWarm::kMaxExperts && (g.n_embd % 32) == 0;
+            strata::kernels::cpu::CpuWarm::BlobFn bfn = fsrc != nullptr ? &warm_blob_file : &warm_blob_arena;
+            void* bctx = fsrc != nullptr ? (void*) fsrc : (void*) asrc;
+            if (ok) {
+                const strata::core::WeightRef* w0 = wt.find("blk.0.ffn_gate_inp.weight");
+                const bool is_bf16 = w0 != nullptr && w0->kind == strata::core::WeightKind::Bf16InF32 &&
+                                     w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
+                const bool is_f32 = w0 != nullptr && w0->kind == strata::core::WeightKind::F32 &&
+                                    w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
+                if (is_bf16) {
+                    std::vector<std::vector<uint16_t>> host_r((size_t) g.n_layers);
+                    std::vector<const uint16_t*> ptrs((size_t) g.n_layers, nullptr);
+                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                        ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
+                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
+                        if (!ok) break;
+                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
+                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        ptrs[(size_t) l] = host_r[(size_t) l].data();
+                    }
+                    if (ok) ok = drive.cpu_warm.init_bf16((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
+                                                          ptrs.data(), &pool, bfn, bctx, warm_top);
+                } else if (is_f32) {
+                    std::vector<std::vector<float>> host_r((size_t) g.n_layers);
+                    std::vector<const float*> ptrs((size_t) g.n_layers, nullptr);
+                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                        ok = w != nullptr && w->kind == strata::core::WeightKind::F32 &&
+                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
+                        if (!ok) break;
+                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
+                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        ptrs[(size_t) l] = host_r[(size_t) l].data();
+                    }
+                    if (ok) ok = drive.cpu_warm.init_f32((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
+                                                         ptrs.data(), &pool, bfn, bctx, warm_top);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                const double mib = (double) (drive.cpu_warm.rq.size() + drive.cpu_warm.rs.size() * sizeof(float)) / (1024.0 * 1024.0);
+                std::fprintf(stderr, "strata generate: CPU L3 warm-up on (STRATA_CPU_WARM=%d): 4-bit routers %.1f MiB in RAM\n",
+                             warm_top, mib);
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: CPU L3 warm-up off (needs RAM copy, native experts, single GPU, BF16/F32 routers, no static slices)\n");
             }
         }
     }

@@ -6752,7 +6752,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
 #endif
 }
 
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
 namespace {
 // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
 __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {

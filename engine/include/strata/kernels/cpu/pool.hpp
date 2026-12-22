@@ -281,6 +281,12 @@ public:
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    /// Opt-in idle work (Basalt CpuWarm, STRATA_CPU_WARM): runs on parked workers between layer batches without
+    /// requiring static_slices_ (compatible with STRATA_POOL_DEP=1 and STRATA_POOL_CCD_LOCAL=1).
+    /// `fn(ctx, job_id, n_workers, stop)` must check `stop` frequently and exit promptly when true.
+    using IdleFn = void (*)(void* ctx, int job, int workers, const std::atomic<bool>& stop);
+    void idle_start(IdleFn fn, void* ctx, int jobs = 0);
+    void idle_stop();
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -400,10 +406,15 @@ private:
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
-    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range
+    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range,
+    // 9 = static-slice L3 prefetch, 10 = idle work (CpuWarm)
     int mode_ = 0;
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
+    IdleFn idle_fn_ = nullptr;
+    void* idle_ctx_ = nullptr;
+    bool idle_live_ = false;
+    alignas(64) std::atomic<bool> idle_halt_{false};
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];

@@ -380,8 +380,15 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GR_UP75", "1"},
         };
         if (!defaults026) {
+            t.push_back({"STRATA_KQ_EXPERT_SM60", "1"});
+            t.push_back({"STRATA_KQ_DENSE_SM60", "1"});
+            t.push_back({"STRATA_Q8_SM60", "1"});
             t.push_back({"STRATA_Q8_SM60_EXACT", "1"});
-            t.push_back({"STRATA_PASCAL_DP4A", "1"});
+            t.push_back({"STRATA_ATTN_SM60_HFMA2", "1"});
+            t.push_back({"STRATA_HGEMM_SM60", "3"});
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
+            t.push_back({"STRATA_PF_SG_DOT", "1"});
         }
     } else if (ac == NvArchClass::PascalGp102) {
         // Pascal GP102/GP104/GP106 (Tesla P40 / GTX 1080 Ti / 1070 / 1060, sm_61 with hardware __dp4a).
