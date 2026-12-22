@@ -1648,11 +1648,12 @@ struct GlimmerEngine::Impl {
         }
         // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
         // On BwSmall (e.g. RTX 5080), MXFP8 beats NVFP4 on short/mid prefill (+12.9% pp512, +8.1% pp1024, +17.3% pp1536).
-        const char* env_mxfp8 = std::getenv("GLIMMER_PREFILL_MXFP8");
-        const bool default_nvfp4 = (plan.arch != GlimmerArchClass::Gb10) &&
-                                   (plan.arch != GlimmerArchClass::BwSmall);
+        const bool default_nvfp4 = (plan.arch != GlimmerArchClass::BwSmall);
         use_nvfp4_prefill = use_fp8_prefill &&
-                            ((env_mxfp8 != nullptr) ? !flags.prefill_mxfp8 : default_nvfp4);
+                            (plan.arch != GlimmerArchClass::Gb10) &&
+                            ((flags.prefill_mxfp8_override >= 0)
+                                 ? (flags.prefill_mxfp8_override == 0)
+                                 : default_nvfp4);
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};

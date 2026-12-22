@@ -168,7 +168,7 @@ void test_defaults() {
     assert(f.prefill_chunk == 0);
     assert(f.suffix);
     assert(!f.bf16_prefill);
-    assert(!f.prefill_mxfp8);
+    assert(!f.prefill_mxfp8 && f.prefill_mxfp8_override == -1);
     assert(f.tap_pinned_override == -1);
     assert(!f.disable_iq_repack);
     assert(f.fuse_q8_epi);
@@ -248,7 +248,7 @@ void test_all_env_vars_parsed() {
     assert(f.prefill_chunk == 2048);
     assert(!f.suffix);
     assert(f.bf16_prefill);
-    assert(f.prefill_mxfp8);
+    assert(f.prefill_mxfp8 && f.prefill_mxfp8_override == 1);
     assert(f.tap_pinned_override == 1);
     assert(f.disable_iq_repack);
     assert(!f.fuse_q8_epi);
@@ -373,6 +373,24 @@ void test_legacy_presence_flags() {
     assert(fe.bf16_prefill);
 }
 
+void test_prefill_mxfp8_tristate() {
+    const EnvEntry env_zero[] = {{"GLIMMER_PREFILL_MXFP8", "0"}};
+    const GlimmerRuntimeFlags f0 = GlimmerRuntimeFlags::from_env(make_lookup(env_zero));
+    assert(f0.prefill_mxfp8_override == 0 && !f0.prefill_mxfp8);
+
+    const EnvEntry env_false[] = {{"GLIMMER_PREFILL_MXFP8", "false"}};
+    const GlimmerRuntimeFlags ff = GlimmerRuntimeFlags::from_env(make_lookup(env_false));
+    assert(ff.prefill_mxfp8_override == 0 && !ff.prefill_mxfp8);
+
+    const EnvEntry env_empty[] = {{"GLIMMER_PREFILL_MXFP8", ""}};
+    const GlimmerRuntimeFlags fe = GlimmerRuntimeFlags::from_env(make_lookup(env_empty));
+    assert(fe.prefill_mxfp8_override == -1 && !fe.prefill_mxfp8);
+
+    const EnvEntry env_bad[] = {{"GLIMMER_PREFILL_MXFP8", "maybe"}};
+    const GlimmerRuntimeFlags fb = GlimmerRuntimeFlags::from_env(make_lookup(env_bad));
+    assert(fb.prefill_mxfp8_override == -1 && !fb.prefill_mxfp8);
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -390,6 +408,7 @@ int main() {
     test_bad_bool_words_and_vision_modes();
     test_normalize_clamping();
     test_legacy_presence_flags();
+    test_prefill_mxfp8_tristate();
     test_from_process_env_smoke();
     std::puts("glimmer_runtime_flags_test passed");
     return 0;
