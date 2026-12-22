@@ -15589,6 +15589,39 @@ int main(int argc, char** argv) {
         }
         // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
         const auto& lay = strata::kernels::cpu::expert_layout();
+        auto expert_bytes = [&](int32_t i) -> uint64_t {
+#if defined(STRATA_HAVE_Q4S)
+            return lay.blob_bytes(i / g.n_expert, i % g.n_expert);
+#else
+            return lay.blob_bytes(i / g.n_expert);
+#endif
+        };
+        // 1 queued, 0 unavailable, -1 copy error.
+        auto load_expert = [&](int32_t i, int32_t s) -> int {
+            const int32_t l = i / g.n_expert, e = i % g.n_expert;
+            nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
+#if defined(STRATA_HAVE_Q4S)
+            strata::core::BlobPart parts[4];
+            const int np = lay.sk ? srcp->blob_parts(l, e, parts) : 0;
+            if (np > 0) {
+                std::string terr;
+                if (!xcache.fill_slot_parts(s, parts, np, nullptr, terr)) {
+                    std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", terr.c_str());
+                    return -1;
+                }
+                return 1;
+            }
+#endif
+            const uint8_t* b = srcp->blob_stable(l, e);
+            if (b == nullptr) return 0;
+            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) expert_bytes(i),
+                                                    cudaMemcpyHostToDevice, nullptr);
+            if (cerr != cudaSuccess) {
+                std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
+                return -1;
+            }
+            return 1;
+        };
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         size_t pi = 0;
         for (int64_t s = lo0; s < kvg.lo; ++s) {
@@ -15596,29 +15629,10 @@ int main(int argc, char** argv) {
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-#if defined(STRATA_HAVE_Q4S)
-                const uint64_t eb = lay.blob_bytes(l, e);
-                if (host_res[i] >= 0 || eb > room) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                strata::core::BlobPart parts[4];
-                const int np = lay.sk ? srcp->blob_parts(l, e, parts) : 0;
-                if (np > 0) {
-                    std::string terr;
-                    if (!xcache.fill_slot_parts((int32_t) s, parts, np, nullptr, terr)) continue;
-                } else {
-                    const uint8_t* b = srcp->blob_stable(l, e);
-                    if (b == nullptr) continue;
-                    cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) eb, cudaMemcpyHostToDevice,
-                                    nullptr);
-                }
-#else
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
-                if (b == nullptr) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-#endif
+                if (host_res[i] >= 0 || expert_bytes(i) > room) continue;
+                const int result = load_expert((int32_t) i, (int32_t) s);
+                if (result < 0) return false;
+                if (!result) continue;
                 filled.emplace_back(i, (int32_t) s);
                 ++pi;
                 break;
@@ -15630,6 +15644,28 @@ int main(int argc, char** argv) {
         }
         for (const auto& [i, s] : filled) host_res[i] = s;
         kvg.refilled += (int64_t) filled.size();
+        if (kvg.lo == kvg.top) {
+            const auto plan = strata::core::kv_full_refill(host_res, xcache.slots(), [&](int32_t s) {
+                return xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+            }, expert_bytes);
+            if (!plan.empty()) {
+                int64_t loads = 0;
+                for (const auto& m : plan) {
+                    if (m.src < 0) {
+                        if (load_expert(m.expert, m.dst) != 1) return false;
+                        ++loads;
+                    } else {
+                        nib::guard_raw(m.expert / g.n_expert, "the elastic K/V's full refill");
+                        if (cudaMemcpyAsync(xcache.device_slot(m.dst), xcache.device_slot(m.src),
+                                            (size_t) expert_bytes(m.expert), cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess)
+                            return false;
+                    }
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                for (const auto& m : plan) host_res[(size_t) m.expert] = m.dst;
+                kvg.refilled += loads;
+            }
+        }
         // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
         if (res_put(d_res) != cudaSuccess) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
