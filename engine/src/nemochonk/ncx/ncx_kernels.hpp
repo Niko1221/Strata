@@ -227,6 +227,11 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 kernels
 void set_gguf_iq_experts(bool on);
+#if defined(STRATA_USE_HIP)
+void set_gguf_iq_layer_codes(int c1, int c2);
+int hip_r4_code_for_iq(int code);
+int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
+#endif
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,

@@ -45,8 +45,15 @@ enum Code : int {
     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
     C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40
+#if defined(STRATA_USE_HIP)
+    , C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45
+#endif
 };
+#if defined(STRATA_USE_HIP)
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_R4_IQ1_16; }
+#else
 inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_Q8_0; }
+#endif
 int code_from_name(const std::string& n);
 // bytes of one [rows, cols] matrix in this codec (0 for unknown)
 uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols);

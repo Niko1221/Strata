@@ -188,6 +188,13 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_IQ4_XS:  return n / 256 * 136;
         case C_Q4_K:    return n / 256 * 144;
         case C_Q8_0:    return n / 32 * 34;
+#if defined(STRATA_USE_HIP)
+        case C_R4_IQ3S:
+        case C_R4_IQ3XXS:
+        case C_R4_IQ2_32:
+        case C_R4_IQ2_16:
+        case C_R4_IQ1_16: return n / 256 * 144;
+#endif
         default: return 0;
     }
 }
