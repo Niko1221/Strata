@@ -582,8 +582,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
                 std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                    std::printf("ERR image_failed %s\n", verr.c_str());
+                try {
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                        std::printf("ERR image_failed %s\n", verr.c_str());
+                        bad = true;
+                        break;
+                    }
+                } catch (const std::bad_alloc&) {
+                    std::printf("ERR image_failed out_of_memory\n");
+                    bad = true;
+                    break;
+                } catch (const std::exception& ex) {
+                    std::printf("ERR image_failed %s\n", ex.what());
                     bad = true;
                     break;
                 }
@@ -716,7 +726,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
-            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+            const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
+            const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
+            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
             S.cfg.rho0 = e.acfg.spec_rho0;
             S.cfg.max_t = e.acfg.spec_max_t;
             std::vector<int> pred;
