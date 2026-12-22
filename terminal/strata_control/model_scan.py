@@ -31,6 +31,7 @@ from typing import Callable
 
 SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
+COMPANION_ROLES = ("ple", "mtp", "mmproj", "vision", "loop")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
 KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
@@ -420,17 +421,20 @@ def _places(path: Path) -> tuple[Path, list[Path], list[Path]]:
     if path.is_file():
         return path.parent, _list(path.parent), []
     files = _list(path)
-    if files:
+    # Keep unreadable or unknown files visible for diagnosis. Only skip known companions.
+    if any(role_from_content(identity(p), p.name) not in COMPANION_ROLES for p in files):
         return path, files, []
     below: list[Path] = []
     try:
         from strata_control import models
-        below = [p for p in models._folders_with_models(path) if p != path]
+        below = models._folders_with_models(path, skip_root=True)
     except Exception:                                     # noqa: BLE001
         pass
     if len(below) == 1:
         return below[0], _list(below[0]), []
-    return path, [], below
+    if below:
+        return path, [], below
+    return path, files, []
 
 
 # ------------------------------------------------------------------------------------------------ the scan
@@ -563,7 +567,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
     for r in rows:
         if r["path"] in used:
             continue
-        if r["role"] in ("ple", "mtp", "mmproj", "vision", "loop"):
+        if r["role"] in COMPANION_ROLES:
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
     if not builds:
