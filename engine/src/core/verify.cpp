@@ -4780,7 +4780,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     (void) ar_router_logged;
                 }
                 bool router_fused_done = false;
-                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
+                if (NE == 256 && K == 8 && N == 2048 && (n >= 1 && n <= 8) &&
                     router_gemv_and_plan_256x8_enabled()) {
                     const bool want_plan = ar_want_fused_plan;
                     const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
