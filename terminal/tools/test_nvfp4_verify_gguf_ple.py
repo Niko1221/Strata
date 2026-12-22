@@ -79,6 +79,49 @@ class PleCheck(unittest.TestCase):
         bad, out = self.run_check("fp8", other_table=True)
         self.assertEqual(bad, 1, out)
 
+    def test_nvfp4x16_table_is_accepted(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            fp8 = checkpoint(d, 1)
+            values = fp8.float().numpy() * SCALE
+            # Encode each 16-value sub-block into E2M1 codes + E4M3FN scale (nvfp4x16: 80 B codes + 10 B scales).
+            lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
+            rows_u8 = np.zeros((ROWS, 90), dtype=np.uint8)
+            for r in range(ROWS):
+                for b in range(10):
+                    blk = values[r, b * 16:(b + 1) * 16] / np.float32(SCALE)
+                    sc = np.float32(np.max(np.abs(blk)) / 6.0) if np.max(np.abs(blk)) > 0 else np.float32(1.0)
+                    sc_fp8 = torch.tensor(sc, dtype=torch.float8_e4m3fn)
+                    sc_val = float(sc_fp8.float())
+                    rows_u8[r, 80 + b] = int(sc_fp8.view(torch.uint8))
+                    if sc_val > 0:
+                        q = np.argmin(np.abs(blk[:, None] / sc_val - lut[None, :]), axis=1).astype(np.uint8)
+                        rows_u8[r, b * 8:(b + 1) * 8] = q[0::2] | (q[1::2] << 4)
+            w = GGUFWriter(str(d / "ple_nvfp4.gguf"), "ple")
+            w.add_string("strata.ple.format", "nvfp4x16")
+            w.add_float32("strata.ple.scale", float(torch.tensor(SCALE, dtype=torch.bfloat16)))
+            w.add_tensor("per_layer_token_embd.weight", rows_u8.view(np.int8), raw_dtype=Q.I8)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bad = V.check_ple(d, d / "ple_nvfp4.gguf", 16, random.Random(0))
+            self.assertEqual(bad, 0, out.getvalue())
+
+    def test_infer_expert_grid_qwen4(self):
+        class FakeTensor:
+            def __init__(self, shape):
+                self.shape = shape
+
+        T = {"blk.%d.ffn_gate_exps.weight" % i: FakeTensor([2048, 512, 256]) for i in range(40)}
+        self.assertEqual(V._infer_expert_grid(T), (40, 256))
+
+    def test_qwen4_moe_converter_registration(self):
+        init_py = Path(__file__).resolve().parents[2] / "engine/third_party/strata-gguf-py/converter/conversion/__init__.py"
+        text = init_py.read_text(encoding="utf-8")
+        self.assertIn('"Qwen4MoeForCausalLM": "qwen4exp"', text)
+        self.assertIn('"Qwen4MoeForConditionalGeneration": "qwen4exp"', text)
+
 
 if __name__ == "__main__":
     unittest.main()

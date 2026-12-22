@@ -163,13 +163,28 @@ def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.
     if t.tensor_type == Q.I8:
         meta = {k: f.contents() for k, f in reader.fields.items() if k.startswith("strata.ple.")}
         fmt = meta.get("strata.ple.format")
-        if fmt != "f8_e4m3":
-            print("  PLE: I8 table with strata.ple.format = %r; this check reads f8_e4m3 (ple_fp8_pack.py)" % fmt)
+        if fmt not in ("f8_e4m3", "nvfp4x16"):
+            print("  PLE: I8 table with strata.ple.format = %r; expected f8_e4m3 or nvfp4x16" % fmt)
             return 1
         scale = float(meta["strata.ple.scale"])
+        if fmt == "f8_e4m3":
+            def decode(row):
+                return torch.from_numpy(row.view(np.uint8).copy()).view(torch.float8_e4m3fn).float().numpy() * scale
+        else:
+            # nvfp4x16 row (nvfp4_local_pack.py): 80 B packed E2M1 codes (160 values) + 10 B E4M3FN scales (1 per 16)
+            _e2m1_lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                                  -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
 
-        def decode(row):
-            return torch.from_numpy(row.view(np.uint8).copy()).view(torch.float8_e4m3fn).float().numpy() * scale
+            def decode(row):
+                rb = np.asarray(row, dtype=np.uint8).reshape(-1)
+                if rb.size != 90:
+                    raise ValueError("nvfp4x16 row must be 90 bytes, got %d" % rb.size)
+                codes, sc_bytes = rb[:80], rb[80:90]
+                vals = np.empty(160, dtype=np.float32)
+                vals[0::2] = _e2m1_lut[codes & 0x0F]
+                vals[1::2] = _e2m1_lut[(codes >> 4) & 0x0F]
+                sc = torch.from_numpy(sc_bytes.copy()).view(torch.float8_e4m3fn).float().numpy()
+                return (vals.reshape(10, 16) * sc[:, None]).reshape(160) * np.float32(scale)
     elif t.tensor_type in PLE_TYPES:
         def decode(row):
             return quants.dequantize(row, t.tensor_type)
@@ -204,7 +219,7 @@ def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.
             return 1
         cos = float(np.dot(src, mine) / (np.linalg.norm(src) * np.linalg.norm(mine) + 1e-30))
         rel_err = float(np.max(np.abs(src - mine)) / (np.max(np.abs(src)) + 1e-30))
-        if t.tensor_type == Q.I8 and rel_err > 1e-5:
+        if t.tensor_type == Q.I8 and fmt == "f8_e4m3" and rel_err > 1e-5:
             print("  PLE row %d FP8 scale/value mismatch: max rel_err %.4g" % (r, rel_err))
             return 1
         sims.append(cos)
