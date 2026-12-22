@@ -182,7 +182,6 @@ void test_defaults() {
     assert(!f.q4k_group_repack);
     assert(!f.kvq_tc_split);
     assert(!f.batch_sync_consolidate);
-    assert(!f.nvfp4_fast_deq);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
@@ -224,7 +223,6 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_Q4K_GROUP_REPACK", "1"},
         {"GLIMMER_KVQ_TC_SPLIT", "true"},
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
-        {"GLIMMER_NVFP4_FAST_DEQ", "1"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -263,7 +261,6 @@ void test_all_env_vars_parsed() {
     assert(f.q4k_group_repack);
     assert(f.kvq_tc_split);
     assert(f.batch_sync_consolidate);
-    assert(f.nvfp4_fast_deq);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Resident);

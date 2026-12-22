@@ -30,6 +30,7 @@
 #include "glimmer_nvfp4_prefill.cuh"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
+#include "glimmer_runtime_flags.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_tiles70.hpp"
@@ -1083,6 +1084,7 @@ struct GlimmerEngine::Impl {
     static constexpr int kBatchBucketCount = 7; // B in {1, 2, 4, 8, 16, 32, 64}
 
     GlimmerEngineOptions options;
+    GlimmerRuntimeFlags flags;
     GlimmerModelData model;
     EngineRuntimeInfo rt_info;
 
@@ -1480,49 +1482,28 @@ struct GlimmerEngine::Impl {
 
     explicit Impl(const GlimmerEngineOptions& opts)
         : options(opts),
+          flags(GlimmerRuntimeFlags::from_process_env()),
           max_ctx(std::max(64, opts.max_context)),
           parallel_slots(std::clamp(opts.parallel_slots, 1, 64)),
           elastic(opts.elastic),
-          use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
-                       std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
+          use_kv_split(flags.kv_split),
           kv_init_tokens(std::max(256, std::min(max_ctx, opts.kv_init_tokens))),
           mmproj_path(opts.mmproj_path),
           mmproj_keep_ram(opts.mmproj_keep_ram),
-          use_fast_exp2(opts.fast_exp2 ||
-                        (std::getenv("GLIMMER_FAST_EXP2") != nullptr &&
-                         std::atoi(std::getenv("GLIMMER_FAST_EXP2")) != 0)),
-          disable_tc16(opts.disable_tc16 ||
-                       (std::getenv("GLIMMER_NO_TC16") != nullptr &&
-                        std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
-          use_q4k_group_repack(std::getenv("GLIMMER_Q4K_GROUP_REPACK") != nullptr &&
-                               std::atoi(std::getenv("GLIMMER_Q4K_GROUP_REPACK")) != 0),
-          use_kvq_tc_split(std::getenv("GLIMMER_KVQ_TC_SPLIT") != nullptr &&
-                           std::atoi(std::getenv("GLIMMER_KVQ_TC_SPLIT")) != 0),
-          use_batch_sync_consolidate(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE") != nullptr &&
-                                     std::atoi(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE")) != 0),
-          volta_pack_q4k(std::getenv("GLIMMER_PACK_Q4K") == nullptr ||
-                         std::atoi(std::getenv("GLIMMER_PACK_Q4K")) != 0),
-          volta_tiles70(std::getenv("GLIMMER_TILES70") == nullptr ||
-                        std::atoi(std::getenv("GLIMMER_TILES70")) != 0),
-          volta_target_blocks([]() {
-              const char* v = std::getenv("GLIMMER_V70_BLOCKS");
-              if (!v || !*v) return v70::kDefaultTargetBlocks;
-              const int n = std::atoi(v);
-              return (n > 0) ? n : v70::kDefaultTargetBlocks;
-          }()),
-          volta_tiles70_warps([]() {
-              const char* v = std::getenv("GLIMMER_TILES70_WARPS");
-              if (!v || !*v) return tiles70::kDefaultWarps;
-              const int n = std::atoi(v);
-              return (n == 4 || n == 16) ? n : tiles70::kDefaultWarps;
-          }()),
+          use_fast_exp2(opts.fast_exp2 || flags.fast_exp2),
+          disable_tc16(opts.disable_tc16 || flags.no_tc16),
+          use_q4k_group_repack(flags.q4k_group_repack),
+          use_kvq_tc_split(flags.kvq_tc_split),
+          use_batch_sync_consolidate(flags.batch_sync_consolidate),
+          volta_pack_q4k(flags.pack_q4k),
+          volta_tiles70(flags.tiles70),
+          volta_target_blocks(flags.v70_blocks),
+          volta_tiles70_warps(flags.tiles70_warps),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
-          prof_ops(opts.profile_ops ||
-                   (std::getenv("GLIMMER_PROFILE_OPS") != nullptr &&
-                    std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0)),
-          prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") != nullptr)) {
+          prof_ops(opts.profile_ops || flags.profile_ops),
+          prof_rounds(opts.profile_rounds || flags.profile) {
 
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
@@ -1531,21 +1512,14 @@ struct GlimmerEngine::Impl {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
-        kv_splits_t1 = (max_ctx <= 32768) ? 32 : 64;
-        if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T1"); e && *e) {
-            kv_splits_t1 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
+        kv_splits_t1 = flags.has_kv_splits_t1
+                           ? std::clamp(flags.kv_splits_t1, 1, DeviceWorkspace::kMaxKvSplits)
+                           : ((max_ctx <= 32768) ? 32 : 64);
+        if (flags.has_kv_splits_t16) {
+            kv_splits_t16 = std::clamp(flags.kv_splits_t16, 1, DeviceWorkspace::kMaxKvSplits);
         }
-        if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
-            kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
-        }
-        if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
-            e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
-            use_ze_spec = true;
-        }
-        if (const char* e = std::getenv("GLIMMER_TC16_BM"); e && *e) {
-            const int v = std::atoi(e);
-            if (v == 16 || v == 32 || v == 64) tc16_bm_mode = v;
-        }
+        use_ze_spec = flags.ze_spec();
+        tc16_bm_mode = flags.tc16_bm_mode;
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
         int dev_count = 0;
@@ -1573,15 +1547,12 @@ struct GlimmerEngine::Impl {
         const HostRamBudget host_ram = probe_host_ram_budget();
         preq.host_ram_available_bytes = host_ram.usable_budget_bytes;
         preq.host_pin_ceiling_bytes = host_ram.safe_pin_ceiling_bytes;
-        if (const char* e = std::getenv("GLIMMER_KV_RESIDENT"); e && *e) {
-            preq.kv_resident_override = std::clamp(std::atoi(e), 0, kGlimmerGlobalLayers);
+        if (flags.kv_resident_override >= 0) {
+            preq.kv_resident_override = std::clamp(flags.kv_resident_override, 0, kGlimmerGlobalLayers);
         }
         uint64_t vram_cap_override_bytes = 0ull;
-        if (const char* e = std::getenv("GLIMMER_VRAM_GIB"); e && *e) {
-            const double cap_gib = std::atof(e);
-            if (cap_gib >= 4.0) {
-                vram_cap_override_bytes = static_cast<uint64_t>(cap_gib * static_cast<double>(kGiB));
-            }
+        if (flags.vram_gib_cap >= GlimmerRuntimeFlags::kMinVramGibCap) {
+            vram_cap_override_bytes = static_cast<uint64_t>(flags.vram_gib_cap * static_cast<double>(kGiB));
         }
 
         for (int d = 0; d < opts.gpus; ++d) {
@@ -1607,13 +1578,13 @@ struct GlimmerEngine::Impl {
         }
 
         // Auto-enable pre-Ampere (Turing / Volta / Pascal) optimal paths out of the box (zero env vars).
-        if (const char* e = std::getenv("GLIMMER_KV_FLASH_FP32"); e && *e) {
-            enable_kv_flash_fp32 = (std::atoi(e) != 0);
+        if (flags.kv_flash_fp32_override >= 0) {
+            enable_kv_flash_fp32 = (flags.kv_flash_fp32_override != 0);
         } else {
             enable_kv_flash_fp32 = (preq.sm_major < 8);
         }
-        if (const char* e = std::getenv("GLIMMER_SM61_DP4A"); e && *e) {
-            enable_sm61_dp4a = (std::atoi(e) != 0);
+        if (flags.sm61_dp4a_override >= 0) {
+            enable_sm61_dp4a = (flags.sm61_dp4a_override != 0);
         } else {
             // Auto-ON on Pascal (sm_61) which lacks Tensor Cores; Volta (sm_70) uses 125-TFLOPS FP16 TC!
             enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1);
@@ -1643,8 +1614,8 @@ struct GlimmerEngine::Impl {
         // Prefill chunk size (honor planner dynamic chunk 256/1024/2048/4096; always >= 64 for C64).
         if (opts.prefill_chunk > 0) {
             kMaxChunk = std::clamp(opts.prefill_chunk, 64, 4096);
-        } else if (const char* e = std::getenv("GLIMMER_PREFILL_CHUNK"); e && *e) {
-            kMaxChunk = std::clamp(std::atoi(e), 64, 8192);
+        } else if (flags.prefill_chunk > 0) {
+            kMaxChunk = std::clamp(flags.prefill_chunk, 64, 8192);
         } else {
             const uint64_t total_usable = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
             const bool tight_vram = (!preq.is_uma && total_usable <= 13ull * kGiB);
@@ -1663,8 +1634,7 @@ struct GlimmerEngine::Impl {
         } else if (opts.suffix_mode == 1) {
             use_suffix = true;
         } else {
-            const char* es = std::getenv("GLIMMER_SUFFIX");
-            use_suffix = (es == nullptr || std::atoi(es) != 0);
+            use_suffix = flags.suffix;
         }
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
@@ -1674,14 +1644,12 @@ struct GlimmerEngine::Impl {
         } else if (opts.prefill_fp8 == 1) {
             use_fp8_prefill = sm_has_fp8;
         } else {
-            use_fp8_prefill = sm_has_fp8 && plan.tuning.supports_fp8_tc &&
-                              (std::getenv("GLIMMER_BF16_PREFILL") == nullptr);
+            use_fp8_prefill = sm_has_fp8 && plan.tuning.supports_fp8_tc && !flags.bf16_prefill;
         }
         // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
         use_nvfp4_prefill = use_fp8_prefill &&
                             (plan.arch != GlimmerArchClass::Gb10) &&
-                            (std::getenv("GLIMMER_PREFILL_MXFP8") == nullptr ||
-                             std::atoi(std::getenv("GLIMMER_PREFILL_MXFP8")) == 0);
+                            !flags.prefill_mxfp8;
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};
@@ -1927,8 +1895,8 @@ struct GlimmerEngine::Impl {
                 p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
                          (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
             }
-            if (const char* e = std::getenv("GLIMMER_TAP_PINNED"); e && *e) {
-                tap_pinned = (std::atoi(e) != 0);
+            if (flags.tap_pinned_override >= 0) {
+                tap_pinned = (flags.tap_pinned_override != 0);
             } else {
                 // Auto-enable pinned host bounce on non-P2P dual-GPU topologies (avoids ~150ms PCIe cudaMemcpyDefault stalls).
                 tap_pinned = !p2p_ok;
@@ -2855,9 +2823,7 @@ struct GlimmerEngine::Impl {
     }
 
     void repack_model_iq_headroom(GlimmerArchClass arch) {
-        if (const char* env = std::getenv("GLIMMER_DISABLE_IQ_REPACK")) {
-            if (std::atoi(env) != 0) return;
-        }
+        if (flags.disable_iq_repack) return;
         // Per-architecture separation:
         // - GB10 (273 GB/s LPDDR5X UMA) is strictly DRAM-bandwidth-bound so compact 2.1-2.5 bpw IQ* beats 4.5 bpw R4 by +38%.
         // - Volta (sm_70) lacks INT8 Tensor Cores so compact IQ* beats 4.5 bpw R4 DP4A/FP16-dequant.
@@ -3742,9 +3708,7 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_ffn_q8 = w.q8_1_valid;
-        static const bool fuse_q8_epi_ffn =
-            (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-             std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+        const bool fuse_q8_epi_ffn = flags.fuse_q8_epi;
         const bool can_fuse_dn_nvfp4 = fuse_q8_epi_ffn &&
                                        ((ff_dim & 31) == 0) &&
                                        will_use_nvfp4_lt(w, lw.wffn_down, T, is_batched_decode);
@@ -4482,10 +4446,7 @@ struct GlimmerEngine::Impl {
             default: {
                 if (T > 16 && gqa16_std) {
                     if (w.sm_major >= 8) {
-                        static const bool pf_q8tile =
-                            (std::getenv("GLIMMER_PF_Q8TILE") == nullptr ||
-                             std::atoi(std::getenv("GLIMMER_PF_Q8TILE")) != 0);
-                        if (pf_q8tile) {
+                        if (flags.pf_q8tile) {
                             static bool smem_cfg_done[64] = {};
                             if (w.dev >= 0 && w.dev < 64 && !smem_cfg_done[w.dev]) {
                                 cudaFuncSetAttribute(
@@ -4773,9 +4734,7 @@ struct GlimmerEngine::Impl {
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
 
-            static const bool fuse_q8_epi =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi = flags.fuse_q8_epi;
             const bool can_fuse_wo_nvfp4 = fuse_q8_epi && ((q_dim & 31) == 0) &&
                                            will_use_nvfp4_lt(w, lw.wo, T, false);
             const bool can_fuse_wo = !can_fuse_wo_nvfp4 && fuse_q8_epi && ((q_dim & 31) == 0) &&

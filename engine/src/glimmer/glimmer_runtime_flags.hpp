@@ -285,7 +285,6 @@ struct GlimmerRuntimeFlags {
     bool q4k_group_repack = false;        // GLIMMER_Q4K_GROUP_REPACK
     bool kvq_tc_split = false;            // GLIMMER_KVQ_TC_SPLIT
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
-    bool nvfp4_fast_deq = false;          // GLIMMER_NVFP4_FAST_DEQ
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
@@ -419,7 +418,6 @@ struct GlimmerRuntimeFlags {
         f.q4k_group_repack = parse_env_bool(lookup("GLIMMER_Q4K_GROUP_REPACK"), false);
         f.kvq_tc_split = parse_env_bool(lookup("GLIMMER_KVQ_TC_SPLIT"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
-        f.nvfp4_fast_deq = parse_env_bool(lookup("GLIMMER_NVFP4_FAST_DEQ"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 
