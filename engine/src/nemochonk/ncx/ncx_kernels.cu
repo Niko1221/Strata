@@ -1689,10 +1689,10 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
-bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
-    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+                                  int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, kv_fmt, st);
 }
 
 }  // namespace ncx
