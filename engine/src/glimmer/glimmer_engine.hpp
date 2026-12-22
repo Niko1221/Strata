@@ -124,8 +124,20 @@ struct EngineRuntimeInfo {
     size_t host_ffn_bytes = 0;
 };
 
+// How a prompt read can end before its prompt does. `on_prefill_chunk` of batch_admit may set `want`: 's' ends the read, 'y' parks what
+// is read in the slot for a later admission to go on from. For a solo read, returning false from on_prefill with `park_slot` set parks
+// it in that slot. `ended` / `read` say what happened. A backend that never looks here reads to the end.
+struct ReadHook {
+    char want = 0;
+    int park_slot = -1;
+    char ended = 0;
+    int read = 0;
+};
+
 class GlimmerEngine {
 public:
+    ReadHook read_hook;
+
     explicit GlimmerEngine(const GlimmerEngineOptions& options);
 
     // Backward-compatible constructor forwarding to GlimmerEngineOptions
@@ -213,7 +225,7 @@ public:
     // ---- Multi-request C1..C64 continuous batching API (Shared Paged CoW KV + Bucketed CUDA Graphs) ----
     // Admit and prefill a request into `slot` (0 <= slot < batch_slots()). Emits first token in out_first_token.
     // Returns true if admitted (slot becomes active if max_tokens > 1 and first token != stop).
-    // Optional `on_prefill_chunk` runs between prefill chunks when other slots are actively decoding (E7).
+    // Optional `on_prefill_chunk` runs between prefill chunks (E7: the other slots' decode step); it may end the read through `read_hook`.
     bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                      const SampleOptions& opts, int32_t& out_first_token,
                      bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
