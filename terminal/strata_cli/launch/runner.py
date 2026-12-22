@@ -1284,6 +1284,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     draft_layer.apply(cfg)                                   # "mtp": false (from the installed config too) never sits beside --mtp in the saved args (B10)
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
     carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)), base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
+    if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+        # The reused installed config bypasses apply_choices (preview only). Translate the
+        # launch's drafting choice after saved arg layers so the actual engine gets --draft.
+        cfg = apply_choices(cfg, s)
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)

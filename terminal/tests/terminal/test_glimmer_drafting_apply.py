@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from strata_cli.launch.settings import LaunchSettings  # noqa: E402
-from strata_cli.launch.runner import apply_choices  # noqa: E402
+from strata_cli.launch.runner import apply_choices, derive_config  # noqa: E402
 from strata_control import glimmer_family as GF  # noqa: E402
 
 DFLASH = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
@@ -64,4 +64,20 @@ def test_drafting_auto_leaves_installed_args(tmp_path):
 def test_mtp_off_blocks_drafting(tmp_path):
     _touch(tmp_path, DFLASH)
     out = apply_choices(_cfg(tmp_path), LaunchSettings(family="glimmer", drafting="dflash2", mtp="off"))
+    assert "--draft" not in out["args"]
+
+
+def test_launch_derive_config_wires_existing_sidecar(tmp_path):
+    _touch(tmp_path, DFLASH)
+    s = LaunchSettings(family="glimmer", drafting="dflash2", port=8080)
+    out = derive_config(_cfg(tmp_path), s, bool_flags=frozenset())
+    assert out["args"][out["args"].index("--draft") + 1] == str(tmp_path / DFLASH)
+    assert out[GF.DRAFT_CONFIG_KEY] == str(tmp_path / DFLASH)
+
+
+def test_launch_derive_config_off_clears_existing_draft(tmp_path):
+    _touch(tmp_path, DFLASH)
+    cfg = _cfg(tmp_path)
+    cfg["args"] += ["--draft", str(tmp_path / DFLASH)]
+    out = derive_config(cfg, LaunchSettings(family="glimmer", drafting="off", port=8080), bool_flags=frozenset())
     assert "--draft" not in out["args"]
