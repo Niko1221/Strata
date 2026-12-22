@@ -6683,7 +6683,9 @@ int main(int argc, char** argv) {
                 dlim.processors = bld_dp.multiProcessorCount;
                 dlim.warps_per_processor = bld_dp.maxThreadsPerMultiProcessor / 32;
                 dlim.shared_per_processor = bld_dp.sharedMemPerMultiprocessor;
-                dlim.shared_per_block = (std::max)<std::size_t>(bld_dp.sharedMemPerBlock, bld_dp.sharedMemPerBlockOptin);
+                dlim.shared_per_block = bld_dp.sharedMemPerBlockOptin > bld_dp.sharedMemPerBlock
+                                            ? static_cast<std::size_t>(bld_dp.sharedMemPerBlockOptin)
+                                            : static_cast<std::size_t>(bld_dp.sharedMemPerBlock);
                 dlim.l2_bytes = static_cast<std::size_t>(bld_dp.l2CacheSize);
                 dlim.memory_bytes = bld_dp.totalGlobalMem;
                 dlim.graph_threads = bld_dp.maxThreadsPerBlock;
