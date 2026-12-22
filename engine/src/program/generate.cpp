@@ -15765,8 +15765,17 @@ int main(int argc, char** argv) {
         return v != nullptr && v[0] == '1';
     }();
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
+    int64_t serve_resident_slots = (int64_t) xcache.slots();
+    if (!stages.empty()) {
+        serve_resident_slots = strata::prefill::share_rules::clamped_stage_slots(
+            (int64_t) xcache.slots(), stages.front()->lb, g.n_expert);
+        for (const auto& st : stages) {
+            serve_resident_slots += strata::prefill::share_rules::clamped_stage_slots(
+                (int64_t) st->cache.slots(), st->le - st->lb, g.n_expert);
+        }
+    }
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
+        serve_resident_slots, (int64_t) (g.n_layers * g.n_expert));   // #1595
 #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
     constexpr bool serve_share_cuda_build = false;
 #else
@@ -16433,7 +16442,7 @@ int main(int argc, char** argv) {
         if (!share_has_work)
             std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
-                         (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
+                         (long long) serve_resident_slots, (long long) (g.n_layers * g.n_expert));
         const bool share_layout = serve_share_layout;
         if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
             share_has_work = false;   // H11: host memory gate refused the default share

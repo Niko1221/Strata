@@ -19,6 +19,24 @@ int main() {
     CHECK(default_share_has_work(100000, 0));              // total unknown: keep today's behaviour
     static_assert(!default_share_has_work(10, 10), "constexpr");
 
+    // Multi-GPU layer split: sum per-stage resident slots clamped to each stage's layer range
+    {
+        using strata::prefill::share_rules::clamped_stage_slots;
+        const int64_t q4_pairs = 40 * 256;
+        // 2-GPU split (layers 0-23 on GPU0 = 6144, layers 24-39 on GPU1 = 4096): 100% resident
+        const int64_t full_split = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4096, 16, 256);
+        CHECK(full_split == q4_pairs && !default_share_has_work(full_split, q4_pairs));
+        // Stage 1 misses 1 expert: share still has work
+        const int64_t one_miss = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4095, 16, 256);
+        CHECK(one_miss == q4_pairs - 1 && default_share_has_work(one_miss, q4_pairs));
+        // Spare slots on stage 0 must NOT mask misses on stage 1
+        const int64_t spare_on_s0 = clamped_stage_slots(7000, 24, 256) + clamped_stage_slots(3500, 16, 256);
+        CHECK(spare_on_s0 == 6144 + 3500 && default_share_has_work(spare_on_s0, q4_pairs));
+        // Zero / negative edge cases
+        CHECK(clamped_stage_slots(0, 24, 256) == 0 && clamped_stage_slots(-1, 24, 256) == 0 && clamped_stage_slots(6144, 0, 256) == 0);
+        static_assert(clamped_stage_slots(7000, 24, 256) == 6144, "constexpr");
+    }
+
     // BW-MEASURE E25: the default limit is 3,072 tokens, 1,024 for a class that keeps the old one
     CHECK(strata::prefill::share_rules::default_share_limit() == 3072);
     CHECK(strata::prefill::share_rules::default_share_limit(true) == strata::prefill::share_rules::kShareLimitNew);
