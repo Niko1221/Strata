@@ -381,6 +381,9 @@ from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
 from serve import muse_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
+from serve import dsv41_kind  # noqa: E402
+from serve import dsml  # noqa: E402
+from serve import ds_pictures  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -1031,10 +1034,11 @@ class StrataEngine:
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
+        self.dsv41_engine = dsv41_kind.is_dsv41_exe(exe)        # DeepSeek-V4.1-Flash-1214 (serve/dsv41_kind.py): direct GGUF + Engram + DSpark-3 + Vision
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine) and k == "--model")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine or self.dsv41_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
@@ -4340,6 +4344,8 @@ def apply_ready_timeout(cfg: dict) -> None:
             ENGINE_READY_S = max(ENGINE_READY_S, nemochonk_kind.READY_WINDOW_S)     # a tiered NemoChonk start fills its expert store before READY (a 47 GiB pack off a slow disk takes minutes)
         if ling32_kind.is_ling32(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
             ENGINE_READY_S = max(ENGINE_READY_S, ling32_kind.READY_WINDOW_S)     # a tiered Ling start fills its expert store before READY (1-2 minutes in Mode A, longer in B and C)
+        if dsv41_kind.is_dsv41(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
+            ENGINE_READY_S = max(ENGINE_READY_S, dsv41_kind.READY_WINDOW_S)
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
@@ -4385,7 +4391,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4403,7 +4409,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4453,6 +4459,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return nemochonk_kind.engine_args(cfg, exe, announce=announce)
     if muse_kind.is_muse(cfg):                   # the Muse Glimmer engine takes its own flags (serve/muse_kind.py)
         return muse_kind.engine_args(cfg, exe, announce=announce)
+    if dsv41_kind.is_dsv41(cfg):                 # DeepSeek-V4.1-Flash-1214 direct-GGUF engine takes its own flags (serve/dsv41_kind.py)
+        return dsv41_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -4840,7 +4848,7 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     supports_metal4(), Hy4 compiles with a fallback) and are left alone.  Says why, once per process and macOS version.  Returns the names added."""
     if (platform_name or sys.platform) != "darwin" or cfg.get("backend") != "metal":
         return []
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg):
         return []
     from strata_control import mac_fit
     ver = mac_fit.macos_version() if version is None else version
@@ -5174,6 +5182,7 @@ def refuse_for_split(engine, req: dict) -> None:
     ling32_kind.refuse(engine, req)
     nemochonk_kind.refuse(engine, req)
     muse_kind.refuse(engine, req)
+    dsv41_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
@@ -5337,6 +5346,11 @@ class Service:
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
+        self.dsv41 = getattr(engine, "dsv41_engine", False) is True    # DeepSeek-V4.1-Flash-1214: <｜end▁of▁sentence｜> (id 1) ends a turn
+        if self.dsv41:
+            self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -5386,6 +5400,10 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        if family == "deepseek41":                            # DeepSeek-V4.1-Flash-1214: parallel DSML tool calls, thinking ON, EOS id 1
+            self.parser_cls = dsml.DsmlOutputParser
+            self._force_text = dsml.to_dsml_force
+            self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -10979,6 +10997,8 @@ def _autocorrect_shape_config(cfg: dict) -> None:
         return
     if not cfg.get("arch") and muse_kind.is_muse(cfg):
         cfg["arch"] = muse_kind.ARCH
+    if not cfg.get("arch") and dsv41_kind.is_dsv41(cfg):
+        cfg["arch"] = dsv41_kind.ARCH
     args = cfg.get("args")
     if not isinstance(args, list):
         return
@@ -10993,7 +11013,12 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     exe = str(cfg.get("exe") or "")
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
     generic_exe = (not exe) or exe == "component:strata-engine" or exe_base in ("strata", "strata.exe")
-    if hy4_kind.is_hy4_model_path(model_val) or "--engram" in args:
+    if dsv41_kind.is_dsv41(cfg) or dsv41_kind.is_dsv41_model_path(model_val):
+        if cfg.get("arch") != dsv41_kind.ARCH:
+            cfg["arch"] = dsv41_kind.ARCH
+        if generic_exe:
+            cfg["exe"] = dsv41_kind.REFERENCE
+    elif hy4_kind.is_hy4_model_path(model_val) or "--engram" in args:
         if cfg.get("arch") != hy4_kind.ARCH:
             cfg["arch"] = hy4_kind.ARCH
         if generic_exe:
@@ -11316,12 +11341,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     split_joined_args(cfg)
-    from strata_control import retired
-    _ds = retired.config_reason(cfg) if a.config else None
-    if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
-        print(retired.server_line(_ds), flush=True)
-        return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -11599,6 +11619,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         elif svc.muse:
             svc._force_text = muse_dialect.force_text
+        elif svc.dsv41 or dsv41_kind.is_dsv41(cfg):
+            svc.set_family("deepseek41")
+            if svc.vision is None:
+                ds_pic = ds_pictures.DsPictures.from_config(cfg)
+                if ds_pic is not None:
+                    svc.vision = ds_pic
+            print(f"[strata] DeepSeek-V4.1-Flash-1214: reasoning effort is {dsv41_kind.default_effort(cfg)} (thinking ON); sampling temperature 1.0, top_p 1.0 unless the request says", flush=True)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

@@ -1771,6 +1771,7 @@ class Runner:
                      or (getattr(mod, "QWEN4_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "NEMOCHONK_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "GLIMMER_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "DSV41_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001

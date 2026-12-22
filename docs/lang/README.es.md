@@ -28,6 +28,21 @@
 ## Modelos
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+
+Archivos integrados: **borrador MoE DSpark-3** (7.92 GiB, activado de forma adaptativa por defecto), **tabla Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF o safetensors MXFP8 oficiales 1214 de 189.1 GiB) y **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+
+Se ejecuta directamente desde GGUF en **tarjetas gráficas de 12 GiB o más** en NVIDIA, AMD, Intel Arc y Apple Silicon con desbordamiento automático a RAM y un pool de expertos calientes en VRAM.
+
+[Ficha del modelo DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
 
 | Proveedor | Opciones |

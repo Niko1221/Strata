@@ -28,6 +28,21 @@
 ## モデル
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| 提供元 | 選択肢 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+
+組み込みサイドカー: **DSpark-3 MoE ドラフター**（7.92 GiB、デフォルトで適応的オン）、**Engram テーブル**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF、または公式 1214 MXFP8 safetensors 189.1 GiB）、**Vision**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+
+NVIDIA、AMD、Intel Arc、Apple Silicon の **12 GiB 以上のグラフィックスカード**で GGUF から直接動作し、自動 RAM オーバーフローとホットエキスパート VRAM プールを備えます。
+
+[DeepSeek-V4.1-Flash-1214 モデルカード](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
 
 | 提供元 | 選択肢 |

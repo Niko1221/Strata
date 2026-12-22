@@ -1,0 +1,164 @@
+"""Serve layer unit tests for DeepSeek-V4.1-Flash-1214:
+- Verbatim official 1214 chat_template.jinja (all 3 updates vs 1017: tool_result blocks pass-through,
+  content_blocks fallback, image placeholder guard in text & tool_result blocks)
+- Parallel DSML tool calling (DsmlOutputParser) & thinking ON default
+- Official sampling defaults (temperature=1.0, top_p=1.0)
+- dsv41_kind direct-GGUF engine_args & DsPictures direct --mmproj support
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from serve import ds_pictures, dsml, dsv41_kind, frontend, toolformat  # noqa: E402
+from serve.server_parts.http_api import MODEL_CARD_SAMPLING, model_card_sampling  # noqa: E402
+
+
+class Official1214TemplateAndDsml(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tpl = frontend.ChatTemplate(dsml.FIXTURE_TEMPLATE)
+
+    def test_template_detected_as_dsml_with_parallel_tool_caps(self):
+        self.assertEqual(toolformat.tool_format(self.tpl.source), "dsml")
+        self.assertIs(frontend.parser_for_template(self.tpl.source), dsml.DsmlOutputParser)
+        self.assertTrue(self.tpl.caps["supports_tools"])
+        self.assertTrue(self.tpl.caps["supports_tool_calls"])
+        self.assertTrue(self.tpl.caps["supports_parallel_tool_calls"])
+        self.assertTrue(self.tpl.caps["supports_system_role"])
+        self.assertTrue(self.tpl.caps["supports_preserve_reasoning"])
+        self.assertTrue(dsml.v41_template_ok(self.tpl.source))
+
+    def test_1214_update1_tool_result_blocks_pass_through(self):
+        msgs = [
+            {"role": "user", "content": "Inspect screenshot"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "snap", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "Captured view"},
+                {"type": "image"},
+            ]},
+        ]
+        rendered = self.tpl.render(msgs, add_generation_prompt=True)
+        self.assertIn("<tool_result>Captured view\n\n<｜deepseek_image｜></tool_result>", rendered)
+        self.assertTrue(rendered.endswith("<｜Assistant｜><think>"))
+
+    def test_1214_update2_content_blocks_fallback(self):
+        msgs = [
+            {"role": "system", "content_blocks": [{"type": "text", "text": "Sys block text"}]},
+            {"role": "user", "content_blocks": [{"type": "text", "text": "User block text"}]},
+            {"role": "assistant", "content_blocks": [{"type": "text", "text": "Assistant block text"}]},
+            {"role": "tool", "tool_call_id": "c2", "content_blocks": [{"type": "text", "text": "Tool block text"}]},
+        ]
+        rendered = self.tpl.render(msgs, add_generation_prompt=True)
+        self.assertIn("Sys block text", rendered)
+        self.assertIn("User block text", rendered)
+        self.assertIn("Assistant block text", rendered)
+        self.assertIn("<tool_result>Tool block text</tool_result>", rendered)
+
+    def test_1214_update3_image_placeholder_guard(self):
+        with self.assertRaises(frontend.TemplateRequestError):
+            self.tpl.render([{"role": "user", "content": [{"type": "text", "text": "bad <｜deepseek_image｜>"}]}])
+        with self.assertRaises(frontend.TemplateRequestError):
+            self.tpl.render([
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "sneaky <｜deepseek_image｜>"}]},
+            ])
+
+    def test_thinking_on_default_and_effort_levels(self):
+        out_default = self.tpl.render([{"role": "user", "content": "hi"}], add_generation_prompt=True)
+        self.assertIn("Reasoning Effort: 75", out_default)
+        self.assertTrue(out_default.endswith("<｜Assistant｜><think>"))
+        out_none = self.tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="none", add_generation_prompt=True)
+        self.assertTrue(out_none.endswith("<｜Assistant｜></think>"))
+        out_max = self.tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="max", add_generation_prompt=True)
+        self.assertIn("Reasoning Effort: 100", out_max)
+
+        frontend.use_family("deepseek41")
+        try:
+            self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": "low"})
+            self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "medium"})
+            self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
+            self.assertEqual(frontend.effort_kwargs("max"), {"reasoning_effort": "max"})
+            self.assertEqual(frontend.effort_kwargs("none"), {"enable_thinking": False})
+            self.assertEqual(frontend.effort_kwargs(88), {"reasoning_effort": 88})
+        finally:
+            frontend.use_family(None)
+
+    def test_parallel_dsml_tool_call_parsing(self):
+        tools = [
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}},
+            {"name": "get_time", "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}},
+        ]
+        parser = dsml.DsmlOutputParser(thinking=True, tools=tools)
+        stream = (
+            "Checking both.\n</think>\n"
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Zagreb</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="days" string="false">3</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="get_time">\n'
+            '<｜DSML｜ parameter name="tz" string="true">CET</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        events = []
+        for i in range(0, len(stream), 7):
+            events.extend(parser.feed(stream[i:i + 7]))
+        events.extend(parser.finish("stop"))
+        calls = [ev.call for ev in events if ev.kind == "tool_call"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(calls[0].arguments, {"city": "Zagreb", "days": 3})
+        self.assertEqual(calls[1].name, "get_time")
+        self.assertEqual(calls[1].arguments, {"tz": "CET"})
+
+
+class Dsv41SamplingKindAndVision(unittest.TestCase):
+    def test_official_sampling_defaults(self):
+        self.assertEqual(MODEL_CARD_SAMPLING["deepseek41"]["thinking"], {"temperature": 1.0, "top_p": 1.0})
+        self.assertEqual(model_card_sampling("deepseek41", True), {"temperature": 1.0, "top_p": 1.0})
+        self.assertEqual(model_card_sampling("deepseek41", False), {"temperature": 1.0, "top_p": 1.0})
+
+    def test_kind_auto_wires_engram_dspark_and_vision_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            m = root / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf"
+            eg = root / "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+            ds = root / "dspark.gguf"
+            mm = root / "mmproj-Q8_0.gguf"
+            for f in (m, eg, ds, mm):
+                f.write_bytes(b"GGUF")
+            cfg = {
+                "arch": "deepseek41",
+                "exe": "component:strata-dsv41",
+                "args": ["--model", str(m), "--max-context", "131072"],
+                "dsv41_vision_device": "cpu",
+            }
+            self.assertTrue(dsv41_kind.is_dsv41(cfg))
+            self.assertTrue(dsv41_kind.is_dsv41_model_path(m))
+            argv = dsv41_kind.engine_args(cfg, announce=False)
+            self.assertEqual(argv[argv.index("--engram") + 1], str(eg))
+            self.assertEqual(argv[argv.index("--dspark-gguf") + 1], str(ds))
+            self.assertEqual(argv[argv.index("--mmproj") + 1], str(mm))
+            self.assertEqual(argv[argv.index("--vision-mode") + 1], "cpu")
+            self.assertNotIn("--vision-resident", argv)
+
+            # DsPictures works directly with --mmproj (no --pack needed)
+            pics = ds_pictures.DsPictures.from_config({**cfg, "args": argv})
+            self.assertIsNotNone(pics)
+            self.assertEqual(pics.image_token, 128815)
+            # Turning vision off strips --mmproj and disables DsPictures
+            off_argv = dsv41_kind.engine_args({**cfg, "ui_vision_enabled": False}, announce=False)
+            self.assertNotIn("--mmproj", off_argv)
+            self.assertIn("--vision", off_argv)
+            self.assertIsNone(ds_pictures.DsPictures.from_config({**cfg, "ui_vision_enabled": False, "args": off_argv}))
+
+
+if __name__ == "__main__":
+    unittest.main()

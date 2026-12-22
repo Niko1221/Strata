@@ -380,7 +380,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer")):         # auto-recommend build when only --family is passed
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -586,6 +586,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         cards = comp.usable_gpus
         is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
         s.model = glimmer_fit.recommend(comp.main_vram_gb, comp.ram_gb or 32.0, is_uma=is_uma, gpus=2 if len(cards) >= 2 else 1)
+    if s.family == "deepseek41" and not s.model and not s.model_path:
+        from strata_control import dsv41_fit
+        cards = comp.usable_gpus
+        is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):

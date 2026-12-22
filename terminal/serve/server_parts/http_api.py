@@ -704,6 +704,11 @@ MODEL_CARD_SAMPLING["muse-glimmer"] = {
     "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
     "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
 }
+# DeepSeek-V4.1-Flash-1214 (strata_control/dsv41_family.py SAMPLING_DEFAULTS): official temperature 1.0, top_p 1.0.
+MODEL_CARD_SAMPLING["deepseek41"] = {
+    "thinking": {"temperature": 1.0, "top_p": 1.0},
+    "instruct": {"temperature": 1.0, "top_p": 1.0},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)

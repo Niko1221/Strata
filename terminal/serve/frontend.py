@@ -100,6 +100,7 @@ class ChatTemplate:
         self._is_ling32 = tool_format == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         self._is_nemochonk = tool_format == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         self._is_muse = tool_format == "muse"            # Muse Glimmer: ATEM calls and `to=NAME` channel headers
+        self._is_dsml = tool_format == "dsml"            # DeepSeek-V4.1-Flash-1214: `<｜DSML｜ calls>` parallel tool calls
         self._muse_flat_warned = False
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
@@ -122,6 +123,7 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
+                                                      and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
                                                       and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
         if self._is_hy4 and kwargs:
@@ -302,6 +304,19 @@ class ChatTemplate:
                         [{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": False,   # the template allows one call per assistant message
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_dsml:                        # DeepSeek-V4.1-Flash-1214: `<｜DSML｜ calls>` with parallel `<｜DSML｜ invoke>` blocks
+            def dsml_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"id": f"call_{i}", "function": call} for i, call in enumerate(calls)]}]
+                messages += [{"role": "tool", "tool_call_id": f"call_{i}", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<｜DSML｜ invoke name="strata_caps_call_{i}">' in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "｜DSML｜ calls>")),
+                    "supports_tool_calls": dsml_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": dsml_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -350,17 +365,25 @@ EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None
               "no_think": None,
               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
+EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": "low", "disabled": None, "false": None,
+                   "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max",
+                   "maximum": "max"}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
+_NUMERIC_EFFORT = False
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
-    global _FAMILY, _OFF_KWARGS
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
+    global _FAMILY, _OFF_KWARGS, _NUMERIC_EFFORT
     _FAMILY = family
+    _NUMERIC_EFFORT = family == "deepseek41"
     _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "deepseek41":                               # DeepSeek-V4.1-Flash-1214: low / medium / high / max, or int 1..100; none turns thinking off
+        EFFORT.update(EFFORT_DEEPSEEK)
+        return
     if family == "muse":                                     # Muse's template has no off switch; its levels are low / medium / high / xhigh
         from serve import muse_dialect
         _OFF_KWARGS = dict(muse_dialect.OFF_KWARGS)
@@ -412,9 +435,14 @@ def effort_kwargs(value) -> dict:
         if key not in EFFORT:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, high or max")
         return {"reasoning_effort": EFFORT[key] or "none"}
+    if _NUMERIC_EFFORT and isinstance(value, int) and not isinstance(value, bool):
+        if not 1 <= value <= 100:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
+        return {"reasoning_effort": value}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high"
+                         + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
     return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
@@ -4395,4 +4423,7 @@ def parser_for_template(source: str | None):
         return InklingOutputParser
     if kind == "muse":
         return MuseOutputParser
+    if kind == "dsml":
+        from serve.dsml import DsmlOutputParser
+        return DsmlOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

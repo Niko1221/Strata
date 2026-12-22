@@ -28,6 +28,21 @@
 ## 模型
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| 提供方 | 可选项 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+
+内置扩展文件：**DSpark-3 MoE 草稿器**（7.92 GiB，默认自适应开启）、**Engram 表**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF 或官方 1214 MXFP8 safetensors 189.1 GiB）和 **Vision 视觉模块**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+
+支持 NVIDIA、AMD、Intel Arc 和 Apple Silicon，直接从 GGUF 在 **12 GiB 及以上显卡**上运行，并自动启用内存溢出与热点专家显存池。
+
+[DeepSeek-V4.1-Flash-1214 模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
 
 | 提供方 | 可选项 |

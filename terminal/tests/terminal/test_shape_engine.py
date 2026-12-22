@@ -146,12 +146,14 @@ class Names(unittest.TestCase):
     def test_what_is_not_a_shape_is_none(self):
         for family in ("qwen4exp", "qwen35moe", "qwen4exp_", "qwen4exp_Q4", "qwen4exp_q4-lite", "qwen4exp_" + "x" * 30, None, 7):
             self.assertIsNone(shape_engine.shape_of_family(family), family)
-        for comp in ("strata-engine", "strata-dsv41", "strata-control", "engine", "strata-", "strata-q4_lite", "strata-Q4-lite", None):
+        for comp in ("strata-engine", "strata-control", "engine", "strata-", "strata-q4_lite", "strata-Q4-lite", None):
             self.assertIsNone(shape_engine.shape_of_component(comp), comp)
+        self.assertEqual(shape_engine.shape_of_component("strata-dsv41"), "dsv41")
 
     def test_a_shape_never_becomes_a_component_that_means_something_else(self):
-        for shape in ("engine", "dsv41", "control", "vision", "device"):
+        for shape in ("engine", "control", "vision", "device"):
             self.assertFalse(shape_engine.valid(shape), shape)
+        self.assertTrue(shape_engine.valid("dsv41"))
         for shape in ("", "q", "Q4_lite", "q4-lite", "q4__lite", "q4_lite_", "1q4", "q4 lite", "q4/lite", "x" * 24):
             self.assertFalse(shape_engine.valid(shape), repr(shape))
         for shape in ("q4_lite", "q4_mid", "q4_deep", "q4_big", "qwen4_a", "x" * 23):

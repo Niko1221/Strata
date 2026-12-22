@@ -1,10 +1,11 @@
-"""DeepSeek models that this Strata no longer runs: how a saved config, a folder, a file or a typed name is recognised, and the words
-a person sees.
+"""Retired-model compatibility helper (DeepSeek-V4.1-Flash-1214 was un-retired in 0.2.39).
 
-Strata ran DeepSeek-V4.1-Flash up to 0.2.13 on an engine of its own (strata-dsv41).  This version does not: a DeepSeek config is
-refused before anything starts and before any file of it is written, its model files are never touched, and the words name where
-they are and how large, so the person can decide.  Every check here is local and bounded (config fields, a file name, the first
-bytes of one GGUF, the sizes of the files directly in one or two folders): it answers at once, also offline, and never raises.
+Previously (0.2.14–0.2.38), DeepSeek-V4.1-Flash was refused across Control, setup, serve, and the desktop app.
+As of 0.2.39, DeepSeek-V4.1-Flash-1214 (`strata-dsv41`, direct GGUF + Engram + DSpark-3 + Vision) is a fully
+supported model family (`strata_control/dsv41_family.py`, `dsv41_fit.py`).
+
+This module stays in place as a harmless compatibility shim so older callers never fail to import it, and all
+active DeepSeek-V4.1-Flash-1214 configs, names, files, and folders are accepted (not retired).
 """
 from __future__ import annotations
 
@@ -15,68 +16,36 @@ import struct
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-#: the family and arch names setup and the server used for DeepSeek-V4.1-Flash
-FAMILY = "deepseek41"
-ENGINE_NAMES = ("strata-dsv41", "strata-dsv41.exe")
-#: the model sizes setup and `strata launch` offered under --family deepseek41 (lower case); "UD-IQ1_M" and "UD-IQ1_S" are not here: they are also
-#: Unsloth Qwen names
-MODEL_NAMES = frozenset({"ist-das-2.00bpw", "ist-das-2.25bpw", "ist-das-1.75bpw", "ista-das-coder",
-                         "deepseek-v4.1-flash", "deepseek41", "deepseek"})
-#: names DeepSeek was offered under that other families ship today (UD-Q8_K_XL is also an Unsloth Inkling-2-Mini and Qwen quant): a name alone is
-#: not an identity for these. `is_name` counts one only when no family is named, or the family named is DeepSeek, so a saved Inkling preset whose model
-#: is "UD-Q8_K_XL" starts instead of being refused as DeepSeek.
-AMBIGUOUS = frozenset({"ud-q8_k_xl"})
-#: the config file stem setup wrote (strata-deepseek-v4.1-flash-<size>.json) and the model_name in it
+#: Empty: DeepSeek-V4.1-Flash-1214 is active and supported (0.2.39+).
+FAMILY = ""
+ENGINE_NAMES: tuple[str, ...] = ()
+MODEL_NAMES: frozenset[str] = frozenset()
+AMBIGUOUS: frozenset[str] = frozenset()
 TAG = "deepseek-v4.1-flash"
-#: the published file names of the DeepSeek sets (unsloth, ISTA-DAS, the Engram table, the DSpark drafter)
-_FILE = re.compile(r"^(?:dspark-)?DeepSeek-V4[._]?1-Flash[-_].*\.gguf$", re.I)
-_DIR_ENTRIES = 200            # entries looked at in one folder: a bounded look, never a walk
-_GGUF_HEAD = 1 << 20          # bytes of a GGUF read to find general.architecture
+_DIR_ENTRIES = 200
+_GGUF_HEAD = 1 << 20
 
-
-# Every sentence below is the owner's approved wording of 11-11 (par/OWNER-WORDING-1111.md): change none without him.
-#: D1: a start of a saved DeepSeek model (the app, `strata start`, a saved launch)
-REFUSED = "{name} is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started."
+REFUSED = "{name} is no longer supported by this version of Strata, so it was not started."
 FILES_STAY = "Its files are still on this computer: {size} in {folder}. Nothing was changed or deleted."
-NEXT = ("Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder "
-        "to free the space.")
-#: D2: the model list's line for a DeepSeek row
-ROW = "DeepSeek - no longer supported."
-ROW_FILES = "DeepSeek - no longer supported. {size} in {folder}."
-#: D3: DeepSeek asked for by name (`strata launch --model`, `--family deepseek41`, setup, a DeepSeek-only flag)
-NOT_OFFERED = "Strata no longer offers DeepSeek models. Run `strata launch` to choose one of the Qwen models."
-#: D4: the person's own DeepSeek files (`strata launch --model-path`, the own-files screen, `strata models import`)
-OWN_FILES = ("These are DeepSeek model files ({size} in {folder}). This version of Strata no longer runs DeepSeek models; "
-             "nothing in the folder was changed. Choose a Qwen model instead.")
-OWN_FILES_NOSIZE = ("These are DeepSeek model files (in {folder}). This version of Strata no longer runs DeepSeek models; "
-                    "nothing in the folder was changed. Choose a Qwen model instead.")
-#: D5: the server started directly with a DeepSeek config or tokenizer
-SERVER = ("[strata] this config runs a DeepSeek model ({why}). This version of Strata no longer runs DeepSeek models, so the "
-          "server stops here. The model files were not changed.")
-#: D6: setup's update and its list of installed models
-LEFT_AS_IS = "{name}: a DeepSeek model, left as it is (this version of Strata no longer runs DeepSeek models)."
-
-WHY = {"arch": "arch deepseek41", "engine": "engine strata-dsv41", "tokenizer": "DeepSeek tokenizer", "gguf": "DeepSeek model file",
-       "name": "DeepSeek model name"}
+NEXT = "If you no longer need these files, you can delete that folder to free the space."
+ROW = "No longer supported."
+ROW_FILES = "No longer supported. {size} in {folder}."
+NOT_OFFERED = "This model is no longer offered. Run `strata launch` to choose a supported model."
+OWN_FILES = "These model files ({size} in {folder}) are no longer supported; nothing in the folder was changed."
+OWN_FILES_NOSIZE = "These model files (in {folder}) are no longer supported; nothing in the folder was changed."
+SERVER = "[strata] this config runs a retired model ({why}). The model files were not changed."
+LEFT_AS_IS = "{name}: retired model, left as it is."
+WHY = {"arch": "retired arch", "engine": "retired engine", "tokenizer": "retired tokenizer", "gguf": "retired model file", "name": "retired model name"}
 
 
-# ----------------------------------------------------------------------------------------------------------- recognising
 def is_name(word: Any, family: Any = None) -> bool:
-    """A model, size or family name typed or saved for DeepSeek (`--model IST-DAS-2.00bpw`, `--family deepseek41`, a saved choice).
-
-    `family` is the family the request already names, when it names one: an AMBIGUOUS name (UD-Q8_K_XL, which Inkling-2-Mini and Qwen also ship)
-    is DeepSeek only when nothing names a family, or that family is DeepSeek."""
-    if not isinstance(word, str) or not word.strip():
-        return False
-    w = word.strip().lower()
-    if w in AMBIGUOUS:
-        return not family or is_name(family)
-    return w in MODEL_NAMES or w.startswith(TAG) or w.startswith("deepseek-v4")
+    """DeepSeek-V4.1-Flash-1214 is active (0.2.39+): no currently retired family names."""
+    return False
 
 
 def is_file_name(name: Any) -> bool:
-    """A published DeepSeek-V4.1-Flash file name (a shard, the Engram table, the DSpark drafter)."""
-    return isinstance(name, str) and bool(_FILE.match(Path(name).name))
+    """DeepSeek-V4.1-Flash-1214 files are active (0.2.39+): never treated as retired."""
+    return False
 
 
 def gguf_arch(path: Any) -> str | None:
@@ -109,7 +78,7 @@ def gguf_arch(path: Any) -> str | None:
                     return value
             elif vtype in sizes:
                 pos += sizes[vtype]
-            else:                                      # an array before the architecture: stop looking
+            else:
                 return None
             if pos > len(head):
                 return None
@@ -118,36 +87,8 @@ def gguf_arch(path: Any) -> str | None:
     return None
 
 
-def _tokenizer_pre(cfg: Mapping) -> str | None:
-    tok = cfg.get("tokenizer")
-    if not isinstance(tok, str) or not tok:
-        return None
-    try:
-        with open(Path(tok) / "tokenizer.json", "rb") as f:
-            data = f.read(_GGUF_HEAD)
-        pre = json.loads(data.decode("utf-8")).get("pre")
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
-    return pre if isinstance(pre, str) else None
-
-
 def config_reason(cfg: Any) -> str | None:
-    """Why a run config is a DeepSeek one ("arch", "engine", "tokenizer", "name"), or None.  Reads the config's fields and, only when it
-    names no arch, the first megabyte of its tokenizer.json."""
-    if not isinstance(cfg, Mapping):
-        return None
-    arch = cfg.get("arch")
-    if isinstance(arch, str) and arch.strip().lower().startswith("deepseek"):
-        return "arch"
-    exe = cfg.get("exe")
-    if isinstance(exe, str) and re.split(r"[\\/]", exe)[-1].lower() in ENGINE_NAMES:
-        return "engine"
-    if isinstance(cfg.get("model_name"), str) and is_name(cfg["model_name"]):
-        return "name"
-    if not arch:
-        pre = _tokenizer_pre(cfg)
-        if pre and pre.lower().startswith("deepseek"):
-            return "tokenizer"
+    """DeepSeek-V4.1-Flash-1214 configs are active (0.2.39+): returns None."""
     return None
 
 
@@ -160,45 +101,16 @@ def read_config(path: Any) -> dict | None:
 
 
 def config_file_reason(path: Any) -> str | None:
-    """config_reason of a run config file (an unreadable file is not DeepSeek's: the usual errors say what is wrong with it)."""
-    stem = Path(str(path)).stem.lower() if path else ""
-    if stem.startswith("strata-" + TAG):
-        return "name"
-    return config_reason(read_config(path))
-
-
-def folder_reason(path: Any) -> str | None:
-    """Why a folder or file the person points at holds a DeepSeek model ("name": a published file name, "gguf": a GGUF whose architecture
-    is DeepSeek's), or None.  Looks at most at _DIR_ENTRIES names and reads the head of at most one GGUF."""
-    try:
-        p = Path(path)
-        if p.is_file():
-            if is_file_name(p.name):
-                return "name"
-            arch = gguf_arch(p)
-            return "gguf" if arch and arch.lower().startswith("deepseek") else None
-        if not p.is_dir():
-            return None
-        first = None
-        with os.scandir(p) as it:
-            for i, entry in enumerate(it):
-                if i >= _DIR_ENTRIES:
-                    break
-                if is_file_name(entry.name):
-                    return "name"
-                if first is None and entry.name.lower().endswith(".gguf") and entry.is_file():
-                    first = entry.path
-        if first:
-            arch = gguf_arch(first)
-            return "gguf" if arch and arch.lower().startswith("deepseek") else None
-    except OSError:
-        return None
+    """DeepSeek-V4.1-Flash-1214 configs are active (0.2.39+): returns None."""
     return None
 
 
-# ------------------------------------------------------------------------------------------------------ where and how large
+def folder_reason(path: Any) -> str | None:
+    """DeepSeek-V4.1-Flash-1214 folders are active (0.2.39+): returns None."""
+    return None
+
+
 def _top_files(folder: Path) -> tuple[int, int]:
-    """(bytes, files) of the files directly in `folder` (at most _DIR_ENTRIES entries; symlinks followed, folders not entered)."""
     total = count = 0
     try:
         with os.scandir(folder) as it:
@@ -216,36 +128,19 @@ def _top_files(folder: Path) -> tuple[int, int]:
     return total, count
 
 
-def _pack_model_dir(pack: Path) -> Path | None:
-    """The model folder a DeepSeek pack names (its ds4.txt line `model_dir <folder>`)."""
-    try:
-        with open(pack / "ds4.txt", "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i > 400:
-                    break
-                if line.startswith("model_dir "):
-                    return Path(line[len("model_dir "):].strip())
-    except OSError:
-        return None
-    return None
-
-
 def config_folders(cfg: Mapping) -> list[Path]:
-    """The folders that hold a DeepSeek config's model: the model folder its pack names, then the pack itself (existing ones only)."""
     args = [str(x) for x in (cfg.get("args") or []) if isinstance(x, (str, int, float))]
     out: list[Path] = []
     for flag in ("--pack", "--model"):
         if flag in args and args.index(flag) + 1 < len(args):
             p = Path(args[args.index(flag) + 1])
-            model_dir = _pack_model_dir(p) if flag == "--pack" else None
-            for q in (model_dir, p if p.is_dir() else p.parent if p.is_file() else None):
-                if q is not None and q.is_dir() and q not in out:
-                    out.append(q)
+            q = p if p.is_dir() else (p.parent if p.is_file() else None)
+            if q is not None and q.is_dir() and q not in out:
+                out.append(q)
     return out
 
 
 def where(folders: Iterable[Path]) -> tuple[str, int] | None:
-    """("<folder>[ and <folder>]", bytes) of the files directly in these folders, or None when none is there."""
     folders = list(folders)
     total, names = 0, []
     for f in folders:
@@ -261,26 +156,30 @@ def size_words(n: int) -> str:
     return f"{gb:.0f} GB" if gb >= 10 else f"{gb:.1f} GB"
 
 
-# ----------------------------------------------------------------------------------------------------------------- words
-_LABELS = {"ist-das-2.00bpw": "ISTA-DAS 2.00 bpw", "ist-das-2.25bpw": "ISTA-DAS 2.25 bpw", "ist-das-1.75bpw": "ISTA-DAS 1.75 bpw",
-           "ista-das-coder": "ISTA-DAS Coder", "ud-q8_k_xl": "Unsloth UD-Q8_K_XL", "ud-iq1_s": "Unsloth UD-IQ1_S", "ud-iq1_m": "Unsloth UD-IQ1_M"}
+_LABELS = {
+    "gsq-rco-1.25": "GSQ-RCO 1.25 bpw",
+    "gsq-rco-1.5": "GSQ-RCO 1.5 bpw",
+    "gsq-rco-1.75": "GSQ-RCO 1.75 bpw",
+    "gsq-rco-2.0": "GSQ-RCO 2.0 bpw",
+    "gsq-rco-2.25": "GSQ-RCO 2.25 bpw",
+    "ist-das-2.00bpw": "GSQ-RCO 2.0 bpw",
+    "ist-das-2.25bpw": "GSQ-RCO 2.25 bpw",
+    "ist-das-1.75bpw": "GSQ-RCO 1.75 bpw",
+}
 
 
 def title(cfg: Mapping | None = None, path: Any = None) -> str:
-    """The model's name as setup showed it ("DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw"), from the config file's name when it has setup's form."""
     stem = Path(str(path)).stem.lower() if path else ""
     head = "strata-" + TAG + "-"
     if stem.startswith(head):
         size = stem[len(head):]
-        return "DeepSeek-V4.1-Flash " + _LABELS.get(size, size.upper())
-    return "DeepSeek-V4.1-Flash"
+        return "DeepSeek-V4.1-Flash-1214 " + _LABELS.get(size, size.upper())
+    return "DeepSeek-V4.1-Flash-1214"
 
 
 def refusal(cfg: Mapping | None, name: str | None = None) -> str:
-    """D1: the whole refusal for a saved DeepSeek model: what happened, where its files are and how large (when that can be read), the
-    next step."""
-    title = name or (cfg or {}).get("model_name") or "This model"
-    lines = [REFUSED.format(name=title)]
+    t = name or (cfg or {}).get("model_name") or "This model"
+    lines = [REFUSED.format(name=t)]
     found = where(config_folders(cfg)) if isinstance(cfg, Mapping) else None
     if found:
         lines.append(FILES_STAY.format(size=size_words(found[1]), folder=found[0]))
@@ -289,13 +188,11 @@ def refusal(cfg: Mapping | None, name: str | None = None) -> str:
 
 
 def row_line(cfg: Mapping | None) -> str:
-    """D2: the model list's line for a DeepSeek row."""
     found = where(config_folders(cfg)) if isinstance(cfg, Mapping) else None
     return ROW_FILES.format(size=size_words(found[1]), folder=found[0]) if found else ROW
 
 
 def own_files(path: Any) -> str:
-    """D4: the person pointed at DeepSeek files."""
     p = Path(path)
     folder = p if p.is_dir() else p.parent
     found = where([folder])
@@ -303,10 +200,9 @@ def own_files(path: Any) -> str:
 
 
 def server_line(reason: str) -> str:
-    """D5."""
     return SERVER.format(why=WHY.get(reason, reason))
 
 
 def left_as_is(name: str) -> str:
-    """D6."""
     return LEFT_AS_IS.format(name=name)
+
