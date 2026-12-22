@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -2522,6 +2523,32 @@ def _closing_tag_stub(text: str) -> bool:
     return len(s) >= 2 and any(tag.startswith(s) for tag in _CLOSING_TAGS)
 
 
+def _has_invisible_tool_char(name: str) -> bool:
+    return any(unicodedata.category(ch) == "Cf" for ch in name)
+
+
+def _invisible_candidates(name: str) -> tuple[str, ...]:
+    """#10785: normalized spellings of a model-emitted tool name containing Unicode format (Cf) characters:
+    format chars stripped, or contiguous format-char runs replaced by '.' / '_'."""
+    stripped = "".join(ch for ch in name if unicodedata.category(ch) != "Cf")
+    out = [stripped]
+    for sep in (".", "_"):
+        parts: list[str] = []
+        in_cf = False
+        for ch in name:
+            if unicodedata.category(ch) == "Cf":
+                if not in_cf:
+                    parts.append(sep)
+                    in_cf = True
+            else:
+                parts.append(ch)
+                in_cf = False
+        cand = "".join(parts)
+        if cand not in out:
+            out.append(cand)
+    return tuple(out)
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -2655,12 +2682,33 @@ class OutputParser:
         self._restore(snap)
         return ok
 
+    def _resolve_name(self, name: str) -> str:
+        """#10785: resolve a model-emitted tool name to its declared name (exact declared name first, then exact
+        alias, then unambiguous Unicode format-character normalization; ambiguous collisions are rejected)."""
+        if not isinstance(name, str):
+            return name
+        if name in self.schemas:
+            return name
+        if name in self.aliases:
+            return self.aliases[name]
+        if not _has_invisible_tool_char(name):
+            return name
+        targets: set[str] = set()
+        for cand in _invisible_candidates(name):
+            if cand in self.schemas:
+                targets.add(cand)
+            elif cand in self.aliases:
+                targets.add(self.aliases[cand])
+        if len(targets) == 1:
+            return next(iter(targets))
+        return name
+
     def _callable(self, name: str) -> bool:
         """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with
         none declared, only where `declared_only` is off."""
         if not self.schemas:
             return not self.declared_only
-        return name in self.schemas or name in self.aliases or self.deferred
+        return self._resolve_name(name) in self.schemas or self.deferred
 
     def _loose_open(self, after: str):
         """#3441: `after` (text after a `<tool_call>`, whitespace dropped) opens a call in a drifted form that names a
@@ -2722,8 +2770,7 @@ class OutputParser:
             if self._ok_at(p):
                 gt = self.buf.find(">", p)
                 raw_name = self.buf[p + len(FUNC_START):gt if gt >= 0 else len(self.buf)]
-                name = raw_name.strip()
-                name = self.aliases.get(name, name)
+                name = self._resolve_name(raw_name.strip())
                 if gt < 0 and re.fullmatch(r"\s*[^<>\s]*\s*", raw_name):
                     return p, False
                 if gt >= 0 and name in self.schemas:
@@ -3105,8 +3152,7 @@ class OutputParser:
         m = re.match(r"\s*<function=([^<>\n]*)>", self.buf)
         if not m:
             return None
-        name = m.group(1).strip()
-        name = self.aliases.get(name, name)
+        name = self._resolve_name(m.group(1).strip())
         props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
         return set(props) or None
 
@@ -3144,8 +3190,7 @@ class OutputParser:
                 if b < 0:
                     return out
                 raw_name = rest[a + 10:b]
-                name = raw_name.strip()
-                name = self.aliases.get(name, name)
+                name = self._resolve_name(raw_name.strip())
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
@@ -3392,8 +3437,7 @@ class OutputParser:
         buf = self.buf
         pos, out = start, []
         for m in _MISSPELT_OPEN.finditer(buf, start):
-            name = m.group(2).strip()
-            name = self.aliases.get(name, name)
+            name = self._resolve_name(m.group(2).strip())
             if name in self.schemas and self._opens_at(m.start()):
                 out.append(buf[pos:m.start()] + CALL_START + m.group(1) + FUNC_START + m.group(2) + ">")
                 pos = m.end()
@@ -3470,7 +3514,7 @@ class OutputParser:
                         call = None
                         try:
                             if m_open is not None:
-                                name = self.aliases.get(m_open.group(1), m_open.group(1))
+                                name = self._resolve_name(m_open.group(1))
                                 if self._callable(name):
                                     call = parse_tool_call(invoke_to_template(body[:end]), self.schemas.get(name), self.notes, recover=True)
                                     call.name = name
@@ -3507,8 +3551,7 @@ class OutputParser:
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
-                        name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
-                        name = self.aliases.get(name, name)
+                        name = self._resolve_name(body[:end].strip()[len("<function="):].split(">", 1)[0].strip())
                         if self._callable(name):
                             call = parse_tool_call(body[:end], self.schemas.get(name), self.notes, recover=self.recover)
                             call.name = name
@@ -3816,7 +3859,7 @@ class OutputParser:
                 if kind == "wait":
                     after = ""
                 cut = re.match(r"<function=([^<>\s]+)[ \t]*\n", after) if self.recover else None
-                if cut and self.aliases.get(cut.group(1), cut.group(1)) in self.schemas:
+                if cut and self._resolve_name(cut.group(1)) in self.schemas:
                     # #6032 R6 (recover): `<function=NAME` + line break - the `>` left out - of a declared tool
                     at = len(self.buf) - len(after)
                     self.buf = self.buf[:at] + FUNC_START + cut.group(1) + ">\n" + after[cut.end():]
@@ -3824,8 +3867,7 @@ class OutputParser:
                 is_call = re.match(r"<function=(\s*[^<>\s]+\s*)>", after)
                 if is_call:
                     raw_name = is_call.group(1)
-                    name = raw_name.strip()
-                    name = self.aliases.get(name, name)
+                    name = self._resolve_name(raw_name.strip())
                     if raw_name != raw_name.strip() and name not in self.schemas:
                         is_call = None     # only declared names gain whitespace normalization
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
@@ -3899,8 +3941,7 @@ class OutputParser:
                 raw = self.buf[:m.end()]
                 call = None
                 try:
-                    name = _INVOKE_OPEN.match(raw.lstrip()).group(1)
-                    name = self.aliases.get(name, name)
+                    name = self._resolve_name(_INVOKE_OPEN.match(raw.lstrip()).group(1))
                     call = parse_tool_call(invoke_to_template(raw), self.schemas.get(name), self.notes, recover=True)
                     call.name = name
                 except (ValueError, AttributeError):
@@ -3979,8 +4020,7 @@ class OutputParser:
             # is as whole as one in the answer: it waits for the turn's end like the others
             body = self.buf[0 if self.rkind == "bare" else len(CALL_START):]
             f = function_end(body, final=True)
-            name = body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else ""
-            name = self.aliases.get(name, name)
+            name = self._resolve_name(body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else "")
             if f >= 0 and not body[f:].strip() and self._callable(name):
                 try:
                     call = parse_tool_call(body[:f], self.schemas.get(name), self.notes, recover=self.recover)
@@ -4046,8 +4086,7 @@ class OutputParser:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
         raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
-        name = raw_name.strip()
-        name = self.aliases.get(name, name)
+        name = self._resolve_name(raw_name.strip())
         bare, self.bare = self.bare, False
         opener, self._call_open = self._call_open, CALL_START
         try:
@@ -4243,7 +4282,7 @@ class MuseOutputParser(JsonOutputParser):
         self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
 
     def _is_string_parameter(self, name, key):
-        schema = self.schemas.get(self.aliases.get(name, name)) or {}
+        schema = self.schemas.get(self._resolve_name(name)) or {}
         props = (schema.get("parameters") or {}).get("properties") or {}
         return _declares(declared_type(props.get(key)), "string")
 
