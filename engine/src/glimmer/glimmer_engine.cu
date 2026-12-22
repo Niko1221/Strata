@@ -2418,6 +2418,17 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            if (w.sm_major == 7 && w.sm_minor >= 5 && w.tile_deq_pool_bytes < 264ull * kMiB) {
+                size_t free_sm75 = 0, total_sm75 = 0;
+                if (cudaMemGetInfo(&free_sm75, &total_sm75) == cudaSuccess) {
+                    // Fit 19968x6656x2B (253.5 MiB) in one pass to eliminate wave quantization on Turing.
+                    if (free_sm75 >= 1536ull * kMiB) {
+                        w.tile_deq_pool_bytes = 264ull * kMiB;
+                    } else if (free_sm75 >= 512ull * kMiB && w.tile_deq_pool_bytes < 128ull * kMiB) {
+                        w.tile_deq_pool_bytes = 128ull * kMiB;
+                    }
+                }
+            }
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
@@ -3697,6 +3708,12 @@ struct GlimmerEngine::Impl {
             const float alpha = 1.0f;
             const float beta = 0.0f;
 
+            // Turing sm_75 BF16 weights: pure-kernel FP16 TC GEMM for T<=32 (avoids cuBLAS nodes blocking cond_loop).
+            if (qt == 30 && w.sm_major == 7 && w.sm_minor >= 5 && T >= 1 && T <= 32 && K >= 1024 &&
+                tc16::launch_bf16_tc_wide(mat.d_ptr, x_f32, y_f32, w.kv_part_o, w.kv_part_o_floats,
+                                          K, N, T, w.sm_major, w.sm_count, w.stream)) {
+                return;
+            }
             // Pre-SM80 BF16 weights: widen in 16 MiB tiles to FP32 (T==1) or FP16 (T>1) instead of CUDA_R_16BF!
             if (qt == 30 && w.sm_major < 8) {
                 const auto* src_bf16 = static_cast<const uint16_t*>(mat.d_ptr);
@@ -4334,14 +4351,14 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4c. Pre-SM80 (SM75 / SM70) FP16 Tensor Core tiled prefill (32 MiB double-buffered).
+        // 4c. Pre-SM80 (SM75 / SM70) FP16 Tensor Core tiled prefill (single-stream full-pool panel, FP32 accum).
         if (w.x_f16_fmt != ActBufFormat::Fp16) {
             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
             w.x_f16_fmt = ActBufFormat::Fp16;
             w.q8_1_valid = false;
         }
-        int max_tile_rows = static_cast<int>((DeviceWorkspace::kTileDeqPanelBytes / sizeof(__half)) /
-                                             static_cast<size_t>(K));
+        const size_t pool_bytes = (w.tile_deq_pool_bytes > 0) ? w.tile_deq_pool_bytes : DeviceWorkspace::kTileDeqPanelBytes;
+        int max_tile_rows = static_cast<int>((pool_bytes / sizeof(__half)) / static_cast<size_t>(K));
         if (max_tile_rows >= 64) max_tile_rows &= ~63;
         else if (max_tile_rows >= 16) max_tile_rows &= ~15;
         if (max_tile_rows < 1) {
@@ -4349,10 +4366,9 @@ struct GlimmerEngine::Impl {
         }
         const float alpha = nvfp4_s;
         const float beta = 0.0f;
-        for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+        auto* panel = reinterpret_cast<__half*>(w.tile_deq_buf);
+        for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
             const int tile_n = std::min(max_tile_rows, N - row0);
-            auto* panel = reinterpret_cast<__half*>(
-                w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
             const bool deq_ok = tiled86::is_inplace_tiled(mat.sm86_tiled_kind)
                 ? tiled86::launch_dequant_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
                 : (r4_tiled_ptr(mat) != nullptr
@@ -5254,7 +5270,7 @@ struct GlimmerEngine::Impl {
                     fatc::launch_flash_prefill_gqa16_tc(
                         fatc::kKvFp16, w.q, stage_k, stage_v, w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                        0, end_tokens, attn_scale, w.sm_major, w.stream)) {
+                        0, end_tokens, attn_scale, w.sm_major, w.stream, w.sm_minor)) {
                     return;
                 }
             }
@@ -5287,7 +5303,7 @@ struct GlimmerEngine::Impl {
             if (fatc::launch_flash_prefill_gqa16_tc(
                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                     w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sw_win, kv_cap, attn_scale, w.sm_major, w.stream)) {
+                    sw_win, kv_cap, attn_scale, w.sm_major, w.stream, w.sm_minor)) {
                 return;
             }
         }
@@ -5299,7 +5315,7 @@ struct GlimmerEngine::Impl {
                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr,
                     w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
                     T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sw_win, kv_cap, true, attn_scale, splits, w.sm_major, w.stream)) {
+                    sw_win, kv_cap, true, attn_scale, splits, w.sm_major, w.stream, 0, w.sm_minor)) {
                 if (splits > 64) {
                     fatc::launch_gqa_split_reduce_wide(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -6785,7 +6801,7 @@ struct GlimmerEngine::Impl {
                         w.q, w.df_cache_k[l], w.df_cache_v[l],
                         w.kv_part_o, w.kv_part_m, w.kv_part_l,
                         w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim,
-                        dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos)) {
+                        dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos, w.sm_minor)) {
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         M, dc.n_head, dc.head_dim, df_tc_splits, df_tc_splits, w.stream);
@@ -7393,7 +7409,7 @@ struct GlimmerEngine::Impl {
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.kv_part_o_floats, part_ml_cap,
                         d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
                         B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale,
-                        w.sm_major, w.sm_count, w.stream);
+                        w.sm_major, w.sm_count, w.stream, w.sm_minor);
             }
             if (!paged_tc_ok) {
                 kernels::launch_gqa_paged_batched_decode(

@@ -20,15 +20,17 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
 
 namespace strata::glimmer::tc16 {
 
-// Per-device SM >= 80 guard (prevents launching cp.async / m16n8k32 kernels on sm_75 or below).
+// Per-device SM >= 75 guard (matches allow_tc16() and sm_75 PTX fallbacks in tc16 kernels).
 inline bool tc16_device_supported() {
     thread_local int8_t cached[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     int8_t st = cached[dev];
     if (st == 0) {
-        int maj = 0;
-        st = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) ? 1 : -1;
+        int maj = 0, min = 0;
+        const bool ok_maj = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess);
+        const bool ok_min = (cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess);
+        st = (ok_maj && ok_min && ((maj > 7) || (maj == 7 && min >= 5))) ? 1 : -1;
         cached[dev] = st;
     }
     return st > 0;

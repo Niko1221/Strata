@@ -1863,7 +1863,7 @@ static void check_matmul_parity(const std::vector<float>& w_f32, const std::vect
 
 static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
     SplitMix64 rng(0xFEEDFACE1234ULL);
-    const bool has_tc16 = (prop.major >= 8);
+    const bool has_tc16 = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
 
     // 6a. k_rmsnorm_vec (T<=32 and T>32) + k_residual_rmsnorm_vec vs FP64 CPU reference.
     for (int T : {4, 40}) {
@@ -1966,9 +1966,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         }
     }
 
-    // 6c-6e. TC16 kernels require sm_80+; skip explicitly on sm_75 while running supported suites.
+    // 6c-6e. TC16 kernels require sm_75+; skip explicitly on pre-Turing GPUs while running supported suites.
     if (!has_tc16) {
-        std::printf("[SKIP] tc16 kernel subtests require sm_80+ (got sm_%d%d)\n", prop.major, prop.minor);
+        std::printf("[SKIP] tc16 kernel subtests require sm_75+ (got sm_%d%d)\n", prop.major, prop.minor);
     } else {
         // 6c. k_tc16_q4k_multi_cpasync (T=8 and T=16) vs CPU FP64 dequantized reference.
         {
@@ -2127,7 +2127,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             if (has_tc16) {
                 CHECK_TRUE(!eng.impl_->disable_tc16, "disable_tc16 must be false when GLIMMER_NO_TC16 unset");
                 CHECK_TRUE(eng.impl_->allow_tc16(eng.impl_->ws[0]),
-                           "allow_tc16() must be true on sm_80+ when GLIMMER_NO_TC16 unset");
+                           "allow_tc16() must be true on sm_75+ when GLIMMER_NO_TC16 unset");
             }
             out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
         }
@@ -4815,7 +4815,7 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
 // Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
 static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
     if (!fatc::available(prop.major, prop.minor)) {
-        std::printf("[SKIP] test_segmented_kv_prefill requires sm_80+\n");
+        std::printf("[SKIP] test_segmented_kv_prefill requires sm_75+\n");
         return;
     }
     constexpr int NH = 32, NKV = 2, D = 128;
@@ -4852,7 +4852,7 @@ static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
             const float scale = 1.0f / std::sqrt(static_cast<float>(D));
             CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, total, T, NKV, nullptr) &&
                        fatc::launch_flash_prefill_gqa16_tc(fatc::kKvFp16, dq.ptr, sk.ptr, sv.ptr, ref.ptr, dpos.ptr, T,
-                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr),
+                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr, prop.minor),
                        "single-shot staged prefill failed");
             GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
             const auto want = ref.download();
