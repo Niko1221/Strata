@@ -140,14 +140,20 @@ int main() {
     check(inactive_bound == 1677, "inactive file cache counts", inactive_bound * page);
     check(file_bound == 827, "speculative file pages counted once", file_bound * page);
     check(no_file_credit == 10, "no file pages left to credit", no_file_credit * page);
-    // A 16 GB Mac with about 1 GB of speculative pages already included in its 6 GB free.
+    // A 16 GB Mac with about 1 GB of speculative pages already included in its free count (zero add-back: HY4 / ADDBACK=0).
     const double avail16 = mac_available_pages(366211, 0, 122071, 61036, 244141) * page;
     ArenaMem m16_avail = m16;
     m16_avail.from_avail = true;
-    check(!arena_grow(m16_avail, avail16, 1.5 * kGB), "FROM_AVAIL: the next step would cross the 7.5 GB reserve", avail16);
-    // Under #7849's default 2.5 GB floor on a 16 GB Mac, 1 GB of speculative pages in 2.5 GB free drops 4.00 GB -> 3.00 GB and refuses the step.
+    check(!arena_grow(m16_avail, avail16, 1.5 * kGB), "FROM_AVAIL (zero add-back): the next step would cross the 7.5 GB reserve", avail16);
+    // Under #7849's default 2.5 GB floor on a 16 GB Mac (zero add-back), 1 GB of speculative pages in 2.5 GB free drops 4.00 GB -> 3.00 GB and refuses the step.
     const double avail16_floor = mac_available_pages(152588, 0, 61036, 61036, 91554) * page;
-    check(!arena_grow(m16, avail16_floor, 1.5 * kGB), "default < 64 GB floor: the next step would cross the 2.5 GB reserve", avail16_floor);
+    check(!arena_grow(m16, avail16_floor, 1.5 * kGB), "default < 64 GB floor (zero add-back): the next step would cross the 2.5 GB reserve", avail16_floor);
+    // With #7849's default add-back (unfilled includes the 1536 MiB step), 1 GB of speculative pages drops ~8.00 -> ~7.00 GB and ~3.00 -> ~2.00 GB and refuses both steps.
+    constexpr double step_1536m = (double) (1536ull << 20);
+    const double avail16_ab = mac_available_pages(305176, 0, 122071, 61036, 244141) * page;
+    check(!arena_grow(m16_avail, avail16_ab, step_1536m, step_1536m), "FROM_AVAIL (default add-back): the next step would cross the 7.5 GB reserve", avail16_ab);
+    const double avail16_floor_ab = mac_available_pages(91553, 0, 61036, 61036, 91554) * page;
+    check(!arena_grow(m16, avail16_floor_ab, step_1536m, step_1536m), "default < 64 GB floor (default add-back): the next step would cross the 2.5 GB reserve", avail16_floor_ab);
     // #7849: a 32 GB M1 Max, Qwen4 UD-Q4_K_XL (24.7 GB of experts): 34.4 GB RAM, 26.8 GB working set, 6.58 GB held before the arena
     {
         ArenaMem m1{34.4 * kGB, 26.8 * kGB, 3.23 * kGB, 12.3 * kGB};

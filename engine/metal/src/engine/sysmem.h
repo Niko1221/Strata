@@ -51,8 +51,8 @@ inline double sys_filecache_min() {
     return (double) pages * (double) vm_page_size;
 }
 
-/// What macOS gives now without paging anything out (mac_available_pages: free, purgeable, the clean file cache; not other
-/// programs' inactive memory, which it frees only by compressing or swapping it).  `fallback` when the call fails.
+/// Estimated reclaimable bytes macOS can hand out (`mac_available_pages`: free, purgeable, and inactive pages capped
+/// by non-speculative file-backed pages).  `fallback` when the call fails.
 inline double sys_avail(double fallback) {
     vm_statistics64_data_t vs;
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
