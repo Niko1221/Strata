@@ -386,6 +386,53 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("<tool_response>\nhello from the tool\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
 
+    def test_continuous_usage_across_mcp_rounds(self):
+        # stream_options.continuous_usage_stats: the count never resets between MCP rounds; the mcp chunks
+        # sent while a tool runs carry the first round's total; the final prompt is round 2's and the
+        # (split_usage: the usage rides in its own "choices": [] chunk, attributed to the preceding data chunk)
+        self.start(call_script("fake__echo", text="hello from the tool"), "</think>" + chr(10) + chr(10) + "The tool said hello.")
+        code, text = self.post({"strata_mcp": True,
+                                "stream_options": {"include_usage": True, "continuous_usage_stats": True}})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        round1 = len(self.engine.scripts[0])
+        round2 = len(self.engine.scripts[1])
+        pairs = []                       # (last data chunk seen, usage)
+        last_data = None
+        for c in cs:
+            if c.get("choices"):
+                last_data = c
+            elif c.get("usage") is not None:
+                pairs.append((last_data, c["usage"]))
+        self.assertGreaterEqual(len(pairs), 5, "the stream should report cumulative usage several times")
+        cts = [u["completion_tokens"] for _, u in pairs]
+        self.assertEqual(cts[0], 0, "the first usage starts at 0")
+        self.assertEqual(cts, sorted(cts), "completion_tokens is monotonic across the two rounds")
+        # the tool that starts inside round 1 (its start event comes from the run) counts less than the
+        # round total; the call event comes after round 1 ends and carries exactly the round total
+        start_ct = next(u["completion_tokens"] for c, u in pairs
+                        if (c or {}).get("strata_mcp", {}).get("event") == "start")
+        call_ct = next(u["completion_tokens"] for c, u in pairs
+                       if (c or {}).get("strata_mcp", {}).get("event") == "call")
+        self.assertLess(start_ct, round1)
+        self.assertEqual(call_ct, round1)
+        # round 2 does not restart at 0: the first content data chunk after the result event totals >= round 1
+        idx = next(i for i, (c, _) in enumerate(pairs)
+                   if (c or {}).get("strata_mcp", {}).get("event") == "result")
+        second_ct = next(u["completion_tokens"] for c, u in pairs[idx:]
+                         if c and c["choices"][0]["delta"].get("content") and u["completion_tokens"] > 0)
+        self.assertGreaterEqual(second_ct, round1)
+        # prompt_tokens follows the round: the first usage has round 1's prompt, the final usage round 2's
+        self.assertEqual(pairs[0][1]["prompt_tokens"], len(self.engine.prompts[0]))
+        final = pairs[-1][1]
+        self.assertEqual(final["prompt_tokens"], len(self.engine.prompts[1]))
+        self.assertEqual(final["completion_tokens"], round1 + round2)
+        # the MCP events and the client-visible text are unchanged
+        mcp = [c["strata_mcp"] for c in cs if c.get("strata_mcp")]
+        self.assertEqual([m["event"] for m in mcp], ["start", "call", "result"])
+        content = "".join((c["choices"][0]["delta"].get("content") or "") for c in cs if c.get("choices"))
+        self.assertEqual(content, "Let me check.The tool said hello.")
+
     def test_a_call_the_output_ends_inside_is_not_run(self):
         """#211: the model's turn ends inside an MCP call: nothing runs (it used to run with no arguments)."""
         script = call_script("fake__echo", text="hello from the tool")

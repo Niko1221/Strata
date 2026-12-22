@@ -594,6 +594,17 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 - With `"stream": true` everything arrives as it is made: thinking, answer and tool calls (the tool's name first, then its
   arguments piece by piece). While the model reads a long prompt the stream sends keep-alives. The server window prints progress
   every 15 s and `GET /status` says what it is doing. Closing the connection or pressing stop in your app stops the model.
+- **Continuous usage in the stream (opt-in, `/v1/chat/completions` only).** vLLM-style: with
+  `"stream": true` and `"stream_options": {"include_usage": true, "continuous_usage_stats": true}`, every data
+  chunk carries the request's **cumulative** usage (`prompt_tokens` / `completion_tokens` / `total_tokens`), so
+  clients like coding agents can compute a live tok/s rate while the model is still generating. The count is the
+  engine's true output token count (thinking, tool-call arguments and wrap-up tokens included; MCP rounds
+  accumulate without resetting) - not a text-length or chunk-count estimate. Within one request it is monotonic
+  and `total_tokens = prompt_tokens + completion_tokens` always holds. Mid-stream usage omits
+  `prompt_tokens_details` (an accurate `cached_tokens` needs the engine's DONE); the final chunk's authoritative
+  usage (with the cache details and `timings`) overrides the mid-stream snapshot. Off by default: without
+  `stream_options`, or with only `include_usage`, behavior is unchanged (usage only on the final chunk).
+  Anthropic `/v1/messages` and Responses `/v1/responses` are unaffected.
 - A tool call counts only when it names a tool the request declared. A namespaced tool (`mcp__filesystem.write_file`) is
   that call when the model writes `mcp__filesystem__write_file`, `mcp__filesystem=write_file`, `mcp__filesystem_write_file`,
   or the bare member (`write_file`) and exactly one declared tool has that member. A name with `__` in it (`mcp__playwright__browser_navigate`)
