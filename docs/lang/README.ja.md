@@ -40,6 +40,10 @@
 
 NVIDIA、AMD、Intel Arc、Apple Silicon に対応し、11〜32 GiB のグラフィックスカードに収まります。より小容量のカードでも RAM 併用で起動できます。
 
+**資料の言語が回答に混ざる場合**は、回答に使う言語と原文を残す箇所を指定してみてください。たとえば、中国語のエラー文をそのまま引用し、対処法を日本語で説明してほしいときは、依頼の末尾に次の指示を加えます。
+
+> 見出しと本文は日本語で書いてください。外国語の資料は自然な日本語に訳し、原文を併記しないでください。引用を求めた箇所、製品名、コマンドはそのまま残してください。
+
 [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
 
 </details>
