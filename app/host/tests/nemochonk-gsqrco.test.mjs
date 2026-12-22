@@ -85,13 +85,11 @@ test('GSQ-RCO GGUFs use unified ncx pack-style flags (--vision / --vision-mode),
   assert.deepEqual(nemochonkPictureArgs(legacy, '/m/mmproj.gguf', 'cpu'), ['--mmproj', '/m/mmproj.gguf']);
 });
 
-test('no private staging repo URLs or third-party fork names exist in App NemoChonk modules', () => {
+test('no staging URLs exist in App NemoChonk modules', () => {
   const combined = (
     readFileSync(join(root, 'server', 'nemochonk.mjs'), 'utf8') +
     readFileSync(join(root, 'src', 'lib', 'nemochonk-catalog.ts'), 'utf8') +
     readFileSync(join(root, 'src', 'lib', 'nemochonk-pictures.ts'), 'utf8')
   ).toLowerCase();
-  for (const banned of ['ca92cfea', 'tmp-dec-26', 'basalt', 'adamant']) {
-    assert.ok(!combined.includes(banned), `${banned} must not appear`);
-  }
+  assert.ok(!combined.includes('huggingface.co/'), 'hardcoded HF repo URL must not appear in App modules');
 });

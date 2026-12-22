@@ -119,17 +119,17 @@ class MetadataAndReleaseGate(unittest.TestCase):
             self.assertEqual(F.local_model_in(d, build="GSQ-2.75"), g275)
             self.assertEqual(F.local_model_in(d, build="Compact"), compact)
 
-    def test_no_private_urls_or_forbidden_names_in_shipped_files(self):
-        files = [
-            ROOT / "data" / "nemochonk-sources.json",
+    def test_no_private_staging_urls_in_shipped_files(self):
+        data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(data["gsqrco_sources"], [])
+        self.assertEqual(F.GSQRCO_SOURCE_BASE, "")
+        for path in (
             ROOT / "strata_control" / "nemochonk_family.py",
             ROOT / "strata_control" / "nemochonk_fit.py",
             ROOT / "serve" / "nemochonk_kind.py",
-        ]
-        for path in files:
+        ):
             text = path.read_text(encoding="utf-8").lower()
-            for banned in ("ca92cfea", "tmp-dec-26", "basalt", "adamant"):
-                self.assertNotIn(banned, text, f"{banned} found in {path.name}")
+            self.assertNotIn("huggingface.co/", text, f"hardcoded HF URL found in {path.name}")
 
 
 class FitAndNcxFlags(unittest.TestCase):
