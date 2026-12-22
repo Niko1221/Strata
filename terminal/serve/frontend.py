@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -2522,6 +2523,51 @@ def _closing_tag_stub(text: str) -> bool:
     return len(s) >= 2 and any(tag.startswith(s) for tag in _CLOSING_TAGS)
 
 
+class _AliasMap(dict):
+    """#5904 + #10785: tool-name alias map that strips invisible Unicode format characters (category Cf, e.g.
+    U+200B ZERO WIDTH SPACE) on lookup so `tools\\u200bwrite`, `tools.\\u200bwrite`, or `wri\\u200bte` still
+    resolves to the declared tool name (emitted under the declared name, never the corrupted spelling)."""
+    _INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
+
+    def __init__(self, mapping=(), *, declared=()):
+        super().__init__(mapping)
+        self._declared = frozenset(k for k in declared if isinstance(k, str))
+
+    @classmethod
+    def _is_invisible(cls, ch: str) -> bool:
+        return ch in cls._INVISIBLE_CHARS or unicodedata.category(ch) == "Cf"
+
+    @classmethod
+    def _candidates(cls, name):
+        if not isinstance(name, str):
+            return (name,)
+        if not any(cls._is_invisible(c) for c in name):
+            return (name,)
+        out = [name]
+        for repl in ("", ".", "_", " "):
+            cand = "".join(repl if cls._is_invisible(c) else c for c in name)
+            if cand not in out:
+                out.append(cand)
+        return tuple(out)
+
+    def get(self, name, default=None):
+        for i, c in enumerate(self._candidates(name)):
+            if i > 0 and c in self._declared:
+                return c
+            value = dict.get(self, c, None)
+            if value is not None:
+                return value
+        return default
+
+    def __contains__(self, name):
+        for i, c in enumerate(self._candidates(name)):
+            if i > 0 and c in self._declared:
+                return True
+            if dict.__contains__(self, c):
+                return True
+        return False
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -2588,8 +2634,9 @@ class OutputParser:
         # Qwen sometimes shortens Codex's declared shell tool to `exec`.
         if "exec_command" in self.schemas:
             aliases.setdefault("exec", {"exec_command"})
-        self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
-                        if len(names) == 1 and alias not in self.schemas}
+        self.aliases = _AliasMap({alias: next(iter(names)) for alias, names in aliases.items()
+                                  if len(names) == 1 and alias not in self.schemas},
+                                 declared=self.schemas)
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
         self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
@@ -4144,7 +4191,8 @@ class NemochonkOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools)
+        self._live_call: ToolCall | None = None
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
 
@@ -4156,14 +4204,51 @@ class NemochonkOutputParser(JsonOutputParser):
     @property
     def clean(self) -> bool:
         """A clean point to close the thinking at: nothing held in the base parser and no half tag or half call in the dialect."""
-        return super().clean and not self._dialect.buf and self._dialect.state in ("text", "think")
+        return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("text", "think")
 
-    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+    def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
+        from serve import nemochonk_dialect
         out: list[Event] = []
         saw = False
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
+            elif kind == "call_open":
+                saw = True
+                raw_name = str(chunk).strip()
+                name = self.aliases.get(raw_name, raw_name)
+                if self._callable(raw_name) or self._callable(name):
+                    self._live_call = ToolCall(name=name, arguments={})
+                    out.append(Event("tool_start", call=self._live_call))
+                else:
+                    self._live_call = None
+            elif kind == "call_args":
+                saw = True
+                if self._live_call is not None and chunk:
+                    out.append(Event("tool_args", chunk, call=self._live_call))
+            elif kind == "call_done":
+                saw = True
+                raw_name, raw_json = chunk
+                if self._live_call is not None:
+                    live = self._live_call
+                    self._live_call = None
+                    call = ToolCall(name=live.name, arguments=json.loads(raw_json), id=live.id)
+                    req_fields = ((self.schemas.get(call.name) or {}).get("parameters") or {}).get("required") or []
+                    if req_fields and isinstance(call.arguments, dict):
+                        missing = [r for r in req_fields if r not in call.arguments]
+                        if missing:
+                            self.missing_required.append({"name": call.name, "missing": missing})
+                    self.state, self.lead = "content", True
+                    out.append(Event("tool_call", call=call))
+                else:
+                    out.extend(super().feed(nemochonk_dialect.call_text(raw_name, raw_json)))
+            elif kind == "call_abort":
+                saw = True
+                if self._live_call is not None:
+                    # #211 / #10532: already announced tool_start; leave the unfinished call unexecuted.
+                    self._live_call = None
+                else:
+                    out.extend(super().feed(chunk))
             else:
                 saw = True
                 out.extend(super().feed(chunk))

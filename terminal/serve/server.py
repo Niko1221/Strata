@@ -784,6 +784,10 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    # #10571: strata-nemochonk's own host-RAM conversation cache log lines (ncx_serve.inc).
+    NCX_ON = re.compile(r"\[ncx\] serve: host-RAM conversation cache ON \((\d+) MiB, (\d+) slots")
+    NCX_PARK = re.compile(r"\[ncx\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/(\d+)\s+used=([\d.]+)/(\d+)\s+MiB(?:\s+evictions=(\d+))?")
+    NCX_RESTORE = re.compile(r"\[ncx\] conv-cache: restored (\d+) tokens")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -795,6 +799,8 @@ class ConvCacheLog:
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
                       "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+        self._log_budget_mib = None
+        self._log_slots = None
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -802,6 +808,10 @@ class ConvCacheLog:
         with self.lock:
             st = self._poll(path, start)
             st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
+            if self._log_budget_mib is not None:
+                st["_log_budget_mib"] = self._log_budget_mib
+            if self._log_slots is not None:
+                st["_log_slots"] = self._log_slots
             return st
 
     def _refused(self, reason: str) -> None:
@@ -851,6 +861,31 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
 
+    def _ncx_line(self, line: str, now: float) -> None:
+        """One line of strata-nemochonk's serve loop (#10571): host-RAM conversation cache."""
+        st = self.state
+        m = self.NCX_ON.search(line)
+        if m:
+            self._log_budget_mib, self._log_slots = int(m.group(1)), int(m.group(2))
+            return
+        m = self.NCX_PARK.search(line)
+        if m:
+            st["parked"] = int(m.group(2))
+            st["bytes"] = int(round(float(m.group(4)) * 1048576))
+            if m.group(6) is not None:
+                st["evictions"] = int(m.group(6))
+            st["parks"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
+            if self._log_budget_mib is None:
+                self._log_budget_mib = int(m.group(5))
+            if self._log_slots is None:
+                self._log_slots = int(m.group(3))
+            return
+        m = self.NCX_RESTORE.search(line)
+        if m:
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -874,6 +909,9 @@ class ConvCacheLog:
         for line in data[:end].decode("utf-8", "replace").splitlines():
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
+                continue
+            if "[ncx] " in line:
+                self._ncx_line(line, now)
                 continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
@@ -4384,6 +4422,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a config that still names strata-q4-lite is moved before the start (main below); it never starts that program (a split leg neither)
         raise SystemExit("[strata] " + qwen4_kind.MOVE_FAILED_LINE.format(note="Run strata models move-to-main for it, then start it again."))
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
+        raw_cfg_args = [str(a) for a in (cfg.get("args") or [])]
+        cfg_spec = raw_cfg_args[raw_cfg_args.index("--spec") + 1] if "--spec" in raw_cfg_args[:-1] else None
         args = qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
         if "--mtp" in args and "--spec-min-p" in args:
             # The Qwen4 sidecar supplies its default after user_args were applied. Restore only this explicit choice;
@@ -4391,6 +4431,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             choices = [g for g in user_args.groups(user_args.capture(cfg)) if user_args.flag_of(g) == "--spec-min-p" and len(g) == 2]
             if choices:
                 args = user_args.merge(args, choices[-1])
+        final_spec = args[args.index("--spec") + 1] if "--spec" in args[:-1] else None
+        if announce and cfg_spec is not None and final_spec is not None and cfg_spec != final_spec:
+            # #10626: make derived --spec precedence visible in server.log so hand-edits to args aren't silently dropped.
+            src = (f"drafting={cfg.get('drafting')}" if "--draft" in args
+                   else (f"qwen4_mtp_spec={cfg.get('qwen4_mtp_spec')}" if cfg.get("qwen4_mtp_spec") is not None else "drafting"))
+            print(f"[strata] note: config args has --spec {cfg_spec}, overridden to --spec {final_spec} by {src} "
+                  "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
         return args
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
@@ -9930,6 +9977,8 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            if req.get("grammar") is not None:                # #10623: native engines have no GBNF grammar decoder; refuse loudly instead of silently generating unconstrained text
+                raise ValueError("grammar is not supported; use response_format with json_object or json_schema instead")
             ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
                 raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
