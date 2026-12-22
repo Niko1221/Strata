@@ -434,7 +434,7 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
-static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
+static int g_bw_device = -1;  // Only the device that passed k_bw_feat may use the sm_120a grouped kernels.
 static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
@@ -451,7 +451,7 @@ void set_grouped_dp4a(int mode) { g_grouped_dp4a = mode; }
 void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
 void set_bw_experts(bool on) {
-    g_bw_on = 0;
+    g_bw_device = -1;
     if (!on) return;
 #if !defined(STRATA_USE_HIP)
     int dev = 0, major = 0, minor = 0, flag = 0;
@@ -469,7 +469,7 @@ void set_bw_experts(bool on) {
     }
     std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
     if (flag != 1) return;
-    g_bw_on = 1;
+    g_bw_device = dev;
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
