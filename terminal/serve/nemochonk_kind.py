@@ -40,9 +40,14 @@ EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
 #: the id that ends a reply: </s> 2
 END_TEXTS = ("</s>",)
-#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact; the long spellings are the model card's)
-MODEL_IDS = ("nemochonk", "nemochonk-ultra", "nemochonk-compact", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
-             "nemochonk-nano-95b-a7b-preview")
+#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact / nemochonk-gsq-2.75 / 3.0 / 3.25; the long spellings are the model card's)
+MODEL_IDS = (
+    "nemochonk", "nemochonk-ultra", "nemochonk-compact",
+    "nemochonk-gsq-2.75", "nemochonk-gsq-3.0", "nemochonk-gsq-3.25",
+    "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+    "nemochonk-nano-95b-a7b-gsq-rco-2.75", "nemochonk-nano-95b-a7b-gsq-rco-3.0", "nemochonk-nano-95b-a7b-gsq-rco-3.25",
+    "nemochonk-nano-95b-a7b-preview",
+)
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent).  min_p is NOT here: the card's own sampling uses it.
 REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B engine",
            "logit_bias": "logit_bias: not supported by the NemoChonk-Nano-95B-A7B engine",
@@ -164,13 +169,18 @@ def _vision_device_cfg(cfg: dict) -> str:
     return str(cfg.get("nemochonk_vision_device") or cfg.get("vision_device") or "").strip().lower()
 
 
+def _is_ncx_model(model: str) -> bool:
+    """True when `model` runs on the unified `ncx` pack runtime (`.strata` packs or GSQ-RCO `.gguf` builds); False for legacy community GGUF / safetensors."""
+    return model.lower().endswith(".strata") or nemochonk_family.is_gsqrco_path(model)
+
+
 def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
-    """For one of our `.strata` packs (the ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
+    """For our `.strata` packs and GSQ-RCO `.gguf` builds (the unified ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
     and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` / `vision_device` = cpu | gpu) and a key that is
-    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A community GGUF
+    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A legacy community GGUF
     (the PR engine) is untouched.  `nemochonk_tier` is not a flag: ncx plans the tiers by itself (nemochonk_fit.PACK_ENGINE_FLAGS), the key is the plan's word for the app and the status."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-    if not model.lower().endswith(".strata"):
+    if not _is_ncx_model(model):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
     if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
@@ -335,7 +345,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     `--vram-reserve-gb` is the person's number in GiB, nothing else."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
     reserve_mib = person_vram_reserve_mib(cfg, mine)
-    if not model.lower().endswith(".strata"):
+    if not _is_ncx_model(model):
         if str(cfg.get("backend") or "").lower() != "metal" and reserve_mib and "--vram-reserve-gb" not in args:
             return [*args, ENGINE_FLAGS_GGUF_RESERVE, f"{reserve_mib / 1024.0:g}"]
         return args
@@ -352,8 +362,9 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
+            embd_ram = nemochonk_fit.embd_ram_gib(build)
             gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
-                                                  extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
+                                                  extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
@@ -424,7 +435,7 @@ def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None)
         if backend == "metal" or cfg.get("mtp") is False or cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) or "--dmtp5" in args:
             return ""
         model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-        if not model.lower().endswith(".strata"):
+        if not _is_ncx_model(model):
             return ""
         unified = _amd_apu(cfg) or bool(cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma"))
         amd = backend in ("hip", "rocm")
