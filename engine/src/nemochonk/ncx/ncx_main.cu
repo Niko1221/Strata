@@ -456,6 +456,7 @@ struct Engine {
     QLin lm_head;
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
+    const uint8_t* emb_ptr = nullptr;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
     uint8_t *h_emb_raw = nullptr, *d_emb_raw = nullptr;
     size_t emb_row_bytes = 0;
@@ -1238,7 +1239,7 @@ struct Engine {
     }
 
     void embed_rows(const int* ids, int T) {
-        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_ptr + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
         if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
@@ -1593,7 +1594,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     embed_t = need("tok_embeddings.weight");
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
-    emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
+    {
+        const bool copy_emb = (pack.map == nullptr) || (std::getenv("NCX_EMB_COPY") && std::atoi(std::getenv("NCX_EMB_COPY")) != 0);
+        if (copy_emb) {
+            emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
+            emb_ptr = emb_host.data();
+        } else {
+            emb_ptr = pack.map + embed_t->off;
+            ncx_prefetch_mmap(emb_ptr, embed_t->bytes);
+        }
+    }
     CK(cudaMallocHost(&h_emb_raw, (size_t)std::max(tmax, pp_max) * emb_row_bytes));
     lm_head = up_q("output.weight", VOCAB, H);
     final_norm = up_bf16("norm.weight", 1, H);
@@ -2317,59 +2327,155 @@ void Engine::setup_experts() {
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
-            // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
+            // Select experts in priority ram_order, then sort selected experts by ascending file offset so disk reads and RAM writes
+            // coalesce into large sequential pread() spans; on Linux, populate 2 MiB THP pages in parallel across 16 threads before cudaHostRegister.
             uint8_t* pin = nullptr;
             bool pin_mapped = false;
+            bool pin_mmap_reg = false;
+            size_t pin_mmap_sz = 0;
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
-            for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
+            struct ReadSpan { uint64_t dst_off; uint64_t file_off; uint64_t len; };
+            std::vector<ReadSpan> spans;
+            double t_read_s = 0.0, t_pin_s = 0.0;
+            auto build_plan = [&]() {
                 offsets.assign(total_experts, -1);
                 pinned.clear();
+                spans.clear();
                 off = 0;
                 for (int g : ram_order) {
                     if (off + pack.experts[(size_t)g].bytes > budget) break;
-                    offsets[(size_t)g] = (int64_t)off;
                     off += pack.experts[(size_t)g].bytes;
                     pinned.push_back(g);
                 }
-                if (off == 0) break;
-                cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
-                if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
-                (void)cudaGetLastError();
-                pin = nullptr;
-                alloc_rc = cudaMallocHost(&pin, (size_t)off);
-                if (alloc_rc == cudaSuccess) { pin_mapped = false; break; }
-                if (pin) { (void)cudaFreeHost(pin); pin = nullptr; }
-                (void)cudaGetLastError();
-                std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
-                             off / 1073741824.0, cudaGetErrorString(alloc_rc));
-                budget = (off * 3) / 4;
-            }
-            if (!pin) {
-                std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
-            } else {
+                if (off == 0) return;
+                std::sort(pinned.begin(), pinned.end(), [&](int a, int b) {
+                    return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                });
+                off = 0;
+                constexpr uint64_t MAX_SPAN = 64ull << 20;
+                for (int g : pinned) {
+                    const ncx::Expert& x = pack.experts[(size_t)g];
+                    offsets[(size_t)g] = (int64_t)off;
+                    if (!spans.empty() && spans.back().file_off + spans.back().len == x.off &&
+                        spans.back().dst_off + spans.back().len == off &&
+                        spans.back().len + x.bytes <= MAX_SPAN) {
+                        spans.back().len += x.bytes;
+                    } else {
+                        spans.push_back(ReadSpan{off, x.off, x.bytes});
+                    }
+                    off += x.bytes;
+                }
+            };
+            auto parallel_read = [&](uint8_t* dst) -> bool {
                 std::atomic<bool> read_ok{true};
-                const int nth = 16;
+                std::atomic<size_t> next_sp{0};
+                const int nth = (int)std::min<size_t>(16, std::max<size_t>(1, spans.size()));
                 std::vector<std::thread> th;
-                th.reserve(nth);
+                th.reserve((size_t)nth);
                 for (int t = 0; t < nth; ++t)
-                    th.emplace_back([&, t]() {
-                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                            if (!read_ok.load(std::memory_order_relaxed)) break;
-                            const int g = pinned[i];
-                            const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_all(pin + offsets[(size_t)g], x.off, x.bytes)) {
+                    th.emplace_back([&]() {
+                        while (read_ok.load(std::memory_order_relaxed)) {
+                            const size_t si = next_sp.fetch_add(1, std::memory_order_relaxed);
+                            if (si >= spans.size()) break;
+                            const ReadSpan& sp = spans[si];
+                            if (!pack.pread_all(dst + sp.dst_off, sp.file_off, sp.len)) {
                                 read_ok.store(false, std::memory_order_relaxed);
                                 break;
                             }
                         }
                     });
                 for (auto& x : th) x.join();
-                if (!read_ok.load()) {
+                return read_ok.load();
+            };
+            bool read_done = false;
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+            const bool use_fast_thp = !std::getenv("NCX_PIN_THP") || std::atoi(std::getenv("NCX_PIN_THP")) != 0;
+            if (use_fast_thp) {
+                build_plan();
+                if (off > 0) {
+                    constexpr size_t HPG = 2ull << 20;
+                    const size_t alloc_sz = ((size_t)off + HPG - 1) & ~(HPG - 1);
+                    void* raw = mmap(nullptr, alloc_sz + HPG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (raw != MAP_FAILED) {
+                        const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+                        const uintptr_t aligned = (addr + HPG - 1) & ~(HPG - 1);
+                        if (aligned > addr) (void)munmap(raw, aligned - addr);
+                        const size_t tail = (addr + alloc_sz + HPG) - (aligned + alloc_sz);
+                        if (tail > 0) (void)munmap(reinterpret_cast<void*>(aligned + alloc_sz), tail);
+#ifdef MADV_HUGEPAGE
+                        (void)madvise(reinterpret_cast<void*>(aligned), alloc_sz, MADV_HUGEPAGE);
+#endif
+                        uint8_t* cand = reinterpret_cast<uint8_t*>(aligned);
+                        const double tr0 = now_s();
+                        if (parallel_read(cand)) {
+                            t_read_s = now_s() - tr0;
+                            const double tp0 = now_s();
+                            const unsigned int reg_flags = acfg.direct_pin ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+                            cudaError_t rrc = cudaHostRegister(cand, alloc_sz, reg_flags);
+                            if (rrc != cudaSuccess && acfg.direct_pin) {
+                                (void)cudaGetLastError();
+                                rrc = cudaHostRegister(cand, alloc_sz, cudaHostRegisterDefault);
+                            } else if (rrc == cudaSuccess && acfg.direct_pin) {
+                                pin_mapped = true;
+                            }
+                            t_pin_s = now_s() - tp0;
+                            if (rrc == cudaSuccess) {
+                                pin = cand;
+                                pin_mmap_reg = true;
+                                pin_mmap_sz = alloc_sz;
+                                read_done = true;
+                            } else {
+                                (void)cudaGetLastError();
+                                std::fprintf(stderr, "[ncx] THP cudaHostRegister %.2f GiB failed (%s); falling back to cudaMallocHost\n",
+                                             off / 1073741824.0, cudaGetErrorString(rrc));
+                                (void)munmap(cand, alloc_sz);
+                            }
+                        } else {
+                            (void)munmap(cand, alloc_sz);
+                        }
+                    }
+                }
+            }
+#endif
+            if (!pin) {
+                for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
+                    build_plan();
+                    if (off == 0) break;
+                    const double tp0 = now_s();
+                    cudaError_t alloc_rc = cudaErrorMemoryAllocation;
+                    if (acfg.direct_pin) {
+                        alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
+                        if (alloc_rc == cudaSuccess) { pin_mapped = true; t_pin_s = now_s() - tp0; break; }
+                        (void)cudaGetLastError();
+                        pin = nullptr;
+                    }
+                    alloc_rc = cudaMallocHost(&pin, (size_t)off);
+                    if (alloc_rc == cudaSuccess) { pin_mapped = false; t_pin_s = now_s() - tp0; break; }
+                    if (pin) { (void)cudaFreeHost(pin); pin = nullptr; }
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
+                                 off / 1073741824.0, cudaGetErrorString(alloc_rc));
+                    budget = (off * 3) / 4;
+                }
+            }
+            if (!pin) {
+                std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
+            } else {
+                const double tr0 = now_s();
+                const bool ok = read_done ? true : parallel_read(pin);
+                if (!read_done) t_read_s = now_s() - tr0;
+                if (!ok) {
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+                    if (pin_mmap_reg) { (void)cudaHostUnregister(pin); (void)munmap(pin, pin_mmap_sz); }
+                    else
+#endif
                     (void)cudaFreeHost(pin);
                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
                 } else {
+                    std::fprintf(stderr, "[ncx] pinned RAM loaded: %.2f GiB (%zu sequential spans, read %.2fs, pin %.2fs%s)\n",
+                                 off / 1073741824.0, spans.size(), t_read_s, t_pin_s, pin_mmap_reg ? ", 2M THP" : "");
                     tier.h_pin = pin;
                     tier.pin_off.swap(offsets);
                     tier.pin_bytes = off;
