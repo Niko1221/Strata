@@ -242,14 +242,26 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
     for (int k = 0; k < 8; ++k) dst[k] = cvt_out<OutT>(v[k]);
 }
 
+#if defined(STRATA_USE_HIP)
+namespace hipiq {
+bool launch_decode_r4_bf16(int code, const uint8_t* src, int rows, int cols, __nv_bfloat16* out, cudaStream_t st);
+bool launch_decode_r4_f32(int code, const uint8_t* src, int rows, int cols, float* out, cudaStream_t st);
+}
+#else
 #include "ncx_iq_repack.cuh"
 #include "ncx_iq_trunk.cuh"
+#endif
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                         __nv_bfloat16* out, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    if (!fwht && (cols & 255) == 0 && hipiq::launch_decode_r4_bf16(code, src, rows, cols, out, st)) return;
+#endif
     if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
         const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+#if !defined(STRATA_USE_HIP)
         if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__nv_bfloat16>(code, src, n_sb, out, st); return; }
+#endif
         k_decode_iq_mat<__nv_bfloat16><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
         return;
     }
@@ -257,14 +269,20 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
 }
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                        float* out, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    if (!fwht && (cols & 255) == 0 && hipiq::launch_decode_r4_f32(code, src, rows, cols, out, st)) return;
+#endif
     if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
         const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+#if !defined(STRATA_USE_HIP)
         if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<float>(code, src, n_sb, out, st); return; }
+#endif
         k_decode_iq_mat<float><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
         return;
     }
     k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
+#if !defined(STRATA_USE_HIP)
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
     const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
     if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }
@@ -273,6 +291,7 @@ void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return launch_repack_iq_to_r4_impl(src_code, src, dst, total_blocks, st);
 }
+#endif
 
 // ------------------------------------------------------------------------------------------------
 __global__ void k_gather_embed(const __nv_bfloat16* __restrict__ table, const int* __restrict__ ids, int T, int H,
@@ -658,7 +677,17 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_iq_repack.cuh"
+#include "ncx_hip_iq.cuh"
+void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
+int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
+int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
+    return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);
+}
+#else
 #include "ncx_iq_experts.cuh"
+#endif
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
@@ -746,11 +775,17 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
     if (g_gguf_iq_experts) {
+#if defined(STRATA_USE_HIP)
+        if (hipiq::try_launch_expert_pairs_iq_hip(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, st, g_expert_mode, g_cur_T)) {
+            return;
+        }
+#else
         static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
         if (!iq_fp32 && sc.aq != nullptr) {
             iqexp::launch_iq_experts(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, st);
             return;
         }
+#endif
         if (g_expert_mode != 2) {
             k_expert_iq_w1<<<dim3(4096 / 16, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, sc.h);
         }
@@ -2012,29 +2047,44 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
 
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                          bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
+    if (hip_iq_on) {
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+    }
+#else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
+#endif
     k_gemv_iq<__nv_bfloat16><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, act ? 1 : 0, cs, y);
 }
 
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                         float* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
+    if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+#else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
         return;
     }
+#endif
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
 }
 
+#if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
+#endif
 
 __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                               const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
