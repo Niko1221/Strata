@@ -106,7 +106,13 @@
 #include "strata/core/weights.hpp"
 #include "strata/core/pf_alias.hpp"
 #include "strata/execution/engine_builder.hpp"
+#include "strata/execution/qwen4_engine.hpp"
 #include "strata/models/qwen4/descriptor.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../backends/metal/provider.hpp"
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#include "../backends/hip/provider.hpp"
+#endif
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -6195,6 +6201,13 @@ int main(int argc, char** argv) {
                 for (size_t si = 0; si < model.size(); ++si) {
                     for (const auto& t : model.shard(si).tensors()) {
                         if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
+                            strata::quant::nvfp4_layer_is_sensitive(t.name)) {
+                            std::fprintf(stderr,
+                                         "strata generate: --native %s: sensitive tensor %s must not be NVFP4\n",
+                                         o.native_preset.c_str(), t.name.c_str());
+                            return 2;
+                        }
+                        if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
                             strata::quant::nvfp4_layer_eligible(t.name)) {
                             any_nvfp4_exp = true;
                             size_t is_shard = 0;
@@ -6575,22 +6588,69 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& resolved_policy = *config;
+    strata::execution::CompiledEngine compiled_engine{};
     {
         strata::execution::Backend active_backend = strata::execution::Backend::cuda;
         int reported_cc = 0;
+        std::optional<strata::backends::ProviderContract> active_provider;
 #if defined(STRATA_GPU_METAL)
         active_backend = strata::execution::Backend::metal;
+        strata::metal_provider::DeviceSnapshot msnap{};
+        msnap.chip_name = "apple-silicon";
+        msnap.gpu_cores = 1;
+        msnap.phys_bytes = 16ull << 30;
+        msnap.working_set_bytes = 12ull << 30;
+        active_provider.emplace(strata::metal_provider::to_provider_contract(msnap));
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         active_backend = strata::execution::Backend::hip;
-#elif !defined(CUDART_VERSION)
-        active_backend = strata::execution::Backend::cpu;
-#else
+        strata::hip_provider::DeviceSnapshot hsnap{};
         cudaDeviceProp bld_dp{};
         if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
-            reported_cc = 10 * bld_dp.major + bld_dp.minor;
+            hsnap.gcn_arch = bld_dp.gcnArchName;
+            hsnap.name = bld_dp.name;
+            hsnap.processors = bld_dp.multiProcessorCount;
+            hsnap.warp_size = bld_dp.warpSize;
+            hsnap.memory_bytes = bld_dp.totalGlobalMem;
+            hsnap.integrated = (bld_dp.integrated != 0);
+            hsnap.reported_code = 100 * bld_dp.major + bld_dp.minor;
+            hsnap.shared_per_block = bld_dp.sharedMemPerBlock;
+            reported_cc = hsnap.reported_code;
         } else {
             (void) cudaGetLastError();
         }
+        active_provider.emplace(strata::hip_provider::to_provider_contract(hsnap));
+#elif !defined(CUDART_VERSION)
+        active_backend = strata::execution::Backend::cpu;
+        active_provider.emplace(strata::backends::ProviderContract{
+            strata::execution::Backend::cpu,
+            {
+                strata::execution::DeviceCapabilities{strata::execution::Backend::cpu, 0, {}, true},
+                "cpu", 0, 0, 0, 0, false, strata::backends::OptimizationTier::portable, {}
+            },
+            strata::backends::make_operations(
+                true, true, true, true, true, true,
+                strata::backends::OptimizationTier::portable,
+                strata::execution::Quality::bitwise, true)
+        });
+#else
+        cudaDeviceProp bld_dp{};
+        strata::execution::DeviceLimits dlim{};
+        if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
+            reported_cc = 10 * bld_dp.major + bld_dp.minor;
+            dlim.processors = bld_dp.multiProcessorCount;
+            dlim.warps_per_processor = bld_dp.maxThreadsPerMultiProcessor / 32;
+            dlim.shared_per_processor = bld_dp.sharedMemPerMultiprocessor;
+            dlim.shared_per_block = bld_dp.sharedMemPerBlock;
+            dlim.l2_bytes = static_cast<std::size_t>(bld_dp.l2CacheSize);
+            dlim.memory_bytes = bld_dp.totalGlobalMem;
+            dlim.graph_threads = bld_dp.maxThreadsPerBlock;
+        } else {
+            (void) cudaGetLastError();
+        }
+        const strata::execution::DeviceCapabilities dev_caps{
+            strata::execution::Backend::cuda, reported_cc, dlim, false};
+        const auto cprof = strata::cuda_provider::snapshot(dev_caps, {false, 0});
+        active_provider.emplace(strata::cuda_provider::to_provider_contract(cprof));
 #endif
         const bool all_res_hint = placement.eligible();
         const auto quality = resolved_policy.prepared.exact() ? strata::execution::Quality::bitwise
@@ -6624,65 +6684,84 @@ int main(int argc, char** argv) {
         bcfg.paired_q8 = resolved_policy.paired_q8;
         bcfg.reported_device_code = reported_cc;
 
-        strata::execution::EngineBuilder builder;
-        builder.with_contract(contract).with_scheduler(bcfg);
+        std::vector<strata::execution::SettingKV> kv_settings;
+        const char* pf_env = environment.get("STRATA_PREFILL_NVFP4");
+        if (pf_env && pf_env[0] != '\0') {
+            kv_settings.push_back({"STRATA_PREFILL_NVFP4", pf_env});
+        }
+        const char* dp_env = environment.get("STRATA_PF_DENSE_FP4");
+        if (dp_env && dp_env[0] != '\0') {
+            kv_settings.push_back({"STRATA_PF_DENSE_FP4", dp_env});
+        }
+
+        const auto& lay_b = strata::kernels::cpu::expert_layout();
+        const int kNvfp4Type = static_cast<int>(strata::quant::Type::NVFP4);
+        std::vector<strata::execution::LayerWeightFact> layer_facts;
+        if (lay_b.native) {
+            layer_facts.reserve(lay_b.fmt.size());
+            for (std::size_t li = 0; li < lay_b.fmt.size(); ++li) {
+                const auto& f = lay_b.fmt[li];
+                strata::execution::LayerWeightFact lf{};
+                lf.layer_index = static_cast<int>(li);
+                lf.gate_up_type = f.gu_type;
+                lf.down_type = f.d_type;
+                lf.gu_row_bytes = static_cast<int>(f.gu_row);
+                lf.down_row_bytes = static_cast<int>(f.d_row);
+                lf.up_off = f.up_off;
+                lf.down_off = f.down_off;
+                lf.tail_off = f.tail_off;
+                lf.blob_bytes = static_cast<std::size_t>(lay_b.blob_bytes(static_cast<int64_t>(li)));
+                const bool is_nv = (f.gu_type == kNvfp4Type || f.d_type == kNvfp4Type);
+                if (is_nv) {
+                    lf.scale_layout = (f.tail_off != 0) ? strata::quant::Nvfp4ScaleLayout::blob_tail_16b
+                                                        : strata::quant::Nvfp4ScaleLayout::inline_block;
+                    lf.calibration_state = nvfp4_invalid_input_scale
+                                               ? strata::quant::CalibrationState::invalid
+                                               : (nvfp4_has_input_scale
+                                                      ? strata::quant::CalibrationState::valid
+                                                      : strata::quant::CalibrationState::absent);
+                }
+                lf.had_gu = f.had_gu;
+                lf.had_down = f.had_d;
+                lf.had_block = (f.had_block != 0);
+                lf.fused_int8_supported = true;
+                layer_facts.push_back(lf);
+            }
+        }
+
+        strata::execution::EngineSpec spec{};
+        spec.settings = {kv_settings.data(), kv_settings.size()};
+        spec.provider = active_provider ? &*active_provider : nullptr;
         const bool is_qwen4_geo = kv_geometry.n_embd == 2048 && kv_geometry.n_ff == 512 &&
                                   kv_geometry.n_layers == 40 && kv_geometry.n_expert == 256;
         if (is_qwen4_geo) {
-            builder.with_model(strata::models::qwen4::kDescriptor);
+            spec.model = strata::models::qwen4::kDescriptor;
         }
-        const auto& lay_b = strata::kernels::cpu::expert_layout();
-        const int kNvfp4Type = static_cast<int>(strata::quant::Type::NVFP4);
-        bool saw_nvfp4 = false;
-        int nv_gu = -1, nv_dn = -1;
-        bool nv_all_tail = true;
+        spec.contract = contract;
+        spec.scheduler = bcfg;
+        spec.layers = {layer_facts.data(), layer_facts.size()};
+        spec.native_pack = lay_b.native;
+        spec.fp4_tc_runnable = strata::prefill::fp4_tc::available();
         if (lay_b.native) {
-            for (const auto& f : lay_b.fmt) {
-                if (f.gu_type == kNvfp4Type || f.d_type == kNvfp4Type) {
-                    if (!saw_nvfp4) {
-                        nv_gu = f.gu_type;
-                        nv_dn = f.d_type;
-                        saw_nvfp4 = true;
-                    }
-                    if (f.tail_off == 0) nv_all_tail = false;
-                }
-            }
+            spec.has_moe_geometry = true;
+            spec.moe_top_k = kv_geometry.n_expert_used;
+            spec.moe_hidden_dim = kv_geometry.n_embd;
+            spec.moe_intermediate_dim = kv_geometry.n_ff;
+            spec.moe_num_experts = kv_geometry.n_expert;
         }
-        if (saw_nvfp4) {
-            strata::operations::MoEBlockDesc moe_desc{};
-            moe_desc.rows = strata::kernels::kVerifyMaxT;
-            moe_desc.geometry = {kv_geometry.n_expert_used, kv_geometry.n_embd, kv_geometry.n_ff};
-            moe_desc.gate_up_type = nv_gu;
-            moe_desc.down_type = nv_dn;
-            moe_desc.num_experts = kv_geometry.n_expert;
-            moe_desc.shared = {true, true, 0, 0, 0};
-            moe_desc.all_resident = all_res_hint;
-            moe_desc.contract = contract.numerical;
-            strata::execution::Nvfp4WeightConfig nv_cfg{};
-            nv_cfg.enabled = true;
-            nv_cfg.gate_up_type = nv_gu;
-            nv_cfg.down_type = nv_dn;
-            nv_cfg.has_scale_tail = nv_all_tail;
-            nv_cfg.has_input_scale = nvfp4_has_input_scale;
-            nv_cfg.input_scale_valid = !nvfp4_invalid_input_scale;
-            nv_cfg.fp4_tc_available = strata::prefill::fp4_tc::available();
-            const char* pf_env = environment.get("STRATA_PREFILL_NVFP4");
-            if (pf_env && std::strcmp(pf_env, "w4a4") == 0) {
-                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::w4a4;
-            } else if (pf_env && pf_env[0] != '\0' && std::strcmp(pf_env, "w4a8") != 0) {
-                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::fp16_reference;
-            } else {
-                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::w4a8;
-            }
-            builder.with_moe(moe_desc).with_nvfp4(nv_cfg);
-        }
-        const auto built = builder.build();
-        if (!built) {
-            std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", built.reason);
+
+        compiled_engine = strata::execution::compile_engine(spec);
+        if (!compiled_engine) {
+            std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", compiled_engine.reason);
             return 2;
         }
-        if (built.plan.nvfp4.enabled && built.plan.nvfp4.degraded_to_w4a8) {
-            strata::prefill::fp4_tc::set_model_has_input_scale(false);
+        for (const auto& note : compiled_engine.notices) {
+            if (note.severity == strata::execution::NoticeSeverity::warning && note.layer_index == 0) {
+                std::fprintf(stderr, "strata generate: [%s] %s\n", note.code, note.message);
+            }
+        }
+        if (compiled_engine.any_nvfp4) {
+            strata::prefill::fp4_tc::set_model_has_input_scale(compiled_engine.all_layers_have_valid_input_scale);
         }
     }
     const int reference_slots = resolved_policy.memory.reference_slots;
@@ -16527,7 +16606,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
-        strata::prefill::Prefill sp(resolved_policy);
+        strata::prefill::Prefill sp(compiled_engine);
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;
@@ -17314,6 +17393,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                st.sp.bind_compiled_engine(compiled_engine);
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -36309,7 +36389,7 @@ int main(int argc, char** argv) {
     // then starts at the last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
-    strata::prefill::Prefill prefill(resolved_policy);
+    strata::prefill::Prefill prefill(compiled_engine);
     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)

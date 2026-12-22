@@ -2120,6 +2120,12 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
+bool Prefill::compiled_nvfp4_w4a4_for(int layer) const noexcept {
+    if (!compiled_engine_.ok()) return fp4_tc::wanted();
+    const auto* pp = compiled_engine_.prefill_for(layer);
+    if (pp == nullptr) return false;
+    return pp->kind == execution::PrefillExpertKind::nvfp4_w4a4_tc && fp4_tc::wanted();
+}
 Prefill::~Prefill() {
     clear_taps();
     release();
@@ -7612,7 +7618,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_l) {
                         constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
                         const bool fp4_nat = fused_nat && !had_gu && !had_d && mmq_gt == kTypeNvfp4 &&
-                                             mmq_dt == kTypeNvfp4 && fp4_tc::wanted();
+                                             mmq_dt == kTypeNvfp4 && compiled_nvfp4_w4a4_for((int) l);
                         const bool fp8_nat = !fp4_nat && fused_nat && fp8_supported;
                         if (fp4_nat) {
                             if (static bool said_fp4 = false; !said_fp4) {
@@ -8516,7 +8522,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // split's helper also take (one rotation for both cards; `mixed` itself feeds the shared expert)
                         const float* xsrc = m.mixed;
                         constexpr int kTypeNvfp4Staged = (int) strata::quant::Type::NVFP4;
-                        const bool fz_fp4 = fz_staged && mmq_gt == kTypeNvfp4Staged && mmq_dt == kTypeNvfp4Staged && fp4_tc::wanted();
+                        const bool fz_fp4 = fz_staged && mmq_gt == kTypeNvfp4Staged && mmq_dt == kTypeNvfp4Staged &&
+                                            compiled_nvfp4_w4a4_for((int) l);
                         const bool fz_fp8 = !fz_fp4 && fz_staged && fp8_supported;
                         if (fz_staged) {
                             fz_staged_l = true;
@@ -11398,7 +11405,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
 #endif
         if (f.had_gu || f.had_d) return decline("Hadamard-folded layer");
         const bool fp4_ok = f.gu_type == (int) strata::quant::Type::NVFP4 &&
-                            f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
+                            f.d_type == (int) strata::quant::Type::NVFP4 && compiled_nvfp4_w4a4_for((int) l);
         const bool fp8_ok = !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
         const bool nat_ok = fused::native_supported(f.gu_type, f.d_type);
         if (!fp4_ok && !fp8_ok && !nat_ok) return decline("layer unsupported by fused experts");
@@ -11955,7 +11962,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             const auto& f = lay.fmt[(size_t) l];
             const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
             const bool fp4_l = f.gu_type == (int) strata::quant::Type::NVFP4 &&
-                               f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
+                               f.d_type == (int) strata::quant::Type::NVFP4 && compiled_nvfp4_w4a4_for((int) l);
             const bool fp8_l = !fp4_l && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
             if (fp4_l) fp4_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);
             else if (fp8_l) fp8_mxf_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);

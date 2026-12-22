@@ -9,7 +9,7 @@ namespace strata::prefill::dense_fp4_tc {
 bool built() { return false; }
 bool available() { return false; }
 bool enabled() { return false; }
-bool gemm_f16_nvfp4(const uint16_t*, const void*, float*, int64_t, int64_t, int64_t, int64_t, float, void*) {
+bool gemm_f16_nvfp4(const uint16_t*, const void*, float*, int64_t, int64_t, int64_t, int64_t, float, void*, float) {
     return false;
 }
 
