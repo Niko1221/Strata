@@ -826,6 +826,7 @@ version made it the default.
 | `STRATA_ADAPT_PROMPT_WARM` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_ADAPT_SIGNAL` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_ADAPT_ZERO_STALL` | on / off | NVIDIA and AMD, Intel Arc | - | - |
+| `STRATA_ATTN_LANECELL` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [RADEON_780M.md](RADEON_780M.md) |
 | `STRATA_ATTN_V3` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_BATCH_DF2_FUSED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_BATCH_GROUPS_AUTO` | number | Intel Arc | v0.2.16 | - |
