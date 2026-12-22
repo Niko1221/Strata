@@ -111,6 +111,9 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Muse Glimmer's `tokenizer.ggml.pre` is "llama4": llama.cpp maps it to the GPT4O rule and leaves ignore_merges OFF
+# (src/llama-vocab.cpp: the llama4 arm sets clean_spaces = false only), unlike the o200k names above.
+LLAMA4_PRES = ("llama4",)
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
 IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
@@ -206,7 +209,7 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "deepseek3"
     if p in ("tekken", "tekken-num3"):
         return "tekken"
-    if p in O200K_PRES:
+    if p in O200K_PRES or p in LLAMA4_PRES:
         return "o200k"
     return None
 

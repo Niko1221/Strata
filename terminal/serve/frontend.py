@@ -87,8 +87,19 @@ class ChatTemplate:
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
-        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
-        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
+        tool_format = _toolformat.tool_format(self.source)
+        self._muse_flat = None
+        if tool_format == "muse":
+            from serve import muse_dialect
+            # Muse emits {{ bos_token }} itself; its tokenizer does not auto-prepend it.
+            env.globals["bos_token"] = "<|begin_of_text|>"
+            flat = muse_dialect.flat_tool_template(self.source)
+            if flat is not None:
+                self._muse_flat = env.from_string(flat)
+        self._is_ling32 = tool_format == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_nemochonk = tool_format == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
+        self._is_muse = tool_format == "muse"            # Muse Glimmer: ATEM calls and `to=NAME` channel headers
+        self._muse_flat_warned = False
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         from serve import nemochonk_dialect as _nemochonk_dialect
@@ -138,8 +149,18 @@ class ChatTemplate:
                     kwargs["model_settings"] = settings
             text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
             return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        template = self.template
+        if self._is_muse and tools:
+            from serve import muse_dialect
+            if muse_dialect.flat_tools(tools):
+                if self._muse_flat is not None:
+                    template = self._muse_flat
+                elif not self._muse_flat_warned:
+                    self._muse_flat_warned = True
+                    LOGGER.warning("Muse flat-tool template adaptation did not match the pack template; "
+                                   "keeping its qualified examples (the model may repeat the namespace)")
+        return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                               **kwargs)
 
     _PROBE = "\u0001strata-probe\u0001"
 
@@ -275,6 +296,24 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": nemochonk_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_muse:                        # Muse Glimmer: ATEM calls in a `to=NAME` channel; tool results carry `name`
+            def muse_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
+                         for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "",
+                                   "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "name": f"strata_caps_call_{i}",
+                              "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<atem:invoke name="strata_caps_call_{i}">' in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in
+                                          ("strata_caps_call_0", "strata_caps_description", "<atem:function_calls>")),
+                    "supports_tool_calls": muse_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": False,   # the template allows one call per assistant message
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -342,6 +381,11 @@ def use_family(family: str | None) -> None:
     _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
     _NUMERIC_EFFORT = family == "deepseek41"
+    if family == "muse":                                     # Muse's template has no off switch; its levels are low / medium / high / xhigh
+        from serve import muse_dialect
+        _OFF_KWARGS = dict(muse_dialect.OFF_KWARGS)
+        EFFORT.update(muse_dialect.EFFORT)
+        return
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -380,6 +424,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "muse":
+        from serve import muse_dialect
+        return muse_dialect.effort_kwargs(value)
     if _FAMILY == "nemochonk":
         from serve import nemochonk_dialect
         return nemochonk_dialect.effort_kwargs(value)
@@ -883,11 +930,10 @@ def require_messages(messages: list) -> None:
 def _name_tool_results(messages: list[dict]) -> None:
     """Give each tool result the name of the function whose call it answers (#7051), while the call ids are still here.
 
-    Inkling's template writes the header `<|message_tool|>NAME<|content_text|>` from `message.name` (its fallback by
-    `tool_call_id` can never match: the ids are private to this conversion).  The calls are those of the assistant message
-    before the whole run of results; a result whose id matches no call, or more than one, stays unnamed.  Other families'
-    templates do not read a tool message's name, so only Inkling gets it (their renders stay as they were)."""
-    if _FAMILY != "inkling2":
+    Inkling and Muse write the tool header from `message.name`. A template fallback by `tool_call_id` cannot
+    match: ids are private to this conversion. The calls are those of the assistant message before the whole
+    run of results; a result whose id matches no call, or more than one, stays unnamed."""
+    if _FAMILY not in ("inkling2", "muse"):
         return
     for i, m in enumerate(messages):
         if m["role"] != "tool" or m.get("name"):
@@ -1882,9 +1928,13 @@ def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict
     `callable_tools` (Anthropic: the tools added in the conversation and the deferred ones as well, #5952): a name
     among them may be named too; "required" still picks from the prompt's own list."""
     kind, name = tool_choice_of(tool_choice)
-    names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
-    if kind == "named" and name not in names and any(
-            isinstance(t, dict) and t.get("name") == name for t in callable_tools or []):
+    def declared(t):
+        if not isinstance(t, dict):
+            return None
+        fn = t.get("function")
+        return (fn.get("name") if isinstance(fn, dict) else None) or t.get("name")
+    names = {n for t in tools or [] if (n := declared(t))}
+    if kind == "named" and name not in names and any(declared(t) == name for t in callable_tools or []):
         return CALL_START + f"\n<function={name}>\n"
     if kind in ("auto", "none"):
         return None
@@ -2586,6 +2636,7 @@ class OutputParser:
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._force_think_end = False   # server-injected </think> (reasoning_close_retry / wrap-up): never a quoted tag
+        self._special_think_tail: int | None = None   # distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
         self._reset_scan()
@@ -2901,7 +2952,10 @@ class OutputParser:
             if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
-                return after.lstrip().startswith("`")
+                after_s = after.lstrip()
+                if not self._final and after_s in ("`", "``"):
+                    return None                              # wait for a 3rd char so a ``` code fence opener is never taken for a closing single backtick
+                return after_s.startswith("`") and not after_s.startswith("```")
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
@@ -2913,6 +2967,11 @@ class OutputParser:
         # backtick right after text that closes the line's inline code, as in `` `this.sound.tearOff();` ``.
         if not after:
             return None
+        after_s = after.lstrip(" \t")
+        if not self._final and after_s in ("`", "``"):
+            return None                                      # hold 1-2 backticks so a ``` code fence arriving char-by-char matches full-chunk delivery
+        if after_s.startswith("```"):
+            return False                                     # a fenced code block right after </think> is the answer, never a closing inline/string quote
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
         # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
@@ -2959,7 +3018,9 @@ class OutputParser:
                         prefixed_open = True
                         break
         pair_closed = before in ('"', "'") and _count_unescaped(last, before) % 2 == 0 and prev and not prev.isspace()
-        code_closed = before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev and not prev.isspace()
+        code_closed = before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and (
+            (bool(prev) and not prev.isspace()) or (run == 2 and last.count("`") > run)
+        )
         if pair_closed or code_closed or (not prefixed_open and prev and not prev.isspace() and prev not in "([{<=:,;"):
             return False
         return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
@@ -3388,6 +3449,18 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         return self._feed()
 
+    def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
+        """Feed one decoded token; when `is_special=True` on a dedicated `</think>` token (e.g. Qwen4 248069),
+        close reasoning directly without running the text-quoting heuristic on that token."""
+        if not is_special or THINK_END not in piece:
+            return self.feed(piece)
+        prev = self._special_think_tail
+        self._special_think_tail = len(piece) - piece.index(THINK_END)
+        try:
+            return self.feed(piece)
+        finally:
+            self._special_think_tail = prev
+
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -3575,7 +3648,8 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = False if self._force_think_end else self._quoted_think_end(i)
+                is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
+                quoted = False if (self._force_think_end or is_special_end) else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
@@ -4178,6 +4252,73 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class MuseOutputParser(JsonOutputParser):
+    """The parser for Muse Glimmer: the template's channels write the reply as ` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`, with a tool call sent to the
+    tool's own name in ATEM spelling (serve/muse_dialect.py).  The reply opens its channel itself, so the base parser starts in content mode; a whole call is translated to the XML form
+    the base parser reads in recovery mode."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import muse_dialect
+        self._dialect = muse_dialect.MuseDialect(tools)
+        self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
+        self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
+        self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
+
+    def _is_string_parameter(self, name, key):
+        schema = self.schemas.get(self.aliases.get(name, name)) or {}
+        props = (schema.get("parameters") or {}).get("properties") or {}
+        return _declares(declared_type(props.get(key)), "string")
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside its `to=self` channel (the base parser's own state stays "content": the reasoning is a channel here)."""
+        return self._dialect.in_reasoning
+
+    @property
+    def channel_open(self) -> bool:
+        """The model is inside an open channel (reasoning or answer/commentary)."""
+        return self._dialect.state in ("reasoning", "content")
+
+    @property
+    def clean(self) -> bool:
+        """A safe place to close the reasoning channel: nothing held, and either between channels or inside
+        `to=self` with no partial tag/value waiting."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning")
+
+    @property
+    def force_open(self) -> bool:
+        """A forced call opens here: any channel boundary, the answer channel included (the base parser's own state
+        stays "content", so `clean` alone never allows it there).  Never in the middle of a call."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            elif kind == "literal":
+                out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
+            elif kind == "boundary":
+                self._reset_track()                                  # clear markdown fence state at EOM/EOT
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))                             # a held call / tag of the base parser is looked at on every feed
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_events(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_events("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the Inkling-2-Mini channel form gets InklingOutputParser; the XML form every Strata
@@ -4193,4 +4334,6 @@ def parser_for_template(source: str | None):
         return NemochonkOutputParser
     if fmt == "inkling2":
         return InklingOutputParser
+    if fmt == "muse":
+        return MuseOutputParser
     return JsonOutputParser if fmt == "json" else OutputParser

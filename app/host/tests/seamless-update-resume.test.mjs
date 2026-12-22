@@ -132,6 +132,12 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
   assert.match(native, /update-resume\.json/);
   assert.match(native, /maybeResumeAfterUpdate/);
   assert.match(native, /appUpdater\.download/);
+  assert.match(native, /appUpdater\.apply/);
+  // Non-seamless fallback branch must also unload app-managed instances before appUpdater.install(...)
+  const fallbackIdx = native.indexOf('appUpdater.install(');
+  assert.ok(fallbackIdx > 0, 'non-seamless fallback calls appUpdater.install');
+  const beforeInstall = native.slice(Math.max(0, fallbackIdx - 400), fallbackIdx);
+  assert.match(beforeInstall, /for\(const id of \[\.\.\.instances\.keys\(\)\]\)await unload\(id,true\);/, 'unloads app-managed instances before non-seamless appUpdater.install');
   assert.match(tauriUpdater, /"\/app-update\/download"/);
   assert.match(tauriUpdater, /"\/app-update\/apply"/);
 });

@@ -1,14 +1,26 @@
 ﻿# Hakua / Strata
 
-> A versão de teste `Strata-0.13.2-windows-x64-setup.exe` para Windows ainda não foi publicada.
+> A versão de teste `Strata-0.13.3-windows-x64-setup.exe` para Windows ainda não foi publicada.
 
 > **A Hakua 0.13.0 foi publicada como uma versão manual para Windows x64, sem assinatura, e o pacote All-Engines tudo-em-um 0.13.0a também.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Olá, sou a Hakua (はくあ), a guia de orelhas de gato desta variante do Strata com foco no Windows. Quer conversar localmente ou conectar um assistente de programação? Comece com um modelo que caiba na sua máquina.
+
+
+## Conheça a Nekomimi Hakua (猫耳はくあ) · Versão v0.13.3
+
+![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
+
+**Nekomimi Hakua (猫耳はくあ)** é a mascote com orelhas de gato e assistente de IA local do fork Hakua / Strata, projetada para extrair o limite físico de GPUs locais com kernels CUDA cleanroom.
+
+### Novidades da v0.13.3 (Merge 3-way Strata v0.2.38 + Otimizações)
+- **Merge 3-way do Strata v0.2.38 (motor 0.1.90)**: Incorpora `strata-glimmer`, proteção DP4A/softmax/SWA, GPU Vision sem cuBLAS e `strata update` mantendo 100% dos recursos próprios do Hakua.
+- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32**: **301,4 tok/s Prefill (2,21×)** e **93,9 tok/s Decode (2,04×)**.
+- **DSV4.1 DSE1 N-gram × mHC-Q8 GGUF único (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** e **cache estrito O(1) 4-way** integrados ao motor, CLI e GUI.
 
 ## Windows x64 · apenas instalação manual (sem assinatura)
 

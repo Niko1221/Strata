@@ -804,7 +804,7 @@ def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
     NemoChonk (ncx) never uses --layer-split (#10329)."""
-    if str(cfg.get("arch") or "").lower() == "nemochonk" or nemochonk_kind.is_nemochonk(cfg):
+    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer") or nemochonk_kind.is_nemochonk(cfg):
         return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
@@ -867,8 +867,8 @@ def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float 
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
-    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
-        # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
+    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text", "muse-glimmer"):
+        # Inkling-2-Mini and Muse-Glimmer support native 1..64 continuous batching (`--parallel 1..64`).
         if "--parallel" in args or "--batch" in args or "--slots" in args:
             return []
         n = cfg.get("parallel")

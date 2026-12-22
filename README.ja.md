@@ -1,8 +1,21 @@
 ﻿# Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> Windows 版の `Strata-0.13.2-windows-x64-setup.exe` は未公開のテスト候補です。
+> Windows 版の `Strata-0.13.3-windows-x64-setup.exe` は未公開のテスト候補です。
+
+
+## 猫耳はくあ（Nekomimi Hakua）について · v0.13.3 リリース
+
+![猫耳はくあ (Nekomimi Hakua)](docs/media/hakua-v0133-nekomimi-release.jpg)
+
+**猫耳はくあ（Nekomimi Hakua）** は、ローカル推論を「速く・賢く・手元で完結させる」ために生まれた Hakua / Strata フォークのマスコット＆パーソナル AI アシスタントです。白銀の猫耳とローカル GPU の物理限界を引き出すクリーンルーム CUDA / 研究プリミティブをトレードマークに、RTX 3080 + RTX 5060 Ti のようなコンシューマーマルチ GPU 環境でも 30B〜100B+ クラスのモデルを軽快に動かすことを目指しています。
+
+### v0.13.3 の主なアップデート（公式 Strata v0.2.38 3-way マージ＋独自最適化）
+- **公式 Strata v0.2.38 (engine 0.1.90) 3-way マージ**: 公式 `strata-glimmer`（Ampere/Ada/Blackwell/HIP/Metal/SYCL）、DP4A/softmax/SWA ハードニング、zero-cuBLAS GPU Vision、ATEM dialect 修正、single-pass `strata update` を統合しつつ、Hakua 独自機能（DeepSeek-V4.1-Flash-1214、Qwen3.8 Dense、Activation Steering、光円錐・Sinkhorn 二重確率行列研究プリミティブ）を完全維持。
+- **Muse-Glimmer Top-2 ゼロ同期 CUDA Graph & DB-TC32 最適化**: Top-2 スパース MoE の 52 回/tok 同期を撤廃し、CUDA Graph リプレイ・ダブルバッファ TC32 プリフィル・融合 Gate+Up / Down / QG / KV / PostFFN により実機 **Prefill `301.4 tok/s` (2.21×) / Decode `93.9 tok/s` (2.04×)** を達成。
+- **公式 `strata-glimmer` + Hakua `strata-muse-glimmer` 両対応 DSV4.1-1214 Engram (`--engram-corr` / `--dsv41-shard3`) & QSA インデクサー (`--qsa-index`)**: Muse ⇄ DSV4.1 両トークナイザ整合 `Q4D4 v2` マップ（Fast-path 97.7%）同梱の単一 GGUF v3 補正器と、光円錐 (`MuseCone`) 時間境界付き QSA スパース注意インデクサー (`MGQSA001`) を公式版 Muse (`strata-glimmer`) を含む Engine・CLI (`muse_kind.py`)・GUI (`glimmer.mjs` / `native-control.mjs`) へ完全結線。
+- **厳密最悪 O(1) 4-Way Set-Associative キャッシュ & Win32 ゼロシーク 64-bit I/O**: Qwen4 / Muse 共用 DSV4.1 Engram リーダーの tombstone ハングと fp16 サブノーマルバグを修正し、1 キャッシュライン完結の定数時間探索へ刷新。
 
 ## この版で使えるローカル機能
 
@@ -13,13 +26,13 @@
 
 ## Windows と Ubuntu の CUDA 版
 
-[Strata v0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) の Qwen4 更新をベースに、Hakua のモデル選択、GPU の割り当て、ローカルチャットを統合しています。アプリ、Terminal、Control、エンジンのリリース番号は共通です。
+[Strata v0.2.38](https://github.com/Niko1221/Strata/releases/tag/v0.2.38) の Qwen4 更新をベースに、Hakua のモデル選択、GPU の割り当て、ローカルチャットを統合しています。アプリ、Terminal、Control、エンジンのリリース番号は共通です。
 
 - 実行ファイルが扱えるモデルは `strata.exe --families` で確認します。Ubuntu では `./strata --families` です。
 - `--family` の後ろに一覧の名前を指定します。NemoChonk では GGUF が `nemochonk`、専用の .strata パックは `ncx` です。Qwen4 Lite には `--geometry` が `q4_lite` と表示されるビルドが必要です。
 - [Windows の導入方法](docs/HAKUA_INSTALL.md)、[対応モデル](docs/MODELS.md)、[複数 GPU の使い方](docs/MULTI_GPU.md)を参照してください。Windows 用の配布物にモデルの重みは含まれません。
 
-## Muse-Glimmer をローカルで試す（v0.13.2 CUDA 13.5 統合エンジン最適化）
+## Muse-Glimmer をローカルで試す（v0.13.3 CUDA 13.5 統合エンジン最適化）
 
 [12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) および [12月22日の最適化ログ](_docs/2026-12-22_muse-moe-opt_Gemini.md) に、統合 `strata.exe`（`sm_86` RTX 3080 + `sm_120` RTX 5060 Ti）へ組み込んだクリーンルーム CUDA 13.5 カーネル群と実測結果をまとめました：
 
@@ -30,6 +43,38 @@
 - **融合残差/RMSNorm (`STRATA_MUSE_FUSED_OPS=1`)、DSV4.1 DSE1 2-gram+3-gram (`STRATA_MUSE_DSE1_2GRAM=1`)、QSA + Julietta NN ドラフト (`STRATA_MUSE_QSA_DRAFT=1`)**。
 
 [実行手順](docs/MUSE_MOE4.md) に沿って、モデル一覧で Muse-Glimmer を選び、メインと補助の GPU を指定します。Q4_K の通常版と MoE-4 版を比較できます。日本語の計算問題では、復旧後にハッシュを確認した両モデルが「2」と答えました。以前にハッシュが変わったファイルは使わないでください。
+
+### Muse-Glimmer の MoE 化・CMoE Top-2 ベイク・DSV4.1 Engram & QSA 結線手順
+
+Dense 版の Muse-Glimmer 1.5 30B GGUF から、4-Expert MoE-4 / Top-2 CMoE 単体 GGUF、QSA インデクサー (`muse.qsa`)、および DSV4.1-1214 mHC-Q8 誤差補正 GGUF を構築する手順です（すべて `tools/` 配下のスクリプトで再現可能）：
+
+1. **Dense → MoE-4 分割（構造等価 4 エキスパート化）**:
+   ```powershell
+   py -3 tools/hakua/muse_moe4_split.py --input Muse-Glimmer-1.5-30B-Q4_K.gguf --output Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf
+   ```
+2. **CMoE 52 層 Top-2 ルーター蒸留 & 単体 GGUF ベイク (`expert_used_count=2`)**:
+   ```powershell
+   # 52 層ルーター・エキスパート再構成蒸留
+   py -3 tools/evolution/muse_cmoe_reorg_distill_52.py --model Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf --out-dir D:\Strata-Distill
+   # Top-2 ルーター重みを単体 GGUF へベイク（外部サイドカー不要・NTFS 非圧縮フォルダ推奨）
+   py -3 tools/evolution/bake_muse_top2_gguf.py --base Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf --router D:\Strata-Distill\cmoe_top2_52.pt --out D:\Strata-Baked\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf
+   ```
+3. **QSA スパース注意インデクサー (`muse.qsa`, `MGQSA001`) パック生成**:
+   ```powershell
+   py -3 tools/evolution/pack_muse_qsa.py --model Muse-Glimmer-1.5-30B-Q4_K.gguf --out muse.qsa
+   ```
+4. **両トークナイザ整合 `Q4D4 v2` マップ生成 & DSV4.1-1214 mHC-Q8 単体 GGUF 学習**:
+   ```powershell
+   # Muse-Glimmer ⇄ DeepSeek-V4.1-Flash-1214 両トークナイザ整合マップ (Fast-path 97.7%)
+   py -3 tools/evolution/build_muse_to_ds4_q4d4.py --muse-gguf Muse-Glimmer-1.5-30B-Q4_K.gguf --ds4-dir <DSV4.1_PACK_DIR> --out D:\Strata-Distill\muse_to_ds4_q4d4.bin
+   # 4-stream Sinkhorn-Knopp mHC-Q8 学習 & 単体 GGUF v3 (q4d4_map 同梱) 出力
+   py -3 tools/evolution/muse_train_dsv41_mhc_q8.py --q4d4-map D:\Strata-Distill\muse_to_ds4_q4d4.bin --dsv41-shard3 <DSV4.1_SHARD3_GGUF> --out-gguf D:\Strata-Distill\Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf
+   ```
+5. **統一エンジン (`strata.exe`) または公式 `strata-glimmer.exe` で実行（GUI/CLI 共通）**:
+   ```powershell
+   strata.exe --family muse-glimmer --model D:\Strata-Baked\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf --engram-corr D:\Strata-Distill\Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf --dsv41-shard3 <DSV4.1_SHARD3_GGUF> --qsa-index muse.qsa --serve
+   ```
+   GUI / CLI 環境変数経由では `STRATA_MUSE_ENGRAM_CORR_FILE`・`STRATA_MUSE_DSV41_SHARD3`・`STRATA_MUSE_QSA_INDEX` を設定するだけで自動結線されます。
 
 | 初期 Q4_K 開発版（QSA オフ） | 入力処理（トークン/秒） | 生成（トークン/秒） |
 | --- | ---: | ---: |
@@ -46,7 +91,7 @@ Ryzen 5 5500F、RTX 3080 と RTX 5060 Ti で QSA を有効にし、各課題を1
 
 [同一条件での計測結果](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
 
-[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパート（25.16B 活性パラメータ、15.24 GB Q4_K/トークン）を使います。RTX 3080 (760 GB/s) + RTX 5060 Ti (448 GB/s) のバッチ1 デコード理論帯域上限は `37.0–38.9 tok/s`（`25.7–27.0 ms`）であり、v0.13.2 の 1M コンテキスト（`READY 1048576`）実測では Pagoda プリフィル **`1,226.43 tok/s`（ベースライン比 4.57×）**・デコード **`27.99 tok/s`（+42%）**、π > 3.05 デコード **`32.08 tok/s`（+34%）**、ペリカン プリフィル **`664.45 tok/s`（2.35×）**・デコード最大 **`34.68 tok/s`（帯域上限の 93.7%）** に到達しています。
+[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパート（25.16B 活性パラメータ、15.24 GB Q4_K/トークン）を使います。RTX 3080 (760 GB/s) + RTX 5060 Ti (448 GB/s) のバッチ1 デコード理論帯域上限は `37.0–38.9 tok/s`（`25.7–27.0 ms`）であり、v0.13.3 の 1M コンテキスト（`READY 1048576`）実測では Pagoda プリフィル **`1,226.43 tok/s`（ベースライン比 4.57×）**・デコード **`27.99 tok/s`（+42%）**、π > 3.05 デコード **`32.08 tok/s`（+34%）**、ペリカン プリフィル **`664.45 tok/s`（2.35×）**・デコード最大 **`34.68 tok/s`（帯域上限の 93.7%）** に到達しています。
 
 入力と出力はトークン数、速度はトークン/秒です。入力処理に最初の予測を含め、生成速度は残りのトークン数を所要時間で割りました。モデル読み込みは除外しています。
 

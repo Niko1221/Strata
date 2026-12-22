@@ -1,14 +1,26 @@
 ﻿# Hakua / Strata
 
-> Windows 测试候选版本 `Strata-0.13.2-windows-x64-setup.exe` 尚未发布。
+> Windows 测试候选版本 `Strata-0.13.3-windows-x64-setup.exe` 尚未发布。
 
 > **Hakua 0.13.0 已作为未签名的 Windows x64 手动发布版发布，0.13.0a All-Engines 一体化包也已发布。**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 你好，我是猫耳向导 Hakua（はくあ）。这个 Strata 分支主要面向 Windows。无论是本地聊天还是接入编程助手，第一步都是选一个适合你电脑的模型。
+
+
+## 认识猫耳白娅（Nekomimi Hakua / 猫耳はくあ）· v0.13.3 发布
+
+![猫耳白娅 (Nekomimi Hakua)](docs/media/hakua-v0133-nekomimi-release.jpg)
+
+**猫耳白娅（Nekomimi Hakua / 猫耳はくあ）** 是 Hakua / Strata 分支的猫耳吉祥物与本地 AI 伙伴，致力于通过 100% 洁净室 CUDA 内核与多 GPU 物理极限优化，在消费级双卡（如 RTX 3080 + RTX 5060 Ti）上流畅运行 30B–100B+ 本地模型。
+
+### v0.13.3 核心更新（官方 Strata v0.2.38 三路合并 + 自研优化）
+- **官方 Strata v0.2.38 (engine 0.1.90) 三路合并**: 完整合入官方 `strata-glimmer`、DP4A/softmax/SWA 加固、零 cuBLAS GPU 视觉、ATEM 修正与单步 `strata update`，同时 100% 保留 Hakua 独有能力（DeepSeek-V4.1-Flash-1214、Qwen3.8 Dense、Activation Steering、光锥与 Sinkhorn 双随机矩阵研究原语）。
+- **Muse-Glimmer Top-2 零同步 CUDA Graph & 双缓冲 TC32**: 实测 **Prefill `301.4 tok/s` (2.21×) / Decode `93.9 tok/s` (2.04×)**。
+- **DSV4.1 DSE1 N-gram 层 × 4 流 mHC-Q8 单文件 GGUF (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** + **严格最坏 O(1) 四路组相联缓存**，已全链路接入引擎、CLI 与 GUI。
 
 ## Windows x64 · 仅限手动安装（未签名）
 

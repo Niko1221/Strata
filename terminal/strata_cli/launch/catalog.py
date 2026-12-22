@@ -32,7 +32,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "MUSE_GLIMMER_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "MUSE_GLIMMER_FAMILIES", "GLIMMER_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -608,6 +608,9 @@ class Catalog:
         if family == "nemochonk":
             from strata_control import nemochonk_family
             return list(nemochonk_family.CONTEXTS)
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            return list(glimmer_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
@@ -738,6 +741,10 @@ class Catalog:
                         from strata_control import nemochonk_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in nemochonk_family.FILES) / 1e9
+                    elif r.family == "glimmer":
+                        from strata_control import glimmer_family
+                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
+                                  if f.name in glimmer_family.FILE_BYTES) / 1e9
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
                         gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files

@@ -173,13 +173,14 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
-    "serve/server.py": 9,              # engine, vision, lifeline, Q36 help, strata-device, ldd, nvidia-smi, before_load and tokenizer export
+    "serve/server.py": 10,             # engine, vision, lifeline, Q36 help, strata-device, ldd, nvidia-smi, before_load and tokenizer export
     "strata_control/engine_component.py": 5,  # four hardware probes plus the quiet --families query (with and without --family)
     "strata_control/backends/dsv41.py": 1,    # optional packer (quiet_crash_env)
     "strata_cli/launch/inkling_pq2.py": 1,    # local Inkling launcher (quiet_crash_env)
     "strata_cli/muse_bench.py": 3,           # two device probes and a native generation (worker_environment)
     "strata_cli/muse_chat.py": 2,            # nvidia-smi and resident engine (worker_environment)
     "strata_cli/muse_dsv41.py": 2,           # pack-info and resident engine (worker_environment)
+    "strata_control/engine_update.py": 1,    # engine update helper (quiet_crash_env)
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given
@@ -219,9 +220,9 @@ STRATA_PROGRAMS = {
 OTHER_PROGRAMS = {
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
-    "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
+    "serve/telemetry.py": 4,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
     "strata_control/doctor.py": 1,
-    "serve/server_parts/engines.py": 1,      # nvidia-smi
+    "serve/server_parts/engines.py": 2,      # nvidia-smi & engine split helpers
     "strata_control/nvidia_pci.py": 2,       # nvidia-smi and isolated CUDA ordinal discovery
     "strata_cli/asr.py": 1,                 # pinned speech.exe, inherited CLI environment
     "strata_cli/tts.py": 1,                 # pinned speech.exe, inherited CLI environment

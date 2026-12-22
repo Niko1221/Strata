@@ -412,18 +412,31 @@ class ModelGate:
         return {"stopped": [m.to_dict() for m in self.stopped], "restarts": list(self.restarts)}
 
 
-def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[dict], None] | None = None, **kwargs) -> dict:
+def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[dict], None] | None = None,
+                       on_control_handoff: Callable[[dict], int | dict] | None = None, **kwargs) -> dict:
     """``updater.run_update`` with the gate attached, and the stopped models started again afterwards (also when the update failed or was refused
     after a model had been stopped).  Returns run_update's answer plus ``models`` and, if a model did not start again, exit code 8.
     Raises what run_update raises (Busy, Declined, a refused feed) after the models have had their chance to start again."""
     ctx.gate = gate
     ok, out, error, changed = False, None, None, False
     try:
-        out = updater.run_update(ctx, **kwargs)
+        out = updater.run_update(ctx, control_first_handoff=(on_control_handoff is not None), **kwargs)
         ok = out["exit_code"] == 0
         changed = any(r.get("changed") for r in out["results"])
         if show is not None:
             show(out)                                    # what the update did comes before the questions about the models
+        if out.get("control_handoff") and on_control_handoff is not None:
+            handed = on_control_handoff(out)
+            out["handed_off"] = True
+            if isinstance(handed, dict):
+                out["exit_code"] = int(handed.get("exit_code", 0))
+                extra_results = handed.get("results") or []
+                if extra_results:
+                    out["results"] = list(out["results"]) + [r for r in extra_results if r.get("component") != "control"]
+            else:
+                out["exit_code"] = int(handed)
+            ok = out["exit_code"] == 0
+            changed = changed or any(r.get("changed") for r in out["results"])
     except Exception as exc:                             # noqa: BLE001 - restarted below, then re-raised
         error = exc
     restarted = gate.finish(ok, changed) if gate.stopped else True
@@ -477,10 +490,64 @@ def summary(out: dict) -> str:
     return text
 
 
+def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], emit: Callable[[dict], None], *, feed: str | None) -> Callable[[dict], dict]:
+    """Run the engine portion of a monitor/TUI `run_flow` update under the newly installed Control in one pass."""
+    def handoff(out: dict) -> dict:
+        import os
+        import subprocess
+        import sys
+        from strata_cli import handover, update_cmd
+        info = out.get("control_handoff") or {}
+        ver = info.get("version") or "new"
+        say(f"Control {ver} installed; finishing engine update with Control {ver}...")
+        folder = updater.control_dir(ctx.components) / str(ver)
+        entry = folder / "strata.py"
+        if not entry.is_file():
+            return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
+                                                 "error": f"Control {ver} was installed, but its entry point is missing. Run `strata update` again."}]}
+        py = handover.bundled_python(folder)
+        interpreter = str(py) if py.is_file() else sys.executable
+        cmd = [interpreter, str(entry), "update", update_cmd.FLAG_AFTER_CONTROL_UPDATE, "--no-control", "--yes", "--output", "jsonl",
+               "--components-dir", str(ctx.components)]
+        if feed or ctx.source:
+            cmd += ["--feed", str(feed or ctx.source)]
+        env = handover._child_env(ctx.environ)
+        env[update_cmd.ENV_AFTER_CONTROL_UPDATE] = "1"
+        try:
+            done = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:
+            return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
+                                                 "error": f"Control {ver} was installed, but could not start automatically ({exc}). Run `strata update` again."}]}
+        final = None
+        for raw in (done.stdout or "").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if "results" in ev:
+                final = ev
+            elif ev.get("event"):
+                emit(ev)
+                if ev.get("event") == "phase" and ev.get("message"):
+                    say(str(ev["message"]))
+        if isinstance(final, dict):
+            return {"exit_code": int(final.get("exit_code", done.returncode)), "results": list(final.get("results") or [])}
+        return {"exit_code": done.returncode, "results": []}
+    return handoff
+
+
 def run_flow(*, ask, say, emit: Callable[[dict], None] = lambda event: None, allow_stop: bool = False, start_again: bool = False,
              feed: str | None = None, root=None, engine: bool = True, control: bool = True) -> dict:
     """The whole opt-in update for a screen that cannot print (the monitor) or a host (the app): build the context, attach the gate, run, start the
     models again.  Raises what the update raises (Declined, Busy, a refused feed): the caller shows ``str(exc)``."""
+    import os
+    from strata_cli import handover, update_cmd
     ctx = build_context(root, feed, emit)
     gate = ModelGate(ask=ask, say=say, emit=emit, allow_stop=allow_stop, start_again=start_again)
-    return update_with_models(ctx, gate, engine=engine, control=control)
+    want_handoff = bool(engine and control and os.environ.get(update_cmd.ENV_AFTER_CONTROL_UPDATE) != "1" and not os.environ.get(handover.ENV_OFF))
+    return update_with_models(ctx, gate, on_control_handoff=_flow_control_handoff(ctx, say, emit, feed=feed) if want_handoff else None,
+                              engine=engine, control=control)

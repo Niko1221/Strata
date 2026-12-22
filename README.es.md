@@ -1,14 +1,26 @@
 ﻿# Hakua / Strata
 
-> La versión de prueba para Windows `Strata-0.13.2-windows-x64-setup.exe` aún no se ha publicado.
+> La versión de prueba para Windows `Strata-0.13.3-windows-x64-setup.exe` aún no se ha publicado.
 
 > **Hakua 0.13.0 se ha publicado como una versión manual de Windows x64 sin firma, y también el paquete todo en uno All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Hola, soy Hakua (はくあ), tu guía con orejas de gato en esta variante de Strata centrada en Windows. ¿Quieres conversar en local o conectar un asistente de programación? Empieza con un modelo que quepa en tu equipo.
+
+
+## Conoce a Nekomimi Hakua (猫耳はくあ) · Versión v0.13.3
+
+![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
+
+**Nekomimi Hakua (猫耳はくあ)** es la mascota con orejas de gato y compañera de IA local del fork Hakua / Strata, diseñada para llevar la inferencia local multi-GPU al límite físico con kernels CUDA cleanroom.
+
+### Novedades en v0.13.3 (Fusión 3-way con Strata v0.2.38 + Optimizaciones)
+- **Fusión 3-way de Strata v0.2.38 (motor 0.1.90)**: Incorpora `strata-glimmer`, endurecimiento DP4A/softmax/SWA, visión GPU sin cuBLAS y `strata update` en un paso manteniendo todas las funciones propias de Hakua.
+- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph y DB-TC32**: **301,4 tok/s Prefill (2,21×)** y **93,9 tok/s Decode (2,04×)**.
+- **DSV4.1 DSE1 N-gram × mHC-Q8 GGUF único (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** y **caché estricta O(1) de 4 vías** integrados en motor, CLI y GUI.
 
 ## Windows x64 · solo instalación manual (sin firma)
 

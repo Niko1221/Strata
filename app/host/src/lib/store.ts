@@ -2773,7 +2773,7 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
         useTools: !muse && turnPrefs.useTools,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(muse || turnPrefs.agent === false ? { agent: false } : {}),
-        thinking: turnPrefs.thinking ?? ((() => { const n = nativeState(); const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0]; if (state.remoteModel || !i) return 'Medium'; const model = String(i.model ?? i.apiModelId ?? ''); const is = (family: string, re: RegExp) => i.arch === family || re.test(model); return is('nemochonk',/^nemochonk/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium'; })()),
+        thinking: turnPrefs.thinking ?? ((() => { const n = nativeState(); const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0]; if (state.remoteModel || !i) return 'Medium'; const model = String(i.model ?? i.apiModelId ?? ''); const is = (family: string, re: RegExp) => i.arch === family || re.test(model); return is('muse-glimmer',/^(?:muse-glimmer|glimmer-)/i)?'X-High':is('nemochonk',/^nemochonk/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium'; })()),
         thinkingBudget: turnPrefs.thinkingBudget,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode: turnPrefs.mode,

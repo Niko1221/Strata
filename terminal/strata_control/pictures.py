@@ -103,7 +103,7 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
     without it the model's own file name and name decide (Swift's files are called Swift-..., Qwen3.6's start with Qwen3.6)."""
     if asked:
         low = asked.lower()
-        if low in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b", "nemochonk"):
+        if low in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b", "nemochonk", "glimmer"):
             return low
         return low if low in PROJECTOR_BY_FAMILY else None
     arch = str(cfg.get("arch") or "").lower()
@@ -117,6 +117,8 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "qwen4-35b-a3b"
     if arch == "nemochonk" or "strata-nemochonk" in str(cfg.get("exe") or "").lower():
         return "nemochonk"
+    if arch == "muse-glimmer" or "strata-glimmer" in str(cfg.get("exe") or "").lower() or "strata-muse" in str(cfg.get("exe") or "").lower():
+        return "glimmer"
     names = [str(cfg.get("model_name") or "").lower(), (gguf.name.lower() if gguf else "")]
     exe = str(cfg.get("exe") or "").lower()
     if arch == "inkling2_loop" or "strata-inkling" in exe or any(n.startswith("inkling-2-mini") for n in names):
@@ -129,6 +131,8 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "hy4-flash"
     if any(n.startswith("nemochonk") for n in names):
         return "nemochonk"
+    if any(n.startswith(("muse-glimmer", "glimmer-")) for n in names):
+        return "glimmer"
     from strata_control import retired
     if arch == "deepseek41" or retired.config_reason(cfg) or any("deepseek" in n for n in names) or "strata-dsv41" in str(cfg.get("exe") or "").lower():
         return None
@@ -459,6 +463,68 @@ def _fetch_nemochonk(config: Path, cfg: dict, foot: "discovery.Footprint", *, da
     return _fetch_strata_vision(nemochonk_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online, model_flag="--model")
 
 
+def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
+                   progress: Progress | None = None, cancel: threading.Event | None = None,
+                   endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
+    """Muse-Glimmer 1.5 30B ViT-G/14 mmproj fetcher (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`)."""
+    from strata_control import glimmer_family
+    report = progress or (lambda *_: None)
+    args = [str(a) for a in cfg.get("args") or []]
+    model_raw = discovery._flag_value(args, "--model")
+    model_path = Path(model_raw) if model_raw else None
+    named = str(cfg.get(glimmer_family.VISION_CONFIG_KEY) or discovery._flag_value(args, "--mmproj") or "").strip() or None
+    data = run_folder(foot) or (Path(data_dir) if data_dir else None)
+    if data is None and model_path is not None:
+        for parent in model_path.parents:
+            if parent.name.lower() == "models":
+                data = parent.parent
+                break
+    found = Path(named) if (named and Path(named).is_file()) else glimmer_family.mmproj_sidecar(model_path, data)
+    pin = glimmer_family.pin_of(glimmer_family.MMPROJ_FILE)
+    size = (pin[0] if pin else glimmer_family.size_of(glimmer_family.MMPROJ_FILE)) or 0
+    sha = pin[1] if pin else None
+    fetched = False
+    if found is None:
+        if named and Path(named).parent.is_dir():
+            out = Path(named)
+        elif model_path is not None:
+            out = model_path.parent / glimmer_family.MMPROJ_FILE
+        elif data is not None:
+            out = models_root(data) / glimmer_family.FAMILY / glimmer_family.MMPROJ_FILE
+        else:
+            raise PicturesError("no_folder", WORDS["no_folder"])
+        acquisition.require("the picture files", "Load in the app, or strata install")
+        urls = [f"{endpoint.rstrip('/')}/{glimmer_family.MMPROJ_FILE}"] if endpoint is not None else glimmer_family.urls_for(glimmer_family.MMPROJ_FILE)
+        if size:
+            _room(out.parent, size)
+        probe = online or _online
+        out.parent.mkdir(parents=True, exist_ok=True)
+        partial = out.with_name(out.name + ".part")
+        any_online = False
+        last_err: Exception | None = None
+        for url in urls:
+            if not probe(url):
+                continue
+            any_online = True
+            try:
+                transfer.download(url, partial, size=size or None, sha256=sha if endpoint is None else None, cancel=cancel, what="the picture reader",
+                                  progress=lambda d, s: report("Downloading the picture files…", d, s))
+                last_err = None
+                break
+            except transfer.Cancelled:
+                raise
+            except (transfer.TransferError, OSError) as exc:
+                last_err = exc
+        if not any_online:
+            raise PicturesError("offline", WORDS["offline"])
+        if last_err is not None:
+            raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
+        os.replace(partial, out)
+        found, fetched = out, True
+    report("The picture files are ready.", size, size)
+    return {"mmproj": str(found), "vision": None, "fetched": fetched, "note": "", "data_dir": str(data) if data else None, "family": glimmer_family.FAMILY}
+
+
 def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
                  progress: Progress | None = None, cancel: threading.Event | None = None,
                  endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
@@ -499,6 +565,8 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
         return _fetch_ling32(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "nemochonk":
         return _fetch_nemochonk(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+    if name == "glimmer":
+        return _fetch_glimmer(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "qwen4-35b-a3b":
         return _fetch_qwen4(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "inkling-2-mini":

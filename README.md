@@ -1,8 +1,21 @@
 # Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.2 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.2-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.3-windows-x64-setup.exe` is an unpublished test candidate.
+
+
+## Meet Nekomimi Hakua (猫耳はくあ) · v0.13.3 Release
+
+![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
+
+**Nekomimi Hakua (猫耳はくあ)** is the cat-eared mascot and local AI companion of the Hakua / Strata fork — built to push consumer multi-GPU workstations (such as RTX 3080 + RTX 5060 Ti) to their physical roofline with 100% cleanroom CUDA kernels, zero external inference servers, and full local privacy.
+
+### What's New in v0.13.3 (Upstream Strata v0.2.38 3-Way Merge + Cleanroom Optimizations)
+- **Full 3-Way Merge of Official Strata v0.2.38 (engine 0.1.90)**: Integrates upstream `strata-glimmer` (CUDA/HIP/Metal/SYCL), DP4A/softmax/SWA hardening, zero-cuBLAS GPU Vision, ATEM dialect fixes, and single-pass `strata update` while preserving 100% of Hakua's unique capabilities (DeepSeek-V4.1-Flash-1214, Qwen3.8 Dense, Activation Steering, Light-Cone & Sinkhorn doubly-stochastic research primitives).
+- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & Double-Buffered TC32**: Eliminates 52 host-device syncs/token and fuses Gate+Up, Down, Q+G/K+V, and Post-FFN norms — reaching **301.4 tok/s Prefill (2.21×)** and **93.9 tok/s Decode (2.04×)** on dual consumer GPUs.
+- **Official `strata-glimmer` & Hakua `strata-muse-glimmer` DSV4.1-1214 Engram (`--engram-corr` / `--dsv41-shard3`) & QSA Indexer (`--qsa-index`)**: Connects DeepSeek-V4.1-Flash-1214 Layer 1/14 Q8_0 Engram features via a Birkhoff doubly-stochastic Sinkhorn-Knopp mHC-Q8 standalone GGUF (embedded `Q4D4 v2` map, 97.7% O(1) fast-path) plus the Light-Cone (`MuseCone`) QSA Sparse Attention Indexer (`MGQSA001`) across official `strata-glimmer`, `strata-muse-glimmer`, CLI (`muse_kind.py`), and GUI (`glimmer.mjs` / `native-control.mjs`).
+- **Strict Worst-Case O(1) 4-Way Set-Associative Cache**: Hardened Qwen4/Muse shared DSV4.1 Engram reader with 64-byte cache-line 4-way lookup, fp16 subnormal/NaN guards, and zero-seek Win32 `ReadFile(OVERLAPPED)` 64-bit I/O.
 
 ## Local features
 
@@ -13,9 +26,57 @@
 
 ## Windows and Ubuntu with CUDA
 
-Hakua combines the [Strata v0.2.37 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
+Hakua combines the [Strata v0.2.38 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.38) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
 
 Run `strata.exe --families` on Windows or `./strata --families` on Ubuntu. Pass one of the reported names to `--family`. NemoChonk uses `nemochonk` for GGUF files and `ncx` for its .strata packs. Qwen4 Lite requires a build that reports `q4_lite` for `--geometry`. The Windows distribution does not include model weights.
+
+<details>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| Provider | Choices |
+| --- | --- |
+| **ISTA-DASLab · recommended** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+
+Built-in sidecars: **DFlash-2 drafter** (1.53 GiB) and **Vision** (1.91 GiB).
+
+### Converting Muse-Glimmer to MoE-4 / CMoE Top-2 + DSV4.1 Engram & QSA Indexer
+
+You can convert a dense Muse-Glimmer 1.5 30B GGUF into a 4-expert MoE-4 or standalone baked Top-2 CMoE GGUF and wire both the **QSA Sparse Attention Indexer** (`muse.qsa`) and the **DSV4.1-1214 mHC-Q8 Engram Corrector** (`Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf`):
+
+1. **Dense → MoE-4 split**:
+   ```powershell
+   py -3 tools/hakua/muse_moe4_split.py --input Muse-Glimmer-1.5-30B-Q4_K.gguf --output Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf
+   ```
+2. **CMoE 52-layer Top-2 distillation & standalone GGUF bake (`expert_used_count=2`)**:
+   ```powershell
+   py -3 tools/evolution/muse_cmoe_reorg_distill_52.py --model Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf --out-dir D:\Strata-Distill
+   py -3 tools/evolution/bake_muse_top2_gguf.py --base Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf --router D:\Strata-Distill\cmoe_top2_52.pt --out D:\Strata-Baked\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf
+   ```
+3. **Pack QSA Sparse Attention Indexer (`MGQSA001`)**:
+   ```powershell
+   py -3 tools/evolution/pack_muse_qsa.py --model Muse-Glimmer-1.5-30B-Q4_K.gguf --out muse.qsa
+   ```
+4. **Build dual-tokenizer `Q4D4 v2` map & train standalone DSV4.1-1214 mHC-Q8 GGUF**:
+   ```powershell
+   py -3 tools/evolution/build_muse_to_ds4_q4d4.py --muse-gguf Muse-Glimmer-1.5-30B-Q4_K.gguf --ds4-dir <DSV4.1_PACK_DIR> --out D:\Strata-Distill\muse_to_ds4_q4d4.bin
+   py -3 tools/evolution/muse_train_dsv41_mhc_q8.py --q4d4-map D:\Strata-Distill\muse_to_ds4_q4d4.bin --dsv41-shard3 <DSV4.1_SHARD3_GGUF> --out-gguf D:\Strata-Distill\Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf
+   ```
+5. **Run on unified `strata.exe` or official `strata-glimmer.exe` (CLI & GUI)**:
+   ```powershell
+   strata.exe --family muse-glimmer --model D:\Strata-Baked\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf --engram-corr D:\Strata-Distill\Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf --dsv41-shard3 <DSV4.1_SHARD3_GGUF> --qsa-index muse.qsa --serve
+   ```
+   Or set `STRATA_MUSE_ENGRAM_CORR_FILE`, `STRATA_MUSE_DSV41_SHARD3`, and `STRATA_MUSE_QSA_INDEX` for automatic GUI/CLI wiring.
+
+Fits 11–32 GiB graphics cards across NVIDIA, AMD, Intel Arc, and Apple Silicon, and starts on smaller cards with RAM overflow.
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
 ## Local Windows CUDA build
 

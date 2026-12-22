@@ -21,7 +21,7 @@ enum class ModelFamily {
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
     Qwen38Dense, ///< Fork CUDA engine for native Qwen3.8 dense GGUFs
     NemoChonk,   ///< AtomicChat NemoChonk-Nano-95B-A7B: hybrid Mamba/GDN + full attention, hyper-connections, latent MoE
-    MuseGlimmer, ///< AtomicChat Muse-Glimmer 1.5 30B: dense GQA (32 Q / 2 KV x 128) with a 3-sliding : 1-full attention pattern, q/k RMSNorm, an output gate, sandwich post-norms, logit softcapping and scaling
+    MuseGlimmer, ///< Meta / AtomicChat Muse-Glimmer 1.5 30B: 52-layer hybrid sliding/full attention + QK-norm + output gate + logit softcap
     Inkling2 = Inkling2Loop, ///< Legacy fork spelling for the same native model family
 };
 
@@ -34,7 +34,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
     if (arch == "qwen35") return ModelFamily::Qwen38Dense;
     if (arch == "nemochonk") return ModelFamily::NemoChonk;
-    if (arch == "muse-glimmer") return ModelFamily::MuseGlimmer;
+    if (arch == "muse-glimmer" || arch == "muse_glimmer") return ModelFamily::MuseGlimmer;
     return ModelFamily::Unknown;
 }
 
@@ -110,8 +110,8 @@ inline std::string model_family_not_supported(ModelFamily f) {
                "yet, so it is refused rather than mis-run. `strata --families` lists what this build runs";
     if (f == ModelFamily::MuseGlimmer)
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-               "') has its own reference module (engine/src/muse_glimmer, strata-muse-glimmer); this entry point "
-               "does not dispatch to it, so it is refused rather than mis-run";
+               "') needs a CUDA build made with -DSTRATA_BUILD_GLIMMER=ON or strata-muse-glimmer (engine/src/muse_glimmer); "
+               "this entry point does not run it yet. `strata --families` lists what this build runs";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";
