@@ -12493,12 +12493,15 @@ int main(int argc, char** argv) {
         // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
         // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
         // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
+        // STRATA_AUTO_NOBORROW=1 asks for the rule in single-user --serve on any OS, a --prefill N chunk kept, with 512 MiB kept free.
         const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
 #if defined(_WIN32)
         const bool nb_batch = false;
 #else
         const bool nb_batch = o.prefill_auto && o.batch >= 2;
 #endif
+        const char* e1 = ::strata::program::RuntimeConfig::value("STRATA_AUTO_NOBORROW");
+        const bool nb_asked = e1 != nullptr && e1[0] == '1' && o.serve && o.batch < 2;
         // GB10 (sm_121, 119 GiB unified memory): in single-stream --serve as well, borrowing cache slots forces 0.9-11.2 GB
         // of host expert streaming + refills per prompt while ~23 GiB remains free; keeping own 8192-token buffers measured
         // +39% (512 tok), +19% (4K tok), +6% (16K tok) prompt speed with 0 MB expert I/O and bit-identical output.
@@ -12510,21 +12513,21 @@ int main(int argc, char** argv) {
                 cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
                 gb10_noborrow = strata::is_sm121(maj, mnr);
         }
-        if (auto_cache && pf_borrow && (nb_batch || q4s_solo || gb10_noborrow) && !multi_gpu && stages.empty() && !profile.empty() &&
+        if (auto_cache && pf_borrow && (nb_batch || q4s_solo || gb10_noborrow || nb_asked) && !multi_gpu && stages.empty() && !profile.empty() &&
             sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
-            const char* e1 = ::strata::program::RuntimeConfig::value("STRATA_AUTO_NOBORROW");
             const char* e2 = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW");
             if (!(e1 != nullptr && e1[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
                 constexpr int64_t kNoBorrowChunk = 8192;
                 const bool pf_alias_nb = strata::core::pf_alias_enabled();
-                const int64_t kNoBorrowKeepMib = strata::core::pf_alias_noborrow_keep_mib(pf_alias_nb, o.vram_reserve_mib);
+                const int64_t keep_default = strata::core::pf_alias_noborrow_keep_mib(pf_alias_nb, o.vram_reserve_mib);
+                const int64_t kNoBorrowKeepMib = nb_asked ? std::min<int64_t>(keep_default, 512) : keep_default;
                 const bool all_experts_fit = g.n_layers > 0 && g.n_expert > 0 &&
                                              (int64_t) sized_slots.size() >= g.n_layers * g.n_expert;
                 const int nb_ring_override = strata::core::pf_alias_noborrow_ring_override(pf_alias_nb, all_experts_fit);
                 if (nb_ring_override > 0) strata::prefill::Prefill::set_ring_override(nb_ring_override);
                 uint64_t used_b = 0;
                 for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-                const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // q4s_solo with --prefill N: N stays
+                const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // an explicit --prefill N stays
                                                                              : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
                 const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
                 const size_t fb = strata::core::device_free_bytes();

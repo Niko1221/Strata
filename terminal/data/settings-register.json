@@ -3097,13 +3097,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12504,
+     "line": 12503,
      "backend": "cuda",
      "fn": "value"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -3116,9 +3116,9 @@
    "since": "v0.2.16",
    "last_commit": "94dde6d77e",
    "last_date": "2026-12-21",
-   "status": "research",
+   "status": "opt-in",
    "owner": "program",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "1: with one request at a time, the prompt path takes its own buffers instead of a loan of cache slots, when every expert fits and 512 MiB stay free beside them (a --prefill N chunk is kept); 0: never (the loan stays)",
    "retire_after": "",
    "retired_in": ""
   },
