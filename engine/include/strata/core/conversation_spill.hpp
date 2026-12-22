@@ -71,6 +71,16 @@ inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) 
     return b;
 }
 
+/// The smallest SSD tier worth opening: under it the tier stays off ("the disk is full").
+inline constexpr uint64_t kSpillMinCap = uint64_t(64) << 20;
+
+/// The SSD tier's cap at start from `free_bytes`: `--conversation-spill-mib` (`flag_mib` > 0) or the default, above the floor.
+inline uint64_t spill_start_cap(uint64_t free_bytes, int64_t flag_mib, uint64_t floor_bytes) {
+    if (flag_mib > 0)
+        return std::min<uint64_t>((uint64_t) flag_mib << 20, free_bytes > floor_bytes ? free_bytes - floor_bytes : 0);
+    return spill_default_budget(free_bytes, floor_bytes);
+}
+
 /// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
 struct SpillBudget {
     uint64_t cap = 0, used = 0, reserved = 0;
@@ -317,9 +327,10 @@ public:
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
-    /// `size` (persistent only): the cap from the bytes of the entries adopted from this tier's own folder (validated, before
-    /// any peer is listed).  Those files already lower the disk's free space, so a cap taken from free space alone would shrink
-    /// at every restart and drop valid entries.  Without it `cap` stands.  Either way what exceeds the cap goes, oldest first.
+    /// `size` (persistent only): the cap from the on-disk bytes (session and index files) of the entries adopted from this
+    /// tier's own folder (validated, before any peer is listed).  Those files already lower the disk's free space, so a cap
+    /// taken from free space alone would shrink at every restart and drop valid entries.  A result under kSpillMinCap removes
+    /// nothing and leaves the tier off (cap 0).  Without `size`, `cap` stands.  What exceeds the cap goes, oldest first.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
               const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
@@ -561,6 +572,27 @@ public:
         while (!entries_.empty()) drop_locked(entries_.size() - 1);
         return n;
     }
+    /// Read-only, before a start: the on-disk bytes (session and index files) of the valid entries in the stable folder of
+    /// `persist` under `root`, as open() would adopt them.  Nothing is removed or created but the folder's lock file; 0 when
+    /// the folder is missing or another engine holds it (its files are not this tier's).
+    static uint64_t retained_bytes(const std::filesystem::path& root, const SessionFileIdentity& persist) {
+        namespace fs = std::filesystem;
+        const fs::path dir = root / spill_detail::persist_name(persist.model);
+        std::error_code ec;
+        if (fs::is_symlink(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+        const spill_detail::LockHandle h = spill_detail::try_lock(dir / ".lock");
+        if (h == spill_detail::no_lock()) return 0;
+        ConversationSpill probe;
+        uint64_t b = 0;
+        {
+            std::lock_guard<std::mutex> lk(probe.mu_);
+            probe.adopt_locked(persist, dir, true);   // the peer listing: validated the same way, nothing removed
+            b = probe.disk_bytes_locked(true);
+            probe.entries_.clear();
+        }
+        spill_detail::unlock(h);
+        return b;
+    }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
@@ -570,6 +602,16 @@ public:
     }
 
 private:
+    uint64_t disk_bytes_locked(bool peers = false) const {   // the session and index files of the own (or peer) entries
+        uint64_t b = 0;
+        for (const auto& e : entries_) {
+            if (e.peer != peers) continue;
+            std::error_code ec;
+            const uint64_t meta = std::filesystem::file_size(std::filesystem::path(e.file).replace_extension(".meta"), ec);
+            b += e.bytes + (ec ? 0 : meta);
+        }
+        return b;
+    }
     bool enabled_locked() const { return ns_.is_open() && budget_.cap > 0; }
     size_t index_locked(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -821,7 +863,10 @@ private:
             }
             entries_.push_back(std::move(f.e));
         }
-        if (size && !peer) budget_.cap = (*size)(budget_.used);   // (used: this folder's own adopted entries only)
+        if (size && !peer) {   // (this folder's own adopted entries only)
+            budget_.cap = (*size)(disk_bytes_locked());
+            if (budget_.cap < kSpillMinCap) { budget_.cap = 0; return entries_.size(); }   // under the minimum: nothing removed
+        }
         while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
             const size_t victim = lru_locked();
             if (victim == SIZE_MAX) break;
@@ -992,5 +1037,30 @@ private:
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
+
+/// The SSD tier's start (generate.cpp and its test): the cap from `avail` free bytes (spill_start_cap), off under kSpillMinCap.
+/// A persistent tier counts its own retained files as free space (they are disk it already has): the minimum is checked
+/// with them read-only before anything is opened, and again on what open() adopted; under it nothing is removed and the
+/// tier stays off.  Another replica's folder is never counted.  Returns the cap (0: off, `why` says why).
+inline uint64_t spill_start(ConversationSpill& spill, const std::filesystem::path& root, uint64_t avail, int64_t flag_mib,
+                            uint64_t floor_bytes, const SessionFileIdentity* persist, std::string& why,
+                            size_t* cleaned = nullptr, size_t* adopted = nullptr) {
+    const uint64_t cap = spill_start_cap(avail, flag_mib, floor_bytes);
+    const uint64_t retained = persist ? ConversationSpill::retained_bytes(root, *persist) : 0;
+    if (spill_start_cap(avail + retained, flag_mib, floor_bytes) < kSpillMinCap) {
+        why = retained ? "the disk is full (also counting the " + std::to_string(retained >> 20) + " MiB the tier holds)"
+                       : "the disk is full";
+        return 0;
+    }
+    const std::function<uint64_t(uint64_t)> own = [&](uint64_t b) { return spill_start_cap(avail + b, flag_mib, floor_bytes); };
+    if (!spill.open(root, cap, why, cleaned, persist, adopted, {}, persist ? own : std::function<uint64_t(uint64_t)>{})) return 0;
+    const uint64_t got = spill.budget().cap;
+    if (got < kSpillMinCap) {   // (a folder held by another engine, or files changed since the look: its files stay)
+        spill.close();
+        why = "the disk is full";
+        return 0;
+    }
+    return got;
+}
 
 }  // namespace strata::core

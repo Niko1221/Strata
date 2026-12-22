@@ -18460,12 +18460,8 @@ int main(int argc, char** argv) {
             }
             std::string why;
             uint64_t cap = 0, avail = 0;
+            bool disk_ok = false;
             const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
-            auto size_cap = [&](uint64_t free_bytes) -> uint64_t {   // --conversation-spill-mib, or the default, above the floor
-                if (o.conversation_spill_mib > 0)
-                    return std::min<uint64_t>((uint64_t) o.conversation_spill_mib << 20, free_bytes > floor ? free_bytes - floor : 0);
-                return strata::core::spill_default_budget(free_bytes, floor);
-            };
             if (root.empty()) {
                 why = "no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)";
             } else {
@@ -18473,13 +18469,12 @@ int main(int argc, char** argv) {
                 std::filesystem::create_directories(root, ec);
                 const std::filesystem::space_info sp = std::filesystem::space(root, ec);
                 if (ec) why = "its disk cannot be read (" + ec.message() + ")";
-                else { avail = sp.available; cap = size_cap(avail); }
-                if (!ec && cap < (uint64_t(64) << 20)) { why = "the disk is full"; cap = 0; }
+                else { avail = sp.available; disk_ok = true; }
             }
             size_t cleaned = 0;
             size_t adopted = 0;
             std::optional<strata::core::SessionFileIdentity> persist_id;
-            if (cap > 0 && o.conversation_spill_persist) {   // the stable folder is named by the model's fingerprint: known before the first spill
+            if (disk_ok && o.conversation_spill_persist) {   // the stable folder is named by the model's fingerprint: known before the first spill
                 try {
                     std::string e;
                     strata::core::SessionFileIdentity id;
@@ -18488,12 +18483,10 @@ int main(int argc, char** argv) {
                                               "a folder of this process is used\n", e.c_str());
                 } catch (...) {}
             }
-            // a persistent tier's own files are disk it already has: its cap counts them as free (never less than `cap`)
-            const std::function<uint64_t(uint64_t)> own_size = [&](uint64_t own) { return std::max(cap, size_cap(avail + own)); };
-            if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted, {},
-                                       persist_id ? own_size : std::function<uint64_t(uint64_t)>{}))
-                cap = 0;
-            if (cap > 0) cap = spill.budget().cap;
+            // sizing, the 64 MiB minimum and (persistent) the credit of the tier's own files: spill_start
+            if (disk_ok)
+                cap = strata::core::spill_start(spill, root, avail, o.conversation_spill_mib, floor,
+                                                persist_id ? &*persist_id : nullptr, why, &cleaned, &adopted);
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),

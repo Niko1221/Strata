@@ -54,66 +54,112 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
-    {   // restart sizing: a persistent tier's own files lower the disk's free space; the cap taken at the next start counts
-        // them back (`size`), so a tier that filled the disk to its floor keeps every entry.  Simulated disk: free space is
-        // what the tier's files leave of `disk`; the start sizes the cap the way generate.cpp does.
+    {   // restart sizing through spill_start (the start generate.cpp runs): a persistent tier's own files lower the disk's
+        // free space; its next start counts them back, so a tier that filled the disk to its floor keeps every entry, and
+        // the 64 MiB minimum is judged with them.  Simulated disk: free space is what the tier's files leave of `disk`.
         auto img = [](int32_t tag) {
             SavedConversation s;
             s.live.ids = {tag, tag + 1};
-            s.live.gdn.assign(1 << 20, (uint8_t) tag);
+            s.live.gdn.assign(8 << 20, (uint8_t) tag);
             s.cvec = true;
             return s;
         };
-        const fs::path sroot = fs::temp_directory_path() / ("strata-spill-size-" + std::to_string(std::random_device{}()));
+        const fs::path sroot = fs::temp_directory_path() / ("strata-spill-start-" + std::to_string(std::random_device{}()));
         const SessionFileIdentity id{5, 6};
-        constexpr uint64_t MiB = uint64_t(1) << 20, disk = 40 * MiB, floor = 24 * MiB, flag = 12 * MiB;
-        auto on_disk = [&] {   // the tier's files: what they take of the simulated disk
+        constexpr uint64_t MiB = uint64_t(1) << 20, disk = 400 * MiB;
+        uint64_t others = 0;   // what other programs take of the disk
+        auto on_disk = [&] {
             uint64_t b = 0; std::error_code e2;
             for (auto it = fs::recursive_directory_iterator(sroot, e2); !e2 && it != fs::recursive_directory_iterator(); it.increment(e2))
                 if (it->is_regular_file(e2)) b += it->file_size(e2);
             return b;
         };
-        auto size_cap = [&](uint64_t free_bytes) { return std::min(flag, free_bytes > floor ? free_bytes - floor : 0); };
-        std::string e;
-        size_t written = 0;
-        {
+        auto metas = [&] {
+            size_t n = 0; std::error_code e2;
+            for (auto it = fs::recursive_directory_iterator(sroot, e2); !e2 && it != fs::recursive_directory_iterator(); it.increment(e2))
+                n += it->path().extension() == ".meta";
+            return n;
+        };
+        auto avail = [&] { return disk - on_disk() - others; };
+        std::string e, why;
+        // a first run fills the tier; returns what it kept
+        auto fill = [&](int64_t flag, uint64_t floor, int n) {
+            fs::remove_all(sroot, ec);
+            others = 0;
             ConversationSpill s;
-            size_t cleaned = 0, adopted = 0;
-            check(s.open(sroot, size_cap(disk), e, &cleaned, &id, &adopted) && s.budget().cap == flag, "size: first start, the flag's cap");
-            for (int i = 0; i < 12; ++i) s.put(img(10 * (i + 1)), id, e);
-            written = s.size();   // (what the cap kept: the oldest went at the cap)
-            check(written >= 6 && s.size() == written && s.bytes() > disk - floor - flag + 2 * MiB, "size: the tier fills most of the space above the floor");
+            const uint64_t cap = spill_start(s, sroot, avail(), flag, floor, &id, why);
+            for (int i = 0; cap && i < n; ++i) s.put(img(10 * (i + 1)), id, e);
+            return std::make_pair(cap, s.size());
+        };
+        auto restart = [&](int64_t flag, uint64_t floor, size_t* adopted, uint64_t* cap) {
+            ConversationSpill s;
+            size_t cleaned = 0;
+            *adopted = 0;
+            *cap = spill_start(s, sroot, avail(), flag, floor, &id, why, &cleaned, adopted);
+            return s.enabled();
+        };
+        size_t adopted = 0;
+        uint64_t cap = 0;
+        {   // fixture D: explicit flag, the reopened cap from free space alone falls under the minimum
+            const auto [cap1, kept] = fill(100, 290 * MiB, 12);
+            check(cap1 == 100 * MiB && kept >= 9, "start: explicit flag, first run fills the tier");
+            check(spill_start_cap(avail(), 100, 290 * MiB) < kSpillMinCap, "start: from free space alone the restart is under the minimum");
+            for (int run = 0; run < 3; ++run)
+                check(restart(100, 290 * MiB, &adopted, &cap) && adopted == kept && cap == cap1, "start: D, every restart keeps all and the cap");
+            others = 30 * MiB;   // another program takes space: the oldest go, the floor holds
+            check(restart(100, 290 * MiB, &adopted, &cap) && adopted < kept && cap < cap1 && on_disk() + others + 290 * MiB <= disk + MiB,
+                  "start: space taken by others: the oldest go, the floor holds");
+            const size_t left = metas();
+            others = 120 * MiB;  // genuinely under the minimum even with the tier's own files: off, nothing removed
+            check(!restart(100, 290 * MiB, &adopted, &cap) && cap == 0 && metas() == left && adopted == 0,
+                  "start: genuinely full: the tier stays off and keeps its files");
+            others = 0;
+            check(restart(100, 290 * MiB, &adopted, &cap) && adopted == left, "start: space back: the kept files are adopted");
         }
-        for (int run = 0; run < 3; ++run) {   // the next starts: free space is lower by the tier's own files
-            ConversationSpill s;
-            size_t cleaned = 0, adopted = 0;
-            const uint64_t avail = disk - on_disk();
-            const uint64_t cap = size_cap(avail);
-            check(cap < flag, "size: from free space alone the cap would shrink");
-            check(s.open(sroot, cap, e, &cleaned, &id, &adopted, {}, [&](uint64_t own) { return std::max(cap, size_cap(avail + own)); }) &&
-                  adopted == written && s.budget().cap == flag, "size: a restart keeps every entry and the flag's cap");
+        {   // fixture F: the flag above free - floor, the tier fills to the floor
+            const auto [cap1, kept] = fill(1000, 290 * MiB, 16);
+            check(cap1 == 110 * MiB && kept >= 10, "start: flag above free space, first run fills to the floor");
+            check(restart(1000, 290 * MiB, &adopted, &cap) && adopted == kept && cap == cap1, "start: F, the restart keeps all");
         }
-        {   // a leftover in the folder is not the tier's: it is removed, and not counted as the tier's space
+        {   // the automatic size (a quarter of free space), filled to its cap
+            const auto [cap1, kept] = fill(-1, 0, 16);
+            check(cap1 == 100 * MiB && kept >= 9, "start: default size, first run fills the tier");
+            check(spill_start_cap(avail(), -1, 0) < kept * 8 * MiB, "start: from free space alone the default would drop entries");
+            check(restart(-1, 0, &adopted, &cap) && adopted == kept && cap + MiB >= cap1, "start: default, the restart keeps all");
+        }
+        {   // a leftover in the folder is not the tier's: not credited, removed by the start
+            const auto [cap1, kept] = fill(100, 290 * MiB, 12);
             ConversationSpill s;
-            size_t cleaned = 0, adopted = 0;
-            check(s.open(sroot, size_cap(disk), e, &cleaned, &id, &adopted), "size: open to find the folder");
+            check(spill_start(s, sroot, avail(), 100, 290 * MiB, &id, why) > 0, "start: open to find the folder");
             const fs::path dir = s.dir();
             s.close();
+            const uint64_t own = ConversationSpill::retained_bytes(sroot, id);
             { std::ofstream(dir / "conv-999.session.tmp") << std::string(4 << 20, 'x'); }
-            uint64_t seen = 0;
-            ConversationSpill t;
-            const uint64_t avail = disk - on_disk();
-            check(t.open(sroot, size_cap(avail), e, &cleaned, &id, &adopted, {}, [&](uint64_t own) { seen = own; return std::max(size_cap(avail), size_cap(avail + own)); }) &&
-                  !fs::exists(dir / "conv-999.session.tmp") && seen == t.bytes() && adopted == written, "size: a leftover is removed and not credited");
+            check(ConversationSpill::retained_bytes(sroot, id) == own && own > kept * 8 * MiB, "start: a leftover is not counted");
+            check(restart(100, 290 * MiB, &adopted, &cap) && adopted == kept && !fs::exists(dir / "conv-999.session.tmp"),
+                  "start: the leftover is removed, every entry kept");
+            (void) cap1;
         }
-        {   // other programs take space: the floor still holds, the oldest go
+        {   // the folder held by another engine: its files are not credited; under the minimum, nothing of it is touched
+            const auto [cap1, kept] = fill(100, 290 * MiB, 12);
+            const fs::path dir = sroot / spill_detail::persist_name(id.model);
+            const spill_detail::LockHandle h = spill_detail::try_lock(dir / ".lock");
+            check(h != spill_detail::no_lock() && ConversationSpill::retained_bytes(sroot, id) == 0, "start: a held folder counts nothing");
             ConversationSpill s;
-            size_t cleaned = 0, adopted = 0;
-            const uint64_t taken = 6 * MiB;   // by another program
-            const uint64_t avail = disk - on_disk() - taken;
-            const uint64_t cap = size_cap(avail);
-            check(s.open(sroot, cap > 0 ? cap : 1, e, &cleaned, &id, &adopted, {}, [&](uint64_t own) { return std::max(cap, size_cap(avail + own)); }) &&
-                  adopted < written && s.bytes() + taken + floor <= disk, "size: space taken by others: the oldest go, the floor holds");
+            check(spill_start(s, sroot, avail(), 100, 290 * MiB, &id, why) == 0 && !s.enabled() && metas() == kept,
+                  "start: held folder and a full disk: off, its files untouched");
+            spill_detail::unlock(h);
+            (void) cap1;
+        }
+        {   // a per-process tier (no persist): sizing as before, from free space alone
+            fs::remove_all(sroot, ec);
+            others = 0;
+            ConversationSpill s;
+            check(spill_start(s, sroot, avail(), 100, 290 * MiB, nullptr, why) == 100 * MiB && !s.persistent(), "start: per-process, the flag");
+            s.close();
+            others = 300 * MiB;
+            ConversationSpill t;
+            check(spill_start(t, sroot, avail(), 100, 290 * MiB, nullptr, why) == 0 && why == "the disk is full", "start: per-process, full disk: off");
         }
         fs::remove_all(sroot, ec);
     }
