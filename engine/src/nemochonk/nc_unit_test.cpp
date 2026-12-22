@@ -1885,6 +1885,19 @@ static bool test_mmproj_gguf() {
         return false;
     }
     bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
+    // A full-size picture must be readable with little free VRAM: the temporaries do not grow with its square.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const size_t keep_b = 512ULL << 20;
+    void* ballast = nullptr;
+    if (free_b > keep_b && cudaMalloc(&ballast, free_b - keep_b) != cudaSuccess) ballast = nullptr;
+    std::vector<uint8_t> big((size_t)1600 * 1200 * 3, 128);
+    std::vector<uint16_t> big_out;
+    int big_toks = 0;
+    const bool big_ok = ballast && enc.encode_rgb(big.data(), 1600, 1200, big_out, big_toks, err);
+    if (ballast) cudaFree(ballast);
+    std::printf("[%s] mmproj 1600x1200 with 512 MiB of VRAM free%s%s\n", big_ok ? "PASS/CHECK" : "FAIL", big_ok ? "" : ": ", big_ok ? "" : err.c_str());
+    pass = pass && big_ok;
     std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
     return pass;
