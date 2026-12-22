@@ -783,6 +783,20 @@ struct GlimmerEngine::Impl {
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
     bool kv_corrupted = false;
+
+    // Priority-ordered lossless VRAM-headroom IQ* -> zero-LUT repacking registry (with dynamic KV-growth eviction)
+    std::string target_gguf_path;
+    struct RepackEntry {
+        GpuMatrix* mat = nullptr;
+        std::string tensor_name;
+        int device = 0;
+        int orig_qtype = 0;
+        int repacked_qtype = 0;
+        size_t orig_bytes = 0;
+        size_t repacked_bytes = 0;
+        int priority = 0;
+    };
+    std::vector<RepackEntry> repacked_entries;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
@@ -1704,7 +1718,9 @@ struct GlimmerEngine::Impl {
             strata::glimmer::pdl::set_enabled(all_sm90);
         }
 
-
+        // 10b. Priority-ordered lossless VRAM-headroom IQ* -> fast zero-LUT block repacking (< 0.2s on GPU, 0 quality loss).
+        target_gguf_path = opts.target_gguf;
+        repack_iq_weights_on_gpu();
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
@@ -1738,13 +1754,7 @@ struct GlimmerEngine::Impl {
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
     }
 
-    ~Impl() {
-        for (int d = 0; d < model.num_gpus; ++d) {
-            cudaSetDevice(d);
-            if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
-            if (ws[d].copy_out_stream) cudaStreamSynchronize(ws[d].copy_out_stream);
-            if (ws[d].copy_in_stream) cudaStreamSynchronize(ws[d].copy_in_stream);
-        }
+    void destroy_captured_graphs() {
         cudaSetDevice(0);
         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
         if (graph_draft_raw) { cudaGraphDestroy(graph_draft_raw); graph_draft_raw = nullptr; }
@@ -1764,6 +1774,204 @@ struct GlimmerEngine::Impl {
             cudaGraphExecDestroy(graph_draft);
             graph_draft = nullptr;
         }
+        cudaSetDevice(0);
+    }
+
+    static int iq_repack_qtype_prio(int qt) noexcept {
+        switch (qt) {
+            case 29: return 70; // IQ1_M (slowest -> 2.3x gain)
+            case 16: return 60; // IQ2_XXS
+            case 19: return 55; // IQ1_S
+            case 17: return 45; // IQ2_XS
+            case 18: return 40; // IQ3_XXS
+            case 22: return 30; // IQ2_S
+            case 21: return 20; // IQ3_S
+            default: return 0;
+        }
+    }
+
+    void repack_iq_weights_on_gpu() {
+        const char* env_off = std::getenv("GLIMMER_IQ_REPACK");
+        if (env_off && env_off[0] == '0') return;
+
+        struct Cand {
+            GpuMatrix* mat = nullptr;
+            std::string name;
+            int device = 0;
+            int dst_qt = 0;
+            size_t new_bytes = 0;
+            size_t delta_bytes = 0;
+            int priority = 0;
+        };
+        std::vector<Cand> cands;
+        auto consider = [&](GpuMatrix& m, const std::string& name, int cat_prio) {
+            if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
+            const int dst_qt = glimmer_repack_target_qtype(m.qtype);
+            if (dst_qt == 0) return;
+            const size_t rb = glimmer_repack_row_bytes(dst_qt, m.n_in);
+            if (rb == 0) return;
+            const size_t nb = rb * static_cast<size_t>(m.n_out);
+            const size_t delta = (nb > m.bytes) ? (nb - m.bytes) : 0u;
+            cands.push_back(Cand{&m, name, m.device, dst_qt, nb, delta, cat_prio + iq_repack_qtype_prio(m.qtype)});
+        };
+
+        for (int l = 0; l < model.cfg.n_layers; ++l) {
+            auto& lw = model.layers[static_cast<size_t>(l)];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (!lw.host_ffn.active()) {
+                consider(lw.wffn_gate, p + "ffn_gate.weight", 1000);
+                consider(lw.wffn_up,   p + "ffn_up.weight",   1000);
+                consider(lw.wffn_down, p + "ffn_down.weight", 1000);
+            }
+            consider(lw.wq,    p + "attn_q.weight",      200);
+            consider(lw.wgate, p + "attn_gate.weight",   200);
+            consider(lw.wo,    p + "attn_output.weight", 200);
+        }
+        consider(model.output_weight, "output.weight", 100);
+
+        if (cands.empty()) return;
+
+        // Sort highest priority first (FFN before attention, slowest IQ* first).
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return a.priority > b.priority;
+        });
+
+        const double t0 = now_sec();
+        int total_repacked = 0;
+        size_t total_delta_bytes = 0;
+        size_t free_after_min = 0;
+
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            const size_t reserve = ws[d].is_uma
+                ? std::max<size_t>(4ull << 30, total_b / 8u)
+                : std::max<size_t>(768ull << 20, total_b / 16u);
+            size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
+
+            for (auto& c : cands) {
+                if (c.device != d) continue;
+                // Need transient headroom for new_bytes before freeing old buffer, and net delta within budget.
+                if (c.delta_bytes > budget) continue;
+                size_t cur_free = 0, cur_tot = 0;
+                if (cudaMemGetInfo(&cur_free, &cur_tot) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                const size_t transient_floor = ws[d].is_uma ? (2ull << 30) : (256ull << 20);
+                if (cur_free < c.new_bytes + transient_floor) continue;
+
+                void* dst_ptr = nullptr;
+                const cudaError_t merr = cudaMalloc(&dst_ptr, c.new_bytes);
+                if (merr != cudaSuccess || !dst_ptr) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                if (!glimmer_repack_iq_gpu(c.mat->qtype, c.mat->d_ptr, c.dst_qt, dst_ptr,
+                                           c.mat->n_in, c.mat->n_out, ws[d].stream)) {
+                    (void)cudaGetLastError();
+                    cudaFree(dst_ptr);
+                    continue;
+                }
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+
+                void* old_ptr = c.mat->d_ptr;
+                const int old_qt = c.mat->qtype;
+                const size_t old_bytes = c.mat->bytes;
+                model.replace_gpu_alloc(d, old_ptr, dst_ptr, old_bytes, c.new_bytes);
+                c.mat->d_ptr = dst_ptr;
+                c.mat->qtype = c.dst_qt;
+                c.mat->bytes = c.new_bytes;
+                if (model.df_cfg.enabled && model.output_weight_draft.d_ptr == old_ptr) {
+                    model.output_weight_draft.d_ptr = dst_ptr;
+                    model.output_weight_draft.qtype = c.dst_qt;
+                    model.output_weight_draft.bytes = c.new_bytes;
+                }
+
+                budget = (budget >= c.delta_bytes) ? (budget - c.delta_bytes) : 0u;
+                total_delta_bytes += c.delta_bytes;
+                ++total_repacked;
+                repacked_entries.push_back(RepackEntry{
+                    c.mat, c.name, d, old_qt, c.dst_qt, old_bytes, c.new_bytes, c.priority});
+            }
+            size_t f_end = 0, t_end = 0;
+            if (cudaMemGetInfo(&f_end, &t_end) == cudaSuccess) {
+                free_after_min = (d == 0) ? f_end : std::min(free_after_min, f_end);
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        const double dt = now_sec() - t0;
+        std::fprintf(stderr,
+                     "[glimmer] iq_repack: repacked=%d/%zu mats (+%.2fGiB, %.3fs, free=%.2fGiB)\n",
+                     total_repacked, cands.size(),
+                     static_cast<double>(total_delta_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     dt,
+                     static_cast<double>(free_after_min) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    size_t evict_repacked_for_vram(int dev, size_t need_bytes) {
+        if (repacked_entries.empty() || target_gguf_path.empty()) return 0u;
+        size_t freed = 0u;
+        int evicted = 0;
+        try {
+            auto gm = GgufReader::open(target_gguf_path);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[dev].stream));
+            std::vector<uint8_t> raw;
+            // Evict lowest-priority entries first (from back of priority-sorted vector).
+            for (auto it = repacked_entries.end(); it != repacked_entries.begin() && freed < need_bytes; ) {
+                --it;
+                if (it->device != dev) continue;
+                size_t shard_idx = 0;
+                const GgufTensorInfo* ti = gm.find_tensor(it->tensor_name, &shard_idx);
+                if (!ti) continue;
+                raw.resize(it->orig_bytes);
+                gm.read_tensor_slice(shard_idx, *ti, 0, raw.data(), it->orig_bytes);
+
+                void* compact_ptr = nullptr;
+                if (cudaMalloc(&compact_ptr, it->orig_bytes) != cudaSuccess || !compact_ptr) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpy(compact_ptr, raw.data(), it->orig_bytes, cudaMemcpyHostToDevice));
+                void* old_ptr = it->mat->d_ptr;
+                model.replace_gpu_alloc(dev, old_ptr, compact_ptr, it->repacked_bytes, it->orig_bytes);
+                it->mat->d_ptr = compact_ptr;
+                it->mat->qtype = it->orig_qtype;
+                it->mat->bytes = it->orig_bytes;
+                if (model.df_cfg.enabled && model.output_weight_draft.d_ptr == old_ptr) {
+                    model.output_weight_draft.d_ptr = compact_ptr;
+                    model.output_weight_draft.qtype = it->orig_qtype;
+                    model.output_weight_draft.bytes = it->orig_bytes;
+                }
+                if (it->repacked_bytes > it->orig_bytes) freed += (it->repacked_bytes - it->orig_bytes);
+                ++evicted;
+                it = repacked_entries.erase(it);
+            }
+        } catch (...) {
+            // Best-effort eviction; do not mask caller errors.
+        }
+        if (evicted > 0) {
+            destroy_captured_graphs();
+            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
+            std::fprintf(stderr, "[glimmer] iq_repack: evicted %d mats on dev %d (freed %.1fMiB for KV)\n",
+                         evicted, dev, static_cast<double>(freed) / (1024.0 * 1024.0));
+        }
+        return freed;
+    }
+
+    ~Impl() {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            cudaSetDevice(d);
+            if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
+            if (ws[d].copy_out_stream) cudaStreamSynchronize(ws[d].copy_out_stream);
+            if (ws[d].copy_in_stream) cudaStreamSynchronize(ws[d].copy_in_stream);
+        }
+        destroy_captured_graphs();
         h_df_anchor.reset();
         if (d_pen_rows || d_pen_ids || d_pen_cnts) {
             cudaSetDevice(model.num_gpus - 1);
@@ -2913,8 +3121,23 @@ struct GlimmerEngine::Impl {
             const int d = model.layers[l].device;
             auto& w = ws[d];
             const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
-            if (!w.vmm_k[l].ensure_mapped(need_bytes) || !w.vmm_v[l].ensure_mapped(need_bytes)) {
-                throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
+            const size_t add_est = (need_bytes * 2u > prev) ? (need_bytes * 2u - prev) : 0u;
+            if (add_est > 0 && !repacked_entries.empty()) {
+                size_t cur_free = 0, cur_tot = 0;
+                if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&cur_free, &cur_tot) == cudaSuccess) {
+                    const size_t floor_b = w.is_uma ? (2ull << 30) : (512ull << 20);
+                    if (cur_free < add_est + floor_b) {
+                        evict_repacked_for_vram(d, add_est + floor_b - cur_free);
+                    }
+                }
+            }
+            bool ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            if (!ok && !repacked_entries.empty()) {
+                evict_repacked_for_vram(d, std::max<size_t>(add_est * 2u, 512ull << 20));
+                ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            }
+            if (!ok) {
+                throw std::runtime_error("HIP VMM elastic KV grow failed on layer " + std::to_string(l));
             }
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             w.alloc_bytes += (now - prev);

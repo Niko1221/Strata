@@ -474,6 +474,28 @@ __device__ __forceinline__ int2 fp4_lut16(uint32_t q4) {
     return vperm_lut16(q4, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
 }
 
+// Lossless repacked IQ3_XXS halved codebook: {+2,+6,+10,+14, +18,+22,+26,+31, -2,-6,-10,-14, -18,-22,-26,-31}
+__device__ __forceinline__ int2 iq3xxs_lut16(uint32_t q4) {
+    return vperm_lut16(q4, 0x0E0A0602u, 0x1F1A1612u, 0xF2F6FAFEu, 0xE1E6EAEEu);
+}
+
+// Lossless repacked RP_Q2 (IQ1_S / IQ1_M): 1-instruction v_perm_b32 unpack of 4 x 2-bit codes -> int8x4
+// neg=false (+1): {-7, +1, +9, 0} = 0x000901F9; neg=true (-1): {-9, -1, +7, 0} = 0x0007FFF7.
+__device__ __forceinline__ int rp_q2_unpack4(uint8_t b, bool neg) {
+    const uint32_t tbl = neg ? 0x0007FFF7u : 0x000901F9u;
+    const uint32_t sel = (static_cast<uint32_t>(b) & 3u) |
+                         ((static_cast<uint32_t>(b >> 2) & 3u) << 8) |
+                         ((static_cast<uint32_t>(b >> 4) & 3u) << 16) |
+                         ((static_cast<uint32_t>(b >> 6) & 3u) << 24);
+    return static_cast<int>(__builtin_amdgcn_perm(tbl, tbl, sel));
+}
+
+// Lossless repacked RP_Q3 (IQ2_XXS / IQ2_XS / IQ2_S): 1-instruction v_perm_b32 unpack of 4 x 3-bit codes -> int8x4
+// {0:+8, 1:+25, 2:+43, 3:0, 4:-8, 5:-25, 6:-43, 7:0}.
+__device__ __forceinline__ int rp_q3_unpack4(uint32_t sel) {
+    return static_cast<int>(__builtin_amdgcn_perm(0x00D5E7F8u, 0x002B1908u, sel));
+}
+
 // 3-instruction sign expansion & bytewise two's complement for IQ3_XXS / IQ3_S / IQ2_S.
 __device__ __forceinline__ int iq_sign_negate(uint32_t grid, uint32_t s4) {
     const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
