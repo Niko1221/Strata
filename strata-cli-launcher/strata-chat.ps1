@@ -5,6 +5,7 @@ $temperature = 0.7
 $script:voiceVolume = 100
 $script:voiceMuted = $false
 $script:voiceGender = "male"
+$script:voiceBackend = "gguf"
 $script:voiceOn = $true
 $global:voiceJob = $null
 $global:voiceFile = "$env:TEMP/strata-heard.txt"
@@ -50,6 +51,8 @@ $slashCommands = @(
     @{ Name = "/voice-settings"; Desc = "Voice gender, volume, mute" },
     @{ Name = "/voice-male"; Desc = "Male voice" },
     @{ Name = "/voice-female"; Desc = "Female voice" },
+    @{ Name = "/voice-gguf";   Desc = "Kokoro GGUF voice (am_adam/af_heart)" },
+    @{ Name = "/voice-onnx";   Desc = "Kokoro ONNX voice (fallback)" },
     @{ Name = "/volume-up";  Desc = "Voice volume up" },
     @{ Name = "/volume-down"; Desc = "Voice volume down" },
     @{ Name = "/mute";       Desc = "Mute voice answers" },
@@ -445,8 +448,20 @@ function Speak-Answer($text) {
     # Never replay a stale answer.wav if Kokoro fails.
     Remove-Item $answerWav -Force -ErrorAction SilentlyContinue
     $started = Get-Date
-    $python = (Get-Content "$kokoroDir/python-path.txt" -Raw).Trim()
-    & $python "$kokoroDir/kokoro-speak.py" $text $script:voiceGender 2> $errorLog | Out-Null
+    $ggufExe = "C:/Program Files/KokoroGGUF/llama-voice-cli.exe"
+    $ggufModel = "C:/Program Files/KokoroGGUF/kokoro-82m-q8_0.gguf"
+    if ($script:voiceBackend -eq "gguf" -and (Test-Path $ggufExe) -and (Test-Path $ggufModel)) {
+        $ggufVoice = if ($script:voiceGender -eq "female") { "af_heart" } else { "am_adam" }
+        & $ggufExe --kokoro $ggufModel --voice $ggufVoice --text $text --out $answerWav 2> $errorLog | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $answerWav)) {
+            Write-Host "   GGUF voice failed - falling back to ONNX." -ForegroundColor Yellow
+            $python = (Get-Content "$kokoroDir/python-path.txt" -Raw).Trim()
+            & $python "$kokoroDir/kokoro-speak.py" $text $script:voiceGender 2> $errorLog | Out-Null
+        }
+    } else {
+        $python = (Get-Content "$kokoroDir/python-path.txt" -Raw).Trim()
+        & $python "$kokoroDir/kokoro-speak.py" $text $script:voiceGender 2> $errorLog | Out-Null
+    }
     $wavItem = Get-Item $answerWav -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0 -or -not $wavItem -or $wavItem.LastWriteTime -lt $started.AddSeconds(-2)) {
         Write-Host "   Kokoro voice failed - answer shown above, not spoken. Error log: $errorLog" -ForegroundColor Yellow
@@ -667,6 +682,8 @@ $script:toolToggles = @{ get_time=$true; list_files=$true; read_file=$true; web_
         }
         "^/voice-male$" { $script:voiceGender = "male"; Write-Host "   Voice: male" -ForegroundColor DarkGray; $handled = $true }
         "^/voice-female$" { $script:voiceGender = "female"; Write-Host "   Voice: female" -ForegroundColor DarkGray; $handled = $true }
+        "^/voice-gguf$" { $script:voiceBackend = "gguf"; Write-Host "   Voice backend: GGUF" -ForegroundColor DarkGray; $handled = $true }
+        "^/voice-onnx$" { $script:voiceBackend = "onnx"; Write-Host "   Voice backend: ONNX" -ForegroundColor DarkGray; $handled = $true }
         "^/volume-up$" { $script:voiceVolume = [Math]::Min(100, $script:voiceVolume + 10); Write-Host "   Volume: $script:voiceVolume" -ForegroundColor DarkGray; $handled = $true }
         "^/volume-down$" { $script:voiceVolume = [Math]::Max(0, $script:voiceVolume - 10); Write-Host "   Volume: $script:voiceVolume" -ForegroundColor DarkGray; $handled = $true }
         "^/mute$" { $script:voiceMuted = $true; Write-Host "   Voice muted." -ForegroundColor DarkGray; $handled = $true }
