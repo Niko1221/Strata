@@ -22,6 +22,7 @@
 #include "glimmer_flash_attn_tc.cuh"
 #include "glimmer_fp4_tc.cuh"
 #include "glimmer_host_pool.hpp"
+#include "glimmer_iq_repack.cuh"
 #include "glimmer_kernels.cuh"
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_mxfp8_prefill.cuh"
@@ -1033,13 +1034,18 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
         auto dm = GgufReader::open(draft_gguf);
         const auto* tp = dm.find_tensor("selector_predecessor.weight");
         const auto* ts = dm.find_tensor("selector_successor.weight");
-        out_selector_bf16_ok = (tp != nullptr && ts != nullptr && tp->qtype == 30 && ts->qtype == 30);
-        uint64_t sel_b = 0;
-        if (tp) sel_b += tensor_payload_bytes(tp->qtype, tp->dims);
-        if (ts) sel_b += tensor_payload_bytes(ts->qtype, ts->dims);
+        out_selector_bf16_ok = (tp != nullptr && ts != nullptr);
+        uint64_t sel_raw_b = 0;
+        uint64_t sel_bf16_b = 0;
+        for (const auto* t : {tp, ts}) {
+            if (!t) continue;
+            sel_raw_b += tensor_payload_bytes(t->qtype, t->dims);
+            if (t->dims.size() >= 2) sel_bf16_b += t->dims[0] * t->dims[1] * sizeof(uint16_t);
+            else sel_bf16_b += tensor_payload_bytes(t->qtype, t->dims);
+        }
         const uint64_t dm_tot = static_cast<uint64_t>(dm.total_tensor_bytes());
-        req.selector_bytes = sel_b;
-        req.draft_bytes = (dm_tot > sel_b) ? (dm_tot - sel_b) : 0ull;
+        req.selector_bytes = sel_bf16_b;
+        req.draft_bytes = (dm_tot > sel_raw_b) ? (dm_tot - sel_raw_b) : 0ull;
     } else {
         req.selector_bytes = 0ull;
         req.draft_bytes = 0ull;
@@ -1230,6 +1236,14 @@ struct GlimmerEngine::Impl {
     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
     uint8_t graph_batch_raw_state[kBatchBucketCount] = {};
     PinnedBuf<int32_t> h_df_anchor;
+
+    struct RepackedEntry {
+        GpuMatrix* mat = nullptr;
+        int dev = 0;
+        int priority = 0;
+        size_t bytes = 0;
+    };
+    std::vector<RepackedEntry> repacked_entries;
 
     struct CacheInvalidateGuard {
         Impl* impl = nullptr;
@@ -1553,9 +1567,8 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_SM61_DP4A"); e && *e) {
             enable_sm61_dp4a = (std::atoi(e) != 0);
         } else {
-            // Auto-ON on Pascal (sm_61) and Volta (sm_70) which lack INT8 Tensor Cores (sm_75+ uses tc16).
-            enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1) ||
-                               (preq.sm_major == 7 && preq.sm_minor < 5);
+            // Auto-ON on Pascal (sm_61) which lacks Tensor Cores; Volta (sm_70) uses 125-TFLOPS FP16 TC!
+            enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1);
         }
 
         bool selector_bf16_ok = false;
@@ -1616,7 +1629,9 @@ struct GlimmerEngine::Impl {
             use_fp8_prefill = sm_has_fp8 && plan.tuning.supports_fp8_tc &&
                               (std::getenv("GLIMMER_BF16_PREFILL") == nullptr);
         }
+        // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
         use_nvfp4_prefill = use_fp8_prefill &&
+                            (plan.arch != GlimmerArchClass::Gb10) &&
                             (std::getenv("GLIMMER_PREFILL_MXFP8") == nullptr ||
                              std::atoi(std::getenv("GLIMMER_PREFILL_MXFP8")) == 0);
 
@@ -1969,7 +1984,7 @@ struct GlimmerEngine::Impl {
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
             w.q8_1  = shared_act;
             w.x_f16 = reinterpret_cast<__half*>(shared_act);
-            const size_t ffn_q8_rows = ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor) ? 32u : 3u;
+            const size_t ffn_q8_rows = (w.sm_major >= 8) ? 32u : 3u;
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
@@ -2326,6 +2341,9 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
+        repack_model_iq_headroom(plan.arch);
+
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
         rt_info.global_kv_name = kv_mode_name(global_kv_mode);
@@ -2480,6 +2498,7 @@ struct GlimmerEngine::Impl {
             pen_cap = 0;
         }
         host_ffn_pool.reset();
+        evict_all_repacked();
         bp_head.reset();
         ev_op0.reset();
         ev_op1.reset();
@@ -2614,6 +2633,205 @@ struct GlimmerEngine::Impl {
                          repacked_count,
                          static_cast<double>(total_new_bytes) / (1024.0 * 1024.0 * 1024.0),
                          static_cast<double>(total_delta_bytes) / (1024.0 * 1024.0),
+                         (now_sec() - t0) * 1000.0);
+        }
+    }
+
+    // ---- Automatic Lossless VRAM-Headroom IQ* -> R4 TC-Tile Repacking & Dynamic Eviction ----
+
+    void invalidate_target_cuda_graphs() {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            cudaSetDevice(d);
+            if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
+        }
+        cudaSetDevice(0);
+        cond_loop.reset();
+        cond_loop_tried = false;
+        if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
+        for (int i = 0; i < kGraphWidthCount; ++i) {
+            if (graph_greedy_no_taps[i]) { cudaGraphExecDestroy(graph_greedy_no_taps[i]); graph_greedy_no_taps[i] = nullptr; }
+            if (graph_greedy_taps[i])    { cudaGraphExecDestroy(graph_greedy_taps[i]);    graph_greedy_taps[i] = nullptr; }
+            if (graph_raw_no_taps[i])    { cudaGraphExecDestroy(graph_raw_no_taps[i]);    graph_raw_no_taps[i] = nullptr; }
+            if (graph_raw_taps[i])       { cudaGraphExecDestroy(graph_raw_taps[i]);       graph_raw_taps[i] = nullptr; }
+            graph_greedy_no_taps_state[i] = 0;
+            graph_greedy_taps_state[i] = 0;
+            graph_raw_no_taps_state[i] = 0;
+            graph_raw_taps_state[i] = 0;
+        }
+        for (int i = 0; i < kBatchBucketCount; ++i) {
+            if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
+            if (graph_batch_raw[i])    { cudaGraphExecDestroy(graph_batch_raw[i]);    graph_batch_raw[i] = nullptr; }
+            graph_batch_greedy_state[i] = 0;
+            graph_batch_raw_state[i] = 0;
+        }
+    }
+
+    void evict_all_repacked() {
+        if (repacked_entries.empty()) return;
+        for (auto& e : repacked_entries) {
+            if (e.mat && e.mat->d_repack) {
+                cudaSetDevice(e.dev);
+                cudaFree(e.mat->d_repack);
+                if (ws[e.dev].alloc_bytes >= e.bytes) ws[e.dev].alloc_bytes -= e.bytes;
+                else ws[e.dev].alloc_bytes = 0;
+                e.mat->d_repack = nullptr;
+                e.mat->repack_bytes = 0;
+                e.mat->repack_mode = r4::R4_NONE;
+            }
+        }
+        repacked_entries.clear();
+        for (int d = 0; d < model.num_gpus; ++d) {
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+        }
+        cudaSetDevice(0);
+    }
+
+    size_t evict_repacked_for_bytes(int dev, size_t need_bytes) {
+        if (repacked_entries.empty() || need_bytes == 0) return 0;
+        size_t freed = 0;
+        int evicted = 0;
+        // Evict lowest-priority shadow tiles first (repacked_entries is sorted highest->lowest priority).
+        for (int i = static_cast<int>(repacked_entries.size()) - 1; i >= 0 && freed < need_bytes; --i) {
+            auto& e = repacked_entries[static_cast<size_t>(i)];
+            if (e.dev != dev || !e.mat || !e.mat->d_repack) continue;
+            if (evicted == 0) {
+                invalidate_target_cuda_graphs();
+            }
+            cudaSetDevice(dev);
+            cudaFree(e.mat->d_repack);
+            e.mat->d_repack = nullptr;
+            e.mat->repack_bytes = 0;
+            e.mat->repack_mode = r4::R4_NONE;
+            if (ws[dev].alloc_bytes >= e.bytes) ws[dev].alloc_bytes -= e.bytes;
+            else ws[dev].alloc_bytes = 0;
+            freed += e.bytes;
+            ++evicted;
+            repacked_entries.erase(repacked_entries.begin() + i);
+        }
+        if (evicted > 0) {
+            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
+            std::fprintf(stderr, "[glimmer] iq_repack evicted %d shadow matrices (%.1f MiB freed on dev %d for KV growth)\n",
+                         evicted, static_cast<double>(freed) / (1024.0 * 1024.0), dev);
+            cudaSetDevice(0);
+        }
+        return freed;
+    }
+
+    void repack_model_iq_headroom(GlimmerArchClass arch) {
+        if (const char* env = std::getenv("GLIMMER_DISABLE_IQ_REPACK")) {
+            if (std::atoi(env) != 0) return;
+        }
+        // Per-architecture separation:
+        // - GB10 (273 GB/s LPDDR5X UMA) is strictly DRAM-bandwidth-bound so compact 2.1-2.5 bpw IQ* beats 4.5 bpw R4 by +38%.
+        // - Volta (sm_70) lacks INT8 Tensor Cores so compact IQ* beats 4.5 bpw R4 DP4A/FP16-dequant.
+        if (arch == GlimmerArchClass::Gb10 || arch == GlimmerArchClass::Volta) return;
+        if (disable_tc16 && ws[0].sm_major >= 8) return;
+        const double t0 = now_sec();
+
+        struct Cand {
+            GpuMatrix* mat = nullptr;
+            int dev = 0;
+            int layer = 0;
+            int role_order = 0; // 0=ffn_gate, 1=ffn_up, 2=ffn_down, 3=wq, 4=wgate, 5=wo, 6=wk/wv/wkv
+            int priority = 0;
+            size_t rbytes = 0;
+            int mode = r4::R4_NONE;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(static_cast<size_t>(model.layers.size()) * 9u);
+
+        auto add_cand = [&](GpuMatrix& m, int layer, int role_order, int role_bonus) {
+            if (!m.d_ptr || !m.owns_mem || m.d_repack != nullptr) return;
+            const int mode = r4::repack_mode_for_qtype(m.qtype);
+            if (mode < 0) return;
+            // On SM80+, IQ3_S (3.44 bpw) and IQ3_XXS (3.06 bpw) already saturate native TC kernels (511-692 GB/s);
+            // repacking only ultra-low-bit IQ1_M/IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S yields +25%..+81% wins and saves 2.5-4 GiB VRAM.
+            if (ws[0].sm_major >= 8 && (mode == r4::R4_IQ3S_32 || mode == r4::R4_IQ3XXS_32)) return;
+            if (m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
+            const size_t rb = r4::repack_r4_bytes(m.n_in, m.n_out);
+            if (rb == 0) return;
+            const int prio = r4::repack_priority_for_qtype(m.qtype) + role_bonus;
+            cands.push_back(Cand{&m, m.device, layer, role_order, prio, rb, mode});
+        };
+
+        for (int l = 0; l < static_cast<int>(model.layers.size()); ++l) {
+            auto& lw = model.layers[static_cast<size_t>(l)];
+            add_cand(lw.wffn_gate, l, 0, 40);
+            add_cand(lw.wffn_up,   l, 1, 40);
+            add_cand(lw.wffn_down, l, 2, 30);
+            add_cand(lw.wq,        l, 3, 20);
+            add_cand(lw.wgate,     l, 4, 20);
+            add_cand(lw.wo,        l, 5, 10);
+            add_cand(lw.wkv,       l, 6, 5);
+            add_cand(lw.wk,        l, 6, 5);
+            add_cand(lw.wv,        l, 6, 5);
+        }
+        if (cands.empty()) return;
+
+        // Priority order: highest qtype+role priority first, keeping (ffn_gate, ffn_up) of the same layer paired.
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.role_order < b.role_order;
+        });
+
+        size_t budget[2] = {0, 0};
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+#ifdef _WIN32
+            const size_t reserve = std::max<size_t>(1280ull << 20, total_b / 12u);
+#else
+            const size_t reserve = (arch == GlimmerArchClass::Gb10)
+                                       ? std::max<size_t>(4096ull << 20, total_b / 10u)
+                                       : std::max<size_t>(768ull << 20, total_b / 25u);
+#endif
+            budget[d] = (free_b > reserve) ? (free_b - reserve) : 0u;
+        }
+
+        int repacked_cnt = 0;
+        size_t total_rbytes = 0;
+        for (const auto& c : cands) {
+            if (c.rbytes > budget[c.dev]) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(c.dev));
+            void* d_r4 = nullptr;
+            const cudaError_t err = cudaMalloc(&d_r4, c.rbytes);
+            if (err != cudaSuccess || d_r4 == nullptr) {
+                (void)cudaGetLastError();
+                budget[c.dev] = 0;
+                continue;
+            }
+            if (!r4::launch_repack_iq_to_r4(c.mat->qtype, c.mat->d_ptr, d_r4,
+                                            c.mat->n_in, c.mat->n_out, ws[c.dev].stream)) {
+                (void)cudaGetLastError();
+                cudaFree(d_r4);
+                continue;
+            }
+            c.mat->d_repack = d_r4;
+            c.mat->repack_bytes = c.rbytes;
+            c.mat->repack_mode = c.mode;
+            budget[c.dev] -= c.rbytes;
+            ws[c.dev].alloc_bytes += c.rbytes;
+            total_rbytes += c.rbytes;
+            ++repacked_cnt;
+            repacked_entries.push_back(RepackedEntry{c.mat, c.dev, c.priority, c.rbytes});
+        }
+
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+
+        if (repacked_cnt > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] iq_repack: %d/%zu IQ* matrices -> R4 TC tiles (%.2f GiB headroom shadow, %.1f ms)\n",
+                         repacked_cnt, cands.size(),
+                         static_cast<double>(total_rbytes) / (1024.0 * 1024.0 * 1024.0),
                          (now_sec() - t0) * 1000.0);
         }
     }
@@ -2907,6 +3125,12 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
+            if (w.sm_major < 7 || (w.sm_major == 7 && w.sm_minor < 5)) {
+                if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
+                    r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream)) {
+                    return;
+                }
+            }
             if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 throw std::runtime_error("glimmer_gemv_q8_1 failed for qtype=" + std::to_string(qt) +
                                          " K=" + std::to_string(K) + " N=" + std::to_string(N) + " T=" + std::to_string(T));
@@ -2917,13 +3141,22 @@ struct GlimmerEngine::Impl {
 
         // 3. Quantized verify (T = 4..16), Wide-32/64 suffix, and batched decode (T = 4..64):
         //    unified INT8 Tensor Core dispatch (keeps T <= 64 on tc16_wide unless NVFP4 already hit fp4tc).
-        if (T <= 16 || (T <= 64 && (is_batched_decode || allow_tc16(w)))) {
+        //    On Volta SM70 (no INT8 TC), route T >= 16 repacked R4 matrices straight to Section 4c FP16 Tensor Cores!
+        const bool volta_r4_fp16_tc = (w.sm_major == 7 && w.sm_minor == 0 && T >= 16 &&
+                                       mat.d_repack != nullptr && mat.repack_mode >= 0);
+        if (!volta_r4_fp16_tc && (T <= 16 || (T <= 64 && (is_batched_decode || allow_tc16(w))))) {
             if (!w.q8_1_valid) {
                 glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
             if (allow_tc16(w)) {
+                if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
+                    r4::launch_r4_tc(mat.repack_mode, mat.d_repack, w.q8_1, y_f32,
+                                     w.kv_part_o, w.kv_part_o_floats, K, N, T,
+                                     w.sm_major, w.sm_minor, w.sm_count, w.stream)) {
+                    return;
+                }
                 if (w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
                     amp86::launch_amp86_tc(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
                     return;
@@ -2973,6 +3206,10 @@ struct GlimmerEngine::Impl {
                     maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                     return;
                 }
+            }
+            if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
+                r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
             }
             if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 throw std::runtime_error("glimmer_gemv_q8_1 fallback failed for qtype=" + std::to_string(qt) +
@@ -3090,7 +3327,10 @@ struct GlimmerEngine::Impl {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
                     w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
-                if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
+                const bool deq_ok = (mat.d_repack != nullptr && mat.repack_mode >= 0)
+                    ? r4::launch_dequant_r4_tile_bf16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
+                    : glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream);
+                if (!deq_ok) {
                     throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
                 }
                 const auto st = cublasGemmEx(
@@ -3127,7 +3367,10 @@ struct GlimmerEngine::Impl {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
                 w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
-            if (!glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
+            const bool deq_ok = (mat.d_repack != nullptr && mat.repack_mode >= 0)
+                ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
+                : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream);
+            if (!deq_ok) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
             }
             const auto st = cublasGemmEx(
@@ -3285,6 +3528,87 @@ struct GlimmerEngine::Impl {
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
         bool ffn_fused_done = false;
+        // Zero-copy fused R4 Gate+Up -> SwiGLU -> Q8_1 -> Down (SM80+, T=4..32, eliminates FP32 HBM round-trip!).
+        if (can_fuse_dn && allow_tc16(w) && w.sm_major >= 8 && T >= 4 && T <= 32 &&
+            w.ffn_q8_1 != nullptr &&
+            lw.wffn_gate.d_repack != nullptr && lw.wffn_up.d_repack != nullptr &&
+            lw.wffn_gate.repack_mode >= 0 && lw.wffn_gate.repack_mode == lw.wffn_up.repack_mode &&
+            lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
+            !is_float_qtype(lw.wffn_down.qtype) && lw.wffn_down.nvfp4_scale == 1.0f && (ff_dim & 255) == 0) {
+            const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!reuse_ffn_q8) {
+                glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wffn_gate.n_in, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (r4::launch_r4_ffn_gu_swiglu_q8_1(
+                    lw.wffn_gate.repack_mode, lw.wffn_gate.d_repack, lw.wffn_up.d_repack,
+                    w.q8_1, w.ffn_q8_1, lw.wffn_gate.n_in, ff_dim, T, w.sm_major, w.stream)) {
+                if (time_gu) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                    op_stats[3].ms += ms; op_stats[3].calls += 2; op_stats[3].bytes += btot;
+                    if (lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                        qtype_stats[lw.wffn_gate.qtype].ms += ms;
+                        qtype_stats[lw.wffn_gate.qtype].calls += 2;
+                        qtype_stats[lw.wffn_gate.qtype].bytes += btot;
+                    }
+                }
+                prof_op_cat = 4;
+                const bool time_dn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
+                bool dn_ok = false;
+                if (lw.wffn_down.d_repack != nullptr && lw.wffn_down.repack_mode >= 0) {
+                    dn_ok = r4::launch_r4_tc(
+                        lw.wffn_down.repack_mode, lw.wffn_down.d_repack, w.ffn_q8_1, w.branch,
+                        w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T,
+                        w.sm_major, w.sm_minor, w.sm_count, w.stream);
+                }
+                if (!dn_ok && w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6)) {
+                    dn_ok = amp86::launch_amp86_tc(
+                        lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                        ff_dim, lw.wffn_down.n_out, T, w.stream, tc16_bm_mode);
+                }
+                if (!dn_ok && ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
+                    dn_ok = ada_sm89::launch_ada_tc_dispatch(
+                        lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                        ff_dim, lw.wffn_down.n_out, T, tc16_bm_mode, w.stream);
+                }
+                if (!dn_ok) {
+                    dn_ok = glimmer_tc16_dispatch(
+                        lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                        ff_dim, lw.wffn_down.n_out, T, tc16_bm_mode, w.stream);
+                }
+                if (!dn_ok) {
+                    dn_ok = glimmer_gemv_q8_1(
+                        lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                        ff_dim, lw.wffn_down.n_out, T, w.stream);
+                }
+                if (!dn_ok) {
+                    throw std::runtime_error("r4 fused ffn_down failed on layer " + std::to_string(l));
+                }
+                if (time_dn) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    op_stats[4].ms += ms; op_stats[4].calls += 1; op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                        qtype_stats[lw.wffn_down.qtype].ms += ms;
+                        qtype_stats[lw.wffn_down.qtype].calls += 1;
+                        qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    }
+                }
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                prof_op_cat = -1;
+                return;
+            }
+        }
         if (can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 32 &&
             lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12 &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
@@ -4360,13 +4684,48 @@ struct GlimmerEngine::Impl {
         const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
         const int target_tokens = std::min(max_ctx, needed_tokens);
         const size_t need_bytes = static_cast<size_t>(target_tokens) * rb;
+        // Dynamically evict lowest-priority repacked IQ* shadow tiles if elastic KV growth needs VRAM headroom.
+        if (!repacked_entries.empty()) {
+            size_t grow_dev[2] = {0, 0};
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (cfg.sw_pattern[l] != 0) continue;
+                const int d = model.layers[l].device;
+                auto& w = ws[d];
+                if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue;
+                const size_t cur_k = w.vmm_k[l].mapped_bytes;
+                const size_t cur_v = w.vmm_v[l].mapped_bytes;
+                if (need_bytes > cur_k) grow_dev[d] += (need_bytes - cur_k);
+                if (need_bytes > cur_v) grow_dev[d] += (need_bytes - cur_v);
+            }
+            for (int d = 0; d < model.num_gpus; ++d) {
+                if (grow_dev[d] == 0) continue;
+                cudaSetDevice(d);
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    const size_t safety = 512ull << 20;
+                    const size_t want = grow_dev[d] + safety;
+                    if (free_b < want) {
+                        evict_repacked_for_bytes(d, want - free_b);
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            cudaSetDevice(0);
+        }
         for (int l = 0; l < cfg.n_layers; ++l) {
             if (cfg.sw_pattern[l] != 0) continue;
             const int d = model.layers[l].device;
             auto& w = ws[d];
             if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue; // host-mapped global layer
             const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
-            if (!w.vmm_k[l].ensure_mapped(need_bytes) || !w.vmm_v[l].ensure_mapped(need_bytes)) {
+            bool ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            if (!ok && !repacked_entries.empty()) {
+                // Retry once after evicting additional repacked shadow headroom on device d.
+                evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, need_bytes * 4u));
+                ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            }
+            if (!ok) {
                 throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
             }
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;

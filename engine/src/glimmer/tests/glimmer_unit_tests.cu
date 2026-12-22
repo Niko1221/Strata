@@ -3617,6 +3617,148 @@ static void test_ada_sm89_kernels(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_ada_sm89_kernels\n");
 }
 
+static void test_iq_repack_r4(const cudaDeviceProp& prop) {
+    SplitMix64 rng(0xB410C455ULL);
+    constexpr int K = 512;
+    constexpr int N = 64;
+    const int kIqTypes[] = {16, 17, 18, 19, 21, 22, 29};
+    const int kTcT[] = {4, 8, 16, 32, 64};
+
+    std::vector<float> h_x_max(64 * K);
+    for (float& v : h_x_max) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x_max(h_x_max.size());
+    d_x_max.upload(h_x_max);
+    DeviceBuf<kern::Q81BlockRaw> d_q8_max(64 * (K / 32));
+    glimmer_quantize_q8_1(d_x_max.ptr, d_q8_max.ptr, K, 64, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto h_q8_all = d_q8_max.download();
+    const auto h_xq_f32_all = cpu_dequant_q8_1_mat(h_q8_all, 64, K);
+
+    DeviceBuf<float> d_y(64 * N);
+    DeviceBuf<float> d_scratch(8 * 64 * N);
+    DeviceBuf<__half> d_f16(N * K);
+    DeviceBuf<__nv_bfloat16> d_bf16(N * K);
+    DeviceBuf<kern::Q81BlockRaw> d_ffn_q8(32 * (N / 32));
+
+    const bool has_tc = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
+    for (int qt : kIqTypes) {
+        const int mode = r4::repack_mode_for_qtype(qt);
+        CHECK_TRUE(mode >= 0 && mode <= 5, "repack_mode_for_qtype invalid for qt=" + std::to_string(qt));
+        const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+
+        const size_t rbytes = r4::repack_r4_bytes(K, N);
+        CHECK_TRUE(rbytes == static_cast<size_t>(N) * (K / 256) * 144u, "r4 byte count mismatch");
+        DeviceBuf<uint8_t> d_r4(rbytes);
+        CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_w.ptr, d_r4.ptr, K, N, nullptr),
+                   "launch_repack_iq_to_r4 failed for qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 1. Lossless weight dequant check (FP16 tile dequant vs exact host dequant)
+        CHECK_TRUE(r4::launch_dequant_r4_tile_fp16(mode, d_r4.ptr, d_f16.ptr, 0, N, K, nullptr),
+                   "launch_dequant_r4_tile_fp16 failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_f16 = d_f16.download();
+        double max_wdiff = 0.0;
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            const float got = __half2float(h_f16[i]);
+            const float ref_h = __half2float(__float2half(w_f32[i]));
+            max_wdiff = std::max(max_wdiff, std::fabs(static_cast<double>(got) - static_cast<double>(ref_h)));
+        }
+        CHECK_TRUE(max_wdiff <= 1e-4, "R4 FP16 lossless weight mismatch qt=" + std::to_string(qt) +
+                                      " max_wdiff=" + std::to_string(max_wdiff));
+
+        if (prop.major >= 8) {
+            CHECK_TRUE(r4::launch_dequant_r4_tile_bf16(mode, d_r4.ptr, d_bf16.ptr, 0, N, K, nullptr),
+                       "launch_dequant_r4_tile_bf16 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_bf16 = d_bf16.download();
+            double max_bfdiff = 0.0;
+            for (size_t i = 0; i < w_f32.size(); ++i) {
+                const float got = __bfloat162float(h_bf16[i]);
+                const float ref_b = __bfloat162float(__float2bfloat16(w_f32[i]));
+                max_bfdiff = std::max(max_bfdiff, std::fabs(static_cast<double>(got) - static_cast<double>(ref_b)));
+            }
+            CHECK_TRUE(max_bfdiff <= 1e-4, "R4 BF16 lossless weight mismatch qt=" + std::to_string(qt));
+        }
+
+        // 2. DP4A GEMV parity (T = 1, 4, 8, 16)
+        for (int T : {1, 4, 8, 16}) {
+            d_y.poison_nan();
+            CHECK_TRUE(r4::launch_r4_dp4a(mode, d_r4.ptr, d_q8_max.ptr, d_y.ptr, K, N, T, nullptr),
+                       "launch_r4_dp4a failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_got, "r4_dp4a");
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                    "r4_dp4a qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+        }
+
+        // 3. INT8 TC GEMM parity (T = 4, 8, 16, 32, 64; both main and Split-K paths)
+        if (has_tc) {
+            for (int T : kTcT) {
+                d_y.poison_nan();
+                CHECK_TRUE(r4::launch_r4_tc(mode, d_r4.ptr, d_q8_max.ptr, d_y.ptr,
+                                            d_scratch.ptr, d_scratch.count, K, N, T,
+                                            prop.major, prop.minor, prop.multiProcessorCount, nullptr),
+                           "launch_r4_tc failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y_full = d_y.download();
+                std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+                check_all_finite(y_got, "r4_tc");
+                check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                        "r4_tc qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            }
+        }
+
+        // 4. Fused R4 Gate + Up + SwiGLU -> Q8_1 parity (SM80+, T = 4, 16, 32)
+        if (prop.major >= 8) {
+            const auto wu_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto wu_f32 = cpu_dequant_mat_all(qt, wu_raw, N, K);
+            DeviceBuf<uint8_t> d_wu(wu_raw.size());
+            d_wu.upload(wu_raw);
+            DeviceBuf<uint8_t> d_r4u(rbytes);
+            CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_wu.ptr, d_r4u.ptr, K, N, nullptr),
+                       "launch_repack_iq_to_r4 up failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            for (int T : {4, 16, 32}) {
+                CHECK_TRUE(r4::launch_r4_ffn_gu_swiglu_q8_1(
+                               mode, d_r4.ptr, d_r4u.ptr, d_q8_max.ptr, d_ffn_q8.ptr,
+                               K, N, T, prop.major, nullptr),
+                           "launch_r4_ffn_gu_swiglu_q8_1 failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got_q8 = d_ffn_q8.download();
+                std::vector<kern::Q81BlockRaw> got_sub(got_q8.begin(), got_q8.begin() + static_cast<size_t>(T) * (N / 32));
+                const auto got_f = cpu_dequant_q8_1_mat(got_sub, T, N);
+                double max_abs = 0.0, ref_max = 1e-6;
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < N; ++n) {
+                        double g = 0.0, u = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                            g += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) * xv;
+                            u += static_cast<double>(wu_f32[static_cast<size_t>(n) * K + k]) * xv;
+                        }
+                        const double ref = (g / (1.0 + std::exp(-g))) * u;
+                        ref_max = std::max(ref_max, std::fabs(ref));
+                        max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_f[static_cast<size_t>(t) * N + n]) - ref));
+                    }
+                }
+                // Q8_1 quantization error is <= 1/127 of block amax (~1.5% worst case)
+                CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3,
+                           "r4_ffn_gu_swiglu_q8_1 mismatch qt=" + std::to_string(qt) +
+                           " T=" + std::to_string(T) + " max_abs=" + std::to_string(max_abs) +
+                           " ref_max=" + std::to_string(ref_max));
+            }
+        }
+    }
+    std::printf("[PASS] test_iq_repack_r4 (all 7 IQ* types 100%% lossless + TC/DP4A/Fused-FFN/FP16/BF16)\n");
+}
+
 } // namespace
 
 int main() {
@@ -3648,6 +3790,7 @@ int main() {
         test_suffix_peek_commit();
         test_cpu_ffn_and_shared_kv_pool(tmp);
         test_ada_sm89_kernels(prop);
+        test_iq_repack_r4(prop);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;

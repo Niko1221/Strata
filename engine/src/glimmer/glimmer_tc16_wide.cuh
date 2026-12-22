@@ -636,7 +636,7 @@ template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800) && (__CUDA_ARCH__ != 860) && (__CUDA_ARCH__ != 890)
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS or IQ3_S");
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
@@ -846,7 +846,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800) && (__CUDA_ARCH__ != 860) && (__CUDA_ARCH__ != 890)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = 1;
@@ -1047,7 +1047,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = (NTILES <= 2) ? 2 : 1;
@@ -1653,7 +1653,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800) && (__CUDA_ARCH__ != 860) && (__CUDA_ARCH__ != 890)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = 1;
@@ -2524,7 +2524,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_tc16_iq1s_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800) && (__CUDA_ARCH__ != 860) && (__CUDA_ARCH__ != 890)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = 1;
@@ -3906,9 +3906,9 @@ inline bool launch_bf16_tc_wide(const void* weights, const float* x_f32, float* 
         if (sk > 1 && static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(N) <= scratch_floats) {
             const unsigned gx = static_cast<unsigned>(n_tiles);
             const unsigned usk = static_cast<unsigned>(sk);
-            if (T <= 8)       pdl::launch(wide::k_bf16_gemm_tc_wide<1, 1, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x_f32, scratch, K, N, T, sk);
-            else if (T <= 16) pdl::launch(wide::k_bf16_gemm_tc_wide<1, 2, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x_f32, scratch, K, N, T, sk);
-            else              pdl::launch(wide::k_bf16_gemm_tc_wide<1, 4, true>, dim3(gx, 1, usk), dim3(256), 0, s, w, x_f32, scratch, K, N, T, sk);
+            const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+            if (T <= 8) pdl::launch(wide::k_bf16_gemm_tc_wide<1, 1, true>, dim3(gx, 1,    usk), dim3(256), 0, s, w, x_f32, scratch, K, N, T, sk);
+            else        pdl::launch(wide::k_bf16_gemm_tc_wide<1, 2, true>, dim3(gx, gy16, usk), dim3(256), 0, s, w, x_f32, scratch, K, N, T, sk);
             const unsigned tot4 = static_cast<unsigned>(T * (N >> 2));
             pdl::launch(wide::k_tc16_splitk_reduce_f4<0>, dim3((tot4 + 255u) / 256u), dim3(256), 0, s, scratch, y, N, T, sk);
             return cudaGetLastError() == cudaSuccess;

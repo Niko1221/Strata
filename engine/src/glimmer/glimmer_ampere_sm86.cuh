@@ -193,7 +193,7 @@ template <int RM, int NTILES, int ACT_STAGES, int XQ_STRIDE = 528, int MIN_BLKS 
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_iq2s(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -362,7 +362,7 @@ template <int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_iq2xs(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -531,7 +531,7 @@ template <int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_iq2xxs(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -694,7 +694,7 @@ template <int QTYPE, int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_iq3(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS or IQ3_S");
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
@@ -878,7 +878,7 @@ template <int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_iq1m(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -1076,7 +1076,7 @@ template <int RM, int NTILES, int ACT_STAGES, int XQ_STRIDE = 528>
 __global__ void __launch_bounds__(256, 2) k_amp86_iq1s(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -1211,7 +1211,7 @@ template <int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_q2k(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -1384,7 +1384,7 @@ template <int RM, int NTILES, int ACT_STAGES, int XQ_STRIDE = 516, int MIN_BLKS 
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_q3k(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -1532,7 +1532,7 @@ template <int RM, int NTILES, int ACT_STAGES, int MIN_BLKS = 2>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_amp86_q2_0(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -1634,7 +1634,7 @@ template <int RM, int NTILES, int ACT_STAGES>
 __global__ void __launch_bounds__(256, 2) k_amp86_iq4xs(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;

@@ -3864,8 +3864,8 @@ inline bool launch_ada_tc_dispatch(
         case 11: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_q3k);
         case 14: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_q6k);
         case 17: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_iq2xs);
-        case 19: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_iq1s);
-        case 22: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_iq2s);
+        case 19: ADA_LAUNCH_3S(detail::k_ada_tc_iq1s);
+        case 22: ADA_LAUNCH_3S(detail::k_ada_tc_iq2s);
         case 23: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_iq4xs);
         case 29: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_iq1m);
         case 42: if (k512) return false; ADA_LAUNCH_3S(detail::k_ada_tc_q2_0);

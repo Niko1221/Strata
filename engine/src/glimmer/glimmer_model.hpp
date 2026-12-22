@@ -79,6 +79,9 @@ struct GpuMatrix {
     uint8_t* d_nvfp4_sf  = nullptr; // Blackwell load-time pre-repacked 128x4 swizzled UE4M3 [N_pad128, kb16_pad]
     int nvfp4_kb16_pad = 0;
     bool nvfp4_prepacked = false;
+    void*  d_repack = nullptr;      // Optional evictable GPU shadow tile (RepackR4Block) for lossless IQ* acceleration
+    size_t repack_bytes = 0;
+    int    repack_mode = -1;        // -1 = none, 0..5 = r4::RepackR4Mode
 };
 
 struct GpuVec {
@@ -561,17 +564,32 @@ public:
         }
 
         if (to_pinned_host) {
-            if (qt != 30) {
-                throw std::runtime_error("Host-RAM DFlash selector requires BF16 (qtype=30) for " +
-                                         name + ", got qtype=" + std::to_string(qt));
-            }
             if (!out_host_ptr || !out_host_bytes) {
                 throw std::runtime_error("Null host output pointer for selector " + name);
             }
             void* hp = nullptr;
             GLIMMER_CUDA_CHECK(cudaHostAlloc(&hp, min_sel_bytes, cudaHostAllocDefault));
             try {
-                gm.read_tensor_slice(shard_idx, *ti, 0, hp, min_sel_bytes);
+                if (qt == 30) {
+                    gm.read_tensor_slice(shard_idx, *ti, 0, hp, min_sel_bytes);
+                } else {
+                    std::vector<uint8_t> raw_h;
+                    read_gguf_tensor_bytes(gm, name, raw_h, &ti);
+                    if (raw_h.size() != expected_raw_bytes) {
+                        throw std::runtime_error("Truncated payload for " + name);
+                    }
+                    auto* dst_all = static_cast<uint16_t*>(hp);
+                    std::vector<float> row_f32(static_cast<size_t>(n_in));
+                    for (int r = 0; r < n_out; ++r) {
+                        convert_to_f32(static_cast<uint32_t>(qt),
+                                       raw_h.data() + static_cast<size_t>(r) * rb,
+                                       row_f32.data(), n_in);
+                        uint16_t* dst = dst_all + static_cast<size_t>(r) * static_cast<size_t>(n_in);
+                        for (int c = 0; c < n_in; ++c) dst[c] = f32_to_bf16_rne(row_f32[c]);
+                    }
+                    std::fprintf(stderr, "[glimmer] converted host %s from qtype=%d to BF16 (%dx%d)\n",
+                                 name.c_str(), qt, n_in, n_out);
+                }
             } catch (...) {
                 cudaFreeHost(hp);
                 throw;

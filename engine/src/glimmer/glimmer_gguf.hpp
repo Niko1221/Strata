@@ -655,6 +655,10 @@ private:
             for (uint32_t d = 0; d < nd; ++d) {
                 ti.dims[d] = cur.rd<uint64_t>();
             }
+            // Trim trailing singleton dimensions (e.g. [N, M, 1, 1] -> [N, M]) produced by 4D-padded GGUF exporters.
+            while (ti.dims.size() > 1 && ti.dims.back() == 1) {
+                ti.dims.pop_back();
+            }
             ti.qtype = static_cast<int>(cur.rd<uint32_t>());
             ti.offset = cur.rd<uint64_t>();
             tensor_idx_[ti.name] = tensors_.size();
