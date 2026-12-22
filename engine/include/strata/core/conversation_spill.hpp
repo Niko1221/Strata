@@ -317,9 +317,12 @@ public:
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
+    /// `size` (persistent only): the cap from the bytes of the entries adopted from this tier's own folder (validated, before
+    /// any peer is listed).  Those files already lower the disk's free space, so a cap taken from free space alone would shrink
+    /// at every restart and drop valid entries.  Without it `cap` stands.  Either way what exceeds the cap goes, oldest first.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
-              const std::vector<std::filesystem::path>& peers = {}) {
+              const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         peers_.clear();
@@ -329,7 +332,7 @@ public:
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist, ns_.dir());
+            const size_t n = adopt_locked(*persist, ns_.dir(), false, 0, size ? &size : nullptr);
             if (adopted) *adopted = n;
         }
         if (ok && persist) {   // the other replicas' folders: read-only, listed beside our own entries
@@ -747,7 +750,8 @@ private:
     /// Lists the entries `dir` holds (mu_ held): a session file whose index file reads back, whose size is the one written and
     /// whose identity is `id` is adopted, oldest use (the index file's time) first.  `peer`: another replica's folder - nothing
     /// is deleted there, and each serial is prefixed with the folder's number so two folders may hold the same serial.
-    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0) {
+    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0,
+                        const std::function<uint64_t(uint64_t)>* size = nullptr) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
@@ -817,6 +821,7 @@ private:
             }
             entries_.push_back(std::move(f.e));
         }
+        if (size && !peer) budget_.cap = (*size)(budget_.used);   // (used: this folder's own adopted entries only)
         while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
             const size_t victim = lru_locked();
             if (victim == SIZE_MAX) break;
