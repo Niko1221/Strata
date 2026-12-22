@@ -16,6 +16,7 @@
 #pragma once
 #include <cstdlib>
 #include "strata/core/tap_pages.hpp"
+#include "strata/core/conversation_image_key.hpp"
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -112,12 +113,13 @@ public:
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
-    ///   - the live lineage's history agrees with ids[0, resume) (a conversation going on, a repeated or rewound prefix): the ring slots a later, longer turn
+    ///   - the live lineage's token and image history agrees through [0, resume) (a conversation going on, a repeated or rewound prefix): the ring slots a later, longer turn
     ///     overwrote (the ring wraps every 2064 positions) are rebuilt from the log;
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
+    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                       const std::vector<ConversationImageKey>& images = {});
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -141,7 +143,8 @@ public:
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
     /// Serve: rows [pos0, pos0 + n) were committed with these tokens (a prompt chunk, a prompt window, a decode window's accepted rows).
-    void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
+    void note_rows(const int32_t* toks, int64_t n, int64_t pos0,
+                   const std::vector<ConversationImageKey>& images = {});
     /// Dynamic draft-vocab shortlist: clear live context tokens (new request) or append unseen prompt/output tokens (up to 1,024).
     void shortlist_reset_live();
     void shortlist_observe_tokens(const int32_t* toks, int64_t n);
@@ -411,6 +414,7 @@ private:
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
+        std::vector<ConversationImageKey> images;       ///< image starts in the committed token prefix
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;

@@ -717,7 +717,28 @@ void gdsf_eviction_policy() {
 }
 }
 
+static void image_prefix_identity() {
+    const std::vector<ConversationImageKey> xy{{73, 11}, {860, 22}};
+    const std::vector<ConversationImageKey> yx{{73, 22}, {860, 11}};
+    check(conversation_image_lcp({}, {}, 1661) == 1661, "text prefixes keep the token match");
+    check(conversation_image_lcp(xy, xy, 1661) == 1661, "same images");
+    check(conversation_image_lcp(xy, yx, 1661) == 73, "reordered images");
+    check(conversation_image_lcp(xy, {}, 1661) == 73, "missing first image");
+    check(conversation_image_lcp({}, xy, 1661) == 73, "new first image");
+    check(conversation_image_lcp(xy, yx, 70) == 70, "earlier token mismatch wins");
+    check(conversation_image_lcp(xy, {{73, 11}, {860, 33}}, 1661) == 860, "changed second image");
+    check(conversation_image_lcp(xy, {{73, 11}, {859, 22}}, 1661) == 859, "image moved earlier");
+    check(conversation_image_lcp(xy, {{73, 11}}, 860) == 860, "suffix image excluded");
+    check(conversation_image_lcp(xy, {{73, 11}}, 861) == 860, "prefix image required");
+    auto branch = xy;
+    branch.erase(conversation_image_cut(branch, 860), branch.end());
+    branch.insert(branch.end(), conversation_image_cut(yx, 860), conversation_image_cut(yx, 1661));
+    check(branch.size() == 2 && branch[0] == xy[0] && branch[1] == yx[1], "rewind then append new image");
+    check(conversation_image_lcp(xy, branch, 1661) == 860, "parked branch retained its own image");
+}
+
 int main() {
+    image_prefix_identity();
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
     {
