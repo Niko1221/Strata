@@ -3456,10 +3456,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        const uint64_t fuse_reg = (hcr && pf_fuse_combine_write_on()) ? moe_fuse_region_bytes(T, m.g->n_expert, fz, m.tail_req) : (uint64_t) 0;
+#else
+        const uint64_t fuse_reg = 0;
+#endif
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
-                                           hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0,
-                                           (hcr && pf_fuse_combine_write_on()) ? moe_fuse_region_bytes(T, m.g->n_expert, fz, m.tail_req) : (uint64_t) 0});
+                                           hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0, fuse_reg});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
         // shown it has no room, and leave those buffers in `owned`. The failure is reported by the caller.
@@ -4638,10 +4642,14 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     }
 #endif
     const bool fz_bn = fused_layout(T, src);
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const uint64_t fuse_reg_bn = (hcr && pf_fuse_combine_write_on()) ? moe_fuse_region_bytes(T, g.n_expert, fz_bn, tail) : (uint64_t) 0;
+#else
+    const uint64_t fuse_reg_bn = 0;
+#endif
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sb, 32, s),
                                        moe_set_bytes(T, g.n_expert, fz_bn, tail),
-                                       hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0,
-                                       (hcr && pf_fuse_combine_write_on()) ? moe_fuse_region_bytes(T, g.n_expert, fz_bn, tail) : (uint64_t) 0}), ok);
+                                       hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0, fuse_reg_bn}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
