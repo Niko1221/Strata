@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -62,6 +63,8 @@ class FakeProc:
                 self.engine.lines.put("SERR invalid 0 session file: saved with another model (model fingerprint differs)\n")
             else:
                 self.engine.lines.put("RESTORED 62993 1234 560.2\n")
+        elif cmd == "CLOSESESSION":
+            self.engine.lines.put("CLOSED 1 2 0.5\n")
         elif cmd == "DIE":
             self.engine.lines.put(None)
 
@@ -153,6 +156,36 @@ class Slots(unittest.TestCase):
                 self.assertEqual(s, code, (action, headers, b))
         self.assertEqual(self.engine.proc.sent, [])
         self.assertFalse(Path(self.dir.name, "x.bin").exists())
+
+    def test_cache_close_uses_the_control_pipe_between_requests(self):
+        request = {"session_id": "conversation with spaces"}
+        self.assertEqual(self.post("/close_session", request)[0], 501)
+        self.engine.cache_sessions = True
+        self.addCleanup(setattr, self.engine, "cache_sessions", False)
+        self.assertEqual(self.post("/close_session", {"session_id": []})[0], 400)
+        self.assertEqual(self.post("/close_session", request,
+                                  {"Content-Type": "application/json", "Origin": "http://other.example"})[0], 403)
+        with self.svc.fifo:
+            self.assertEqual(self.post("/close_session", request)[0], 409)
+        self.assertEqual(self.engine.proc.sent, [])
+        status, body = self.post("/close_session", request)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"ram_unreferenced": 1, "spill_unreferenced": 2, "ms": 0.5})
+        key = hashlib.sha256(request["session_id"].encode()).hexdigest()[:32]
+        self.assertEqual(self.engine.proc.sent, [f"CLOSESESSION {key}\n"])
+
+    def test_cache_session_key_precedes_image_path_in_generate_command(self):
+        session = "conversation with spaces"
+        key = hashlib.sha256(session.encode()).hexdigest()[:32]
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.fresh_engine()
+                self.engine.cache_sessions = enabled
+                self.engine.script = ["DONE 0 2 1 0 stop 0 0 0\n"]
+                list(self.engine.generate([10, 11], 1, {"session_id": session}, threading.Event(),
+                                          embeddings="/tmp/image.sve"))
+                extra = f" cache_session={key}" if enabled else ""
+                self.assertEqual(self.engine.proc.sent, [f"GENI 1{extra} /tmp/image.sve 10,11\n"])
 
     def test_save_writes_into_the_slot_save_path(self):
         s, b = self.post("/slots/0?action=save", {"filename": "a.bin"})

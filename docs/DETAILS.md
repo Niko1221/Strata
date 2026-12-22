@@ -951,6 +951,19 @@ stage. Parked snapshots are not kept across restarts; session files are. `STRATA
 retention for diagnostics. The Monitor tab's **Conversation cache** card shows parked, restored and evicted counts and the
 prompt tokens the cache gave back; `/metrics` has the same under `"conversation_cache"`.
 
+An API client can tell Strata when a conversation is finished. Set `STRATA_CACHE_SESSIONS=1` on the native
+single-GPU engine with one serial slot and conversation caching enabled. On supported servers, `/metrics` then
+reports `engine.cache_sessions`. Send the full history to `/v1/chat/completions` with a stable, non-empty
+`session_id` of up to 1,024 characters. Different conversations should use different IDs. After saving a
+compacted replacement or finishing the conversation, POST JSON `{"session_id":"..."}` to `/close_session`.
+Use a new ID for the replacement conversation. If the engine returns HTTP 409, retry when it is idle.
+
+A snapshot produced by a tagged request is preferred when Strata chooses what to keep in parked RAM or local
+SSD. Closing drops that preference. The snapshot stays available for ordinary prefix reuse and counts toward
+the same cache limits. Active snapshots can still be evicted under pressure. The response gives the number
+of preferences cleared in RAM (including the live conversation) and on SSD. Repeated close is safe. The snapshot
+files keep their usual lifetime across restarts and the preferences expire with the engine process.
+
 The opt-in block exchange is for the Qwen3.8-Flash-Next CUDA engine: a single, non-batched session with host-backed
 streaming K/V and a whole conversation returned from the RAM cache. A draft layer, if used, also needs a verified
 host-backed K/V pool. Borrowed prefixes, session file restores, SSD returns, layer splits, elastic or device-only K/V,

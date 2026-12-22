@@ -5989,6 +5989,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CACHE_SESSIONS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 21737,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:954"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Prefer snapshots tagged with a cache session until the client closes it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CHECK_SWAPS",
    "backends": [
     "sycl"

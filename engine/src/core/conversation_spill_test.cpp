@@ -191,6 +191,27 @@ int main() {
             ConversationSpill s;
             check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 0 && s.size() == 0, "restart: another config fingerprint adopts nothing");
         }
+        {   // Session preferences affect eviction and stay in this process.
+            ConversationSpill s;
+            check(s.open(proot, cap, e, nullptr, &A2), "close: open");
+            auto put = [&](int token, const char* session) {
+                auto image = img({token, token}, 1);
+                image.cache_session = session;
+                return s.put(image, A2, e);
+            };
+            check(put(10, "active") && put(20, "other") && put(30, "finished"), "close: three spills");
+            const std::vector<int32_t> prompt{30, 30, 0};
+            check(s.close_session("finished") == 1 && s.close_session("finished") == 0,
+                  "close: clears only the matching preference");
+            check(s.best(prompt, {}, true).tokens == 2 && s.size() == 3, "close: leaves the file readable");
+            check(put(40, "") && s.best(prompt, {}, true).tokens == 0 &&
+                  s.best(std::vector<int32_t>{10, 10, 0}, {}, true).tokens == 2,
+                  "close: pressure evicts the closed spill before an older active one");
+            s.close();
+            size_t adopted = 0;
+            check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 3 &&
+                  s.close_session("active") == 0, "close: persistent spills carry no session preference after restart");
+        }
         {   // restart: another model fingerprint
             ConversationSpill s;
             check(s.open(proot, cap, e, &cleaned, &B, &adopted) && adopted == 0 && s.size() == 0 && cleaned == 1, "restart: another model fingerprint deletes the entries");

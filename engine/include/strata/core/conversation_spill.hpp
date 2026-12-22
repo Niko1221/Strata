@@ -309,6 +309,7 @@ public:
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
         bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
+        std::string cache_session;                       // process-local, absent from the persistent index
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
@@ -406,6 +407,7 @@ public:
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
+            e.cache_session = image.cache_session;
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
@@ -511,6 +513,19 @@ public:
         if (ok) out = std::move(image);
         return ok;
     }
+    // The caller waits for its background writer before closing a session.
+    size_t close_session(std::string_view session) {
+        if (session.empty()) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t closed = 0;
+        for (auto& entry : entries_) {
+            if (entry.peer || entry.cache_session != session) continue;
+            entry.cache_session.clear();
+            ++closed;
+        }
+        return closed;
+    }
+
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
         uint64_t serial = 0;
         {
@@ -647,7 +662,11 @@ private:
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].peer) continue;
-            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+            if (b == SIZE_MAX) { b = i; continue; }
+            const bool preferred = !entries_[i].cache_session.empty();
+            const bool best_preferred = !entries_[b].cache_session.empty();
+            if ((!preferred && best_preferred) ||
+                (preferred == best_preferred && entries_[i].used < entries_[b].used)) b = i;
         }
         return b;
     }

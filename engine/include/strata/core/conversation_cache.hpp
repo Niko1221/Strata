@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -231,6 +232,7 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
 }
 
 struct SavedConversation {
+    std::string cache_session;  // process-local eviction preference
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from ([0, n_layers) on one GPU); restore requires the same.
@@ -650,6 +652,17 @@ public:
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
+    size_t close_session(std::string_view session) {
+        if (session.empty()) return 0;
+        size_t closed = 0;
+        for (auto& entry : entries_) {
+            if (entry.cache_session != session) continue;
+            entry.cache_session.clear();
+            ++closed;
+        }
+        return closed;
+    }
+
     size_t clear() {
         const size_t n = entries_.size();
         entries_.clear();
@@ -1019,19 +1032,25 @@ private:
         uint64_t best_touched = 0;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || sticky(i)) continue;
-            if (!gdsf_) return i;
-            const double score = gdsf_score(i, by_bytes);
-            if (best_idx == SIZE_MAX || score < best_score ||
-                (score == best_score && entries_[i].gdsf_touched < best_touched)) {
+            const bool preferred = !entries_[i].cache_session.empty();
+            const bool best_preferred = best_idx != SIZE_MAX && !entries_[best_idx].cache_session.empty();
+            if (preferred && best_idx != SIZE_MAX && !best_preferred) continue;
+            if (!gdsf_ && !preferred) return i;
+            const double score = gdsf_ ? gdsf_score(i, by_bytes) : 0.0;
+            if (best_idx == SIZE_MAX || (!preferred && best_preferred) || score < best_score ||
+                (gdsf_ && score == best_score && entries_[i].gdsf_touched < best_touched)) {
                 best_idx = i;
                 best_score = score;
                 best_touched = entries_[i].gdsf_touched;
             }
         }
         if (best_idx != SIZE_MAX) return best_idx;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!sticky(i)) return i;
-        return SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (sticky(i)) continue;
+            if (entries_[i].cache_session.empty()) return i;
+            if (best_idx == SIZE_MAX) best_idx = i;
+        }
+        return best_idx;
     }
 
     size_t drop_superseded_impl(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,

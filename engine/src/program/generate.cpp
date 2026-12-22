@@ -18218,6 +18218,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        std::string live_cache_session;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -18712,6 +18713,7 @@ int main(int argc, char** argv) {
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
             bool to_disk = false;                         ///< write the snapshot to the persistent SSD tier and free it, not park it in RAM
+            std::string_view cache_session{};
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -19055,6 +19057,7 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+                image.cache_session = src.cache_session;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -19148,7 +19151,7 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
-                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, "", false, live_cache_session};
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -19184,7 +19187,7 @@ int main(int argc, char** argv) {
 #endif
                                (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                                use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
-                               std::string(" (the live conversation, ") + why + ")", true};
+                               std::string(" (the live conversation, ") + why + ")", true, live_cache_session};
                 for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
                 try { (void) park_source(src, 0); }
                 catch (const std::bad_alloc&) {
@@ -21731,7 +21734,14 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        const char* session_env = ::strata::program::RuntimeConfig::value("STRATA_CACHE_SESSIONS");
+        const bool cache_sessions = session_env != nullptr && std::string_view(session_env) == "1" &&
+            o.batch == 0 && !multi_gpu && conversations.enabled();
+        const auto valid_session_key = [](std::string_view key) {
+            return key.size() == 32 && key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+        };
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    cache_sessions ? " cache_sessions" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -26670,6 +26680,34 @@ int main(int argc, char** argv) {
             // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
+            if (line.rfind("CLOSESESSION ", 0) == 0) {
+                const auto key = std::string_view(line).substr(13);
+                if (!cache_sessions || !valid_session_key(key)) {
+                    std::printf("SERR invalid 0 cache sessions are disabled or the key is invalid\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const auto start = Clock::now();
+                if (spill_writer) {
+                    strata::core::progress_at("closing a cache session");
+                    strata::core::progress_allow(120);
+                    std::printf("SWAIT close 120\n");
+                    std::fflush(stdout);
+                    spill_writer->wait_idle();
+                    spill_reclaim();
+                    strata::core::progress_allow(0);
+                }
+                size_t ram = conversations.close_session(key);
+                if (live_cache_session == key) {
+                    live_cache_session.clear();
+                    if (live_ok) ++ram;
+                }
+                const size_t disk = spill.close_session(key);
+                std::printf("CLOSED %zu %zu %.1f\n", ram, disk,
+                            std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
                 const bool save = line[0] == 'S';
                 const std::string path = line.substr(save ? 5 : 8);
@@ -26898,6 +26936,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     live = std::move(image.live.ids);
+                    live_cache_session.clear();
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
@@ -26947,7 +26986,7 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
-            std::string req_bias_text;
+            std::string req_bias_text, req_cache_session;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
@@ -27022,6 +27061,7 @@ int main(int argc, char** argv) {
 #endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "cache_session") req_cache_session = tok.substr(eq + 1);
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
                         char* he = nullptr;
@@ -27103,6 +27143,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
+            if (!req_cache_session.empty() && (!cache_sessions || !valid_session_key(req_cache_session))) {
+                std::printf("ERR cache sessions are disabled or the key is invalid\n");
+                std::fflush(stdout);
+                continue;
+            }
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
@@ -35283,6 +35328,7 @@ int main(int argc, char** argv) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
+                live_cache_session = std::move(req_cache_session);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit || solo_mtp_oom_skip) live_ok = false;   // #879 / incomplete draft KV after pool pressure
@@ -35299,6 +35345,7 @@ int main(int argc, char** argv) {
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
                 // Without this a cancelled request that had restored a parked conversation dropped it.
                 live.assign(cur.begin(), cur.begin() + pp_reached);
+                live_cache_session = std::move(req_cache_session);
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
