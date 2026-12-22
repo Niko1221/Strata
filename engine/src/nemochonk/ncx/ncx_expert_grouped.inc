@@ -258,15 +258,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
+    int gdev = 0;
+    if (cudaGetDevice(&gdev) != cudaSuccess) return false;
 #if !defined(STRATA_USE_HIP)
-    const bool bw_path = !dp4a && g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    const bool bw_path = !dp4a && gdev == g_bw_device && sc.aq != nullptr && sc.as != nullptr;
     const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
 #else
     if (sc.a == nullptr || sc.h == nullptr) return false;
 #endif
-    int gdev = 0;
-    cudaGetDevice(&gdev);
     gdev &= 15;
     GroupedScratch& gs = g_gs[gdev];
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
