@@ -469,6 +469,61 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
     }
 }
 
+// NCV1 control-vector projection (ported from alesha-pro/Strata
+// mistral5-nano-sm86, MIT). One CTA per contiguous (token, stream) row.
+// Static indices keep the dot products in registers. All directions see the
+// original, unmodified row.
+template<int K>
+__global__ void k_cvec_project(float* __restrict__ streams,
+                               const float* __restrict__ basis,
+                               const float* __restrict__ scales,
+                               int rank, int H) {
+    float* x = streams + (int64_t)blockIdx.x * H;
+    if constexpr (K == 3) rank = 3;
+    float acc[K] = {};
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        const float v = x[h];
+        #pragma unroll
+        for (int k = 0; k < K; ++k)
+            if (k < rank) acc[k] = fmaf(v, basis[k * H + h], acc[k]);
+    }
+    __shared__ float sums[K][8], proj[K];
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        if (k < rank) {
+            float a = acc[k];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
+            if (!(threadIdx.x & 31)) sums[k][threadIdx.x >> 5] = a;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < rank) {
+        const int k = threadIdx.x;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) dot += sums[k][w];
+        proj[k] = dot * scales[k];
+    }
+    __syncthreads();
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        float v = x[h];
+        #pragma unroll
+        for (int k = 0; k < K; ++k)
+            if (k < rank) v = fmaf(-proj[k], basis[k * H + h], v);
+        x[h] = v;
+    }
+}
+
+void nc_cvec_project(float* streams, const float* basis, const float* scales,
+                     int rank, int T, int H, int R, cudaStream_t stream) {
+    if (rank <= 0 || rank > NC_CVEC_MAX_RANK || T <= 0 || R <= 0) return;
+    if (rank == 3)
+        k_cvec_project<3><<<T * R, 256, 0, stream>>>(streams, basis, scales, rank, H);
+    else
+        k_cvec_project<NC_CVEC_MAX_RANK><<<T * R, 256, 0, stream>>>(streams, basis, scales, rank, H);
+}
+
 // ============================================================================
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 // ============================================================================

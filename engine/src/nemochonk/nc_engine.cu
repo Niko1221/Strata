@@ -206,6 +206,15 @@ struct BlockWeights {
     int gpu_slot = 0;
     BlockSpec spec;
 
+    // Device-local NCV1 row: rank scales followed by rank basis vectors
+    // (ported from alesha-pro/Strata mistral5-nano-sm86, MIT).
+    const float* d_cvec = nullptr;
+    int cvec_rank = 0;
+    void project_streams(float* x, int n, int H, int R, cudaStream_t stream) const {
+        if (cvec_rank)
+            nc_cvec_project(x, d_cvec + cvec_rank, d_cvec, cvec_rank, n, H, R, stream);
+    }
+
     __nv_bfloat16* attn_norm = nullptr;
     WideConnWeights attn_conn;
     GdpWeights gdp;
@@ -3452,6 +3461,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     opts_.max_chunk = Tmax;
     const int H = cfg_.dim;
     const int R = cfg_.num_residuals;
+    // NCV1 control vector (opt-in; empty file = stock behaviour)
+    std::vector<std::vector<float>> cvec_rows;
+    if (!nc_cvec_read_file(opts.cvec_file, opts.cvec_scale, opts.cvec_first, opts.cvec_last,
+                           cfg_.dim, cfg_.num_blocks(), cvec_rows, err, opts.quiet))
+        return false;
     const int L = cfg_.expert_latent_dim;
     const int I = cfg_.expert_hidden_dim;
     const int K = cfg_.num_experts_per_tok;
@@ -3586,6 +3600,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         auto& bw = impl_->blocks[(size_t)b];
         bw.gpu_slot = gi;
         bw.spec = spec;
+        if (b < (int)cvec_rows.size() && !cvec_rows[(size_t)b].empty()) {
+            const auto& row = cvec_rows[(size_t)b];
+            auto* data = g.dev_alloc<float>(row.size(), err);
+            if (!data) return false;
+            NC_CUDA_CHECK(cudaMemcpy(data, row.data(), row.size() * sizeof(float), cudaMemcpyHostToDevice));
+            bw.d_cvec = data;
+            bw.cvec_rank = int(row.size() / (size_t)(H + 1));
+        }
         if (impl_->is_gguf) {
             std::string bpref = "blk." + std::to_string(b);
             if (!impl_->gguf_upload_bf16(g, bpref + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
@@ -4614,6 +4636,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    bw.project_streams(g.d_streams, chunk, H, R, g.stream);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
@@ -4627,6 +4650,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        bw.project_streams(g.d_streams, chunk, H, R, g.stream);
                     } else if (spec.ffn == FfnKind::MOE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
                         nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
@@ -4654,6 +4678,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    bw.project_streams(g.d_streams, chunk, H, R, g.stream);
                 }
 
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {

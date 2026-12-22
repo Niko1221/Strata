@@ -49,6 +49,9 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    std::string cvec_file;              // --cvec FILE: NCV1 projection after each wide residual write (empty = off)
+    float cvec_scale = 1.0f;            // --cvec-scale F: multiply per-direction strengths
+    int cvec_first = 0, cvec_last = 1000000; // --cvec-layers A B: inclusive block range
     bool quiet = false;
 };
 

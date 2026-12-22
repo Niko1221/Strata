@@ -8,10 +8,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
 
 namespace strata::nemochonk {
 
@@ -50,6 +55,64 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const float* d_write_param, const float* d_ret_param,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
+
+// ---- NCV1 control-vector projection (opt-in; ported from alesha-pro/Strata
+// branch mistral5-nano-sm86, commit 5876228, MIT) ----
+// Each [T,R,H] stream row: x <- x - sum_k scale[k] * dot(x,b[k]) * b[k].
+// Applied after each wide-residual write of a block whose NCV1 row is active.
+// With no vector loaded nothing is launched and stock behaviour is unchanged.
+constexpr int NC_CVEC_MAX_RANK = 16;
+void nc_cvec_project(float* streams, const float* basis, const float* scales,
+                     int rank, int T, int H, int R, cudaStream_t stream);
+
+// NCV1 file: magic "NCV1", int32 num_blocks, int32 dim, int32 max_rank, then
+// per block: int32 rank, rank float32 scales, rank*dim float32 basis rows.
+// Fills rows[b] with [scales..., basis...] (scales pre-multiplied by `scale`);
+// blocks outside [first,last] or with scale==0 stay empty. Returns false and
+// sets err on any format mismatch. Empty path = success with no rows.
+inline bool nc_cvec_read_file(const std::string& path, float scale, int first, int last,
+                              int dim, int max_blocks,
+                              std::vector<std::vector<float>>& rows, std::string& err,
+                              bool quiet = false) {
+    rows.clear();
+    if (path.empty()) return true;
+    if (!std::isfinite(scale) || first < 0 || last < first) {
+        err = "invalid cvec scale or block range"; return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open cvec file: " + path; return false; }
+    char magic[4];
+    int32_t nb, fdim, mr;
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(&nb), 4);
+    f.read(reinterpret_cast<char*>(&fdim), 4);
+    f.read(reinterpret_cast<char*>(&mr), 4);
+    if (!f || std::memcmp(magic, "NCV1", 4)) { err = "bad cvec header"; return false; }
+    if (fdim != dim || fdim <= 0) { err = "cvec dim mismatch"; return false; }
+    if (nb < 1 || nb > max_blocks || mr < 1 || mr > NC_CVEC_MAX_RANK) {
+        err = "bad cvec block count or maximum rank"; return false;
+    }
+    rows.resize((size_t)nb);
+    int active = 0;
+    for (int b = 0; b < nb; ++b) {
+        int32_t rank;
+        f.read(reinterpret_cast<char*>(&rank), 4);
+        if (!f || rank < 0 || rank > mr) { err = "bad cvec block rank"; return false; }
+        if (!rank) continue;
+        auto& row = rows[(size_t)b];
+        row.resize((size_t)rank * (size_t(dim) + 1));
+        f.read(reinterpret_cast<char*>(row.data()), (std::streamsize)(row.size() * sizeof(float)));
+        if (!f) { err = "truncated cvec file"; return false; }
+        for (int k = 0; k < rank; ++k) row[(size_t)k] *= scale;
+        for (float x : row) if (!std::isfinite(x)) { err = "non-finite cvec value"; return false; }
+        if (b < first || b > last || scale == 0) row.clear();
+        else ++active;
+    }
+    if (!quiet)
+        std::fprintf(stderr, "[nc] cvec: %d/%d active blocks, max rank %d, scale %.3f, layers %d..%d\n",
+                     active, nb, mr, scale, first, std::min(nb - 1, last));
+    return true;
+}
 
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,

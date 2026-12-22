@@ -312,6 +312,10 @@ struct Layer {
     float* router_bias = nullptr;
     bf16 *down = nullptr, *up = nullptr;
     QLin sh_w1, sh_w2;
+    // NCV1 control-vector row (opt-in; ported from alesha-pro/Strata
+    // mistral5-nano-sm86, MIT): rank scales followed by rank basis vectors.
+    const float* d_cvec = nullptr;
+    int cvec_rank = 0;
 };
 
 // routed-expert storage: either every slab resident in one exact copy of Section 4 (FULL), or a slot pool in VRAM
@@ -610,6 +614,18 @@ struct Engine {
     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
     int pos = 0;
     std::string taps_dir;
+    // NCV1 control vector (opt-in; empty file = stock behaviour). When active,
+    // the fused wide-step / fuse2 / spec-tail paths are disabled in forward()
+    // because they fuse the residual write with the next read, which must see
+    // the projected streams.
+    std::string cvec_file;
+    float cvec_scale = 1.0f;
+    int cvec_first = 0, cvec_last = 1000000;
+    bool cvec_on() const { return !cvec_file.empty() && cvec_scale != 0.0f; }
+    void project_streams(const Layer& l, float* x, int n, cudaStream_t stream) const {
+        if (l.cvec_rank)
+            nc_cvec_project(x, l.d_cvec + l.cvec_rank, l.d_cvec, l.cvec_rank, n, H, R, stream);
+    }
 
     // scratch
     float* d_streams = nullptr;
@@ -1124,7 +1140,7 @@ struct Engine {
     bool pf_pending = false;
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
-    bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
+    bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp && !cvec_on(); }
     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
         if (!w.bf && !w.is_qsub() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
@@ -1698,6 +1714,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (moe_slot != (int)pack.moe_ids.size()) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
         return false;
+    }
+    if (!cvec_file.empty()) {
+        std::vector<std::vector<float>> rows;
+        std::string cerr;
+        if (!nc_cvec_read_file(cvec_file, cvec_scale, cvec_first, cvec_last, H, (int)L.size(), rows, cerr)) {
+            std::fprintf(stderr, "cvec: %s\n", cerr.c_str());
+            return false;
+        }
+        for (auto& l : L) {
+            if (l.lid < 0 || l.lid >= (int)rows.size() || rows[(size_t)l.lid].empty()) continue;
+            const auto& row = rows[(size_t)l.lid];
+            float* d = dalloc<float>(row.size(), &bytes_trunk);
+            CK(cudaMemcpy(d, row.data(), row.size() * sizeof(float), cudaMemcpyHostToDevice));
+            l.d_cvec = d;
+            l.cvec_rank = int(row.size() / (size_t)(H + 1));
+        }
     }
     pack.release_sec1();
     double t1 = now_s();
@@ -3085,12 +3117,14 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                     if (l.mixer == 1) run_gdp(l, Tc, true);
                     else run_dsa(l.dsa, pos + off, Tc, true);
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                    project_streams(l, d_streams, Tc, st);
                 }
                 if (l.ffn == 1) {
                     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                    project_streams(l, d_streams, Tc, st);
                 }
             }
             continue;
@@ -3109,6 +3143,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                project_streams(l, d_streams, Tc, st);
             }
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
@@ -3156,6 +3191,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, false);
+            project_streams(l, d_streams, Tc, st);
         }
     }
     d_streams = saved_streams;
@@ -3999,7 +4035,7 @@ void Engine::forward(const int* ids, int T) {
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
-    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on && !cvec_on();
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -4039,6 +4075,7 @@ void Engine::forward(const int* ids, int T) {
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
             qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            project_streams(l, d_streams, T, st);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -4260,10 +4297,11 @@ void Engine::forward(const int* ids, int T) {
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
             } else {
                 qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                project_streams(l, d_streams, T, st);
             }
         } else if (l.ffn == 2 && sh_early_done) {
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            else { nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false); project_streams(l, d_streams, T, st); }
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
@@ -4271,7 +4309,7 @@ void Engine::forward(const int* ids, int T) {
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
-            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            else { qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out); project_streams(l, d_streams, T, st); }
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -4294,7 +4332,7 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            else if (late_write) { nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false); project_streams(l, d_streams, T, st); }
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         hts(6);
@@ -4597,6 +4635,9 @@ int main(int argc, char** argv) {
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    std::string cvec_file;
+    float cvec_scale = 1.0f;
+    int cvec_first = 0, cvec_last = 1000000;
     bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -4650,6 +4691,29 @@ int main(int argc, char** argv) {
 #endif
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
+        else if (a == "--cvec") cvec_file = nx();
+        else if (a == "--cvec-scale") {
+            const std::string value = nx();
+            char* end = nullptr;
+            cvec_scale = std::strtof(value.c_str(), &end);
+            if (end == value.c_str() || *end || !std::isfinite(cvec_scale)) {
+                std::fprintf(stderr, "--cvec-scale expects a finite number\n");
+                return 2;
+            }
+        }
+        else if (a == "--cvec-layers") {
+            auto index = [](const std::string& value, int& out) {
+                char* end = nullptr;
+                const long v = std::strtol(value.c_str(), &end, 10);
+                if (end == value.c_str() || *end || v < 0 || v > 1000000) return false;
+                out = (int)v;
+                return true;
+            };
+            if (!index(nx(), cvec_first) || !index(nx(), cvec_last) || cvec_first > cvec_last) {
+                std::fprintf(stderr, "--cvec-layers expects 0 <= A <= B\n");
+                return 2;
+            }
+        }
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
@@ -4684,6 +4748,10 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.taps_dir = taps;
+    e.cvec_file = cvec_file;
+    e.cvec_scale = cvec_scale;
+    e.cvec_first = cvec_first;
+    e.cvec_last = cvec_last;
     e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;

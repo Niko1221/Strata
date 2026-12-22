@@ -32,6 +32,49 @@ static inline float bf16_to_f32(uint16_t h) {
     return x;
 }
 
+// Ported from alesha-pro/Strata mistral5-nano-sm86 (MIT).
+static bool test_cvec_project() {
+    constexpr int T = 2, R = 3, H = 3072, K = NC_CVEC_MAX_RANK;
+    std::vector<float> input(T * R * H), basis(K * H), scales(K), got(input.size());
+    for (size_t j = 0; j < input.size(); ++j) input[j] = (int(j % 97) - 48) / 16.f;
+    // Unit vectors with disjoint supports spanning warps and CTA iterations.
+    for (int k = 0; k < K; ++k) {
+        for (int h : {0, 65, 403, H - K}) basis[k * H + h + k] = h == 65 ? -0.5f : 0.5f;
+        scales[k] = k == 0 ? 1.f : (k == 1 ? 0.7f : (k == 2 ? 0.f : 0.25f));
+    }
+    float* x = nullptr;
+    if (cudaMalloc(&x, (input.size() + basis.size() + K) * sizeof(float)) != cudaSuccess) return false;
+    float* b = x + input.size();
+    float* s = b + basis.size();
+    bool ok = cudaMemcpy(b, basis.data(), basis.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess
+           && cudaMemcpy(s, scales.data(), K * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    float worst = 0;
+    for (int rank : {0, 1, 3, K}) {
+        if (!ok || cudaMemcpy(x, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false; break;
+        }
+        nc_cvec_project(x, b, s, rank, T, H, R, 0);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(got.data(), x, got.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false; break;
+        }
+        auto expected = input;
+        for (int r = 0; r < T * R; ++r) for (int k = 0; k < rank; ++k) {
+            double dot = 0;
+            for (int h = 0; h < H; ++h) dot += input[r * H + h] * basis[k * H + h];
+            for (int h = 0; h < H; ++h) expected[r * H + h] -= dot * scales[k] * basis[k * H + h];
+        }
+        for (size_t i = 0; i < got.size(); ++i) {
+            ok &= std::isfinite(got[i]);
+            worst = std::max(worst, std::abs(got[i] - expected[i]));
+        }
+    }
+    cudaFree(x);
+    ok &= worst < 1e-6f;
+    std::printf("[%s] NCV1 orthogonal projection and scaling: max_abs=%.8g\n", ok ? "PASS" : "FAIL", worst);
+    return ok;
+}
+
 static bool test_mxfp4_cpu_gpu_parity() {
     std::mt19937 rng(12345);
     const int L = 768, I = 4096;
@@ -2957,6 +3000,7 @@ static bool test_decode_serve_path() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
+    ok &= test_cvec_project();
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
