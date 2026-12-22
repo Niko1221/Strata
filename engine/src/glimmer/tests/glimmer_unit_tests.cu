@@ -2155,10 +2155,15 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
 
             impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
-                           w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
-                           w.x_f16_fmt == ActBufFormat::Fp16,
-                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, or Fp16 after Q4_K T=32");
+            if (impl.allow_sm61_dp4a(w) && w.x_f16_fmt == ActBufFormat::Invalid) {
+                // The Q8_1 DP4A kernel reads w.q8_1, not w.x_f16: the float-buffer label is Invalid and Q8_1 is valid.
+                CHECK_TRUE(w.q8_1_valid, "Expected a valid Q8_1 buffer after Q4_K T=32 on the DP4A path");
+            } else {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
+                               w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
+                               w.x_f16_fmt == ActBufFormat::Fp16,
+                           "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, or Fp16 after Q4_K T=32");
+            }
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
