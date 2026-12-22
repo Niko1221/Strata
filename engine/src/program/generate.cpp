@@ -12170,7 +12170,20 @@ int main(int argc, char** argv) {
         const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
-        if (uma_clamped) uma_cache_cap_b = std::max<int64_t>(slots, 0) * blob;   // in the blob the slots were counted in (the mean one on a mixed pack)
+        if (uma_clamped) {   // in the blob the slots were counted in (the mean one on a mixed pack); every expert granted: what the profile's slots take
+            int64_t all_b = 0;
+            if (native_pack)
+                for (const auto& pr : profile) {
+#if defined(STRATA_HAVE_Q4S)
+                    const auto& play = strata::kernels::cpu::expert_layout();
+                    const int64_t sb = play.sk ? (int64_t) play.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
+#else
+                    const int64_t sb = (int64_t) nib::slot_bytes(pr.first);
+#endif
+                    all_b += strata::core::ExpertCache::slot_stride(sb, slot_guard);
+                }
+            uma_cache_cap_b = strata::core::uma_cache_cap_bytes(slots, blob, (int64_t) profile.size(), all_b);
+        }
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on

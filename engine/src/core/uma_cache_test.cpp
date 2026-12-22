@@ -55,6 +55,13 @@ int main() {
     CHECK(native_cache_cap_bytes(true, 17 * GiB, 25 * GiB, 15 * GiB) == 15 * GiB);
     CHECK(native_cache_cap_bytes(true, 17 * GiB, 12 * GiB, 15 * GiB) == 12 * GiB);   // less room than that: the room
     CHECK(native_cache_cap_bytes(true, 17 * GiB, 25 * GiB, 0) == 0);                 // the UMA sizing left nothing: no cache
+    // every slot granted on a mixed pack: three layers of 256 / 256 / 512 bytes, 4 experts each, take 4096 bytes; the mean slot is 341
+    CHECK(uma_cache_cap_bytes(12, 341, 12, 4096) == 4096);                    // 12 * 341 = 4092 held 11 of the 12
+    CHECK(uma_cache_cap_bytes(11, 341, 12, 4096) == 11 * 341);                // a partial cache keeps the bytes the sizing gave
+    CHECK(uma_cache_cap_bytes(12, 512, 12, 4096) == 12 * 512);                // counted at the largest slot: unchanged
+    CHECK(uma_cache_cap_bytes(0, 341, 12, 4096) == 0);
+    CHECK(uma_cache_cap_bytes(-5, 341, 12, 4096) == 0);
+    CHECK(uma_cache_cap_bytes(12, 341, 0, 0) == 12 * 341);                    // no profile
     // the pinned complement cap with batch slots (UD-Q4_K_XL, 131,072 tokens: 1.55 GiB of pinned K/V a session, the main one and each slot)
     {
         const uint64_t kv = GiB * 155 / 100;

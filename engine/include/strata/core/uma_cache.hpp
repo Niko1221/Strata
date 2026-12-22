@@ -90,6 +90,15 @@ inline int64_t uma_late_alloc_mib(const char* env_mib = std::getenv("STRATA_UMA_
     return kUmaLateAllocMib;
 }
 
+/// The bytes an integrated GPU's auto sizing gives the cache: `slots` at `blob`, the size they were counted in.  On a mixed pack `blob` is the mean
+/// slot rounded down, so when the sizing grants every slot (`all_slots`) the product is a few KiB under what they take (`all_bytes`) and the sizing
+/// loop below left the last expert out: 10239 of 10240, and the engine lost its all-resident paths.  Then the cap is what the slots take.
+inline int64_t uma_cache_cap_bytes(int64_t slots, int64_t blob, int64_t all_slots, int64_t all_bytes) {
+    if (slots <= 0) return 0;
+    const int64_t b = slots * blob;
+    return all_slots > 0 && slots >= all_slots && all_bytes > b ? all_bytes : b;
+}
+
 /// #8724: the byte cap of the native-pack sizing loop, which walks the profile's pairs with each layer's own slot size.  `asked_budget`: the
 /// slots asked for, priced at the largest slot (an explicit --expert-cache N); `free_room`: the device's free figure less what stays free;
 /// `uma_cache_b`: the bytes an integrated GPU's auto sizing gave the cache, -1 when that sizing did not run.  With auto the device figure is
