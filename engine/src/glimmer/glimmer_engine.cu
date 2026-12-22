@@ -1099,6 +1099,7 @@ struct GlimmerEngine::Impl {
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
+    bool use_q4k_group_repack = false;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
@@ -1470,6 +1471,8 @@ struct GlimmerEngine::Impl {
           disable_tc16(opts.disable_tc16 ||
                        (std::getenv("GLIMMER_NO_TC16") != nullptr &&
                         std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
+          use_q4k_group_repack(std::getenv("GLIMMER_Q4K_GROUP_REPACK") != nullptr &&
+                               std::atoi(std::getenv("GLIMMER_Q4K_GROUP_REPACK")) != 0),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
@@ -3166,11 +3169,13 @@ struct GlimmerEngine::Impl {
                                      w.sm_major, w.sm_minor, w.sm_count, w.stream)) {
                     return;
                 }
-                if (w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
+                if (!(use_q4k_group_repack && qt == 12) &&
+                    w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
                     amp86::launch_amp86_tc(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
                     return;
                 }
-                if (ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
+                if (!(use_q4k_group_repack && qt == 12) &&
+                    ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
                     if (qt == 8 && N <= 1024 && w.kv_part_o != nullptr &&
                         ada_sm89::launch_ada_tc_q8_0_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
                                                             K, N, T, w.stream)) {
@@ -3192,7 +3197,7 @@ struct GlimmerEngine::Impl {
                 }
                 if (qt == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
                     tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
-                                                 K, N, T, w.stream)) {
+                                                 K, N, T, w.stream, 0, 0, use_q4k_group_repack)) {
                     return;
                 }
                 if (qt == 8 && N <= 1024 && w.kv_part_o != nullptr &&
@@ -3211,6 +3216,10 @@ struct GlimmerEngine::Impl {
                                            T <= 16 && N >= 4096 && N < 16384)
                                               ? 32
                                               : 0);
+                if (use_q4k_group_repack && qt == 12 && w.sm_major >= 8 &&
+                    tc16::launch_tc16_wide(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, eff_bm, true)) {
+                    return;
+                }
                 if (glimmer_tc16_dispatch(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, eff_bm, w.stream)) {
                     maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                     return;

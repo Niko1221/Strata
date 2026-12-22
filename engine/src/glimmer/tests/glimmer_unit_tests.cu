@@ -4120,6 +4120,84 @@ static void test_vision_cuda_parity() {
     std::printf("[PASS] test_vision_cuda_parity (bf16_gemm_tiled + attn_heads_kernel max_err=%.2e)\n", max_err);
 }
 
+static void check_zero_ulp_bits(const std::vector<float>& ref, const std::vector<float>& got,
+                                const std::string& label) {
+    CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
+    for (size_t i = 0; i < ref.size(); ++i) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, &ref[i], sizeof(a));
+        std::memcpy(&b, &got[i], sizeof(b));
+        if (a != b) {
+            std::ostringstream oss;
+            oss << label << " bit mismatch at i=" << i
+                << " ref=" << ref[i] << " got=" << got[i];
+            throw TestFailure(oss.str());
+        }
+    }
+}
+
+static void test_q4k_gm_zero_ulp(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_q4k_gm_zero_ulp (requires sm_80+)\n");
+        return;
+    }
+    constexpr int K = 512, N = 256, T_max = 32;
+    const int nb32 = K / 32;
+    SplitMix64 rng(0x20261222ULL);
+    std::vector<float> hx(static_cast<size_t>(T_max) * K);
+    for (float& v : hx) v = rng.uniform(-1.0f, 1.0f);
+
+    DeviceBuf<float> dx(hx.size());
+    DeviceBuf<uint8_t> dq(static_cast<size_t>(T_max) * nb32 * sizeof(kern::Q81BlockRaw));
+    dx.upload(hx);
+    kern::k_quantize_q8_1<<<static_cast<unsigned>((hx.size() + 255) / 256), 256>>>(
+        dx.ptr, reinterpret_cast<kern::Q81BlockRaw*>(dq.ptr), static_cast<int>(hx.size()));
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+    const size_t wbytes = static_cast<size_t>(N) * (K / 256) * 144u;
+    std::vector<uint8_t> hw(wbytes);
+    for (uint8_t& b : hw) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    for (size_t off = 0; off < wbytes; off += 144u) {
+        const uint16_t d = 0x2C00u;   // 0.0625
+        const uint16_t dm = 0x2800u;  // 0.03125
+        std::memcpy(hw.data() + off, &d, 2);
+        std::memcpy(hw.data() + off + 2, &dm, 2);
+    }
+    DeviceBuf<uint8_t> dw(wbytes);
+    dw.upload(hw);
+    DeviceBuf<float> y_ref(static_cast<size_t>(T_max) * N);
+    DeviceBuf<float> y_got(static_cast<size_t>(T_max) * N);
+    DeviceBuf<float> scratch(static_cast<size_t>(T_max) * N * 8u);
+    for (int T : {4, 8, 12, 16, 24}) {
+        for (int bm : {16, 32, 64}) {
+            if (T > 16 && bm == 64) continue;
+            y_ref.poison_nan(); y_got.poison_nan();
+            CHECK_TRUE(strata::glimmer::tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_ref.ptr, K, N, T, 0, bm, false),
+                       "q4k wide baseline launch failed");
+            CHECK_TRUE(strata::glimmer::tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_got.ptr, K, N, T, 0, bm, true),
+                       "q4k wide gm launch failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto ref_h = y_ref.download();
+            auto got_h = y_got.download();
+            ref_h.resize(static_cast<size_t>(T) * N);
+            got_h.resize(static_cast<size_t>(T) * N);
+            check_zero_ulp_bits(ref_h, got_h, "q4k_wide_gm T=" + std::to_string(T) + " bm=" + std::to_string(bm));
+        }
+        y_ref.poison_nan(); y_got.poison_nan();
+        CHECK_TRUE(strata::glimmer::tc16::launch_tc16_q4k_splitk(dw.ptr, dq.ptr, y_ref.ptr, scratch.ptr, scratch.count, K, N, T, 0, 16, 4, false),
+                   "q4k splitk baseline launch failed");
+        CHECK_TRUE(strata::glimmer::tc16::launch_tc16_q4k_splitk(dw.ptr, dq.ptr, y_got.ptr, scratch.ptr, scratch.count, K, N, T, 0, 16, 4, true),
+                   "q4k splitk gm launch failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        auto ref_h = y_ref.download();
+        auto got_h = y_got.download();
+        ref_h.resize(static_cast<size_t>(T) * N);
+        got_h.resize(static_cast<size_t>(T) * N);
+        check_zero_ulp_bits(ref_h, got_h, "q4k_splitk_gm T=" + std::to_string(T));
+    }
+    std::printf("[PASS] test_q4k_gm_zero_ulp (0-ULP bit-exact)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4170,6 +4248,7 @@ int main(int argc, char** argv) {
         run_if("test_cpu_ffn_and_shared_kv_pool", [&]() { test_cpu_ffn_and_shared_kv_pool(tmp); });
         run_if("test_ada_sm89_kernels", [&]() { test_ada_sm89_kernels(prop); });
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
+        run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
