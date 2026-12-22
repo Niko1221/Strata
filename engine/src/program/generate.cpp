@@ -6214,7 +6214,13 @@ int main(int argc, char** argv) {
                             const auto* is_t = model.find_input_scale_for(t.name, &is_shard);
                             if (is_t == nullptr) {
                                 missing_input_scale = true;
-                            } else if (is_t->type == 0) {
+                            } else if (is_t->type != 0) {
+                                nvfp4_invalid_input_scale = true;
+                                std::fprintf(stderr,
+                                             "strata generate: --native %s: unsupported non-F32 NVFP4 input_scale "
+                                             "tensor %s (type %u)\n",
+                                             o.native_preset.c_str(), is_t->name.c_str(), is_t->type);
+                            } else {
                                 const uint64_t nbytes = strata::tensor_payload_bytes(*is_t);
                                 if (nbytes == 0 || (nbytes % sizeof(float)) != 0 || !model.in_bounds(*is_t, is_shard)) {
                                     nvfp4_invalid_input_scale = true;
@@ -6592,6 +6598,10 @@ int main(int argc, char** argv) {
     {
         strata::execution::Backend active_backend = strata::execution::Backend::cuda;
         int reported_cc = 0;
+        int cuda_spec_expert_mode = 0;
+        bool cuda_spec_explicit_expert_mode = false;
+        bool cuda_spec_legacy_routes = false;
+        bool cuda_spec_nt512 = false;
         std::optional<strata::backends::ProviderContract> active_provider;
 #if defined(STRATA_GPU_METAL)
         active_backend = strata::execution::Backend::metal;
@@ -6604,6 +6614,11 @@ int main(int argc, char** argv) {
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         active_backend = strata::execution::Backend::hip;
         strata::hip_provider::DeviceSnapshot hsnap{};
+#if defined(_WIN32)
+        hsnap.linux_host = false;
+#else
+        hsnap.linux_host = true;
+#endif
         cudaDeviceProp bld_dp{};
         if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
             hsnap.gcn_arch = bld_dp.gcnArchName;
@@ -6612,7 +6627,17 @@ int main(int argc, char** argv) {
             hsnap.warp_size = bld_dp.warpSize;
             hsnap.memory_bytes = bld_dp.totalGlobalMem;
             hsnap.integrated = (bld_dp.integrated != 0);
-            hsnap.reported_code = 100 * bld_dp.major + bld_dp.minor;
+            int parsed_gfx = 0;
+            const std::string_view arch_sv = hsnap.gcn_arch;
+            if (arch_sv.size() > 3 && arch_sv[0] == 'g' && arch_sv[1] == 'f' && arch_sv[2] == 'x') {
+                for (std::size_t i = 3; i < arch_sv.size(); ++i) {
+                    const char c = arch_sv[i];
+                    if (c == ':' || c < '0' || c > '9') break;
+                    if (parsed_gfx > 1000000) { parsed_gfx = 0; break; }
+                    parsed_gfx = parsed_gfx * 10 + (c - '0');
+                }
+            }
+            hsnap.reported_code = parsed_gfx > 0 ? parsed_gfx : (100 * bld_dp.major + bld_dp.minor);
             hsnap.shared_per_block = bld_dp.sharedMemPerBlock;
             reported_cc = hsnap.reported_code;
         } else {
@@ -6633,24 +6658,44 @@ int main(int argc, char** argv) {
                 strata::execution::Quality::bitwise, true)
         });
 #else
-        cudaDeviceProp bld_dp{};
-        strata::execution::DeviceLimits dlim{};
-        if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
-            reported_cc = 10 * bld_dp.major + bld_dp.minor;
-            dlim.processors = bld_dp.multiProcessorCount;
-            dlim.warps_per_processor = bld_dp.maxThreadsPerMultiProcessor / 32;
-            dlim.shared_per_processor = bld_dp.sharedMemPerMultiprocessor;
-            dlim.shared_per_block = bld_dp.sharedMemPerBlock;
-            dlim.l2_bytes = static_cast<std::size_t>(bld_dp.l2CacheSize);
-            dlim.memory_bytes = bld_dp.totalGlobalMem;
-            dlim.graph_threads = bld_dp.maxThreadsPerBlock;
-        } else {
-            (void) cudaGetLastError();
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        if (const auto* cp = cuda_providers.at(primary_device); cp != nullptr) {
+            active_provider.emplace(strata::cuda_provider::to_provider_contract(cp->profile()));
+            if (active_provider->profile.hardware_code != 0) {
+                reported_cc = active_provider->profile.hardware_code;
+            }
+            const int hw_cc = cp->profile().device.reported_code;
+            const auto pol = cp->policy();
+            cuda_spec_expert_mode = pol.expert_mode;
+            cuda_spec_explicit_expert_mode = pol.explicit_mode;
+            cuda_spec_legacy_routes = cuda_experts.legacy_routes || hw_cc != 120 ||
+                                      cuda_start.compatibility.emulate != 0;
+            cuda_spec_nt512 = cuda_experts.nt512 >= 0 ? cuda_experts.nt512 != 0
+                                                      : (hw_cc == 120 || hw_cc == 89);
         }
-        const strata::execution::DeviceCapabilities dev_caps{
-            strata::execution::Backend::cuda, reported_cc, dlim, false};
-        const auto cprof = strata::cuda_provider::snapshot(dev_caps, {false, 0});
-        active_provider.emplace(strata::cuda_provider::to_provider_contract(cprof));
+#endif
+        if (!active_provider) {
+            cudaDeviceProp bld_dp{};
+            strata::execution::DeviceLimits dlim{};
+            bool unified_mem = false;
+            if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
+                reported_cc = 10 * bld_dp.major + bld_dp.minor;
+                dlim.processors = bld_dp.multiProcessorCount;
+                dlim.warps_per_processor = bld_dp.maxThreadsPerMultiProcessor / 32;
+                dlim.shared_per_processor = bld_dp.sharedMemPerMultiprocessor;
+                dlim.shared_per_block = (std::max)<std::size_t>(bld_dp.sharedMemPerBlock, bld_dp.sharedMemPerBlockOptin);
+                dlim.l2_bytes = static_cast<std::size_t>(bld_dp.l2CacheSize);
+                dlim.memory_bytes = bld_dp.totalGlobalMem;
+                dlim.graph_threads = bld_dp.maxThreadsPerBlock;
+                unified_mem = (bld_dp.integrated != 0);
+            } else {
+                (void) cudaGetLastError();
+            }
+            const strata::execution::DeviceCapabilities dev_caps{
+                strata::execution::Backend::cuda, reported_cc, dlim, unified_mem};
+            const auto cprof = strata::cuda_provider::snapshot(dev_caps, {false, 0});
+            active_provider.emplace(strata::cuda_provider::to_provider_contract(cprof));
+        }
 #endif
         const bool all_res_hint = placement.eligible();
         const auto quality = resolved_policy.prepared.exact() ? strata::execution::Quality::bitwise
@@ -6741,7 +6786,16 @@ int main(int argc, char** argv) {
         spec.scheduler = bcfg;
         spec.layers = {layer_facts.data(), layer_facts.size()};
         spec.native_pack = lay_b.native;
+#if !defined(STRATA_GPU_METAL) && (defined(CUDART_VERSION) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (cudaSetDevice(primary_device) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+#endif
         spec.fp4_tc_runnable = strata::prefill::fp4_tc::available();
+        spec.expert_mode = cuda_spec_expert_mode;
+        spec.explicit_expert_mode = cuda_spec_explicit_expert_mode;
+        spec.legacy_routes = cuda_spec_legacy_routes;
+        spec.nt512 = cuda_spec_nt512;
         if (lay_b.native) {
             spec.has_moe_geometry = true;
             spec.moe_top_k = kv_geometry.n_expert_used;
@@ -6755,9 +6809,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", compiled_engine.reason);
             return 2;
         }
+        std::vector<const char*> seen_notice_codes;
         for (const auto& note : compiled_engine.notices) {
-            if (note.severity == strata::execution::NoticeSeverity::warning && note.layer_index == 0) {
-                std::fprintf(stderr, "strata generate: [%s] %s\n", note.code, note.message);
+            if (note.severity != strata::execution::NoticeSeverity::warning) continue;
+            const char* code = note.code ? note.code : "";
+            bool already = false;
+            for (const char* prev : seen_notice_codes) {
+                if (std::strcmp(prev, code) == 0) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                seen_notice_codes.push_back(code);
+                std::fprintf(stderr, "strata generate: [%s] %s\n", code, note.message ? note.message : "");
             }
         }
         if (compiled_engine.any_nvfp4) {
@@ -11212,8 +11277,8 @@ int main(int argc, char** argv) {
                                 // Keep DFlash2's S_mtp at the measured card sweet spot (--spec 6..8) while widening
                                 // SuffixDrafter LOOK windows and LOOK tail extensions up to T=17 (K=16 drafts).
                                 if (o.mtp_max_t == 0) o.mtp_max_t = (df2_base_cap > 0) ? std::min(o.spec, df2_base_cap) : o.spec;
-                                if (o.suffix_draft > 0 && o.lookup_max_t < bw_deep) o.lookup_max_t = bw_deep;
                             }
+                            if (o.suffix_draft > 0 && o.lookup_max_t < bw_deep) o.lookup_max_t = bw_deep;
                             if (o.spec < bw_deep) o.spec = bw_deep;
                             strata::spec::SuffixDrafter::set_v3_default(true);
                             std::fprintf(stderr, "strata generate: --draft dflash2: Blackwell adaptive deep speculation active (S_mtp=%d, LOOK T<=%d, DFlash2+LOOK%s)\n",
@@ -34195,7 +34260,8 @@ int main(int argc, char** argv) {
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
-                    if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
+                    if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree &&
+                        (srv_bw_avail_k > S_mtp - 1 || srv_bw_b2_n > 0 || srv_bw_avail_k > 7)) {
                         const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
                         T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
                     }
@@ -38053,7 +38119,8 @@ int main(int argc, char** argv) {
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
-            if (o.bw_deep_spec && spec_uses_df2 && draft_on && !first_window && !have_tree && cli_bw_avail_k > S_mtp - 1) {
+            if (o.bw_deep_spec && spec_uses_df2 && draft_on && !first_window && !have_tree &&
+                (cli_bw_avail_k > S_mtp - 1 || cli_bw_b2_n > 0 || cli_bw_avail_k > 7)) {
                 const int bw_room = (int) std::min<int64_t>({(int64_t) o.spec, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
                 T = std::max(T, cli_bw_spec.choose_t(dprob.data(), cli_bw_avail_k, cli_bw_b1_n, cli_bw_b2_n, bw_room, cli_bw_draft_ms));
             }
