@@ -91,7 +91,7 @@
   "drawer.shareNote": "omp och andra API-klienter får dessa inställningar för allt de inte ställer in själva",
   "drawer.short": "Inställningar",
   "drawer.showThinking": "Visa tänkande",
-  "drawer.showThinkingNote": "expanderade medan den streamas",
+  "drawer.showThinkingNote": "Utökas medan svaret strömmar",
   "drawer.temperature": "Temperatur",
   "drawer.temperatureNote": "0 = alltid det mest sannolika ordet (exakt, repeterbart)",
   "drawer.thinkHigh": "grundlig (standard)",
