@@ -28,6 +28,7 @@
 #include "glimmer_mxfp8_prefill.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
 #include "glimmer_planner.hpp"
+#include "glimmer_protocol.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
@@ -6341,6 +6342,64 @@ void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
 }
 
+int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                       const std::function<int(int)>& clamp_fn) const {
+    return match_prefix_ids(
+        impl_->cached_prompt, expanded_ids,
+        !impl_->kv_corrupted && !impl_->paged_batch_active && reuse_prefix, clamp_fn,
+        impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+        impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+        impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+}
+
+bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                                  std::vector<float>* out_emb, std::string& err) {
+    out_hash = 0;
+    out_tokens = 0;
+    if (out_emb) out_emb->clear();
+    if (!impl_->vision || !impl_->vision->loaded()) {
+        err = "no_mmproj";
+        return false;
+    }
+    const auto mix_cfg = [&](uint64_t h) {
+        return mix_vision_config_hash(h, impl_->vision->image_size(), impl_->vision->patch_size(),
+                                      impl_->vision->merge_size(), impl_->vision->proj_dim());
+    };
+    uint64_t hash = 0;
+    const bool have_hash = nc_file_hash(image_path, hash);
+    const int dim = impl_->vision->proj_dim();
+    if (have_hash) {
+        if (const auto* hit = impl_->image_cache.get(hash)) {
+            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
+                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
+                out_hash = mix_cfg(hash);
+                out_tokens = hit->tokens;
+                return true;
+            }
+        }
+    }
+    VisionImageResult res;
+    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (res.proj_dim != impl_->model.cfg.n_embd) {
+        err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
+              " expected " + std::to_string(impl_->model.cfg.n_embd);
+        return false;
+    }
+    if (res.n_tokens <= 0 || res.emb.size() != static_cast<size_t>(res.n_tokens) * static_cast<size_t>(res.proj_dim)) {
+        err = "vision encoder produced empty embeddings";
+        return false;
+    }
+    if (!have_hash) {
+        hash = nc_bytes_hash(reinterpret_cast<const char*>(res.emb.data()), res.emb.size() * sizeof(float));
+    } else {
+        impl_->image_cache.put(hash, pack_f32_to_bf16_rne(res.emb), res.n_tokens, true);
+    }
+    out_hash = mix_cfg(hash);
+    out_tokens = res.n_tokens;
+    if (out_emb) *out_emb = std::move(res.emb);
+    return true;
+}
+
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
                                             const std::function<bool(int done, int total)>& on_chunk) {
@@ -6379,6 +6438,10 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);
+        return false;
+    }
+    if (res.n_tokens <= 0 || res.emb.size() != static_cast<size_t>(res.n_tokens) * static_cast<size_t>(res.proj_dim)) {
+        err = "vision encoder produced empty embeddings";
         return false;
     }
     if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
@@ -6650,7 +6713,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
     int pos0_override,
     const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
-    const std::vector<int32_t>* penalty_prompt_override) {
+    const std::vector<int32_t>* penalty_prompt_override,
+    const std::vector<int32_t>* cache_prefix_override) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -6683,26 +6747,12 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
-    int cached = 0;
-    if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
-        reuse_prefix && !impl_->cached_prompt.empty()) {
-        const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
-        while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
-            ++cached;
-        }
-        if (cached > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
-            const int64_t earliest_target = std::max<int64_t>(
-                0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
-            if (earliest_target < impl_->target_swa_oldest) cached = 0;
-        }
-        if (cached > 0 && use_dflash) {
-            const int64_t earliest_df = (impl_->draft_sw_win > 0)
-                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
-                : 0;
-            const int64_t df_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
-            if (earliest_df < df_floor) cached = 0;
-        }
-    }
+    int cached = (pos0_override < 0) ? match_cached_prefix(prompt_ids, reuse_prefix) : 0;
+    const bool keep_override_cache =
+        cache_prefix_override != nullptr &&
+        pos0_override >= 0 &&
+        !impl_->paged_batch_active &&
+        static_cast<int>(cache_prefix_override->size()) == pos0_override + n_prompt;
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -6818,12 +6868,17 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (on_delta && !on_delta({tok})) {
         if (pos0_override < 0 && !impl_->paged_batch_active) {
             impl_->cached_prompt = prompt_ids;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        } else if (keep_override_cache) {
+            impl_->cached_prompt = *cache_prefix_override;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
@@ -6843,7 +6898,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
     const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
-        impl_->suffix.reset(prompt_ids, tok);
+        impl_->suffix.reset(penalty_prompt_override ? *penalty_prompt_override : prompt_ids, tok);
     }
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
@@ -7310,7 +7365,15 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     if (pos0_override < 0 && !impl_->paged_batch_active) {
         impl_->cached_prompt = prompt_ids;
-        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        if (generated.size() > 1) {
+            impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        }
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+    } else if (keep_override_cache) {
+        impl_->cached_prompt = *cache_prefix_override;
+        if (generated.size() > 1) {
+            impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        }
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();

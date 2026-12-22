@@ -149,21 +149,36 @@ public:
     void ingest_embeddings(const float* emb_f32, int T, int pos0,
                            const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
+    // Prepare an image for multimodal prefix planning: hashes the file and checks the RAM/disk
+    // embedding cache (returning out_tokens without BF16->F32 conversion on a cache hit); on a
+    // cache miss, encodes via --mmproj, populates the cache, and optionally returns the F32
+    // embeddings in out_emb so the caller avoids re-encoding or BF16 round-tripping.
+    bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                       std::vector<float>* out_emb, std::string& err);
+
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
                                  const std::function<bool(int done, int total)>& on_chunk = nullptr);
+
+    // Compute the safe reusable prefix length against the currently cached solo KV sequence
+    // (including SWA and DFlash-2 ring bounds). Does not modify KV state.
+    int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                            const std::function<int(int)>& clamp_fn = nullptr) const;
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
+    // When cache_prefix_override is provided alongside pos0_override >= 0 with size == pos0_override + prompt_ids.size(),
+    // the engine records (*cache_prefix_override + generated[:-1]) as the cached prefix for subsequent turns.
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
                                   int pos0_override = -1,
                                   const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
-                                  const std::vector<int32_t>* penalty_prompt_override = nullptr);
+                                  const std::vector<int32_t>* penalty_prompt_override = nullptr,
+                                  const std::vector<int32_t>* cache_prefix_override = nullptr);
 
     // Golden-36 teacher-forcing evaluator matching engine/tests/ling32/golden_compare.py exact binary contract:
     // Feeds prompt_ids, then cont_ids[0..tf_count-1] one decode step at a time, recording top_k sorted token IDs,
