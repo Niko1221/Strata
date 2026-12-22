@@ -6587,6 +6587,27 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    else {
+        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
+        // --gpu / HIP_VISIBLE_DEVICES index or unsupported Windows/Linux AMD driver fails with a
+        // clear diagnostic instead of "cannot pin 333 MiB: no ROCm-capable device is detected".
+        int n_vis = 0;
+        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
+        if (hip_rc != cudaSuccess || n_vis < 1) {
+            (void) cudaGetLastError();
+            const char* hvd = ::strata::program::RuntimeConfig::value("HIP_VISIBLE_DEVICES");
+            std::fprintf(stderr,
+                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
+                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
+                         "does not select a disabled or removed GPU index (#10603).\n",
+                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
+                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
+                         (hvd && hvd[0]) ? hvd : "");
+            return 2;
+        }
+    }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     // Opt-in STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
     // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
@@ -13319,7 +13340,9 @@ int main(int argc, char** argv) {
                         const uint64_t phys = strata::platform::total_physical_memory();
                         if (phys > 0) {
                             const uint64_t half = phys / 2ull;
-                            const uint64_t w_cap = half > kWddmTierHeadroom ? (half - kWddmTierHeadroom) : 0;
+                            const uint64_t kv_host_b = strata::core::qsa_kv_host_bytes();
+                            const uint64_t w_used = kv_host_b <= UINT64_MAX - kWddmTierHeadroom ? (kv_host_b + kWddmTierHeadroom) : UINT64_MAX;
+                            const uint64_t w_cap = half > w_used ? (half - w_used) : 0;
                             budget = (std::min)(budget, w_cap);
                         }
                     }
@@ -13328,7 +13351,9 @@ int main(int argc, char** argv) {
                 if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
                     unsigned long long ttm_p = 0;
                     if (std::fscanf(tf, "%llu", &ttm_p) == 1 && ttm_p > 0 && ttm_p < (1ull << 48)) {
-                        const uint64_t ttm_cap = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
+                        const uint64_t ttm_raw = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
+                        const uint64_t kv_host_b = strata::core::qsa_kv_host_bytes();
+                        const uint64_t ttm_cap = ttm_raw > kv_host_b ? (ttm_raw - kv_host_b) : 0;
                         budget = (std::min)(budget, ttm_cap);
                     }
                     std::fclose(tf);
