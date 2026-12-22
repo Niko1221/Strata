@@ -608,9 +608,14 @@ struct GlimmerEngine::Impl {
         kv_corrupted = true;
     }
 
+    int active_target_swa_ring_cap() const noexcept {
+        return paged_batch_active ? batch_swa_cap : target_swa_ring_cap;
+    }
+
     void note_target_kv_write(int pos0, int T) {
-        if (target_swa_ring_cap > 0 && T > 0) {
-            const int64_t evicted = static_cast<int64_t>(pos0) + T - target_swa_ring_cap;
+        const int cap = active_target_swa_ring_cap();
+        if (cap > 0 && T > 0) {
+            const int64_t evicted = static_cast<int64_t>(pos0) + T - cap;
             if (evicted > target_swa_oldest) target_swa_oldest = evicted;
         }
     }
@@ -1838,6 +1843,7 @@ struct GlimmerEngine::Impl {
             if (!forward_paged_tokens_slot(0, token_ids, T, pos0, logit_mode, capture_taps, err)) {
                 throw std::runtime_error("forward_paged_tokens_slot failed: " + err);
             }
+            note_target_kv_write(pos0, T);
             return;
         }
         const int H = model.cfg.n_embd;
@@ -1859,11 +1865,12 @@ struct GlimmerEngine::Impl {
             if (!forward_paged_embeddings_slot(0, emb_f32, T, pos0, logit_mode, capture_taps, err)) {
                 throw std::runtime_error("forward_paged_embeddings_slot failed: " + err);
             }
+            note_target_kv_write(pos0, T);
             return;
         }
         const int H = model.cfg.n_embd;
         sycl_rt::set_current_device(0);
-        ws[0].q->memcpy(ws[0].res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float));
+        ws[0].q->memcpy(ws[0].res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float)).wait();
         for (int d = 0; d < model.num_gpus; ++d) {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
@@ -2431,6 +2438,10 @@ struct GlimmerEngine::Impl {
             batch_slots_state[0].swa_oldest = 0;
             batch_slots_state[0].active = false;
         }
+        kv_valid_end = 0;
+        target_swa_oldest = 0;
+        draft_kv_oldest = 0;
+        draft_kv_valid_from = 0;
     }
 
     int solo_prefill_chunk_cap() const noexcept {
@@ -2449,6 +2460,7 @@ struct GlimmerEngine::Impl {
         st.active = false;
         st.pen_hist.clear();
         if (paged_batch_active) {
+            if (slot == 0) invalidate_cache();
             kv_pool.release_from(slot, 0, batch_fence);
             ws[0].q->wait();
             kv_pool.complete_release(batch_fence);
@@ -2484,6 +2496,7 @@ struct GlimmerEngine::Impl {
         const double t0 = now_sec();
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         if (st.active) batch_cancel_impl(slot);
+        if (slot == 0) invalidate_cache();
 
         if (!paged_batch_active) {
             invalidate_cache();
@@ -2862,7 +2875,7 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
     return match_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && !impl_->paged_batch_active && reuse_prefix, clamp_fn,
-        impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+        impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
         impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
         impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
 }
@@ -2913,7 +2926,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
                                             const std::function<bool(int done, int total)>& on_chunk) {
     if (const char* ce = validate_explicit_continuation(
             pos0, pos0, impl_->kv_corrupted, impl_->kv_valid_end,
-            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
             impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
         throw std::runtime_error(ce);
@@ -2929,10 +2942,11 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
 void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
-    if (pos0 < 0 || pos0 + T > impl_->max_ctx) throw std::runtime_error("prefill_tokens out of range");
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (pos0 < 0 || end64 > impl_->max_ctx) throw std::runtime_error("prefill_tokens out of range");
     if (const char* ce = validate_explicit_continuation(
-            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
-            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            pos0, end64, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
             impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
         throw std::runtime_error(ce);
@@ -2968,10 +2982,11 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
-    if (pos0 < 0 || pos0 + T > impl_->max_ctx) throw std::runtime_error("ingest_embeddings out of range");
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (pos0 < 0 || end64 > impl_->max_ctx) throw std::runtime_error("ingest_embeddings out of range");
     if (const char* ce = validate_explicit_continuation(
-            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
-            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            pos0, end64, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
             impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
         throw std::runtime_error(ce);
@@ -3124,13 +3139,15 @@ std::vector<int32_t> GlimmerEngine::generate(
     const auto& cfg = impl_->model.cfg;
     const int n_prompt = static_cast<int>(prompt_ids.size());
     const int start_pos = (pos0_override >= 0) ? pos0_override : 0;
-    if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
+    if (n_prompt <= 0 ||
+        static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt) + static_cast<int64_t>(max_tokens) > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     if (opts.penalties_active()) Impl::validate_penalties(opts);
     if (const char* ce = validate_explicit_continuation(
-            pos0_override, start_pos + n_prompt, impl_->kv_corrupted, impl_->kv_valid_end,
-            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            pos0_override, static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt),
+            impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
             impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true)) {
         throw std::runtime_error(ce);

@@ -260,8 +260,9 @@ inline int match_prefix_ids(const std::vector<int32_t>& cached_prompt,
 
 // Validate explicit pos0 > 0 continuation against KV corruption, initialized extent, target SWA ring,
 // and (when check_draft_floor is true at generate()) DFlash-2 draft KV ring bounds.
+// Uses 64-bit position arithmetic so callers never overflow pos0 + T before capacity checks.
 inline const char* validate_explicit_continuation(
-    int pos0, int total_end_pos, bool kv_corrupted, int kv_valid_end,
+    int64_t pos0, int64_t total_end_pos, bool kv_corrupted, int kv_valid_end,
     int target_sw_win, int target_swa_ring_cap, int64_t target_swa_oldest,
     bool use_dflash, int draft_sw_win, int draft_block_size,
     int64_t draft_kv_oldest, int64_t draft_kv_valid_from,
@@ -270,20 +271,18 @@ inline const char* validate_explicit_continuation(
     if (kv_corrupted) {
         return "KV cache invalidated by previous cancellation; start from pos0=0";
     }
-    if (pos0 > kv_valid_end) {
+    if (pos0 > static_cast<int64_t>(kv_valid_end)) {
         return "Explicit pos0 exceeds initialized KV extent";
     }
     if (target_swa_ring_cap > 0 && target_swa_oldest > 0) {
-        const int64_t earliest_target = std::max<int64_t>(
-            0, static_cast<int64_t>(pos0) + 1 - target_sw_win);
+        const int64_t earliest_target = std::max<int64_t>(0, pos0 + 1 - target_sw_win);
         if (earliest_target < target_swa_oldest) {
             return "Explicit pos0 needs SWA keys older than the live ring";
         }
     }
     if (check_draft_floor && use_dflash) {
         const int64_t earliest_df = (draft_sw_win > 0)
-            ? std::max<int64_t>(
-                  0, static_cast<int64_t>(total_end_pos) + draft_block_size - draft_sw_win)
+            ? std::max<int64_t>(0, total_end_pos + draft_block_size - draft_sw_win)
             : 0;
         const int64_t df_floor = std::max(draft_kv_oldest, draft_kv_valid_from);
         if (earliest_df < df_floor) {

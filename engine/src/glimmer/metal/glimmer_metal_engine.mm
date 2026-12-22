@@ -2368,6 +2368,14 @@ struct GlimmerEngine::Impl {
         return c;
     }
 
+    struct CacheInvalidateGuard {
+        Impl* impl = nullptr;
+        bool active = false;
+        explicit CacheInvalidateGuard(Impl* p) : impl(p), active(p != nullptr) {}
+        ~CacheInvalidateGuard() { if (active && impl) impl->invalidate_cache(); }
+        void disarm() { active = false; }
+    };
+
     void invalidate_cache() {
         cached_prompt.clear();
         target_swa_oldest = 0;
@@ -2430,19 +2438,21 @@ void GlimmerEngine::invalidate_cache() { impl_->invalidate_cache(); }
 void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
-    if (pos0 < 0 || pos0 + T > impl_->max_ctx) {
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (pos0 < 0 || end64 > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens out of range");
     }
     if (impl_->active_slot_count() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
     if (const char* ce = validate_explicit_continuation(
-            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            pos0, end64, impl_->kv_corrupted, impl_->kv_valid_end,
             impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
             impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
         throw std::runtime_error(ce);
     }
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     impl_->ensure_global_kv_capacity(pos0 + T);
     if (pos0 == 0) {
@@ -2459,29 +2469,31 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->forward_target_tokens(0, token_ids + off, chunk, pos0 + off, LogitMode::None, use_df, true);
         if (use_df) impl_->ingest_draft_taps(chunk, pos0 + off, true);
         if (on_chunk && !on_chunk(off + chunk, T)) {
-            impl_->invalidate_cache();
             return;
         }
     }
     impl_->kv_valid_end = pos0 + T;
+    inv_guard.disarm();
 }
 
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
-    if (pos0 < 0 || pos0 + T > impl_->max_ctx) {
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (pos0 < 0 || end64 > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings out of range");
     }
     if (impl_->active_slot_count() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
     if (const char* ce = validate_explicit_continuation(
-            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            pos0, end64, impl_->kv_corrupted, impl_->kv_valid_end,
             impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
             impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
         throw std::runtime_error(ce);
     }
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     impl_->ensure_global_kv_capacity(pos0 + T);
     if (pos0 == 0) {
@@ -2500,11 +2512,11 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                          LogitMode::None, use_df);
         if (use_df) impl_->ingest_draft_taps(chunk, pos0 + off, true);
         if (on_chunk && !on_chunk(off + chunk, T)) {
-            impl_->invalidate_cache();
             return;
         }
     }
     impl_->kv_valid_end = pos0 + T;
+    inv_guard.disarm();
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
@@ -2690,14 +2702,16 @@ std::vector<int32_t> GlimmerEngine::generate(
     const auto& cfg = impl_->cfg;
     const int n_prompt = static_cast<int>(prompt_ids.size());
     const int start_pos = (pos0_override >= 0) ? pos0_override : 0;
-    if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
+    if (n_prompt <= 0 ||
+        static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt) + static_cast<int64_t>(max_tokens) > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     if (impl_->active_slot_count() > 0) {
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
     }
     if (const char* ce = validate_explicit_continuation(
-            pos0_override, start_pos + n_prompt, impl_->kv_corrupted, impl_->kv_valid_end,
+            pos0_override, static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt),
+            impl_->kv_corrupted, impl_->kv_valid_end,
             impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
             impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
             impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true)) {
@@ -2732,6 +2746,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.cached_tokens = cached;
     const double t_setup_done = now_sec();
     stats.setup_s = t_setup_done - t_start;
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
 
     int pos = (pos0_override >= 0) ? pos0_override : cached;
     const int tap_start_pos = (use_dflash && impl_->df_cfg.sliding_window > 0)
@@ -2801,6 +2816,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
         stats.generated_tokens = 1;
         stats.wall_s = now_sec() - t_start;
+        inv_guard.disarm();
         return generated;
     }
 
@@ -3075,6 +3091,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     } else {
         impl_->invalidate_cache();
     }
+    inv_guard.disarm();
     return generated;
 }
 

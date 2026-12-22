@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -895,21 +896,39 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 pen_prompt_ptr = &text_hist;
 
                 // 1. Prepare all images from one immutable byte snapshot each (canonical BF16 owned
-                //    per request) before touching KV state so planned identity == ingested embeddings.
+                //    per unique content hash) before touching KV state so planned identity == ingested
+                //    embeddings, repeated images share one buffer, and oversized prompts fail early.
                 std::vector<uint64_t> img_hashes(r.images.size(), 0);
                 std::vector<int> img_counts(r.images.size(), 0);
-                std::vector<std::vector<uint16_t>> img_bf16(r.images.size());
+                std::unordered_map<uint64_t, std::vector<uint16_t>> unique_bf16;
+                std::unordered_map<uint64_t, size_t> unique_bf16_refs;
+                int64_t running_tokens = static_cast<int64_t>(base_pos0) +
+                                         static_cast<int64_t>(r.ids.size()) -
+                                         static_cast<int64_t>(placeholders) +
+                                         static_cast<int64_t>(r.max_new);
                 bool img_err = false;
                 bool img_cancelled = false;
                 for (size_t k = 0; k < r.images.size(); ++k) {
                     if (control()) { img_cancelled = true; break; }
                     std::string verr;
-                    if (!engine.prepare_image(r.images[k], img_hashes[k], img_counts[k], &img_bf16[k], verr)) {
+                    std::vector<uint16_t> bf16;
+                    if (!engine.prepare_image(r.images[k], img_hashes[k], img_counts[k], &bf16, verr)) {
                         std::printf("ERR %s\n", verr.c_str());
                         std::fflush(stdout);
                         img_err = true;
                         break;
                     }
+                    running_tokens += static_cast<int64_t>(img_counts[k]);
+                    if (running_tokens > capacity) {
+                        std::printf("ERR the prompt with image tokens and its %d new tokens need at least %lld of %d context positions\n",
+                                    r.max_new, static_cast<long long>(running_tokens), capacity);
+                        std::fflush(stdout);
+                        img_err = true;
+                        break;
+                    }
+                    auto& slot = unique_bf16[img_hashes[k]];
+                    if (slot.empty()) slot = std::move(bf16);
+                    unique_bf16_refs[img_hashes[k]] += 1;
                     if (control()) { img_cancelled = true; break; }
                 }
                 if (img_cancelled) {
@@ -943,13 +962,19 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
 
                 // 3. Prefill only segments (or slices) past mm_reused; leave the final text segment
                 //    (sliced past mm_reused) for engine.generate(). Progress is request-relative.
+                auto release_img_ref = [&](uint64_t h) {
+                    auto rit = unique_bf16_refs.find(h);
+                    if (rit != unique_bf16_refs.end() && rit->second > 0 && --rit->second == 0) {
+                        unique_bf16.erase(h);
+                    }
+                };
                 prior_pp_rel = mm_reused;
                 const size_t last_seg_idx = mm_plan.segments.size() - 1;
                 for (size_t s_idx = 0; s_idx < last_seg_idx; ++s_idx) {
                     const auto& seg = mm_plan.segments[s_idx];
                     const int cur_kv_pos = base_pos0 + prior_pp_rel;
                     if (seg.end_pos <= cur_kv_pos) {
-                        if (seg.is_image) std::vector<uint16_t>().swap(img_bf16[seg.image_idx]);
+                        if (seg.is_image) release_img_ref(img_hashes[seg.image_idx]);
                         continue;
                     }
                     if (control()) { img_cancelled = true; break; }
@@ -971,8 +996,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     } else {
                         const size_t k = seg.image_idx;
                         const int n_img = seg.end_pos - seg.start_pos;
-                        std::vector<float> emb = unpack_bf16_to_f32(img_bf16[k]);
-                        std::vector<uint16_t>().swap(img_bf16[k]);
+                        const uint64_t ih = img_hashes[k];
+                        auto bit = unique_bf16.find(ih);
+                        std::vector<float> emb = (bit != unique_bf16.end())
+                            ? unpack_bf16_to_f32(bit->second)
+                            : std::vector<float>{};
+                        release_img_ref(ih);
                         if (emb.size() != static_cast<size_t>(n_img) * static_cast<size_t>(cfg.n_embd)) {
                             engine.invalidate_cache();
                             std::printf("ERR prepared image embedding size mismatch\n");

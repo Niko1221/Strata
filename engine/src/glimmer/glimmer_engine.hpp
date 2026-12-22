@@ -168,8 +168,12 @@ public:
     void invalidate_cache();
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
-    // When cache_prefix_override is provided alongside pos0_override >= 0 with size == pos0_override + prompt_ids.size(),
-    // the engine records (*cache_prefix_override + generated[:-1]) as the cached prefix for subsequent turns.
+    // - reuse_prefix=false skips prefix lookup (cold prefill from pos0=0) while still publishing this turn's KV prefix
+    //   for subsequent reuse_prefix=true requests (the content-addressed image embedding cache stays independent).
+    // - When cache_prefix_override is provided alongside pos0_override >= 0 with size == pos0_override + prompt_ids.size(),
+    //   the engine records (*cache_prefix_override + generated[:-1]) as the cached prefix for subsequent turns.
+    // - Explicit pos0_override >= 0 without cache_prefix_override terminates the solo continuation chain (clearing
+    //   cached_prompt and kv_valid_end on completion).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,

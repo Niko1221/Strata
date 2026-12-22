@@ -315,6 +315,33 @@ static void test_ids_and_helpers() {
     CHECK_TRUE(validate_explicit_continuation(4400, 4500, false, 4500, 2048, 3072, 1428, true, 2048, 16, 2420, 2450, true) == nullptr,
                "valid explicit continuation within both target and draft rings must pass");
 
+    // N1 & N2: paged slot-0 handoff invalidates extent, and paged SWA ring (batch_swa_cap=2304) enforces exact floor
+    {
+        const int batch_swa_cap = 2304;
+        const int target_sw_win = 2048;
+        // Write 4096 positions through paged slot 0 -> oldest live SWA position is 4096 - 2304 = 1792.
+        const int64_t paged_oldest = 4096 - batch_swa_cap;
+        CHECK_EQ(paged_oldest, 1792, "paged SWA oldest floor");
+        CHECK_TRUE(validate_explicit_continuation(2000, 2001, false, 4096, target_sw_win, batch_swa_cap, paged_oldest,
+                                                  false, 0, 16, 0, 0, true) != nullptr,
+                   "N2: paged rewind to 2000 needs keys from 0 < 1792 and must fail");
+        CHECK_TRUE(validate_explicit_continuation(3838, 3839, false, 4096, target_sw_win, batch_swa_cap, paged_oldest,
+                                                  false, 0, 16, 0, 0, true) != nullptr,
+                   "N2: one position below exact paged oldest boundary (earliest=1791 < 1792) must fail");
+        CHECK_TRUE(validate_explicit_continuation(3839, 3840, false, 4096, target_sw_win, batch_swa_cap, paged_oldest,
+                                                  false, 0, 16, 0, 0, true) == nullptr,
+                   "N2: exact paged oldest boundary (earliest=1792 == 1792) must pass");
+        // N1: after slot-0 batch admission invalidates solo state (kv_valid_end=0, kv_corrupted=true), pos0=8 must fail
+        CHECK_TRUE(validate_explicit_continuation(8, 9, true, 0, target_sw_win, batch_swa_cap, 0,
+                                                  false, 0, 16, 0, 0, false) != nullptr,
+                   "N1: pos0>0 after slot-0 batch handoff must fail");
+        // N6: 64-bit end calculation does not wrap on large inputs
+        CHECK_TRUE(validate_explicit_continuation(1, static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 100,
+                                                  false, 100, target_sw_win, 3072, 0,
+                                                  true, 2048, 16, 0, 0, true) == nullptr,
+                   "N6: 64-bit end arithmetic handles >INT32_MAX without signed overflow");
+    }
+
     // H1: single immutable byte snapshot helper read_file_bytes + hash_image_bytes
     {
         const std::string tmp_path = "/tmp/glimmer_proto_h1_test.bin";

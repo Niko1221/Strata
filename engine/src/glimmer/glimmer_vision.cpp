@@ -692,6 +692,7 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
     int img_w = 0, img_h = 0, img_c = 0;
     unsigned char* raw = stbi_load_from_memory(data, static_cast<int>(size), &img_w, &img_h, &img_c, 3);
     if (!raw) { err = "failed to decode image bytes"; return false; }
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw_guard(raw, &stbi_image_free);
 
     const int P = impl_->patch_size;
     const int H = impl_->n_embd;
@@ -709,7 +710,6 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
         char* end = nullptr;
         const long v = std::strtol(lim, &end, 10);
         if (end == lim || *end != '\0' || v <= 0) {
-            stbi_image_free(raw);
             err = "NCXV_THREADS must be a positive integer";
             return false;
         }
@@ -741,7 +741,7 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
             }
         }
     }
-    stbi_image_free(raw);
+    raw_guard.reset();
 
     // Patch embedding: [n_patches, H]
     const int patch_k = 3 * P * P;
