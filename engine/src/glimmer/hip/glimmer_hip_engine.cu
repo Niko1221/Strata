@@ -10,6 +10,9 @@
 #endif
 
 #include "glimmer_hip_compat.hpp"
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+#include <rocblas/rocblas.h>
+#endif
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
@@ -369,6 +372,11 @@ struct DeviceWorkspace {
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+    rocblas_handle rb_handle = nullptr;
+    __half* rb_c_f16 = nullptr;
+    size_t rb_c_f16_elems = 0;
+#endif
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
 
     // Dynamic tile dequantization pool (32 MiB double-buffered)
@@ -511,6 +519,9 @@ struct DeviceWorkspace {
         ptrs_.clear();
         if (copy_out_stream) { cudaStreamDestroy(copy_out_stream); copy_out_stream = nullptr; }
         if (copy_in_stream) { cudaStreamDestroy(copy_in_stream); copy_in_stream = nullptr; }
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+        if (rb_handle) { rocblas_destroy_handle(rb_handle); rb_handle = nullptr; }
+#endif
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         alloc_bytes = 0;
     }
@@ -885,6 +896,9 @@ struct GlimmerEngine::Impl {
 
     bool use_rdna2_dp4a_proj(const DeviceWorkspace& w, int T) const noexcept {
         if (w.has_wmma) return false;
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+        if (w.rb_handle != nullptr && T >= 64) return false;
+#endif
         return true;
     }
 
@@ -1423,6 +1437,17 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
             w.ev_tok_h2d.create(d, cudaEventDisableTiming);
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+            if (!w.has_wmma) {
+                if (rocblas_create_handle(&w.rb_handle) == rocblas_status_success && w.rb_handle) {
+                    rocblas_set_stream(w.rb_handle, w.stream);
+                    w.rb_c_f16_elems = 8u * 1024u * 1024u; // 16 MiB FP16 scratch for fast HSH GEMM
+                    w.rb_c_f16 = w.alloc<__half>(w.rb_c_f16_elems);
+                } else {
+                    w.rb_handle = nullptr;
+                }
+            }
+#endif
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
 
 
@@ -2181,6 +2206,13 @@ struct GlimmerEngine::Impl {
         }
         int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__half)) /
                                              static_cast<size_t>(K));
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+        const bool use_rb_hsh = (w.rb_handle != nullptr && w.rb_c_f16 != nullptr && T > 0);
+        if (use_rb_hsh) {
+            const int max_rb_rows = static_cast<int>(w.rb_c_f16_elems / static_cast<size_t>(T));
+            if (max_rb_rows < max_tile_rows) max_tile_rows = max_rb_rows;
+        }
+#endif
         if (max_tile_rows >= 64) max_tile_rows &= ~63;
         else if (max_tile_rows >= 16) max_tile_rows &= ~15;
         if (max_tile_rows < 1) {
@@ -2194,6 +2226,30 @@ struct GlimmerEngine::Impl {
             if (!glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
             }
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+            if (use_rb_hsh) {
+                const float beta = 0.0f;
+                const rocblas_status st = rocblas_gemm_ex(
+                    w.rb_handle,
+                    rocblas_operation_transpose,
+                    rocblas_operation_none,
+                    tile_n, T, K,
+                    &alpha,
+                    panel,      rocblas_datatype_f16_r, K,
+                    w.x_f16,    rocblas_datatype_f16_r, K,
+                    &beta,
+                    w.rb_c_f16, rocblas_datatype_f16_r, tile_n,
+                    w.rb_c_f16, rocblas_datatype_f16_r, tile_n,
+                    rocblas_datatype_f32_r,
+                    rocblas_gemm_algo_standard, 0, 0);
+                if (st != rocblas_status_success) {
+                    throw CudaError("rocblas_gemm_ex HSH FP16 tiled prefill failed status=" + std::to_string(int(st)));
+                }
+                const int total = T * tile_n;
+                kernels::k_f16_tile_to_f32_strided<<<(total + 255) / 256, 256, 0, w.stream>>>(
+                    w.rb_c_f16, y_f32, T, tile_n, N, row0);
+            } else
+#endif
             if (!hip_wmma::gemm_f16(w.x_f16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, false)) {
                 throw CudaError("hip_wmma::gemm_f16 tiled prefill failed qtype=" + std::to_string(qt));
             }

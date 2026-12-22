@@ -386,11 +386,23 @@ set(_glimmer_includes
 )
 
 if(STRATA_ENABLE_HIP)
-  # Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (zero hipBLAS/rocBLAS/hipBLASLt!).
+  # Cleanroom AMD HIP backend (zero hipBLAS/rocBLAS/hipBLASLt by default).
+  # Opt-in -DSTRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2=ON enables rocBLAS HSH FP16 prefill on RDNA2 (gfx103x).
+  option(STRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2 "Enable optional rocBLAS HSH FP16 prefill GEMM on RDNA2 (gfx103x)" OFF)
   set(_glimmer_libs
     hip::host
     Threads::Threads
   )
+  set(_glimmer_rocblas_def "STRATA_GLIMMER_RDNA2_ROCBLAS=0")
+  if(STRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2)
+    find_library(_glimmer_rocblas_lib NAMES rocblas HINTS /opt/rocm/lib)
+    if(_glimmer_rocblas_lib)
+      list(APPEND _glimmer_libs "${_glimmer_rocblas_lib}")
+      set(_glimmer_rocblas_def "STRATA_GLIMMER_RDNA2_ROCBLAS=1")
+    else()
+      message(WARNING "STRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2=ON requested, but librocblas was not found; falling back to cleanroom DP4A prefill")
+    endif()
+  endif()
   set(_glimmer_hipblaslt_def "STRATA_GLIMMER_HAS_HIPBLASLT=0")
   set(_glimmer_gpu_srcs
     hip/glimmer_hip_engine.cu
@@ -441,6 +453,7 @@ if(STRATA_ENABLE_HIP)
     STRATA_GLIMMER_HIP=1
     $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>
     ${_glimmer_hipblaslt_def}
+    ${_glimmer_rocblas_def}
     $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
   )
   target_compile_options(strata-glimmer PRIVATE
