@@ -218,3 +218,5 @@ def test_packaging_glimmer_dry_run_all_platforms():
     c12 = B.make_plan(backend="cuda", platform="linux-x86_64", variant="cuda12", repo=repo_root, commit="a722845c7e00")
     assert "-DCMAKE_CUDA_ARCHITECTURES=61;70;75;80;86;89;90" in c12["configure"]  # Pascal sm_61 (GTX 10, P40): no sm_60, the DP4A kernels need sm_61
     assert c12["manifest_archs"][0] == "sm_61"
+    cmake_text = (repo_root / "engine" / "src" / "glimmer" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert f'set(CMAKE_CUDA_ARCHITECTURES "{B.CUDA_ARCHS["cuda12"]}"' in cmake_text  # the standalone CUDA 12 default is the same list

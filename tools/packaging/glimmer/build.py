@@ -230,7 +230,7 @@ def make_plan(
         manifest_archs = manifest_cuda_archs(cmake_archs)
         toolkit = "cuda" + TOOLKIT_MAJOR[variant]
         if variant == "cuda12":
-            notes.append("CUDA 12 Pascal/Volta/Turing/Ampere/Ada/Hopper package")
+            notes.append("CUDA 12 Pascal (sm_61)/Volta/Turing/Ampere/Ada/Hopper package")
     elif backend == "hip":
         cmake_archs = hip_archs or HIP_VARIANTS.get(variant, HIP_ARCHS)
         manifest_archs = manifest_hip_archs(cmake_archs)
