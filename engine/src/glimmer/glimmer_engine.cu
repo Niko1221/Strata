@@ -6406,8 +6406,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         if (pos0 > impl_->kv_valid_end) {
             throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 &&
-            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+            std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
             throw std::runtime_error("prefill_tokens pos0 needs SWA keys older than the live ring");
         }
     }
@@ -6461,8 +6461,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         if (pos0 > impl_->kv_valid_end) {
             throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 &&
-            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+            std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
             throw std::runtime_error("ingest_embeddings pos0 needs SWA keys older than the live ring");
         }
     }
@@ -6669,8 +6669,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (pos0_override > impl_->kv_valid_end) {
             throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
         }
-        if (impl_->target_swa_ring_cap > 0 &&
-            static_cast<int64_t>(pos0_override) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+            std::max<int64_t>(0, static_cast<int64_t>(pos0_override) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
             throw std::runtime_error("Explicit pos0 needs SWA keys older than the live ring");
         }
     }
