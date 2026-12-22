@@ -163,10 +163,16 @@ int main() {
         // BW_BIG vs BW_SMALL separation: RTX 5080 (84 SMs) keeps BW_SMALL table without BW_BIG-only MXFP8/PDL entries.
         const auto t_small = nv_default_env(12, 0, false, 16ull << 30, 13000, true, 84);
         CHECK(!find(t_small, "STRATA_PF_MXFP8") && !find(t_small, "STRATA_DF_PDL"));
+        CHECK(!find(t_small, "STRATA_PF_OWN_CHUNK") && !find(t_small, "STRATA_PF_GDN_DOUBLE_STAGE"));
+        const auto t_big_12 = nv_default_env(12, 0, false, 32ull << 30, 12080, true, 170);
+        CHECK(find(t_big_12, "STRATA_PF_OWN_CHUNK") && *find(t_big_12, "STRATA_PF_OWN_CHUNK") == "8192");
+        CHECK(!find(t_big_12, "STRATA_PF_GDN_DOUBLE_STAGE"));
         const auto t_big = nv_default_env(12, 0, false, 32ull << 30, 13000, true, 170);
         CHECK(find(t_big, "STRATA_PF_MXFP8") && *find(t_big, "STRATA_PF_MXFP8") == "1");
         CHECK(find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
         CHECK(find(t_big, "STRATA_DF_PDL") && *find(t_big, "STRATA_DF_PDL") == "1");
+        CHECK(find(t_big, "STRATA_PF_OWN_CHUNK") && *find(t_big, "STRATA_PF_OWN_CHUNK") == "8192");
+        CHECK(find(t_big, "STRATA_PF_GDN_DOUBLE_STAGE") && *find(t_big, "STRATA_PF_GDN_DOUBLE_STAGE") == "1");
         unset("STRATA_SM120_PERF");
     }
     // sm_89 (RTX 40 / Ada Lovelace)
