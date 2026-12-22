@@ -632,6 +632,7 @@ struct Engine {
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
+    size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
     float* d_router = nullptr;
@@ -1811,7 +1812,8 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16);
+    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
+    const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
@@ -1839,9 +1841,10 @@ void Engine::alloc_row_scratch(size_t T) {
         d_gdp_q = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
         d_gdp_k = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
         d_gdp_v = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
-        d_gdp_qc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
-        d_gdp_kc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
-        d_gdp_vc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
+        const size_t gdp_conv_rows = skip_gdp_split ? size_t{1} : T;  // keep 1-row fallback if prefill_super tail has Tc == 1 without gdp_fuse
+        d_gdp_qc = dalloc<bf16>(gdp_conv_rows * DQ);
+        d_gdp_kc = dalloc<bf16>(gdp_conv_rows * DK);
+        d_gdp_vc = dalloc<bf16>(gdp_conv_rows * DV);
         d_gdp_gate = skip_gdp_split ? nullptr : dalloc<bf16>(T * DG);
         d_gdp_decay = skip_gdp_split ? nullptr : dalloc<bf16>(T * DD);
         d_gdp_beta = skip_gdp_split ? nullptr : dalloc<bf16>(T * DB);
@@ -1859,8 +1862,9 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
         d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-        d_split_o = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
-        d_split_ml = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * 2);
+        d_split_o = dalloc<float>(mqa_split_slots * ATT_HEADS * ATT_HD);
+        d_split_ml = dalloc<float>(mqa_split_slots * ATT_HEADS * 2);
+        if (dmode != 1) split_slots_cap = mqa_split_slots;
         arena_used = std::max(gdp_end, arena_used);
         mix_ffn_end = arena_used;
     } else {
@@ -1890,6 +1894,7 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
         d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
         d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
+        split_slots_cap = split_slots;
     }
     d_router = dalloc<float>(T * NEXP);
     d_topk_ids = dalloc<int32_t>(T * TOPK);
@@ -2604,6 +2609,8 @@ void Engine::setup_experts() {
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
     CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const int old_nhot = tier.nhot_active;
@@ -2664,10 +2671,8 @@ void Engine::restore_hot_pool_after_kv() {
 
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
-    const size_t target_kv = kv_arena.bytes_for((size_t)tokens);
-    const size_t cur_kv = kv_arena.mapped_bytes();
-    if (target_kv > cur_kv) {
-        const size_t need_kv = target_kv - cur_kv;
+    const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
+    if (need_kv > 0) {
         const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
@@ -2789,6 +2794,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     }
     tier.nslots += std::max(0, stage_n);
     tier.nscratch += std::max(0, stage_n);
+    pp_saved_split_slots_cap = split_slots_cap;
     d_arena = tier.d_pool + start + extra;
     arena_cap = hot_end - start - extra;
     arena_used = 0;
@@ -2900,6 +2906,7 @@ void Engine::pp_end() {
     const double pf_gib = (double)(tier.fetch_bytes - pp_fb0) / 1073741824.0;
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
+    split_slots_cap = pp_saved_split_slots_cap;
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
@@ -3895,6 +3902,10 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         pd = pg + DG;
         pb = pd + DD;
     } else {
+        if (!d_gdp_q || !d_gdp_k || !d_gdp_v || !d_gdp_gate || !d_gdp_decay || !d_gdp_beta) {
+            std::fprintf(stderr, "[ncx] FATAL: GDP split scratch unavailable for T=%d (pp_on=%d)\n", T, pp_on ? 1 : 0);
+            std::exit(2);
+        }
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
     }
 #if !defined(STRATA_USE_HIP)
@@ -3908,6 +3919,10 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         return;
     }
 #endif
+    if (!d_gdp_qc || !d_gdp_kc || !d_gdp_vc) {
+        std::fprintf(stderr, "[ncx] FATAL: GDP conv scratch unavailable for T=%d (pp_on=%d)\n", T, pp_on ? 1 : 0);
+        std::exit(2);
+    }
     nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st, rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr,
                            rec ? g.v_hist : nullptr);
@@ -3971,6 +3986,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+        const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
+        if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
+            std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
+                         T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
+            std::exit(2);
+        }
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
