@@ -246,12 +246,10 @@ def audit(repo: Path) -> tuple[list[str], list[str]]:
         if p.exists():
             check(EM_DASH not in read_text(p), f"{rel} contains forbidden em-dash (U+2014)")
 
-    # Stage 1B strict wiring checks (WARN by default, FAIL with --strict-stage1b).
+    # Stage 1B strict wiring checks (mandatory by default; 17/17 checks total).
     gemm_path = repo / "engine/src/prefill/gemm.cu"
     if gemm_path.exists():
         gemm_text = read_text(gemm_path)
-        calls = re.findall(r"gemm_f16_nvfp4\s*\(([^;]*?)\)\s*(?:\)|,|;|\{)", gemm_text, re.S)
-        # Parse each occurrence directly via balanced parentheses.
         gemm_arg_counts: list[int] = []
         for m in re.finditer(r"gemm_f16_nvfp4\s*\(", gemm_text):
             start = m.end()
@@ -265,18 +263,17 @@ def audit(repo: Path) -> tuple[list[str], list[str]]:
                 i += 1
             if depth == 0:
                 gemm_arg_counts.append(_count_call_args(gemm_text[start:i - 1]))
-        check_stage1b(
+        check(
             bool(gemm_arg_counts) and all(n == 10 for n in gemm_arg_counts),
             f"gemm.cu must call gemm_f16_nvfp4( with 10 args (explicit weight_scale_2), found {gemm_arg_counts}",
         )
-        del calls
 
     pf_outside_compiled = _strip_cpp_function_body(pf_text, "Prefill::compiled_nvfp4_w4a4_for(")
     wanted_hits = [
         idx for idx, line in enumerate(pf_outside_compiled.splitlines(), start=1)
         if "fp4_tc::wanted()" in line
     ]
-    check_stage1b(
+    check(
         not wanted_hits,
         f"prefill.cpp has {len(wanted_hits)} fp4_tc::wanted() call(s) outside compiled_nvfp4_w4a4_for",
     )
@@ -285,7 +282,7 @@ def audit(repo: Path) -> tuple[list[str], list[str]]:
         idx for idx, line in enumerate(pf_text.splitlines(), start=1)
         if "want_dm_f16(" in line and not re.search(r"\bvoid\s+want_dm_f16\s*\(", line)
     ]
-    check_stage1b(
+    check(
         not want_dm_hits,
         f"prefill.cpp has {len(want_dm_hits)} want_dm_f16( call(s) (first lines: {want_dm_hits[:5]})",
     )
@@ -297,20 +294,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=".", help="Path to repository root")
     ap.add_argument("--strict-stage1b", action="store_true",
-                    help="Fail (exit 1) if Stage 1B wiring checks have warnings")
+                    help="Accepted for compatibility (Stage 1B checks are mandatory by default)")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     failures, warnings = audit(repo)
     for w in warnings:
-        prefix = "FAIL" if args.strict_stage1b else "WARN"
-        print(f"{prefix} [stage1b]: {w}", file=sys.stderr)
+        print(f"WARN [stage1b]: {w}", file=sys.stderr)
     if failures:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    if args.strict_stage1b and warnings:
-        return 1
-    print(f"qwen4_nvfp4_contract_gate: 14/14 checks PASS ({len(warnings)} stage1b warning(s))")
+    print("qwen4_nvfp4_contract_gate: 17/17 checks PASS")
     return 0
 
 
