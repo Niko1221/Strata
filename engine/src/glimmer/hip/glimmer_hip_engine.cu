@@ -624,13 +624,18 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
         auto dm = GgufReader::open(draft_gguf);
         const auto* tp = dm.find_tensor("selector_predecessor.weight");
         const auto* ts = dm.find_tensor("selector_successor.weight");
-        out_selector_bf16_ok = (tp != nullptr && ts != nullptr && tp->qtype == 30 && ts->qtype == 30);
-        uint64_t sel_b = 0;
-        if (tp) sel_b += tensor_payload_bytes(tp->qtype, tp->dims);
-        if (ts) sel_b += tensor_payload_bytes(ts->qtype, ts->dims);
+        out_selector_bf16_ok = (tp != nullptr && ts != nullptr);
+        uint64_t sel_raw_b = 0;
+        uint64_t sel_bf16_b = 0;
+        for (const auto* t : {tp, ts}) {
+            if (!t) continue;
+            sel_raw_b += tensor_payload_bytes(t->qtype, t->dims);
+            if (t->dims.size() >= 2) sel_bf16_b += t->dims[0] * t->dims[1] * sizeof(uint16_t);
+            else sel_bf16_b += tensor_payload_bytes(t->qtype, t->dims);
+        }
         const uint64_t dm_tot = static_cast<uint64_t>(dm.total_tensor_bytes());
-        req.selector_bytes = sel_b;
-        req.draft_bytes = (dm_tot > sel_b) ? (dm_tot - sel_b) : 0ull;
+        req.selector_bytes = sel_bf16_b;
+        req.draft_bytes = (dm_tot > sel_raw_b) ? (dm_tot - sel_raw_b) : 0ull;
     } else {
         req.selector_bytes = 0ull;
         req.draft_bytes = 0ull;
