@@ -464,6 +464,12 @@ struct Engine {
     uint8_t* d_sec4 = nullptr;
     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
     Tier tier;
+    // NCX_KCOPY=1: during decode a kernel on the compute stream reads the missed experts from pinned RAM, instead of the copy engine (no wait between two queues)
+    bool kcopy_opt = [] { const char* v = std::getenv("NCX_KCOPY"); return v && std::atoi(v) != 0; }();
+    bool kcopy = false;  // on only while a decode step issues its misses
+    const uint8_t* d_pin_base = nullptr;
+    const uint8_t* d_stage_base = nullptr;
+    void expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs);
     bool pp_readahead = [] { const char* v = std::getenv("NCX_PP_READAHEAD"); return v ? (std::atoi(v) != 0) : true; }();
     std::unique_ptr<PPReadPool> pp_read_pool;  // destroyed before tier and pack
     enum TierHome { HOME_VRAM = 0, HOME_PINNED = 1, HOME_PAGEABLE = 2, HOME_PACK = 3, HOME_COUNT = 4 };
@@ -3186,6 +3192,44 @@ void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_la
     }
 }
 
+__global__ void k_expert_h2d(uint4* dst, const uint4* src, uint32_t n) {
+    const uint32_t base = (uint32_t)blockIdx.x * 1024u;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t idx = base + (uint32_t)threadIdx.x + 256u * (uint32_t)i;
+        if (idx < n) dst[idx] = src[idx];
+    }
+}
+
+void Engine::expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs) {
+    uint8_t* dst = tier.d_pool + tier.slot_off[(size_t)slot];
+    if (kcopy && bytes % 16 == 0) {
+        const uint8_t* hbase = nullptr;
+        const uint8_t** dbase = nullptr;
+        if (tier.h_pin && src >= tier.h_pin && src < tier.h_pin + tier.pin_bytes) {
+            hbase = tier.h_pin;
+            dbase = &d_pin_base;
+        } else if (tier.h_stage && src >= tier.h_stage && src < tier.h_stage + Tier::NSTAGE * tier.slot_bytes) {
+            hbase = tier.h_stage;
+            dbase = &d_stage_base;
+        }
+        if (hbase) {
+            if (!*dbase) {
+                void* p = nullptr;
+                CK(cudaHostGetDevicePointer(&p, (void*)hbase, 0));
+                *dbase = (const uint8_t*)p;
+            }
+            if (*dbase) {
+                const uint32_t n = bytes / 16u;
+                const uint32_t blocks = (n + 1023u) / 1024u;
+                k_expert_h2d<<<blocks, 256, 0, cs>>>((uint4*)dst, (const uint4*)(*dbase + (size_t)(src - hbase)), n);
+                CK(cudaGetLastError());
+                return;
+            }
+        }
+    }
+    CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs));
+}
+
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     pp_note_stg_slot(slot);
@@ -3194,7 +3238,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (home == HOME_PINNED) {
         // Pinned homes keep the original direct asynchronous H2D path.
         const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
-        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
+        expert_h2d(slot, src, x.bytes, cs);
         tier.fetch_bytes += x.bytes;
         return;
     }
@@ -3214,7 +3258,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
     if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g], x.bytes);
     else if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, cs));
+    expert_h2d(slot, hb, x.bytes, cs);
     CK(cudaEventRecord(tier.stage_ev[si], cs));
     tier.stage_used[si] = true;
     tier.fetch_bytes += x.bytes;
@@ -3408,7 +3452,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
-        if (!pp.grp.empty()) CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        if (!pp.grp.empty() && !(kcopy_opt && !cpool)) CK(cudaStreamWaitEvent(st, ev_copy, 0));  // NCX_KCOPY: the copies are on st already
         if (!pp.res_list.empty() || !pp.grp.empty()) {
             std::vector<int> all(pp.res_list);
             all.insert(all.end(), pp.grp.begin(), pp.grp.end());
@@ -3615,6 +3659,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         cpool->submit(cjobs.data(), (int)cjobs.size());
     }
     if (phase == 3 && decode_like) {
+        kcopy = kcopy_opt && !cpool;  // the promotions of the CPU pool write card slots from stc
+        const cudaStream_t sf = kcopy ? st : stc;
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
         std::vector<char> protect((size_t)tier.nslots, 0);
@@ -3628,7 +3674,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (s < 0) {
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (ss < tier.nslots) {
-                    fetch_expert(g, ss, stc);
+                    fetch_expert(g, ss, sf);
                     tier.res[(size_t)g] = ss;
                     tier.slot_g[(size_t)ss] = g;
                     pp.tmp_scratch.push_back(ss);
@@ -3646,7 +3692,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                     const double dg = (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
                     const double dv = (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
                     if (dg <= dv * (double)admit_margin) {
-                        fetch_expert(g, ss, stc);
+                        fetch_expert(g, ss, sf);
                         tier.res[(size_t)g] = ss;
                         tier.slot_g[(size_t)ss] = g;
                         pp.tmp_scratch.push_back(ss);
@@ -3662,7 +3708,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 tier.res[(size_t)gv] = -1;
                 tab_dirty[(size_t)(gv / NEXP)] = 1;
             }
-            fetch_expert(g, s, stc);
+            fetch_expert(g, s, sf);
             tier.res[(size_t)g] = s;
             tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
@@ -3670,7 +3716,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.misses;
             pp.grp.push_back(e);
         }
-        if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
+        if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, sf));
+        kcopy = false;
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
         if (async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, protect);
         pp.base_g = base_g;
