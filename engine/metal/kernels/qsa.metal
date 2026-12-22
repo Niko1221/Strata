@@ -76,7 +76,7 @@ constant uint QSA_RING_MASK [[function_constant(31)]];
 constant uint qsa_ring_mask = is_function_constant_defined(QSA_RING_MASK) ? QSA_RING_MASK : 0u;
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
-// [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
+// [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (halves), [5] GDN state (floats), [6] conv history
 // (floats, per slot and parity), [7] PLE history (floats); then row t at [8 + 4 t] = {slot, cell, history parity, M-RoPE}: with
 // QSA_MROPE too, buffer 20 holds every slot's table and row t reads its own at offset M-RoPE (ints).  Off: exactly the
 // plain kernels.
@@ -91,7 +91,7 @@ struct QsaArgs {
 
 // cache layout per layer
 //   kq/vq [cell][kv head][256] int8, ks/vs [cell][kv head][4] half
-//   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
+//   tail [4][128] f32 (slot = cell % 4), dead [128] f32, pooled [max_cells / 4 + 1][128] f16
 
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -254,7 +254,7 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const half*
 // every row of the window (qsa_score read the whole pooled table once a row).  Each (row, block) score is qsa_score's own
 // arithmetic in the same order, so the scores are bitwise the same.  grid (ceil(max blocks / 8), 1), 256 threads.  Not for
 // the batch rows (rinfo: a slot's own pooled table per row): those keep qsa_score.
-kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
                         device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                         constant QsaArgs& a [[buffer(4)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
