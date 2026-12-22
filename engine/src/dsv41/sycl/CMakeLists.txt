@@ -43,10 +43,25 @@ set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 set(_ds4_sycl_compile -fsycl -fsycl-device-code-split=per_kernel)
 set(_ds4_sycl_link -fsycl -fsycl-device-code-split=per_kernel)
 
-if(STRATA_SYCL_AOT)
-  list(APPEND _ds4_sycl_compile -fsycl-targets=spir64_gen)
-  list(APPEND _ds4_sycl_link -fsycl-targets=spir64_gen
-    -Xsycl-target-backend=spir64_gen "-device ${STRATA_SYCL_AOT} -options -cl-fp32-correctly-rounded-divide-sqrt")
+set(_ds4_aot_devs "${STRATA_SYCL_AOT}")
+set(_ds4_with_spir64 OFF)
+if(_ds4_aot_devs MATCHES "(^|,)spir64(,|$)")
+  set(_ds4_with_spir64 ON)
+  string(REGEX REPLACE "(^|,)spir64" "" _ds4_aot_devs "${_ds4_aot_devs}")
+  string(REGEX REPLACE "^,|,+$" "" _ds4_aot_devs "${_ds4_aot_devs}")
+endif()
+
+if(_ds4_aot_devs)
+  if(_ds4_with_spir64)
+    list(APPEND _ds4_sycl_compile -fsycl-targets=spir64_gen,spir64)
+    list(APPEND _ds4_sycl_link -fsycl-targets=spir64_gen,spir64
+      -Xsycl-target-backend=spir64_gen "-device ${_ds4_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt"
+      -Xsycl-target-backend=spir64 "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
+  else()
+    list(APPEND _ds4_sycl_compile -fsycl-targets=spir64_gen)
+    list(APPEND _ds4_sycl_link -fsycl-targets=spir64_gen
+      -Xsycl-target-backend=spir64_gen "-device ${_ds4_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt")
+  endif()
   if(STRATA_SYCL_LINK_JOBS GREATER 1)
     list(APPEND _ds4_sycl_link -fsycl-max-parallel-link-jobs=${STRATA_SYCL_LINK_JOBS})
   endif()
