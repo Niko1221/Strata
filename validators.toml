@@ -74,3 +74,45 @@ cache_paths = [
   "engine/src/kernels/cuda/fused_gr.cu",
   "engine/src/kernels/gr_parity.cpp",
 ]
+
+[[validators]]
+id = "msvc-wddm-portability-headers"
+track_id = "strata-engine"
+claim = "Shared portable engine headers and program orchestration sources have zero unguarded POSIX, GNU-extension, or 5090-only portability errors."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Scan shared portable engine headers and program orchestration files for MSVC/WDDM/CUDA portability errors"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/include/strata/core engine/include/strata/prefill engine/include/strata/program engine/src/program"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/include/strata/core",
+  "engine/include/strata/prefill",
+  "engine/include/strata/program",
+  "engine/src/program",
+]
+
+[[validators]]
+id = "msvc-wddm-portability-engine"
+track_id = "strata-engine"
+claim = "Full engine source tree audit for MSVC/WDDM/CUDA portability findings (explicit because platform-specific Metal/HIP files have baseline hits)."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "explicit"
+cache_policy = "content"
+description = "Explicit full-tree portability audit across engine/src and engine/include"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/src engine/include"
+timeout_secs = 60
+watts = 45.0
+est_duration_s = 2.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/src",
+  "engine/include",
+]
