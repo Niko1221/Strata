@@ -462,9 +462,254 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // ------------------------------------------------------------------------------------------------
 struct NcxVisionImpl {
     bool gpu = false;
+    ncx::Pack pk;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
+    uint8_t* h_stage_pin = nullptr;
+    size_t h_stage_cap = 0;
+    cudaEvent_t stage_ev[2] = {nullptr, nullptr};
+    bool stage_ev_ready = false;
+
+    ~NcxVisionImpl() {
+        if (stage_ev_ready) {
+            for (int i = 0; i < 2; ++i) {
+                if (stage_ev[i]) (void)cudaEventDestroy(stage_ev[i]);
+                stage_ev[i] = nullptr;
+            }
+            stage_ev_ready = false;
+        }
+        if (h_stage_pin) { (void)cudaFreeHost(h_stage_pin); h_stage_pin = nullptr; h_stage_cap = 0; }
+    }
 };
+
+namespace {
+struct BorrowVisionLayout {
+    size_t max_raw_bytes = 0, max_w_elems = 0;
+    int hp = 0, wp = 0, n = 0, gh = 0, gw = 0, nt = 0, hc = 1;
+    size_t E = 4, nn = 0, total = 0;
+    size_t o_fr = 0, o_norm = 0, o_raw = 0, o_wscr = 0, o_img = 0, o_pt = 0, o_hid = 0, o_xn = 0;
+    size_t o_q = 0, o_k = 0, o_v = 0, o_ao = 0, o_a = 0, o_b = 0, o_s = 0, o_p = 0;
+    size_t o_unf = 0, o_mg = 0, o_ai = 0, o_yo = 0, o_ob = 0;
+};
+
+static bool build_borrow_layout(const ncx::Pack& pk, int h, int w, bool fp32_act, BorrowVisionLayout& lo) {
+    if (!pk.map || h <= 0 || w <= 0 || (h % 28) != 0 || (w % 28) != 0) return false;
+    lo = BorrowVisionLayout{};
+    for (const auto& t : pk.tensors) {
+        if (t.code == ncx::C_S8_K || t.code == ncx::C_BF16) {
+            lo.max_raw_bytes = std::max<size_t>(lo.max_raw_bytes, (size_t)t.bytes);
+            lo.max_w_elems = std::max<size_t>(lo.max_w_elems, (size_t)t.numel());
+        }
+    }
+    if (lo.max_raw_bytes == 0 || lo.max_w_elems == 0) return false;
+    constexpr int D = 2048, FF = 6144;
+    lo.hp = h / 14; lo.wp = w / 14; lo.n = lo.hp * lo.wp;
+    lo.gh = lo.hp / 2; lo.gw = lo.wp / 2; lo.nt = lo.gh * lo.gw;
+    lo.E = fp32_act ? 4 : 2;
+    lo.nn = (size_t)lo.n * (size_t)lo.n;
+    lo.hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(256ull << 20) / std::max<size_t>(1, lo.nn * (4 + lo.E))));
+    while (16 % lo.hc) --lo.hc;
+    size_t off = 0;
+    auto take = [&](size_t b) { const size_t o = off; off += (b + 255) / 256 * 256; return o; };
+    const size_t nd = (size_t)lo.n * D * lo.E, nf = (size_t)lo.n * FF * lo.E;
+    lo.o_fr = take(64 * 4); lo.o_norm = take(8192 * 4);
+    lo.o_raw = take(lo.max_raw_bytes); lo.o_wscr = take(lo.max_w_elems * lo.E);
+    lo.o_img = take((size_t)3 * h * w * 4); lo.o_pt = take((size_t)lo.n * 588 * lo.E);
+    lo.o_hid = take(nd); lo.o_xn = take(nd); lo.o_q = take(nd); lo.o_k = take(nd);
+    lo.o_v = take(nd); lo.o_ao = take(nd); lo.o_a = take(nf); lo.o_b = take(nf);
+    lo.o_s = take(lo.nn * (size_t)lo.hc * 4); lo.o_p = take(lo.nn * (size_t)lo.hc * lo.E);
+    lo.o_unf = take((size_t)lo.nt * 4 * D * lo.E); lo.o_mg = take((size_t)lo.nt * D * lo.E);
+    lo.o_ai = take((size_t)lo.nt * 3072 * lo.E); lo.o_yo = take((size_t)lo.nt * 3072 * lo.E);
+    lo.o_ob = take((size_t)lo.nt * 3072 * 2);
+    lo.total = off + 4096;
+    return true;
+}
+
+struct CublasStreamGuard {
+    cublasHandle_t cb = nullptr;
+    cudaStream_t prev = nullptr;
+    bool restore = false;
+    CublasStreamGuard(cublasHandle_t h, cudaStream_t s) : cb(h) {
+#if !defined(STRATA_USE_HIP)
+        if (cb && cublasGetStream(cb, &prev) == CUBLAS_STATUS_SUCCESS) restore = true;
+#endif
+        if (cb) (void)cublasSetStream(cb, s);
+    }
+    ~CublasStreamGuard() { if (restore && cb) (void)cublasSetStream(cb, prev); }
+};
+
+template <typename T>
+static bool encode_borrowed_t(NcxVisionImpl& impl, const BorrowVisionLayout& lo, bool allow_tf32,
+                              const float* chw, int h, int w, void* d_arena, cudaStream_t st, cublasHandle_t cb,
+                              std::vector<uint16_t>& out, double ms[4], std::string& err) {
+    const ncx::Pack& pk = impl.pk;
+    const size_t stage_need = std::max<size_t>({lo.max_raw_bytes, (size_t)3 * h * w * 4, 34ull << 20});
+    if (!impl.h_stage_pin || impl.h_stage_cap < stage_need) {
+        if (impl.h_stage_pin) { (void)cudaFreeHost(impl.h_stage_pin); impl.h_stage_pin = nullptr; impl.h_stage_cap = 0; }
+        cudaError_t rc = cudaMallocHost((void**)&impl.h_stage_pin, 2 * stage_need);
+        if (rc != cudaSuccess) {
+            impl.h_stage_pin = nullptr; (void)cudaGetLastError();
+            err = std::string("CUDA: borrowed vision staging alloc failed: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        impl.h_stage_cap = stage_need;
+    }
+    if (!impl.stage_ev_ready) {
+        for (int i = 0; i < 2; ++i) {
+            cudaError_t rc = cudaEventCreateWithFlags(&impl.stage_ev[i], cudaEventDisableTiming);
+            if (rc != cudaSuccess) {
+                if (i > 0 && impl.stage_ev[0]) (void)cudaEventDestroy(impl.stage_ev[0]);
+                impl.stage_ev[0] = impl.stage_ev[1] = nullptr; (void)cudaGetLastError();
+                err = std::string("CUDA: borrowed vision event init failed: ") + cudaGetErrorString(rc);
+                return false;
+            }
+        }
+        impl.stage_ev_ready = true;
+    }
+
+    int si = 0;
+    bool ev_used[2] = {false, false};
+    auto stage_upload = [&](const void* src, size_t bytes, void* dst) -> bool {
+        if (bytes > impl.h_stage_cap) { err = "borrowed vision staging overflow"; return false; }
+        if (ev_used[si]) VCK(cudaEventSynchronize(impl.stage_ev[si]));
+        uint8_t* hb = impl.h_stage_pin + (size_t)si * impl.h_stage_cap;
+        std::memcpy(hb, src, bytes);
+        VCK(cudaMemcpyAsync(dst, hb, bytes, cudaMemcpyHostToDevice, st));
+        VCK(cudaEventRecord(impl.stage_ev[si], st));
+        ev_used[si] = true;
+        si ^= 1;
+        return true;
+    };
+    auto get_t = [&](const std::string& name, int code) -> const ncx::Tensor* {
+        const ncx::Tensor* t = pk.find(name);
+        if (!t) err = "vision pack: missing tensor " + name;
+        else if (t->code != code) { err = "vision pack: " + name + " has format " + t->fmt; t = nullptr; }
+        return t;
+    };
+
+    uint8_t* base = static_cast<uint8_t*>(d_arena);
+    float* d_fr = reinterpret_cast<float*>(base + lo.o_fr);
+    float* d_norm = reinterpret_cast<float*>(base + lo.o_norm);
+    uint8_t* d_raw = base + lo.o_raw;
+    void* wscr = base + lo.o_wscr;
+    float* d_img = reinterpret_cast<float*>(base + lo.o_img);
+    T *pt = reinterpret_cast<T*>(base + lo.o_pt), *hid = reinterpret_cast<T*>(base + lo.o_hid),
+      *xn = reinterpret_cast<T*>(base + lo.o_xn), *q = reinterpret_cast<T*>(base + lo.o_q),
+      *k = reinterpret_cast<T*>(base + lo.o_k), *v = reinterpret_cast<T*>(base + lo.o_v),
+      *ao = reinterpret_cast<T*>(base + lo.o_ao), *a = reinterpret_cast<T*>(base + lo.o_a),
+      *b = reinterpret_cast<T*>(base + lo.o_b), *P = reinterpret_cast<T*>(base + lo.o_p),
+      *unf = reinterpret_cast<T*>(base + lo.o_unf), *mg = reinterpret_cast<T*>(base + lo.o_mg),
+      *ai = reinterpret_cast<T*>(base + lo.o_ai), *yo = reinterpret_cast<T*>(base + lo.o_yo);
+    float* S = reinterpret_cast<float*>(base + lo.o_s);
+    bf16* ob = reinterpret_cast<bf16*>(base + lo.o_ob);
+
+    const cublasComputeType_t ctype = (sizeof(T) == 4 && allow_tf32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    const cudaDataType_t dt = DT<T>::v;
+    const float one = 1.f, zero = 0.f;
+    auto gemm = [&](const T* W, int N, int K, const T* X, int M, size_t ldx, T* Y) -> bool {
+        VCB(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, dt, K, X, dt, (int)ldx, &zero, Y, dt, N, ctype, CUBLAS_GEMM_DEFAULT));
+        return true;
+    };
+    auto qlinear_stream = [&](const std::string& name, const T* X, int M, T* Y) -> bool {
+        const ncx::Tensor* t = get_t(name, ncx::C_S8_K);
+        if (!t) return false;
+        const int N = (int)t->shape[0], K = (int)t->shape[1];
+        if ((size_t)N * K % 256 || K % 128 || t->bytes != (size_t)N * K / 256 * 262) {
+            err = "vision pack: " + name + " has an unexpected S8_K size"; return false;
+        }
+        if (!stage_upload(pk.ptr(*t), (size_t)t->bytes, d_raw)) return false;
+        if (sizeof(T) == 2) ncx::launch_decode_bf16(ncx::C_S8_K, d_raw, N, K, t->fwht, nullptr, (bf16*)wscr, st);
+        else ncx::launch_decode_f32(ncx::C_S8_K, d_raw, N, K, t->fwht, nullptr, (float*)wscr, st);
+        return gemm((const T*)wscr, N, K, X, M, (size_t)K, Y);
+    };
+    auto blinear_stream = [&](const std::string& name, const T* X, int M, size_t ldx, T* Y) -> bool {
+        const ncx::Tensor* t = get_t(name, ncx::C_BF16);
+        if (!t) return false;
+        const int N = (int)t->shape[0], K = (int)(t->numel() / N);
+        if (!stage_upload(pk.ptr(*t), (size_t)t->bytes, d_raw)) return false;
+        const T* wt = reinterpret_cast<const T*>(d_raw);
+        if (sizeof(T) == 4) {
+            const size_t cnt = (size_t)N * K;
+            k_bf16_to_f32<<<grid_for(cnt), 256, 0, st>>>(reinterpret_cast<const bf16*>(d_raw), reinterpret_cast<float*>(wscr), cnt);
+            wt = reinterpret_cast<const T*>(wscr);
+        }
+        return gemm(wt, N, K, X, M, ldx, Y);
+    };
+    auto norm_stream = [&](const std::string& name, const T* x, int rows, int D, float eps, T* y) -> bool {
+        const ncx::Tensor* t = get_t(name, ncx::C_F32);
+        if (!t) return false;
+        if (t->bytes > 8192 * 4) { err = "vision pack: norm too large: " + name; return false; }
+        if (!stage_upload(pk.ptr(*t), (size_t)t->bytes, d_norm)) return false;
+        k_rmsnorm<T><<<rows, 256, 0, st>>>(x, d_norm, D, eps, y);
+        return true;
+    };
+
+    CublasStreamGuard guard(cb, st);
+    constexpr int D = 2048, FF = 6144;
+    const float eps = 1e-5f;
+    const int n = lo.n, wp = lo.wp, gw = lo.gw, nt = lo.nt, hc = lo.hc;
+    const size_t nn = lo.nn;
+    const double t0 = now_ms();
+    float fr[64];
+    for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, (float)(2 * j) / 128.0f);
+    if (!stage_upload(fr, sizeof(fr), d_fr) || !stage_upload(chw, (size_t)3 * h * w * 4, d_img)) return false;
+    k_im2col<T><<<n, 128, 0, st>>>(d_img, h, w, wp, pt);
+    if (!blinear_stream("vision_encoder.patch_conv.weight", pt, n, 588, a) ||
+        !norm_stream("vision_encoder.ln_pre.weight", a, n, D, eps, hid)) return false;
+    VCK(cudaGetLastError());
+    VCK(cudaStreamSynchronize(st));
+    const double t1 = now_ms();
+
+    const float scale = 1.0f / std::sqrt(128.0f);
+    const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
+    for (int l = 0; l < 30; ++l) {
+        const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        if (!norm_stream(p + "attention_norm.weight", hid, n, D, eps, xn) ||
+            !qlinear_stream(p + "attention.wq.weight", xn, n, q) ||
+            !qlinear_stream(p + "attention.wk.weight", xn, n, k) ||
+            !qlinear_stream(p + "attention.wv.weight", xn, n, v)) return false;
+        k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
+        k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
+        for (int h0 = 0; h0 < 16; h0 += hc) {
+            VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
+                                           dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype, CUBLAS_GEMM_DEFAULT));
+            k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
+            VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
+                                           (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype, CUBLAS_GEMM_DEFAULT));
+        }
+        if (!qlinear_stream(p + "attention.wo.weight", ao, n, q)) return false;
+        k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
+        if (!norm_stream(p + "ffn_norm.weight", hid, n, D, eps, xn) ||
+            !qlinear_stream(p + "feed_forward.w1.weight", xn, n, a) ||
+            !qlinear_stream(p + "feed_forward.w3.weight", xn, n, b)) return false;
+        k_swiglu<T><<<g_nf, 256, 0, st>>>(a, b, (size_t)n * FF);
+        if (!qlinear_stream(p + "feed_forward.w2.weight", a, n, q)) return false;
+        k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
+    }
+    VCK(cudaGetLastError());
+    VCK(cudaStreamSynchronize(st));
+    const double t2 = now_ms();
+
+    if (!norm_stream("pre_mm_projector_norm.weight", hid, n, D, eps, xn)) return false;
+    k_unfold<T><<<nt, 256, 0, st>>>(xn, wp, gw, D, unf);
+    if (!blinear_stream("patch_merger.merging_layer.weight", unf, nt, 8192, mg) ||
+        !blinear_stream("vision_language_adapter.w_in.weight", mg, nt, 2048, ai)) return false;
+    k_gelu<T><<<grid_for((size_t)nt * 3072), 256, 0, st>>>(ai, (size_t)nt * 3072);
+    if (!blinear_stream("vision_language_adapter.w_out.weight", ai, nt, 3072, yo)) return false;
+    const bf16* res = reinterpret_cast<const bf16*>(yo);
+    if (sizeof(T) == 4) {
+        k_f32_to_bf16<<<grid_for((size_t)nt * 3072), 256, 0, st>>>(reinterpret_cast<const float*>(yo), ob, (size_t)nt * 3072);
+        res = ob;
+    }
+    out.resize((size_t)nt * 3072);
+    VCK(cudaMemcpyAsync(out.data(), res, out.size() * 2, cudaMemcpyDeviceToHost, st));
+    VCK(cudaStreamSynchronize(st));
+    VCK(cudaGetLastError());
+    const double t3 = now_ms();
+    ms[0] = t1 - t0; ms[1] = t2 - t1; ms[2] = t3 - t2; ms[3] = t3 - t0;
+    return true;
+}
+}  // namespace
 
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
@@ -472,11 +717,10 @@ NcxVision::~NcxVision() {}
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
-    ncx::Pack pk;
-    if (!pk.open(vision_pack, err)) return false;
-    if (!pk.find("vision_encoder.patch_conv.weight")) {
+    if (!impl->pk.open(vision_pack, err)) { impl.reset(); return false; }
+    if (!impl->pk.find("vision_encoder.patch_conv.weight")) {
         err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
-        return false;
+        impl.reset(); return false;
     }
     impl->gpu = use_gpu;
     if (use_gpu) {
@@ -484,20 +728,36 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
         impl->g->dev = cuda_device;
         impl->g->fp32 = fp32_activations;
         impl->g->tf32 = allow_tf32;
-        if (!impl->g->load(pk, err)) {
-            impl.reset();
-            return false;
-        }
+        if (!impl->g->load(impl->pk, err)) { impl.reset(); return false; }
     } else {
         impl->c.reset(new ncxv::CpuVision());
         impl->c->threads = threads;
         impl->c->round_bf16 = !fp32_activations;
-        if (!impl->c->load(pk, err)) {
-            impl.reset();
-            return false;
-        }
+        if (!impl->c->load(impl->pk, err)) { impl.reset(); return false; }
     }
     return true;
+}
+
+size_t NcxVision::gpu_borrow_need_bytes(int h, int w) const {
+    if (!impl) return 0;
+    BorrowVisionLayout lo;
+    return build_borrow_layout(impl->pk, h, w, fp32_activations, lo) ? lo.total : 0;
+}
+
+bool NcxVision::encode_borrowed(const float* chw, int h, int w, void* d_arena, size_t arena_bytes, void* cuda_stream,
+                                void* cublas_handle, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err) {
+    err.clear();
+    if (!impl || !impl->pk.map) { err = "vision encoder not loaded"; return false; }
+    BorrowVisionLayout lo;
+    if (!build_borrow_layout(impl->pk, h, w, fp32_activations, lo)) {
+        err = "invalid image size or vision pack for borrowed GPU encode"; return false;
+    }
+    if (!d_arena || !cuda_stream || !cublas_handle || lo.total > arena_bytes) {
+        err = "borrowed GPU vision arena too small or null handle"; return false;
+    }
+    grid_h = lo.gh; grid_w = lo.gw;
+    return fp32_activations ? encode_borrowed_t<float>(*impl, lo, allow_tf32, chw, h, w, d_arena, (cudaStream_t)cuda_stream, (cublasHandle_t)cublas_handle, out, last_ms, err)
+                            : encode_borrowed_t<bf16>(*impl, lo, allow_tf32, chw, h, w, d_arena, (cudaStream_t)cuda_stream, (cublasHandle_t)cublas_handle, out, last_ms, err);
 }
 
 bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err) {

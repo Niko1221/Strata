@@ -193,7 +193,10 @@ struct SuffixDrafter {
         if (best_end < 0 || best_len < n) return 0;
         match_len = best_len;
         int out_k = 0;
-        for (int q = best_end + 1; q <= cur && out_k < max_k; ++q) out[out_k++] = at(q);
+        for (int q = best_end + 1; q <= cur && out_k < max_k; ++q) {
+            if (at(q) == 10) break;
+            out[out_k++] = at(q);
+        }
         return out_k;
     }
 };
@@ -402,7 +405,11 @@ struct Spec2 {
         if (L < cfg.look_min) return c;
         ++st.look_minlen;
         st.look_Lsum += (uint64_t)L;
-        const int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
+        int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
+        int max_clean = 0;
+        while (max_clean < avail && H[(size_t)(end + 1 + max_clean)] != 10) ++max_clean;
+        if (max_clean <= 0) return c;
+        avail = max_clean;
         const int b = look_bin(L);
         const double q = bin_q(lb[b], look_prior(b), 4.0);
         int k = 0;
@@ -418,14 +425,14 @@ struct Spec2 {
 // ---- the MTP chain (Fast Partial-MTP graph-captured depth 1..3) and its K/V-only catch-up ----
 // K/V-only MTP cells for N (token, trunk hidden) pairs: split W_e+W_h -> u0 -> attn_norm -> wk, wv -> INT8 KV ring.
 // When save_last_anchor=true, caches the last row's (u0, x_attn) into (u0_anchor, x_attn_anchor) so Pass 1 reuses it directly.
-static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false) {
+static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false, int pos_base = -1) {
     Engine::Mtp& m = e.mtp;
     Layer& l = m.l;
     Dsa& d = l.dsa;
     const int cap = std::max(1, m.scratch_rows);
     for (int off = 0; off < N; off += cap) {
         const int n = std::min(cap, N - off);
-        e.embed_rows(tok + off, n);
+        e.embed_rows(tok + off, n, pos_base >= 0 ? (pos_base + off) : -1);
         nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
         nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
         e.qlin(m.lin_e, m.pe, n, m.u0_e);
@@ -468,10 +475,10 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
             const int c0 = std::min(N, m.scratch_rows);
             CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
             if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
-            mtp_kv_only(e, prompt + o, m.u1, c0);
-            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
+            mtp_kv_only(e, prompt + o, m.u1, c0, false, o);
+            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0, false, o + c0);
         } else {
-            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg);
+            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg, false, run_beg + 1);
         }
     } else if (c_end > m.mpos) {
         m.mpos = c_end;

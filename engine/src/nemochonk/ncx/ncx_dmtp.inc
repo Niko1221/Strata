@@ -321,7 +321,7 @@ void Engine::mtp_begin_request(const int* prompt, int n) {
     // Walk backwards from the end of the prompt to keep the latest <= 384 unique out-of-Tier-0 tokens
     for (int i = n - 1; i >= 0 && m.ctx_prompt_used < Mtp::PROXY_PROMPT; --i) {
         const int tok = prompt[i];
-        if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
+        if (tok < 0 || tok >= VOCAB || tok == 10 || m.in_sub[(size_t)tok] != 0) continue;
         const int slot = m.ctx_prompt_used++;
         m.in_sub[(size_t)tok] = 2;
         m.ctx_ids[(size_t)slot] = tok;
@@ -336,7 +336,7 @@ void Engine::mtp_note_tokens(const int* toks, int n) {
     if (!m.loaded) return;
     for (int i = 0; i < n; ++i) {
         const int tok = toks[i];
-        if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
+        if (tok < 0 || tok >= VOCAB || tok == 10 || m.in_sub[(size_t)tok] != 0) continue;
         const int slot = Mtp::PROXY_PROMPT + (m.ctx_reply_cursor++ & (Mtp::PROXY_CTX - Mtp::PROXY_PROMPT - 1));
         if (m.ctx_ids[(size_t)slot] >= 0) m.in_sub[(size_t)m.ctx_ids[(size_t)slot]] = 0;
         m.in_sub[(size_t)tok] = 2;

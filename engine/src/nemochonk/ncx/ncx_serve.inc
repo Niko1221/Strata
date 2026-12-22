@@ -365,6 +365,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
+    struct NcxCachedImg { uint64_t hash = 0, bytes = 0, used = 0; int nt = 0; std::vector<uint16_t> emb; };
+    const size_t img_cache_max_bytes = (size_t)(std::getenv("NCX_IMG_CACHE_MIB") ? std::max(0, std::atoi(std::getenv("NCX_IMG_CACHE_MIB"))) : 256) * 1048576ull;
+    std::vector<NcxCachedImg> img_cache;
+    size_t img_cache_bytes = 0;
+    uint64_t img_cache_clock = 0;
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
@@ -570,29 +575,84 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
         std::vector<NcxImgSig> new_live_imgs;
         bool has_new_img_tokens = false;
+        e.img_pos_map.clear();
+        e.img_count = 0;
+        e.img_next = 0;
         if (has_img) {
-            // Only encode images that are NOT already inside the matched prefix checkpoint!
             const size_t img_skip = chosen ? chosen->imgs.size() : 0;
             if (chosen) new_live_imgs = chosen->imgs;
-            std::vector<uint16_t> all;
-            size_t total_new = 0;
+            const size_t n_req_new = image_paths.size() - img_skip;
+            struct PendingImg { size_t k = 0; bool hit = false, ok = false; int ih = 0, iw = 0, gh = 0, gw = 0, nt = 0; std::vector<float> chw; std::vector<uint16_t> emb; };
+            std::vector<PendingImg> pimgs(n_req_new);
+            size_t max_borrow_need = 0;
             bool bad = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                    std::printf("ERR image_failed %s\n", verr.c_str());
-                    bad = true;
-                    break;
+            std::string verr;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                const size_t k = img_skip + idx;
+                PendingImg& pi = pimgs[idx]; pi.k = k;
+                if (img_cache_max_bytes > 0 && (req_img_h[k] != 0 || req_img_b[k] != 0)) {
+                    for (auto& ce : img_cache) {
+                        if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
+                            ce.used = ++img_cache_clock; pi.hit = pi.ok = true; pi.nt = ce.nt; pi.emb = ce.emb;
+                            std::fprintf(stderr, "[ncx] vision cache hit: %d tokens (0.0 ms)\n", pi.nt);
+                            break;
+                        }
+                    }
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                if (pi.hit) continue;
+                if (!ncx_load_image_rgb(image_paths[k], 0, 0, pi.chw, &pi.ih, &pi.iw)) {
+                    std::printf("ERR image_failed load_failed\n"); bad = true; break;
+                }
+                if (!vis->on_gpu()) max_borrow_need = std::max(max_borrow_need, vis->gpu_borrow_need_bytes(pi.ih, pi.iw));
             }
             if (bad) { std::fflush(stdout); continue; }
+            static const bool vis_borrow_on = !std::getenv("NCX_VISION_BORROW") || std::atoi(std::getenv("NCX_VISION_BORROW")) != 0;
+            std::vector<Engine::PPEvict> vis_ev;
+            void* d_vis_arena = (!vis->on_gpu() && vis_borrow_on && max_borrow_need > 0) ? e.borrow_vision_arena(max_borrow_need, vis_ev) : nullptr;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                PendingImg& pi = pimgs[idx];
+                if (pi.hit) continue;
+                const char* mode = vis->on_gpu() ? "GPU" : "CPU";
+                if (d_vis_arena) {
+                    if (vis->encode_borrowed(pi.chw.data(), pi.ih, pi.iw, d_vis_arena, max_borrow_need, e.st, e.cb, pi.emb, pi.gh, pi.gw, verr)) {
+                        pi.ok = true; mode = "GPU-borrowed";
+                    } else {
+                        std::fprintf(stderr, "[ncx] vision GPU-borrowed fallback to CPU: %s\n", verr.c_str()); verr.clear();
+                    }
+                }
+                if (!pi.ok) {
+                    if (!vis->encode(pi.chw.data(), pi.ih, pi.iw, pi.emb, pi.gh, pi.gw, verr)) {
+                        std::printf("ERR image_failed %s\n", verr.c_str()); bad = true; break;
+                    }
+                    pi.ok = true;
+                }
+                pi.nt = pi.gh * pi.gw;
+                std::fprintf(stderr, "[ncx] vision encode (%s): %dx%d -> %d tokens in %.1f ms (patch %.1f, 30L %.1f, proj %.1f)\n",
+                             mode, pi.iw, pi.ih, pi.nt, vis->last_ms[3], vis->last_ms[0], vis->last_ms[1], vis->last_ms[2]);
+                if (img_cache_max_bytes > 0 && (req_img_h[pi.k] != 0 || req_img_b[pi.k] != 0)) {
+                    const size_t ebytes = pi.emb.size() * 2;
+                    if (ebytes <= img_cache_max_bytes) {
+                        while (!img_cache.empty() && img_cache_bytes + ebytes > img_cache_max_bytes) {
+                            size_t vi = 0;
+                            for (size_t ci = 1; ci < img_cache.size(); ++ci) if (img_cache[ci].used < img_cache[vi].used) vi = ci;
+                            img_cache_bytes -= img_cache[vi].emb.size() * 2;
+                            img_cache.erase(img_cache.begin() + (long)vi);
+                        }
+                        img_cache.push_back(NcxCachedImg{req_img_h[pi.k], req_img_b[pi.k], ++img_cache_clock, pi.nt, pi.emb});
+                        img_cache_bytes += ebytes;
+                    }
+                }
+            }
+            if (d_vis_arena) e.restore_vision_arena(vis_ev);
+            if (bad) { std::fflush(stdout); continue; }
+            std::vector<uint16_t> all;
+            size_t total_new = 0;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                PendingImg& pi = pimgs[idx];
+                total_new += (size_t)pi.nt;
+                all.insert(all.end(), pi.emb.begin(), pi.emb.end());
+                new_live_imgs.push_back(NcxImgSig{req_img_h[pi.k], req_img_b[pi.k], pi.nt});
+            }
             size_t n10_tail = 0;
             for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
             if (n10_tail != total_new) {
@@ -603,20 +663,27 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_emb.swap(all);
             e.img_count = total_new;
             e.img_next = 0;
+            e.img_span_start = (int)chosen_pc;
+            e.img_pos_map.assign(ids.size() - chosen_pc, -1);
+            int32_t next_ir = 0;
+            for (size_t i = chosen_pc; i < ids.size(); ++i) if (ids[i] == 10) e.img_pos_map[i - chosen_pc] = next_ir++;
             has_new_img_tokens = (total_new > 0);
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+        bool mtp_live = e.mtp.loaded && g_serve_spec;  // keep DMTP-5 active across image turns as well
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
-            if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
             const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt);
             reused = (int)best_parked_ckpt->toks.size();
+            if (!best_parked_ckpt->mtp_ok) {
+                if ((int)ids.size() - reused > e.mtp.W_mtp) { e.mtp.reset_ring(reused); have_prev = false; }
+                else mtp_live = false;
+            }
             live = best_parked_ckpt->toks;
             live_imgs = new_live_imgs;
             cks.clear();
@@ -638,10 +705,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
+            if (!best->mtp_ok) {
+                if ((int)ids.size() - reused > e.mtp.W_mtp) { e.mtp.reset_ring(reused); have_prev = false; }
+                else mtp_live = false;
+            }
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
             live_imgs = new_live_imgs;
@@ -662,7 +732,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        static const bool img_pp_on = !std::getenv("NCX_IMG_PP") || std::atoi(std::getenv("NCX_IMG_PP")) != 0;
+        const int ppc = (!has_new_img_tokens || img_pp_on) ? e.pp_begin(n - o, tmax) : tmax;  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
@@ -681,6 +752,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        e.img_active = false;
+        e.img_pos_map.clear();
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
