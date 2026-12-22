@@ -211,6 +211,24 @@ foreach(_f IN LISTS _src_files)
   if(_rel MATCHES "^src/nemochonk/")
     continue()
   endif()
+  # src/glimmer is the same standalone-engine class, found by the moko hybrid
+  # build on momo at 0.2.38 — the first pin carrying it (0.2.38's headline
+  # family, strata-glimmer for Muse-Glimmer 1.5, upstream 91eb3c22e).
+  # STRATA_BUILD_GLIMMER is OFF in the root build and the package turns it
+  # off: strata-glimmer opens its own project() and builds its own device
+  # lanes (0.2.38 wires HIP/SYCL/Metal into its build.py), cuda.cmake and
+  # hip.cmake name none of its sources, and no engine-root unit includes a
+  # glimmer header. The glob mirrored its .cu files anyway and the mirror
+  # died twice on the compiled set: glimmer_ada_attn.cuh's __ldcs(const
+  # uint4*) — CUDA's intrinsic, with no uint4 overload in HIP's amd_detail
+  # headers — and nc_kernels.cuh's unconditional #include <cuda_fp8.h>,
+  # absent from the hip_compat mapping. Neither is a shim hole to fill: the
+  # family ships its own HIP lanes and belongs on no mirror. The whole
+  # family joins the dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite/
+  # bridge/nemochonk exclusions: mere presence in src/ is not a consumer.
+  if(_rel MATCHES "^src/glimmer/")
+    continue()
+  endif()
   if(_rel MATCHES "\\.cu$")
     # Keep the .cu name so a sibling #include "foo.cu" still resolves, and
     # compile a .hip link of the same file. Tests, benches, and the NVFP4
