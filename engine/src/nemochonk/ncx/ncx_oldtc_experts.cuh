@@ -293,7 +293,13 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
     k_group_pairs_h<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gsh.order, g_gsh.wl, g_gsh.wl + g_gsh.cap2, g_gsh.wl + 2 * g_gsh.cap2, g_gsh.ng);
     k_expert_w1_h<<<dim3(4096 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    // gridDim.y is at most 65,535 and a layer-major prefill passes every pair of the chunk (Tc * TOPK, 71,680 at 7,168 tokens): launch the
+    // activation in pieces. Without a pair list the pair index is the row, so the piece moves ids / h / a; with a list it moves the list.
+    for (int p0 = 0; p0 < np; p0 += 65535) {
+        const int n1 = std::min(65535, np - p0);
+        if (d_pairs) k_expert_act<<<dim3(4096 / 128, n1), 128, 0, st>>>(tab, d_ids, d_pairs + p0, sc.h, clamp_scale, sc.a);
+        else k_expert_act<<<dim3(4096 / 128, n1), 128, 0, st>>>(tab, d_ids + p0, nullptr, sc.h + (size_t)p0 * 4096, clamp_scale, sc.a + (size_t)p0 * 4096);
+    }
     k_expert_w2_h<<<dim3(768 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.a, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
     return true;
