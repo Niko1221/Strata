@@ -1450,7 +1450,7 @@ __global__ void __launch_bounds__(THREADS, 4) attn_chunk_kernel_pre75_q4_f16(
 // Single-pass online-softmax packed-FP16 Q4_0 prompt attention kernel (1 block per (query, kv_head)).
 // Eliminates part_acc VRAM traffic, launch_merge_batch, 31/32 of q loads, and attn_batch=32 launch loop.
 template <bool FUSE_EPILOGUE, bool KV_ROT>
-__global__ void __launch_bounds__(THREADS, 4) qsa_prompt_attn_q4_f16_kernel(
+__global__ void __launch_bounds__(THREADS, 2) qsa_prompt_attn_q4_f16_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
     int n_kv_heads, int page_size, float scale, float* __restrict__ attn, int cap,
     const float* __restrict__ q_full = nullptr, uint16_t* __restrict__ out16 = nullptr, int64_t ld16 = 0) {
@@ -1502,56 +1502,24 @@ __global__ void __launch_bounds__(THREADS, 4) qsa_prompt_attn_q4_f16_kernel(
             }
             __syncthreads();
 
-            constexpr int NC = 8;
-            int cc[NC];
-            bool all_ok = true;
-#pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                cc[j] = warp + WARPS * j;
-                all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
-            }
-            if (all_ok) {
-                __half2 kh[NC][4];
-                float dk[NC];
+            constexpr int NC = 4;
+            for (int grp = 0; grp < 2; ++grp) {
+                int cc[NC];
+                bool all_ok = true;
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    load8_q4_h2(p, srow[cc[j]], lane * 8, kh[j], dk[j]);
-                    dk[j] *= scale;
+                    cc[j] = warp + WARPS * (grp * NC + j);
+                    all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
                 }
-                float pp[NC][G];
-#pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    const uint4 qv = *reinterpret_cast<const uint4*>(&sq2[h][lane * 4]);
-                    const __half2 q0 = *reinterpret_cast<const __half2*>(&qv.x);
-                    const __half2 q1 = *reinterpret_cast<const __half2*>(&qv.y);
-                    const __half2 q2 = *reinterpret_cast<const __half2*>(&qv.z);
-                    const __half2 q3 = *reinterpret_cast<const __half2*>(&qv.w);
+                if (all_ok) {
+                    __half2 kh[NC][4];
+                    float dk[NC];
 #pragma unroll
                     for (int j = 0; j < NC; ++j) {
-                        __half2 s2 = __hmul2(kh[j][0], q0);
-                        s2 = __hfma2(kh[j][1], q1, s2);
-                        s2 = __hfma2(kh[j][2], q2, s2);
-                        s2 = __hfma2(kh[j][3], q3, s2);
-                        pp[j][h] = __half2float(__hadd(__low2half(s2), __high2half(s2))) * dk[j];
+                        load8_q4_h2(p, srow[cc[j]], lane * 8, kh[j], dk[j]);
+                        dk[j] *= scale;
                     }
-                }
-#pragma unroll
-                for (int j = 0; j < NC; ++j) {
-                    const float sj = reduce_pre75<true>(pp[j], lane);
-                    if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj;
-                }
-            } else {
-                for (int k = 0; k < NC; ++k) {
-                    const int c = cc[k];
-                    if (c >= n_here || srow[c] < 0) {
-                        if (lane < G) sp[lane][c] = -FLT_MAX;
-                        continue;
-                    }
-                    __half2 kh[4];
-                    float dk;
-                    load8_q4_h2(p, srow[c], lane * 8, kh, dk);
-                    dk *= scale;
-                    float part[G];
+                    float pp[NC][G];
 #pragma unroll
                     for (int h = 0; h < G; ++h) {
                         const uint4 qv = *reinterpret_cast<const uint4*>(&sq2[h][lane * 4]);
@@ -1559,14 +1527,48 @@ __global__ void __launch_bounds__(THREADS, 4) qsa_prompt_attn_q4_f16_kernel(
                         const __half2 q1 = *reinterpret_cast<const __half2*>(&qv.y);
                         const __half2 q2 = *reinterpret_cast<const __half2*>(&qv.z);
                         const __half2 q3 = *reinterpret_cast<const __half2*>(&qv.w);
-                        __half2 s2 = __hmul2(kh[0], q0);
-                        s2 = __hfma2(kh[1], q1, s2);
-                        s2 = __hfma2(kh[2], q2, s2);
-                        s2 = __hfma2(kh[3], q3, s2);
-                        part[h] = __half2float(__hadd(__low2half(s2), __high2half(s2))) * dk;
+#pragma unroll
+                        for (int j = 0; j < NC; ++j) {
+                            __half2 s2 = __hmul2(kh[j][0], q0);
+                            s2 = __hfma2(kh[j][1], q1, s2);
+                            s2 = __hfma2(kh[j][2], q2, s2);
+                            s2 = __hfma2(kh[j][3], q3, s2);
+                            pp[j][h] = __half2float(__hadd(__low2half(s2), __high2half(s2))) * dk[j];
+                        }
                     }
-                    const float s = reduce_pre75<true>(part, lane);
-                    if ((lane & 1) == 0 && hd < G) sp[hd][c] = s;
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const float sj = reduce_pre75<true>(pp[j], lane);
+                        if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj;
+                    }
+                } else {
+                    for (int k = 0; k < NC; ++k) {
+                        const int c = cc[k];
+                        if (c >= n_here || srow[c] < 0) {
+                            if (lane < G) sp[lane][c] = -FLT_MAX;
+                            continue;
+                        }
+                        __half2 kh[4];
+                        float dk;
+                        load8_q4_h2(p, srow[c], lane * 8, kh, dk);
+                        dk *= scale;
+                        float part[G];
+#pragma unroll
+                        for (int h = 0; h < G; ++h) {
+                            const uint4 qv = *reinterpret_cast<const uint4*>(&sq2[h][lane * 4]);
+                            const __half2 q0 = *reinterpret_cast<const __half2*>(&qv.x);
+                            const __half2 q1 = *reinterpret_cast<const __half2*>(&qv.y);
+                            const __half2 q2 = *reinterpret_cast<const __half2*>(&qv.z);
+                            const __half2 q3 = *reinterpret_cast<const __half2*>(&qv.w);
+                            __half2 s2 = __hmul2(kh[0], q0);
+                            s2 = __hfma2(kh[1], q1, s2);
+                            s2 = __hfma2(kh[2], q2, s2);
+                            s2 = __hfma2(kh[3], q3, s2);
+                            part[h] = __half2float(__hadd(__low2half(s2), __high2half(s2))) * dk;
+                        }
+                        const float s = reduce_pre75<true>(part, lane);
+                        if ((lane & 1) == 0 && hd < G) sp[hd][c] = s;
+                    }
                 }
             }
             __syncthreads();
