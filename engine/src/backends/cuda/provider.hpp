@@ -70,7 +70,8 @@ constexpr Tuning tuning_for(int cc, int processors) noexcept {
     case 89: return Tuning::ada;
     case 90: return Tuning::hopper;
     case 100:
-    case 103: return Tuning::blackwell_10;
+    case 103:
+    case 110: return Tuning::blackwell_10;
     case 120: return processors <= 0 ? Tuning::unsupported :
                      processors < 80 ? Tuning::sm120_small : Tuning::sm120_large;
     case 121: return Tuning::sm121;
