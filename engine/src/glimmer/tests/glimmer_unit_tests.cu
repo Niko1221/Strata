@@ -4198,6 +4198,180 @@ static void test_q4k_gm_zero_ulp(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_q4k_gm_zero_ulp (0-ULP bit-exact)\n");
 }
 
+static void check_obs_parity(const std::vector<float>& ref, const std::vector<float>& got,
+                             double max_abs_lim, double rms_lim, double min_cos,
+                             const std::string& label) {
+    CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
+    check_all_finite(ref, (label + " ref").c_str());
+    check_all_finite(got, (label + " got").c_str());
+    double max_abs = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double a = static_cast<double>(ref[i]);
+        const double b = static_cast<double>(got[i]);
+        const double d = std::fabs(a - b);
+        if (d > max_abs) max_abs = d;
+        sq += d * d;
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, ref.size())));
+    const double cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    if (max_abs > max_abs_lim || rms > rms_lim || cos < min_cos) {
+        std::ostringstream oss;
+        oss << label << " parity fail: max_abs=" << max_abs << " (lim " << max_abs_lim
+            << ") rms=" << rms << " (lim " << rms_lim << ") cos=" << cos << " (lim " << min_cos << ")";
+        throw TestFailure(oss.str());
+    }
+}
+
+static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_kvq_tc_split_s1_parity (requires sm_80+)\n");
+        return;
+    }
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128, max_splits = 64;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_flash_tc_prefill_kvq_q8t_async<false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+
+    struct Case { int pos0; int sw_win; int kv_cap; int kv_rows; };
+    const Case cases[] = {
+        {37,   0,    0,    64},
+        {2555, 2048, 4096, 4096},
+        {2555, 2048, 2560, 2560},
+        {2555, 2048, 2304, 2304},
+    };
+    SplitMix64 rng(0x5090cafeULL);
+    std::vector<float> h_norm(head_dim, 1.0f);
+    DeviceBuf<float> d_norm(head_dim);
+    d_norm.upload(h_norm);
+
+    for (int is_q5_i = 0; is_q5_i <= 1; ++is_q5_i) {
+        const bool is_q5 = (is_q5_i != 0);
+        const int stride = kern::kvq_stride(n_kv, head_dim, is_q5);
+        for (const auto& c : cases) {
+            const int kv_len = c.pos0 + 24;
+            std::vector<float> h_k(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            std::vector<float> h_v(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+            for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_hk(h_k.size()), d_hv(h_v.size());
+            d_hk.upload(h_k);
+            d_hv.upload(h_v);
+            const int zero = 0;
+            DeviceBuf<int> d_pos0(1), d_pos(1);
+            d_pos0.upload(&zero, 1);
+            d_pos.upload(&c.pos0, 1);
+            DeviceBuf<uint8_t> d_ck(static_cast<size_t>(c.kv_rows) * stride);
+            DeviceBuf<uint8_t> d_cv(static_cast<size_t>(c.kv_rows) * stride);
+            d_ck.zero();
+            d_cv.zero();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+            for (int T : {4, 8, 12, 16}) {
+                std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
+                for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_q(h_q.size());
+                d_q.upload(h_q);
+                const size_t n_ml = static_cast<size_t>(T) * n_head * max_splits;
+                DeviceBuf<float> d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml);
+                DeviceBuf<float> d_out_ref(static_cast<size_t>(T) * n_head * head_dim);
+                DeviceBuf<float> d_out_tc(static_cast<size_t>(T) * n_head * head_dim);
+                for (int splits : {1, 8, 16, 42}) {
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_ref.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_split_s1<true, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_split_s1<false, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::launch_gqa_split_reduce(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_ref.ptr,
+                        T, n_head, head_dim, splits, splits, nullptr);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_tc.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::launch_gqa_split_reduce(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_tc.ptr,
+                        T, n_head, head_dim, splits, splits, nullptr);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    check_obs_parity(d_out_ref.download(), d_out_tc.download(), 5e-3, 1e-3, 0.99995,
+                                     std::string("kvq_tc_split_s1 ") + (is_q5 ? "Q5_0" : "Q4_0") +
+                                     " pos0=" + std::to_string(c.pos0) + " cap=" + std::to_string(c.kv_cap) +
+                                     " T=" + std::to_string(T) + " sp=" + std::to_string(splits));
+                }
+            }
+
+            constexpr int Tp = 24;
+            std::vector<float> h_qp(static_cast<size_t>(Tp) * n_head * head_dim);
+            for (float& x : h_qp) x = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_qp(h_qp.size());
+            d_qp.upload(h_qp);
+            DeviceBuf<float> d_pref_ref(h_qp.size()), d_pref_got(h_qp.size());
+            d_pref_ref.poison_nan(); d_pref_got.poison_nan();
+            if (is_q5) {
+                kern::k_gqa_flash_tc_prefill_kvq<true><<<dim3((Tp + 3) / 4, n_kv), 128>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_ref.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3((Tp + 7) / 8, n_kv), 256>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_got.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            } else {
+                kern::k_gqa_flash_tc_prefill_kvq<false><<<dim3((Tp + 3) / 4, n_kv), 128>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_ref.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                kern::k_gqa_flash_tc_prefill_kvq_q8t_async<false><<<dim3((Tp + 7) / 8, n_kv), 256>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_got.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_obs_parity(d_pref_ref.download(), d_pref_got.download(), 5e-3, 1e-3, 0.99995,
+                             std::string("prefill_kvq_q8t_async ") + (is_q5 ? "Q5_0" : "Q4_0") +
+                             " cap=" + std::to_string(c.kv_cap));
+        }
+    }
+    std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4249,6 +4423,7 @@ int main(int argc, char** argv) {
         run_if("test_ada_sm89_kernels", [&]() { test_ada_sm89_kernels(prop); });
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
+        run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
