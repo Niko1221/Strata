@@ -4144,7 +4144,7 @@ struct GlimmerEngine::Impl {
                 auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
                 auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
                 if (w.sm_major >= 8 && T > 16 && gqa16_std) {
-                    if (use_kvq_tc_split) {
+                    if (use_kvq_tc_split && T > 64) {
                         kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3(static_cast<unsigned>((T + 7) / 8), static_cast<unsigned>(cfg.n_kv)), 256, 0, w.stream>>>(
                             w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     } else {
