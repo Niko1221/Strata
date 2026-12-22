@@ -1210,7 +1210,9 @@ void dm_init_slots(cudaStream_t second_st) {
         cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
     }
     sm86q::g_dm_stream1 = second_st;
+#if !defined(STRATA_USE_HIP)
     iqtrunk::ensure_slots(second_st);
+#endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
 #endif
