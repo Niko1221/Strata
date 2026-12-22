@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--build-dir", type=pathlib.Path, required=True)
     parser.add_argument("--source-ref", help="source revision for a negative control")
     parser.add_argument("--drain-allocation-pools", action="store_true")
+    parser.add_argument("--define", action="append", default=[], help="NAME=VALUE for the harness build, as the engine was built (e.g. STRATA_VERIFY_MAX_T=64 on a wide Metal build)")
     args = parser.parse_args()
     root = pathlib.Path(__file__).resolve().parents[2]
 
@@ -44,7 +45,8 @@ def main():
     window = read("metal/src/engine/window.cpp")
     chain = read("metal/src/engine/prompt_chain.inc")
     buffers = section(window, "struct PromptBufs {", "// The vision path")
-    geometry = section(window, "constexpr int N =", "constexpr int P_MAXE")
+    geom_end = "constexpr int P_NG" if "constexpr int P_NG" in window else "constexpr int P_MAXE"
+    geometry = section(window, "constexpr int N =", geom_end)
     constants = section(chain, "constexpr int PC_QB", "struct PcDqArgs")
     # pc_setup alone: main defines further Window members after it (pc_kprof)
     start = chain.index("bool Window::pc_setup(int C)")
@@ -52,12 +54,13 @@ def main():
     # pc_setup compiles its libraries with the prelude main derives from the model's down experts.
     prelude = re.search(r"std::string kq_down_prelude\(const gguf::File& f\) \{.*?\n\}\n", window, re.S).group(0)
 
-    # Enumerate actual members, independently of the fix's ownership vector.
-    declaration = re.search(r"mtl::Buffer\s+([^;]+);", buffers)
-    if declaration is None:
+    # Enumerate actual members, independently of the fix's ownership vector: every mtl::Buffer declaration of the struct
+    # (a member declared on its own line after the main list is a workspace buffer too).
+    declarations = re.findall(r"^\s*mtl::Buffer\s+([^;]+);", buffers, re.M)
+    if not declarations:
         raise RuntimeError("PromptBufs no longer has the expected buffer declaration")
     names = []
-    for field in declaration.group(1).split(","):
+    for field in ",".join(declarations).split(","):
         match = re.fullmatch(r"\s*(\w+)(?:\[(\d+)\])?\s*", field)
         if match is None:
             raise RuntimeError(f"unrecognized buffer member: {field!r}")
@@ -76,6 +79,8 @@ def main():
 #include "engine/msl_libs.h"
 #include "strata/kernels/ngram.hpp"   // NG_HIST, in the geometry block
 #include "strata/core/q4_arch_switch.hpp"   // q4_arch_flag, read by pc_setup (Q4M_PF_SG)
+#include "strata/kernels/window_limits.hpp"   // kWindowMaxT, in the geometry block (window.cpp: MAXT)
+#include "engine/prompt_v6_types.h"   // ExpertTypes / v6_prompt_types, used by pc_setup (prompt_chain.inc)
 #include <mach/mach.h>
 #include <array>
 #include <chrono>
@@ -86,6 +91,7 @@ def main():
 #include <vector>
 
 namespace geo = strata_metal::geo;
+using namespace strata::metal_engine;   // ExpertTypes / v6_prompt_types (window.cpp is inside this namespace)
 @GEOMETRY@
 @CONSTANTS@
 @BUFFERS@
@@ -249,7 +255,7 @@ int main() {
         binary = pathlib.Path(tmp) / "prompt_workspace"
         source.write_text(harness, encoding="utf-8")
         subprocess.run([
-            args.cxx, "-std=c++20", "-O1", "-fobjc-arc",
+            args.cxx, "-std=c++20", "-O1", "-fobjc-arc", *("-D" + d for d in args.define),
             "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve())] + ([str(args.runtime_core.resolve())] if args.runtime_core else []) + [
             "-framework", "Metal", "-framework", "Foundation", "-o", str(binary),
         ], check=True)

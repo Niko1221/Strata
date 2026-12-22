@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_runtime.h>
 
@@ -387,6 +388,43 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         k_scratch, v_scratch STRATA_KVF8_ARG);
     check("kv_gather_q8 launch");
+}
+
+#if !defined(__HIPCC__)
+__global__ void kv_append_q8_indirect_kernel(const QsaAttnPools* __restrict__ pools_d,
+                                             const int32_t* __restrict__ steps, int step_stride,
+                                             const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                             int cur_stride, int kv_heads, int head_dim, int page_size
+                                             STRATA_KVF8_PARAM(fp8)) {
+    const int j = (int) (blockIdx.z >> 1);
+    const QsaAttnPools p = pools_d[j];
+    kv_append_q8_body(const_cast<int8_t*>(p.k_q), const_cast<int8_t*>(p.v_q),
+                      const_cast<uint16_t*>(p.k_scale), const_cast<uint16_t*>(p.v_scale),
+                      p.page_table, steps + (size_t) j * step_stride,
+                      kcur + (size_t) j * cur_stride, vcur + (size_t) j * cur_stride,
+                      kv_heads, head_dim, page_size, KvHostPools{}, (blockIdx.z & 1) != 0
+#if defined(STRATA_KV_FP8)
+                      , fp8
+#endif
+    );
+}
+#endif
+
+void kv_append_q8_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                           const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                           const QsaShapes& s, void* stream) {
+#if !defined(__HIPCC__)
+    validate(s, "kv_append_q8_indirect");
+    if (n_tokens <= 0 || pools_d == nullptr) return;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tokens));
+    kv_append_q8_indirect_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        pools_d, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size STRATA_KVF8_ARG);
+    check("kv_append_q8_indirect launch");
+#else
+    (void) pools_d; (void) steps; (void) step_stride; (void) kcur; (void) vcur;
+    (void) cur_stride; (void) n_tokens; (void) s; (void) stream;
+#endif
 }
 
 }  // namespace strata::kernels

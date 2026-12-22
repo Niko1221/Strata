@@ -1,13 +1,22 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/wide_lfuse_16.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_parallel.hpp"
+#if __has_include("strata/core/kqp_cuda.hpp")
+#include "strata/core/kqp_cuda.hpp"
+#define STRATA_NATIVE_BF16_HAS_KQP_CUDA 1
+#else
+#define STRATA_NATIVE_BF16_HAS_KQP_CUDA 0
+#endif
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/grid_pad.hpp"
 
 #include <cuda_runtime.h>
 #include <atomic>
@@ -76,7 +85,8 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in, int fast) {
+                                    float* __restrict__ y, int n_in, int fast, int n_out) {
+    if (blockIdx.x >= unsigned(n_out)) return;   // grid_pad's empty blocks
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -1356,6 +1366,101 @@ static void launch_bf16_rows_r97(const float* x, int64_t ldx, const uint16_t* w,
 }
 #endif
 
+// Opt-in STRATA_WIDE_LFUSE_16=1: 2D blockIdx.y 8-token-tiled router + shared-gate aux GEMV for n_tok = 9..kVerifyMaxT.
+// Each CTA processes at most TILE_T (=8) tokens [t0, t0 + nt) with the exact same 8-row register footprint (STACK:0)
+// and ascending-pair __fmaf_rn + warp/CTA mmvf_warp_sum order as bf16_f32_mmvf_multi_kernel (0-ULP bit-identical).
+template <int BLOCK_SIZE, int TILE_T>
+__global__ void __launch_bounds__(BLOCK_SIZE)
+bf16_f32_mmvf_multi_aux_wide_cta_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+                                        float* y_, int64_t ldy, const uint16_t* __restrict__ w_aux,
+                                        float* y_aux_, int64_t ldy_aux, int n_in, int n_out, int n_tok, int fast) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    float* STRATA_PDL_RESTRICT y_aux = y_aux_;
+    const int t = threadIdx.x;
+    const int t0 = (int) blockIdx.y * TILE_T;
+    const int rem = n_tok - t0;
+    if (rem <= 0) return;
+    const int nt = rem < TILE_T ? rem : TILE_T;
+    const bool is_aux = (int) blockIdx.x >= n_out;
+    static_assert(BLOCK_SIZE >= 32 && BLOCK_SIZE % 32 == 0 && BLOCK_SIZE <= 1024,
+                  "BLOCK_SIZE must be a warp multiple in [32, 1024]");
+    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * (size_t) n_in);
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    constexpr int NWARPS = BLOCK_SIZE / 32;
+    __shared__ float partials[TILE_T][NWARPS];
+    float acc[TILE_T];
+#pragma unroll
+    for (int k = 0; k < TILE_T; ++k) acc[k] = 0.0f;
+#ifdef STRATA_Q4_OPT
+    if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
+        uint32_t wv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) wv[qq] = __ldg(weights2 + t + qq * BLOCK_SIZE);
+        pdl_wait();
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            const float w0 = f32_from_bf16((uint16_t) wv[qq]), w1 = f32_from_bf16((uint16_t) (wv[qq] >> 16));
+#pragma unroll
+            for (int k = 0; k < TILE_T; ++k) {
+                if (k < nt) {
+                    const float2 input = *(reinterpret_cast<const float2*>(x + (size_t) (t0 + k) * (size_t) ldx) + (t + qq * BLOCK_SIZE));
+                    acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+                }
+            }
+        }
+    } else
+#else
+    (void) fast;
+#endif
+    {
+        pdl_wait();
+        for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const uint32_t weight = __ldg(weights2 + pair);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < TILE_T; ++k) {
+                if (k < nt) {
+                    const float2 input = *(reinterpret_cast<const float2*>(x + (size_t) (t0 + k) * (size_t) ldx) + pair);
+                    acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+                }
+            }
+        }
+    }
+    pdl_trigger();
+#pragma unroll
+    for (int k = 0; k < TILE_T; ++k) {
+        if (k < nt) {
+            acc[k] = mmvf_warp_sum(acc[k]);
+            if constexpr (BLOCK_SIZE > 32) {
+                if ((t & 31) == 0) partials[k][t / 32] = acc[k];
+            }
+        }
+    }
+    if constexpr (BLOCK_SIZE > 32) {
+        __syncthreads();
+        if (t < 32) {
+#pragma unroll
+            for (int k = 0; k < TILE_T; ++k) {
+                if (k < nt) acc[k] = mmvf_warp_sum(t < NWARPS ? partials[k][t] : 0.0f);
+            }
+        }
+    }
+    if (t == 0) {
+#pragma unroll
+        for (int k = 0; k < TILE_T; ++k) {
+            if (k < nt) {
+                if (is_aux) y_aux[(size_t) (t0 + k) * (size_t) ldy_aux] = acc[k];
+                else y[(size_t) (t0 + k) * (size_t) ldy + blockIdx.x] = acc[k];
+            }
+        }
+    }
+}
+
+static bool bf16_tc_enabled();
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
@@ -1502,6 +1607,47 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         if (result != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux_cta launch: ") + cudaGetErrorString(result));
         return true;
+    }
+#endif
+#if STRATA_VERIFY_MAX_T > 8
+    {
+        const bool wide_on = strata::core::wide_lfuse_16_enabled();
+        const bool tc_on = wide_on && bf16_tc_enabled();
+        if (strata::core::wide_lfuse_16_aux_eligible(
+                wide_on, !rows, !tc_on,
+                n_tok, STRATA_VERIFY_MAX_T, n_out, n_in, ldx, mmvf_block_size(n_in)) &&
+            x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+            (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w_aux) & 3u) == 0) {
+            const cudaStream_t st = (cudaStream_t) stream;
+            const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
+            const dim3 grid((unsigned) (no + 1), (unsigned) strata::core::wide_lfuse_16_token_tiles(n_tok));
+            if (strata::nv8211_sm120_current()) {
+                launch_pdl(bf16_f32_mmvf_multi_aux_wide_cta_kernel<256, 8>, grid, dim3(256), 0, st,
+                           x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, n_tok, f);
+            } else {
+                bf16_f32_mmvf_multi_aux_wide_cta_kernel<256, 8><<<grid, 256, 0, st>>>(
+                    x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, n_tok, f);
+            }
+            const cudaError_t result = cudaGetLastError();
+            if (result != cudaSuccess)
+                throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux_wide launch: ") + cudaGetErrorString(result));
+            return true;
+        }
+        if (strata::core::wide_lfuse_16_tc_defer_eligible(
+                wide_on, !rows, tc_on,
+                n_tok, STRATA_VERIFY_MAX_T, n_out, n_in, ldx, ldy_aux) &&
+            x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+            (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w_aux) & 3u) == 0) {
+            // Default SM80+ STRATA_BF16_TC=1: keep exact stock TC router + stock scalar aux gate on L2-hot x,
+            // returning true so shared_expert_multi skips launch_sigmoid_scale_rows and combine kind 3 folds it (0-ULP).
+            bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream);
+            bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok, stream);
+            return true;
+        }
     }
 #endif
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
@@ -2001,15 +2147,28 @@ static bool bf16_tc_dsm_ks_dispatch(int ks_req, const float* x, int64_t ldx, con
 }
 #endif
 
+static bool bf16_kqp_exact() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return strata::core::kqp_parallel_exact()
+#if STRATA_NATIVE_BF16_HAS_KQP_CUDA
+           || strata::core::kqp_cuda_active()
+#endif
+        ;
+#endif
+}
+
 static bool bf16_tc_enabled() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_BF16_TC");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
     }();
     if (env == 0) return false;
+    if (env < 0 && bf16_kqp_exact()) return false;
     static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -2111,7 +2270,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             const char* v = std::getenv("STRATA_ROUTER_WIDE");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
-        if (router_wide) {
+        if (router_wide || bf16_kqp_exact()) {
             const cudaStream_t st = (cudaStream_t) stream;
             const dim3 grid((unsigned) n_out, (unsigned) ((n_tok + 15) / 16));
 #define STRATA_ROUTER_WIDE_CASE(N) case N: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false, true>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break
@@ -2128,7 +2287,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         }
     }
 #endif
-    if (n_tok >= 9 && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+    if (n_tok >= 9 && n_tok <= STRATA_VERIFY_MAX_T && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
         (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_enabled()) {
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
@@ -2136,7 +2295,17 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000) && (STRATA_VERIFY_MAX_T >= 16)
         const int dsm_ks = bf16_tc_dsm_ks_mode();
         if (dsm_ks > 0 && n_out <= 512 && n_in >= 1024) {
-            dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            if (n_tok <= 64) {
+                dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            } else {
+                bool ok_all = true;
+                for (int t0 = 0; t0 < n_tok && ok_all; t0 += 64) {
+                    const int nt = (n_tok - t0) < 64 ? (n_tok - t0) : 64;
+                    ok_all = bf16_tc_dsm_ks_dispatch(dsm_ks, x + (size_t) t0 * (size_t) ldx, ldx, w,
+                                                     y + (size_t) t0 * (size_t) ldy, ldy, (int) n_in, (int) n_out, nt, st_tc);
+                }
+                dsm_ran = ok_all;
+            }
         }
 #endif
         const bool tc_ks_legacy = !dsm_ran && [] {
@@ -2247,7 +2416,8 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
+    bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N), N, 0, st>>>( \
+        x, w, y, (int) n_in, mmvf_fast(), (int) n_out); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);

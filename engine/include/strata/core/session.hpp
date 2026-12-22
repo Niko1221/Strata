@@ -34,6 +34,8 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    int32_t gdn_vmm_idx = -1;       ///< STRATA_SLOT_GDN_ELASTIC: index into elastic VMM GDN registry (-1 = static arena)
+    uint64_t gdn_vmm_bytes = 0;     ///< byte size of gdn_state when backed by elastic VMM
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;
     std::shared_ptr<void> gdn_defer_owner;
@@ -73,6 +75,7 @@ struct SessionState {
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    bool meta_only = false;               ///< true for a zero-VRAM metadata template (STRATA_BATCH_DIRECT_SLOT=1)
     int qsa_primary() const { return (int) qsa_ord0; }
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
@@ -119,15 +122,39 @@ struct SessionState {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr,
                        bool with_rope = true, bool batch_lean = false);
+/// Analytic pinned host KV bytes `session_init` will allocate for layers `[layer_lo, layer_hi)` (0 when resident in VRAM).
+uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
 /// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr,
                       const QsaState* share_rope = nullptr, bool batch_lean = false);
+/// Initializes a metadata-only SessionState template from an existing batch-slot `prototype` with ZERO device
+/// KV/GDN/scratch allocations and ZERO RoPE ownership (`owns_rope = false`), for STRATA_BATCH_DIRECT_SLOT=1.
+bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
+                       const SessionState& prototype, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM elastic GDN state (0 MiB physical VRAM while idle,
+/// mapped on demand on slot activation, unmapped on release; 0-ULP bit-exact FP32 arithmetic).
+void session_set_slot_gdn_elastic(bool enabled);
+bool session_slot_gdn_elastic();
+/// True when `s` is non-elastic or its VMM GDN state is currently physically mapped.
+bool session_gdn_elastic_is_mapped(const SessionState& s);
+/// Unmapped physical 2 MiB VMM chunks needed to map `s.gdn_state` (0 if non-elastic or already mapped).
+int64_t session_gdn_elastic_need(const SessionState& s);
+/// Map and zero `s.gdn_state` on demand using optional `take()` chunks before fresh VRAM.
+bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap `s.gdn_state` back to 0 physical chunks, handing chunks to optional `give()`. Returns chunks freed.
+int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give = {});
+/// Release the elastic VMM GDN range owned by `s` (called by `session_release`).
+void session_gdn_elastic_release(SessionState& s);
+/// Physical VMM bytes currently mapped for `s.gdn_state` (0 if non-elastic or idle).
+uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s);
+/// Total physical VMM bytes currently mapped across all elastic slot GDN states.
+uint64_t session_slot_gdn_elastic_mapped_bytes();
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
@@ -248,6 +275,8 @@ struct SessionGraphs {
     ///
     /// Cumulative, like `ms_to_ring`; divide by `calls_total * n_layers`.
     double ms_host = 0;
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Captures all 48 layer graphs.  Idempotent: a second call is a no-op.
@@ -431,6 +460,8 @@ struct TokenGraph {
     double ms_wait = 0;              ///< host waiting for rings (the GPU is running)
     double ms_pool = 0;              ///< host inside the pool
     int64_t flushes = 0;             ///< cudaStreamQuery calls made because a ring was slow to appear
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a

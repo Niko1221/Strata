@@ -15,6 +15,11 @@ an unreadable RAM figure and every explicit setting of the person behave as befo
 The free RAM is read before the model is loaded, so the model's file size (the most it can take) is taken off it; the engine's own gate
 (`--conversation-cache-min-free-mib`, 2560 MiB) still refuses a park that would leave less than the floor free, whatever the budget.  Inside a
 container the limit of its memory counts as the RAM (strata_control/cgroup_memory.py).
+
+The model's size is the files the start names on `--native` and `--ple-gguf`, each distinct path once.  A start that names a table pays for it
+the same way the trunk is paid for, and not always visibly: the engine's residency policy may lock the whole n-gram table in RAM
+(`--ple-io ram`: mlock, never returned), and RAM under the lock is not free however the start reads it.  A budget that counted a locked table
+as free RAM over-commits the PC — momo's 2026-12-16 run sized 11520 MiB over a 20.3 GiB locked Q8_0 table and the kernel OOM-killed the engine.
 """
 from __future__ import annotations
 
@@ -49,15 +54,33 @@ def _value(args: list, name: str) -> str | None:
     return None
 
 
-def model_mib(args: list) -> float:
-    """The size of the model file named by `--native`, in MiB (the most RAM the model can take); 0 when it cannot be read."""
-    path = _value(list(args), "--native")
-    if not path:
-        return 0.0
-    try:
-        return Path(path).stat().st_size / (1 << 20)
-    except OSError:
-        return 0.0
+def model_mib(args: list, *, cwd: str | os.PathLike | None = None) -> float:
+    """The size of the model's files in MiB: the most RAM they can take: the trunk `--native` names and, when the start names one, the
+    `--ple-gguf` n-gram table the engine's residency policy may lock whole in RAM (mlock: never returned, so it is not free RAM).  Each
+    distinct path counts once (one trunk view named on two flags is one file); a file that cannot be read adds 0.  When `cwd` is given,
+    relative paths are resolved against it."""
+    total = 0.0
+    seen: set[str] = set()
+    base = Path(cwd) if cwd else None
+    for flag in ("--native", "--ple-gguf"):
+        raw = _value(list(args), flag)
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_absolute() and base is not None:
+            p = base / p
+        try:
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            total += p.stat().st_size / (1 << 20)
+        except OSError:
+            pass
+    return total
 
 
 def wanted(args: list) -> bool:
@@ -82,9 +105,10 @@ def host_ram_mib() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None) -> list:
+def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None, cwd: str | os.PathLike | None = None) -> list:
     """`args` with `--conversation-cache-mib N` added when N is above the engine's 8 GiB and the start did not set it; else `args` as they are.
-    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set."""
+    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set.
+    When `cwd` is given, relative model paths are resolved against it."""
     if os.environ.get("STRATA_NO_AUTO_CONVERSATION_CACHE") == "1" or not wanted(list(args)):
         return args
     total, free = ram if ram is not None else host_ram_mib()
@@ -93,7 +117,7 @@ def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=
         floor_mib = float(floor) if floor is not None else DEFAULT_FLOOR_MIB
     except ValueError:
         floor_mib = DEFAULT_FLOOR_MIB
-    mib = budget_mib(total, free, model_mib(args), floor_mib)
+    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib)
     if mib is None:
         return args
     if say:

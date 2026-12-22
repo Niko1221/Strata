@@ -112,6 +112,49 @@ void evict_for_ram_cases() {
                                              need + floor, (uint64_t) 1 * GiB);
         check(!ur.cannot_help && ur.evicted == 1, "#2253: an unknown reading is not taken for a shortfall");
     }
+    {   // #9664: make_room's victims are still with the SSD writer; their memory is back once each is written
+        size_t settles = 0;
+        // `writing`: the writer's images, given back one per settle() in order (false once none is left)
+        auto run9664 = [&](FakeRam& m, std::vector<uint64_t> writing) {
+            uint64_t evictable = 0, settling = 0;
+            for (size_t b : m.parked) evictable += b;
+            for (uint64_t b : writing) settling += b;
+            return evict_for_ram([&] { return m.admit(need, floor); }, [&] { return m.last; }, [&] { return m.evict(); }, 4,
+                                 need + floor, evictable, settling, [&, writing]() mutable {
+                                     if (writing.empty()) return false;
+                                     ++settles;
+                                     m.avail += writing.front();
+                                     writing.erase(writing.begin());
+                                     return true;
+                                 });
+        };
+        FakeRam m{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, nothing parked, 1 GiB and 512 MiB being written
+        const EvictForRam r = run9664(m, {GiB, 512 * MiB});
+        check(r.fits && r.evicted == 0 && !r.cannot_help && settles == 1,
+              "#9664: a shortfall the writer's bytes cover waits for the writer and fits");
+        check(settles == 1, "#9664: it admits once the first image is back, without waiting for the second");
+        settles = 0;
+        FakeRam s{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, 512 MiB being written: waiting cannot make it
+        const EvictForRam x = run9664(s, {512 * MiB});
+        check(!x.fits && x.cannot_help && x.short_by == GiB && settles == 0,
+              "#9664: a shortfall beyond the writer's bytes is refused at once, without waiting");
+        settles = 0;
+        FakeRam e{4 * GiB, {GiB, GiB}, 1.0, {}};   // what is parked covers it: the eviction loop runs as before
+        const EvictForRam y = run9664(e, {GiB});
+        check(y.fits && y.evicted == 1 && settles == 0, "#9664: a shortfall the parked ones cover evicts as before");
+        settles = 0;
+        // short by 1.5 GiB, 1 GiB parked, 512 MiB being written: the writer's bytes first, then one eviction for the rest
+        FakeRam w{3 * GiB + 512 * MiB, {GiB}, 1.0, {}};
+        const EvictForRam z = run9664(w, {512 * MiB});
+        check(z.fits && z.evicted == 1 && !z.cannot_help && settles == 1 && w.parked.empty(),
+              "#9664: the writer and the parked ones together cover it: wait, then evict, and it fits");
+        settles = 0;
+        // short by 1.5 GiB, 1 GiB parked, 2 x 1 GiB being written: the writer alone makes it, the parked one stays
+        FakeRam k{3 * GiB + 512 * MiB, {GiB}, 1.0, {}};
+        const EvictForRam q = run9664(k, {GiB, GiB});
+        check(q.fits && q.evicted == 0 && settles == 2 && k.parked.size() == 1,
+              "#9664: what the writer gives back is used before any parked conversation is evicted");
+    }
     {   // an unknown reading never fits and never counts as no-progress
         FakeRam m{4 * GiB, {GiB}, 1.0, {}};
         const EvictForRam r = evict_for_ram([&] { m.last.reset(); return false; }, [&] { return m.last; }, [&] { return m.evict(); }, 4);
@@ -139,6 +182,16 @@ int main() {
     std::istringstream broken("MemAvailable: 123 kB\n");
     broken.setstate(std::ios::badbit);
     check(!conversation_mem_available(broken), "I/O failure declines admission");
+    // CMA pages per zone (Kexec HandOver's scratch on Ubuntu's 7.0 kernels: meminfo's CmaTotal 0, the zones 17.4 GiB on a 121 GiB PC)
+    std::istringstream kho("Node 0, zone    DMA32\n  pages free     681679\n        managed  684277\n        cma      209408\n"
+                           "    nr_free_cma  209408\nNode 0, zone   Normal\n  pages free     30367181\n        cma      4357632\n"
+                           "    nr_free_cma  4243026\n");
+    check(cma_pages_from_zoneinfo(kho) == 209408ULL + 4357632ULL, "every zone's cma pages are summed (nr_free_cma is not)");
+    std::istringstream no_cma("Node 0, zone   Normal\n  pages free     30367181\n        managed  31152435\n");
+    check(cma_pages_from_zoneinfo(no_cma) == 0, "no cma line (a kernel without CMA): 0");
+    std::istringstream bad_cma("        cma      12x\n");
+    check(cma_pages_from_zoneinfo(bad_cma) == 0, "a malformed cma line: 0");
+    check(cma_total_bytes("/no/such/zoneinfo", "/no/such/meminfo") == 0, "no files (not Linux): 0");
     check(!conversation_memory_admit({}, 0, 0), "unknown fails closed even with zero floor");
     check(conversation_memory_admit(100, 40, 60), "exact allocation plus floor fits");
     check(!conversation_memory_admit(99, 40, 60), "one byte below required memory rejected");

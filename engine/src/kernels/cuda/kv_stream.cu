@@ -947,63 +947,70 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream) {
     if (g.ng <= 0) return;
-    if (g.ng > kKvResolveMaxGroups) {
-        std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxGroups);
+    if (g.ng > kKvResolveMaxBatchGroups) {
+        std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxBatchGroups);
         std::exit(1);
     }
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream_resolve_groups: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
-    KvResolveMapGroups mg{};
-    KvCopyGroups cg{};
-    mg.ng = cg.ng = g.ng;
+    // Validate every group and enforce cross-slot disjointness across the entire batch before launching any chunk.
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
                          (long long) g.map[i].n_slots);
             std::exit(1);
         }
-        // Hard invariant: every group MUST target a physically distinct KvStreamMap so CTAs never race on one map.
         for (int j = 0; j < i; ++j) {
             if (g.map[i].page_table == g.map[j].page_table || g.map[i].ctl == g.map[j].ctl) {
                 std::fprintf(stderr, "kv_stream_resolve_groups: duplicate KvStreamMap between groups %d and %d\n", j, i);
                 std::exit(1);
             }
         }
-        mg.map[i] = g.map[i];
-        mg.first[i] = g.first[i];
-        mg.ntok[i] = g.ntok[i];
-        cg.ctl[i] = g.map[i].ctl;
-        cg.miss_block[i] = g.map[i].miss_block;
-        cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    if (kv_stream_fast_enabled()) {
-        const int ps = (int) s.page_size;
-        resolve_groups_fast_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, pow2_shift(ps), ps);
-        check("resolve groups fast");
-        const int n0 = cg.runs[0].n;
-        bool same_n = true;
-        for (int i = 1; i < g.ng; ++i)
-            if (cg.runs[i].n != n0) same_n = false;
-        const int sms = kv_stream_sm_count();
-        const unsigned copy_x = g.ng <= 1
-            ? (unsigned) std::min(std::max(sms, 96), 256)
-            : (unsigned) std::min(std::max(64, sms / g.ng), 128);
-        if (same_n && n0 == 4) launch_copy_groups_fast<4>(cg, copy_x, cs);
-        else if (same_n && n0 == 3) launch_copy_groups_fast<3>(cg, copy_x, cs);
-        else if (same_n && n0 == 2) launch_copy_groups_fast<2>(cg, copy_x, cs);
-        else copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
-        check("copy groups fast");
-        return;
+    const bool fast_on = kv_stream_fast_enabled();
+    const int sms = fast_on ? kv_stream_sm_count() : 96;
+    for (int off = 0; off < g.ng; off += kKvResolveMaxGroups) {
+        const int n = std::min(kKvResolveMaxGroups, g.ng - off);
+        KvResolveMapGroups mg{};
+        KvCopyGroups cg{};
+        mg.ng = cg.ng = n;
+        for (int i = 0; i < n; ++i) {
+            const int src = off + i;
+            mg.map[i] = g.map[src];
+            mg.first[i] = g.first[src];
+            mg.ntok[i] = g.ntok[src];
+            cg.ctl[i] = g.map[src].ctl;
+            cg.miss_block[i] = g.map[src].miss_block;
+            cg.miss_slot[i] = g.map[src].miss_slot;
+            cg.runs[i] = runs_of(g.slots[src], g.host[src], g.fmt[src], s);
+        }
+        if (fast_on) {
+            const int ps = (int) s.page_size;
+            resolve_groups_fast_kernel<<<(unsigned) n, RT, 0, cs>>>(mg, ids, steps, (int) cap, pow2_shift(ps), ps);
+            check("resolve groups fast");
+            const int n0 = cg.runs[0].n;
+            bool same_n = true;
+            for (int i = 1; i < n; ++i)
+                if (cg.runs[i].n != n0) same_n = false;
+            const unsigned copy_x = n <= 1
+                ? (unsigned) std::min(std::max(sms, 96), 256)
+                : (unsigned) std::min(std::max(64, sms / n), 128);
+            if (same_n && n0 == 4) launch_copy_groups_fast<4>(cg, copy_x, cs);
+            else if (same_n && n0 == 3) launch_copy_groups_fast<3>(cg, copy_x, cs);
+            else if (same_n && n0 == 2) launch_copy_groups_fast<2>(cg, copy_x, cs);
+            else copy_groups_kernel<<<dim3(copy_x, (unsigned) n), 128, 0, cs>>>(cg);
+            check("copy groups fast");
+        } else {
+            resolve_groups_kernel<<<(unsigned) n, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+            check("resolve groups");
+            const unsigned copy_x = n <= 1 ? 96u : (n == 2 ? 48u : 32u);
+            copy_groups_kernel<<<dim3(copy_x, (unsigned) n), 128, 0, cs>>>(cg);
+            check("copy groups");
+        }
     }
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
-    check("resolve groups");
-    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
-    check("copy groups");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

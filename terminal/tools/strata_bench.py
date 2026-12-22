@@ -788,9 +788,24 @@ def find_configs(folder: Path = ROOT) -> list[Path]:
     return sorted(out, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def _is_strata_health(h, *, require_loaded: bool = False) -> bool:
+    if not isinstance(h, dict):
+        return False
+    if h.get("service") == "strata":
+        return bool(h.get("loaded")) if require_loaded else True
+    # Standalone strata-nemochonk HTTP /health reports status/arch/model instead of service (PR #10401)
+    model = h.get("model")
+    return (
+        "service" not in h
+        and h.get("status") == "ok"
+        and h.get("arch") == "nemochonk"
+        and isinstance(model, str)
+        and bool(model.strip())
+    )
+
+
 def is_strata(base: str, key: str) -> bool:
-    h = try_json(base, "/health", key, 5)
-    return bool(h and h.get("service") == "strata")
+    return _is_strata_health(try_json(base, "/health", key, 5), require_loaded=False)
 
 
 def without_profile_save(cfg: dict) -> tuple[dict, bool]:
@@ -835,7 +850,7 @@ def wait_ready(base: str, key: str, proc, timeout: float, log=print) -> bool:
         if proc is not None and proc.poll() is not None:
             return False
         h = try_json(base, "/health", key, 5)
-        if h and h.get("service") == "strata" and h.get("loaded"):
+        if _is_strata_health(h, require_loaded=True):
             return True
         if time.time() - last > 30:
             log(f"  still loading ({int(time.time() - t0)} s) ...")

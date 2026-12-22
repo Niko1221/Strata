@@ -195,6 +195,111 @@ add("drift-batch-in-one-wrapper", f"<tool_call>\n<function=write>\n{PW}\n<functi
     [("write", {"path": "a.md", "content": "hi"}), ("write", {"path": "b.md", "content": "hi"})], recover=True,
     tools=WRITE_TOOLS, source="corpus 0912870b / 51b155c9")
 
+# ---- 0.2.35: #10174 (a call glued to its prose in the thinking) and #10203 (a call with no `</parameter>`) -----------
+READ_TOOLS = [tool("read", path=S, limit=I)]
+add("10174-glued-in-thinking", "...assertions in the tests:<tool_call> <function=read> <parameter=path> src/a.py </parameter> <parameter=limit> 60 </parameter> </function> </tool_call>",
+    [("read", {"path": " src/a.py ", "limit": 60})], reasoning="...assertions in the tests:", thinking=True, recover=True, tools=READ_TOOLS,
+    source="#10174 hupeak, second capture: the tag glued to its prose, no </think>, natural stop")
+add("10174-glued-behind-a-closed-tag", "Let me check git status now.  <actokens>19</actokens><tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>",
+    [("read", {"path": "src/a.py"})], reasoning="Let me check git status now.  <actokens>19</actokens>", thinking=True, recover=True, tools=READ_TOOLS,
+    source="#10174 hupeak, first capture: behind a closed tag")
+add("10174-mention-behind-a-word", "I could run <tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>",
+    reasoning="I could run <tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>", thinking=True, recover=True,
+    tools=READ_TOOLS, source="rcall_specimens mention-midsentence-declared: a word, a space, the tag stays reasoning")
+add("10174-glued-then-prose", "Reading it:<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>\nand more thinking.",
+    reasoning="Reading it:<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>\nand more thinking.",
+    thinking=True, recover=True, tools=READ_TOOLS, source="#10174: prose after the call: it was quoted")
+add("10174-glued-in-inline-code", "Use `read:<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>",
+    reasoning="Use `read:<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>", thinking=True, recover=True,
+    tools=READ_TOOLS, source="#10174: inside inline code")
+add("10203-no-closers", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one\nline two\n</tool_call>",
+    [("write", {"path": "a.md", "content": "line one\nline two"})], recover=True, tools=WRITE_TOOLS,
+    source="#10203 mrproject72: no </parameter> and no </function>")
+add("10203-no-parameter-closers", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one\n</function>\n</tool_call>",
+    [("write", {"path": "a.md", "content": "line one"})], recover=True, tools=WRITE_TOOLS, source="#10203: </function> but no </parameter>")
+add("10203-no-closers-two-calls", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nhi\n</tool_call>\n<tool_call>\n<function=write>\n<parameter=path>\nb.md\n<parameter=content>\nyo\n</tool_call>",
+    [("write", {"path": "a.md", "content": "hi"}), ("write", {"path": "b.md", "content": "yo"})], recover=True, tools=WRITE_TOOLS,
+    source="#10203: two such calls in a turn")
+add("10203-quoted-pair-stays", "<tool_call>\n<function=write>\n<parameter=content>\nsee\n<parameter=path>\nx\n</parameter>\nabove\n</parameter>\n<parameter=path>\nb.md\n</parameter>\n</function>\n</tool_call>",
+    [("write", {"content": "see\n<parameter=path>\nx\n</parameter>\nabove", "path": "b.md"})], recover=True, tools=WRITE_TOOLS,
+    source="#4701 / #5756: a documented pair in a value is read as before")
+add("10203-cut-stays-text", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one",
+    content="<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one", recover=True, tools=WRITE_TOOLS,
+    finish="length", announced=True,
+    source="#10203: the output ends inside the call: no call")
+
+
+# ---- the arguments a call wrote in a shape its schema does not declare (#6285) -------------------------------------
+RUN_COMMANDS = {"name": "run_commands", "parameters": {"type": "object",
+                "properties": {"commands": {"type": "array", "items": {"type": "string"}}}, "required": ["commands"]}}
+SEARCH_QUERIES = {"name": "search", "parameters": {"type": "object",
+                   "properties": {"queries": {"type": "array", "items": {"type": "string"}}}, "required": ["queries"]}}
+COMMAND_AND_TIMEOUT = {"name": "job", "parameters": {"type": "object",
+                       "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
+                       "required": ["command", "timeout"]}}
+DECLARED_ARGUMENTS = {"name": "note", "parameters": {"type": "object",
+                       "properties": {"arguments": {"type": "object"}}, "required": ["arguments"]}}
+
+add("6285-command-without-its-plural", "<tool_call><function=run_commands><parameter=command>ls -la</parameter>"
+    "</function></tool_call>", [("run_commands", {"commands": ["ls -la"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 row 1 (erycsonero): `command` for a declared, required array of strings `commands`")
+add("6285-arguments-object", '<tool_call><function=run_commands><parameter=arguments>{"commands": ["ls"]}</parameter>'
+    "</function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 row 2: the call's parameters inside one `arguments` object")
+add("6285-arguments-envelope-slip", '<tool_call><function=run_commands><parameter=arguments>{"command": "ls"}'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 review, PR #6315: the envelope's own parameters written with the singular slip (17 of the 42 refused"
+           " run_commands calls on 2026-11-18; 26 of the 388 refusals in erycsonero's re-run corpus - the earlier"
+           " 17-of-26 split was not reproducible, corrected per their round 3)")
+add("6285-arguments-envelope-string", '<tool_call><function=run_commands><parameter=arguments>docker compose up -d'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ["docker compose up -d"]})],
+    tools=[RUN_COMMANDS], notes=1, source="#6285 review, PR #6315: the envelope carries the declared array's content"
+           " as plain text (129 of the 388 refusals in erycsonero's re-run corpus)")
+add("6285-arguments-envelope-list", '<tool_call><function=run_commands><parameter=arguments>["ls"]</parameter>'
+    "</function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 review, PR #6315: the envelope carries the declared array's content as a list (2 of the 388 refusals"
+           " in erycsonero's re-run corpus)")
+add("6285-arguments-envelope-unsettled-kept", '<tool_call><function=run_commands><parameter=arguments>{"foo": "x"}'
+    "</parameter></function></tool_call>", [("run_commands", {"arguments": {"foo": "x"}})], tools=[RUN_COMMANDS],
+    source="#6285 review, PR #6315: an envelope nothing settles stays as written")
+add("6285-arguments-envelope-json-text", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"commands": ["id"]})) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["id"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2 (erycsonero): the envelope holds JSON text - read as that JSON, never as a command's text")
+add("6285-arguments-envelope-json-text-slip", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"command": "ls"})) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2: the JSON text carries the singular slip, read through the same rules")
+add("6285-arguments-envelope-json-text-array", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps(["ls"])) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2: the JSON text carries the array itself")
+add("6285-arguments-envelope-json-text-unsettled-kept", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"foo": "x"})) + "</parameter></function></tool_call>",
+    [("run_commands", {"arguments": json.dumps({"foo": "x"})})], tools=[RUN_COMMANDS],
+    source="#6315 review round 2: JSON text nothing settles stays as written (the plain-text control above must not change)")
+add("6285-arguments-envelope-json-text-quoted-string", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps("ls")) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 3 (erycsonero): the JSON text is of one string - the text is not the command, its quoting comes off")
+add("6285-arguments-envelope-quotes-inside-kept", '<tool_call><function=run_commands><parameter=arguments>foo "x"'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ['foo "x"']})], tools=[RUN_COMMANDS], notes=1,
+    source="#6315 review round 3: quotes inside the text parse as nothing - the one-string reading keeps them")
+add("6285-array-of-objects-one-string", '<tool_call><function=run_commands><parameter=commands>[{"cmd":"ls",'
+    '"is_background":false}]</parameter></function></tool_call>', [("run_commands", {"commands": ["ls"]})],
+    tools=[RUN_COMMANDS], notes=1, source="#6285 row 3: an array of strings written as an array of objects")
+add("6285-array-of-objects-singular", '<tool_call><function=search><parameter=queries>[{"query":"x","path":"y"}]'
+    "</parameter></function></tool_call>", [("search", {"queries": ["x"]})], tools=[SEARCH_QUERIES], notes=1,
+    source="#6285 row 4: each object's field named the parameter's singular")
+add("6285-two-required-parameters-kept", "<tool_call><function=job><parameter=command>ls</parameter></function></tool_call>",
+    [("job", {"command": "ls"})], tools=[COMMAND_AND_TIMEOUT], source="#6285: a declared `command` is not a slip")
+add("6285-declared-arguments-kept", '<tool_call><function=note><parameter=arguments>{"a": "b"}</parameter>'
+    "</function></tool_call>", [("note", {"arguments": {"a": "b"}})], tools=[DECLARED_ARGUMENTS],
+    source="#6285: a tool that really declares `arguments` keeps it")
+add("6285-ambiguous-object-kept", '<tool_call><function=search><parameter=queries>[{"first":"x","second":"y"}]'
+    "</parameter></function></tool_call>", [("search", {"queries": [{"first": "x", "second": "y"}]})],
+    tools=[SEARCH_QUERIES], source="#6285: two strings and no singular field leave the reading open")
+
 
 def run(spec, pieces, stream_tools):
     cls = OutputParser

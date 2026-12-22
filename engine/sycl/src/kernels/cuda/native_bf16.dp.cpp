@@ -1,11 +1,13 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "s26_tsum.dp.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "../../qwen4_bmg.hpp"
 
 #include <cstdlib>
 #include <limits>
@@ -526,6 +528,85 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+bool qwen4_mmvf_shape(int64_t n_in, int64_t n_out, dpct::queue_ptr queue) {
+    static const bool bmg_all = [] {
+        const char* v = std::getenv("STRATA_BMG_MMVF_SG16");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (n_in != 2048 || n_out < 16 || !qwen4_bmg::verify(queue->get_device())) return false;
+    if (bmg_all) return true;
+    return (n_out == 128 || n_out == 256 || n_out == 512) && qwen4_bmg::dense_gdn();
+}
+
+template <int NT, bool Pair = false>
+void launch_qwen4_mmvf(const float* x, int64_t ldx, const uint16_t* w, float* y,
+                       int64_t ldy, int64_t n_out, dpct::queue_ptr queue,
+                       const uint16_t* other_w = nullptr, float* other_y = nullptr, int64_t other_out = 0) {
+    namespace exp = sycl::ext::oneapi::experimental;
+    constexpr int input_width = 2048, original_threads = 256;
+    constexpr int subgroup_width = 16, warps = 8, threads = subgroup_width * warps;
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> partials(NT * warps, cgh);
+        cgh.parallel_for(sycl::nd_range<1>{size_t(n_out + (Pair ? other_out : 0)) * threads, threads},
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_width)]] {
+                auto sg = item.get_sub_group();
+                const int lane = sg.get_local_linear_id();
+                const int warp = sg.get_group_linear_id();
+                const size_t group = item.get_group_linear_id();
+                const bool second = Pair && group >= size_t(n_out);
+                const size_t row = second ? group - n_out : group;
+                const auto* matrix = second ? other_w : w;
+                const auto* weights = reinterpret_cast<const uint32_t*>(matrix + row * input_width);
+                float* output = second ? other_y : y;
+                const int64_t stride = second ? other_out : ldy;
+                // Two independent chains retain the original SIMD32 lane mapping and FMA order.
+                float acc[2][NT]{};
+#pragma unroll
+                for (int i = 0; i < input_width / (2 * original_threads); ++i) {
+                    const int start = warp * 32 + i * original_threads;
+                    sycl::uint2 words;
+                    constexpr auto props = exp::properties{
+                        exp::data_placement_striped, exp::contiguous_memory, exp::full_group};
+                    exp::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                    sycl::access::decorated::yes>(weights + start), words, props);
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const uint32_t word = words[half];
+                        const float w0 = f32_from_bf16(uint16_t(word));
+                        const float w1 = f32_from_bf16(uint16_t(word >> 16));
+                        const int pair = start + lane + half * subgroup_width;
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            const sycl::float2 input = reinterpret_cast<const sycl::float2*>(x + t * ldx)[pair];
+                            acc[half][t] = sycl::fma(w0, input.x(), acc[half][t]);
+                            acc[half][t] = sycl::fma(w1, input.y(), acc[half][t]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    float value = acc[0][t] + acc[1][t]; // The original XOR-16 step.
+#pragma unroll
+                    for (int offset = 8; offset > 0; offset /= 2)
+                        value += sycl::permute_group_by_xor(sg, value, offset);
+                    if (lane == 0) partials[t * warps + warp] = value;
+                }
+                sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                if (warp == 0) {
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        // The old reduction first added a zero-padded half warp.
+                        float value = (lane < warps ? partials[t * warps + lane] : 0.0f) + 0.0f;
+#pragma unroll
+                        for (int offset = 8; offset > 0; offset /= 2)
+                            value += sycl::permute_group_by_xor(sg, value, offset);
+                        if (lane == 0) output[t * stride + row] = value;
+                    }
+                }
+            });
+    });
+}
+
 }  // namespace
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
@@ -576,6 +657,58 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok > 8) {
+        if (n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+            w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+            throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
+        const dpct::queue_ptr st = strata::q_of(stream);
+        const unsigned t_tiles = (unsigned) ((n_tok + 7) / 8);
+        const int ni = (int) n_in, no = (int) n_out;
+        const bool use_rows = n_out >= 64;
+        auto launch_w = [&]<int B>() {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
+            if (use_rows) {
+                constexpr int RPB = 4;
+                const unsigned nb = (unsigned) ((no + RPB - 1) / RPB);
+                strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
+                    dpct_kernel_name<class bf16_f32_mmvf_rows_wide_k, dpct_kernel_scalar<B>>>(
+                    sycl::nd_range<3>(sycl::range(1, t_tiles, nb) * sycl::range(1, 1, B),
+                                      sycl::range(1, 1, B)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int t0 = (int) item_ct1.get_group(1) * 8;
+                        const int cn = t0 + 8 <= n_tok ? 8 : (n_tok - t0);
+                        bf16_f32_mmvf_rows_kernel<B, 8, RPB>(
+                            x + (size_t) t0 * (size_t) ldx, ldx, w,
+                            y + (size_t) t0 * (size_t) ldy, ldy, ni, no, cn);
+                    });
+            } else {
+                strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
+                    dpct_kernel_name<class bf16_f32_mmvf_multi_wide_k, dpct_kernel_scalar<B>>>(
+                    sycl::nd_range<3>(sycl::range(1, t_tiles, (unsigned) no) * sycl::range(1, 1, B),
+                                      sycl::range(1, 1, B)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int t0 = (int) item_ct1.get_group(1) * 8;
+                        const int cn = t0 + 8 <= n_tok ? 8 : (n_tok - t0);
+                        bf16_f32_mmvf_multi_kernel<B, 8, false>(
+                            x + (size_t) t0 * (size_t) ldx, ldx, w,
+                            y + (size_t) t0 * (size_t) ldy, ldy, ni, cn);
+                    });
+            }
+        };
+        switch (mmvf_block_size(n_in)) {
+            case 32: launch_w.template operator()<32>(); break;
+            case 64: launch_w.template operator()<64>(); break;
+            case 96: launch_w.template operator()<96>(); break;
+            case 128: launch_w.template operator()<128>(); break;
+            case 160: launch_w.template operator()<160>(); break;
+            case 192: launch_w.template operator()<192>(); break;
+            case 224: launch_w.template operator()<224>(); break;
+            default: launch_w.template operator()<256>(); break;
+        }
+        return;
+    }
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
@@ -616,6 +749,18 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                 std::string("bf16_gemv_fp32_mmvf_multi launch: ") +
                 dpct::get_error_string_dummy(result));
         return;
+    }
+    if (ldx >= n_in && ldy >= n_out && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
+        qwen4_mmvf_shape(n_in, n_out, st)) {
+        switch (n_tok) {
+            case 2: launch_qwen4_mmvf<2>(x, ldx, w, y, ldy, n_out, st); return;
+            case 3: launch_qwen4_mmvf<3>(x, ldx, w, y, ldy, n_out, st); return;
+            case 4: launch_qwen4_mmvf<4>(x, ldx, w, y, ldy, n_out, st); return;
+            case 5: launch_qwen4_mmvf<5>(x, ldx, w, y, ldy, n_out, st); return;
+            case 6: launch_qwen4_mmvf<6>(x, ldx, w, y, ldy, n_out, st); return;
+            case 7: launch_qwen4_mmvf<7>(x, ldx, w, y, ldy, n_out, st); return;
+            case 8: launch_qwen4_mmvf<8>(x, ldx, w, y, ldy, n_out, st); return;
+        }
     }
 #define STRATA_MMVF_M(N)                                                       \
     case N:                                                                    \
@@ -857,6 +1002,10 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const dpct::queue_ptr st = strata::q_of(stream);
+    if (qwen4_mmvf_shape(n_in, n_out, st)) {
+        launch_qwen4_mmvf<1>(x, n_in, w, y, n_out, n_out, st);
+        return;
+    }
 #define STRATA_MMVF_CASE(N)                                                    \
     case N: {                                                                  \
         auto exp_props = sycl::ext::oneapi::experimental::properties{};        \

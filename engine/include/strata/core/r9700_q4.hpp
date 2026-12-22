@@ -4,12 +4,12 @@
 // include/strata/core/r9700_q4.hpp - Per-device Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB discrete)
 // switch for the main `strata` GGUF engine.
 //
-//   STRATA_R9700_Q4 unset     EXACT mode by default, on a card that passes the R9700 guard (r9700-0232, owner decision
-//                             2026-12-15): greedy ids bit-identical to the stock path, measured faster on the R9700.
+//   STRATA_R9700_Q4 unset     FAST mode by default on a card that passes the R9700 guard (0.2.37 flagship default:
+//                             full matrix-core WMMA/QSA/GDN/vhead/Tree+SAM stack, Golden-36 verified).
 //                             Every other card: the guard refuses silently and the stock path runs.
 //   STRATA_R9700_Q4=0         off: the stock path.
-//   STRATA_R9700_Q4=1         fast mode (opt-in; answers may change). With STRATA_R9700_Q4_EXACT=1: exact mode.
-//   STRATA_R9700_Q4_EXACT=1   exact mode (also on its own). STRATA_R9700_Q4_EXACT=0 with STRATA_R9700_Q4 unset: off.
+//   STRATA_R9700_Q4=1         fast mode. With STRATA_R9700_Q4_EXACT=1: exact mode.
+//   STRATA_R9700_Q4_EXACT=1   exact mode (also on its own: greedy ids bit-identical to the stock path). STRATA_R9700_Q4_EXACT=0 with STRATA_R9700_Q4 unset: off.
 // This is the main `strata` engine's switch (this header, r9700_q4_pf.hpp and r9700_q4_draft.hpp all resolve it through
 // r9700_q4_resolve below). strata-q4-lite has its own (src/q4lite/q4_r9700.hpp): off unless STRATA_R9700_Q4=1 there.
 #pragma once
@@ -61,7 +61,7 @@ inline R9700Request r9700_q4_resolve(const char* q, const char* ex) {
         return {(ex_set && r9700_q4_env_truthy(ex)) ? 1 : 2, true};             // =1: fast, + EXACT=1: exact
     }
     if (ex_set) return {r9700_q4_env_truthy(ex) ? 1 : 0, true};                 // EXACT alone: exact (=0: off)
-    return {1, false};                                                          // unset: exact by default
+    return {2, false};                                                          // unset: FAST by default on validated R9700 (0.2.37; STRATA_R9700_Q4_EXACT=1 exact, =0 off)
 }
 inline R9700Request r9700_q4_request() {
     static const R9700Request r = r9700_q4_resolve(std::getenv("STRATA_R9700_Q4"), std::getenv("STRATA_R9700_Q4_EXACT"));

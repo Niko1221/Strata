@@ -44,6 +44,11 @@ import mtp_pack as MTP_PACK  # noqa: E402
 Q8_0_ID = int(gguf.GGMLQuantizationType.Q8_0)
 Q4_0_ID = int(gguf.GGMLQuantizationType.Q4_0)
 IQ4_NL_ID = int(gguf.GGMLQuantizationType.IQ4_NL)
+FLOAT_EXPERT_TYPE_IDS = frozenset({
+    int(gguf.GGMLQuantizationType.F32),
+    int(gguf.GGMLQuantizationType.F16),
+    int(gguf.GGMLQuantizationType.BF16),
+})
 
 
 def _dequant_f32(t, expected_shape: tuple[int, ...]) -> np.ndarray:
@@ -250,6 +255,11 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     src_g_type = int(gate_t.tensor_type)
     src_u_type = int(up_t.tensor_type)
     src_d_type = int(down_t.tensor_type)
+
+    if experts_fmt == "native" and any(t in FLOAT_EXPERT_TYPE_IDS for t in (src_g_type, src_u_type, src_d_type)):
+        # Engine native_expert_supported() rejects unquantized float experts (e.g. Unsloth UD-Q8_K_XL blk.40 BF16 type=30):
+        # quantize float routed experts cleanly to Q8_0 (#4741).
+        experts_fmt = "q8_0"
 
     if experts_fmt == "native":
         if src_g_type != src_u_type:

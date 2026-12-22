@@ -131,7 +131,17 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+// peer_experts.cpp's P2P topology probe runs its CUDA branch on the gfx906 build (STRATA_USE_HIP and __HIPCC__
+// are both undefined there): map the two names it needs onto their HIP equivalents
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
 #define cudaStreamCreateWithPriority hipStreamCreateWithPriority
+// MI50/gfx906 local build: peer_experts.cpp uses these CUDA P2P names; the
+// compat layer had no mapping for them (ROCm 7.2.4).
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery

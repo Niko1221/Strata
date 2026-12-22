@@ -25,6 +25,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 #include <algorithm>
@@ -113,6 +114,13 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
+    /// --lookup-max-t and the B70 KQP lookup windows (STRATA_KQP_B70=1, up to 11 rows): draft() for a window of up to
+    /// kVerifyLongT rows (T may pass max_t()).  When the last accepted row is past max_t() rows, rows 0..a-1 are caught
+    /// up as prefill() does and row a runs as a one-row round, so the drafter's K/V holds every accepted cell and its
+    /// graphs keep max_t() (<= kVerifyNarrowT) rows.  For a <= max_t() - 1 it is draft(min(T, max_t()), ...).
+    bool draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                    float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
@@ -191,12 +199,12 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
-    dpct::experimental::command_graph_exec_ptr step_exec_[9] = {};
+    dpct::experimental::command_graph_exec_ptr step_exec_[strata::kernels::kWindowMaxT + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
-    dpct::experimental::command_graph_exec_ptr round_exec_c_[9] = {};
-    dpct::experimental::command_graph_exec_ptr step_exec_c_[9] = {};
+    dpct::experimental::command_graph_exec_ptr round_exec_c_[strata::kernels::kWindowMaxT + 1] = {};
+    dpct::experimental::command_graph_exec_ptr step_exec_c_[strata::kernels::kWindowMaxT + 1] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -236,23 +244,23 @@ private:
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     dpct::event_ptr ev_chain_ = nullptr;
-    dpct::event_ptr ev_step_[8] =
+    dpct::event_ptr ev_step_[strata::kernels::kWindowMaxT] =
         {}; ///< after each of the first n_early outputs
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
-    int32_t chain_tok_[8] = {};
-    float chain_prob_[8] = {};
+    int32_t chain_tok_[strata::kernels::kWindowMaxT] = {};
+    float chain_prob_[strata::kernels::kWindowMaxT] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     dpct::queue_ptr cs_ = nullptr;   // load() creates it; not the device's queue, which ~MtpDrafter would destroy
-    dpct::experimental::command_graph_exec_ptr prefill_exec_[9] = {};
-    dpct::experimental::command_graph_exec_ptr prefill_dev_exec_[9] = {};
+    dpct::experimental::command_graph_exec_ptr prefill_exec_[strata::kernels::kWindowMaxT + 1] = {};
+    dpct::experimental::command_graph_exec_ptr prefill_dev_exec_[strata::kernels::kWindowMaxT + 1] = {};
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     dpct::queue_ptr side_ =
         &dpct::get_in_order_queue(); // the shared expert's branch of the draft
                                      // graphs (CUDA)
     dpct::event_ptr sh_fork_ = nullptr, sh_join_ = nullptr;
-    dpct::experimental::command_graph_exec_ptr round_exec_[9] = {};
+    dpct::experimental::command_graph_exec_ptr round_exec_[strata::kernels::kWindowMaxT + 1] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

@@ -3,6 +3,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -250,6 +251,38 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_q4 launch");
+}
+
+__global__ void kv_append_q4_indirect_kernel(const QsaAttnPools* __restrict__ pools_d,
+                                             const int32_t* __restrict__ steps, int step_stride,
+                                             const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                             int cur_stride, int kv_heads, int head_dim, int page_size) {
+    const int step_idx = (int) (blockIdx.z >> 1);
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const QsaAttnPools p = pools_d[step_idx];
+    const long long pos = (long long) __ldg(steps + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * cur_stride;
+    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    uint8_t byte;
+    const uint16_t d = q4_group(x, t, byte);
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page >= 0) {
+        uint8_t* dst = const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4);
+        q4_store(dst, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    }
+}
+
+void kv_append_q4_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                           const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                           const QsaShapes& s, void* stream) {
+    if (n_tokens <= 0 || pools_d == nullptr) return;
+    need_256(s, "kv_append_q4_indirect");
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_tokens * 2));
+    kv_append_q4_indirect_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        pools_d, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size);
+    check("kv_append_q4_indirect launch");
 }
 
 }  // namespace strata::kernels

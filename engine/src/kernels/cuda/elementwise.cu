@@ -98,6 +98,32 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     // ~5.7, which the attention then attended to.  `rope_neox_kernel` has had this guard all along.
     if (row >= rows) return;
     float* r = x + row * cols;
+    // Cache x and hoist w loads above warp reduction for common short rows (cols <= 256)
+    if (cols <= 256) {
+        float xv[8];
+        float wv[8];
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) {
+                const float v = r[c];
+                xv[k] = v;
+                wv[k] = w ? w[c] : 1.0f;
+                acc += v * v;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        float inv = 0.0f;
+        if (lane == 0) inv = rsqrtf(acc / (float) cols + eps);
+        inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) r[c] = (w ? xv[k] * wv[k] : xv[k]) * inv;
+        }
+        return;
+    }
     float acc = 0.0f;
     for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
@@ -557,6 +583,22 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
 }
 
+__global__ void doorbell_publish_skip_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                             int n, int k, float* x_out, int32_t* ids_out, uint32_t* seq,
+                                             const uint32_t* skip, uint32_t ring, int fence_after) {
+    const bool skipped = (skip != nullptr && *skip == ring);
+    if (!skipped) {
+        if ((int) threadIdx.x < k) ids_out[threadIdx.x] = ids[threadIdx.x];
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = ring;
+        if (fence_after) __threadfence_system();
+    }
+}
+
 // #649 (HIP, STRATA_DOORBELL_STORE=1): the same publish, but the ring is STORED (the step's own number, known at
 // capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
@@ -595,6 +637,15 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq, doorbell_fence_after());
     check_launch("doorbell_publish_res");
+}
+
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k,
+                           float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                           const uint32_t* skip, uint32_t ring, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_skip: k too large\n"); std::exit(1); }
+    doorbell_publish_skip_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, (int) n, (int) k, x_out, ids_out, d_seq, skip, ring, doorbell_fence_after());
+    check_launch("doorbell_publish_skip");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
@@ -652,6 +703,34 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
     copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(a);
     check_launch("copy_from_mapped_multi");
+}
+
+__global__ void gather_rows_indirect_f32_kernel(const float* const* __restrict__ src_ptrs,
+                                                float* __restrict__ dst,
+                                                int64_t row_floats) {
+    const int r = (int) blockIdx.y;
+    const float* __restrict__ src = src_ptrs[r];
+    float* __restrict__ out = dst + (size_t) r * (size_t) row_floats;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+    if ((row_floats & 3) == 0 && (((uintptr_t) src) & 15) == 0 && (((uintptr_t) out) & 15) == 0) {
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4* d4 = reinterpret_cast<float4*>(out);
+        const int64_t n4 = row_floats >> 2;
+        for (int64_t i = i0; i < n4; i += st) d4[i] = s4[i];
+    } else {
+        for (int64_t i = i0; i < row_floats; i += st) out[i] = src[i];
+    }
+}
+
+void gather_rows_indirect_f32(const float* const* src_ptrs_d, float* dst, int n_rows, int64_t row_floats,
+                              void* stream) {
+    if (n_rows <= 0 || row_floats <= 0) return;
+    const int64_t units = (row_floats & 3) == 0 ? (row_floats >> 2) : row_floats;
+    const unsigned bx = (unsigned) ((units + 255) / 256 < 64 ? (units + 255) / 256 : 64);
+    gather_rows_indirect_f32_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+        src_ptrs_d, dst, row_floats);
+    check_launch("gather_rows_indirect_f32");
 }
 
 void doorbell_ring(uint32_t* d_seq, void* stream) {

@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const PASSIVE_ENGINE_STATUS_MS = 45_000;
 
 export function bundledPython(dir, platform = process.platform) {
   return platform === 'win32' ? join(dir, 'python', 'python.exe') : join(dir, 'python', 'bin', 'python3');
@@ -226,6 +227,12 @@ export function createControl({ control = findControl(), env = process.env, run 
   if (!control) return null;
   const checksInFlight = new Map();
   let lastCheck = Promise.resolve();
+  let passiveEngineSnapshot = null;
+  let passiveEnginePromise = null;
+  const invalidateEngineStatus = () => {
+    passiveEngineSnapshot = null;
+    passiveEnginePromise = null;
+  };
   /* The Control programs this host started and that still run: a quit ends them (killChildren). A download or a pack that a closed app leaves running keeps writing to the disk. */
   const children = new Set();
   const track = child => { children.add(child); child.once?.('close', () => children.delete(child)); child.once?.('error', () => children.delete(child)); };
@@ -282,6 +289,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       control = next;
       this.control = next;
       this.version = next.bundle?.version ?? null;
+      invalidateEngineStatus();
       return true;
     },
     /**
@@ -320,7 +328,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
       const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       const failed = result.json?.results?.find?.(r => r.status === 'failed');
       if (failed) throw Object.assign(new ControlError(failed.error, { exitCode: failed.exit_code ?? result.code, output: result.json }), { code: result.code === 7 && !UPDATE_LOCK_HELD.test(failed.error ?? '') ? 'engine_serving' : result.code === 7 ? 'update_busy' : 'update_failed' });
       throw failure(result, 'The update failed.');
@@ -328,12 +336,12 @@ export function createControl({ control = findControl(), env = process.env, run 
     /** Install an engine package the person downloaded and chose (the offline path): no network; Control checks the package's own signature. */
     async installEngineFile(path, { onEvent = null, signal = null } = {}) {
       const result = await call(['components', 'install-file', path, '--output', 'jsonl'], { timeoutMs: 3600_000, onLine: onEvent ?? (() => {}), signal });
-      if (result.json?.ok) return { ok: true, results: [result.json] };
+      if (result.json?.ok) { invalidateEngineStatus(); return { ok: true, results: [result.json] }; }
       throw failure(result, 'This file could not be installed.');
     },
     async rollbackEngine() {
       const result = await call(['components', 'rollback', '--output', 'json'], { timeoutMs: 120_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be rolled back.');
     },
     /** The engines installed on this computer, by family (`strata components engines`): the one list the Terminal prints too. Reads files only. */
@@ -345,19 +353,39 @@ export function createControl({ control = findControl(), env = process.env, run 
     /** Switch to an installed engine (`strata components use`): nothing is downloaded. `root` is kept for older callers. */
     async useEngine({ family, folder }) {
       const result = await call(['components', 'use', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be switched.');
     },
     /** Delete an installed engine (`strata components remove`); Control refuses the one in use. */
     async removeEngine({ family, folder }) {
       const result = await call(['components', 'remove', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be deleted.');
     },
-    async engine({ backend = null } = {}) {
-      const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
-      if (result.json) return result.json;                  // exit 5 still carries the report and the notice
-      throw failure(result, 'The engine check failed.');
+    /** A passive Windows poll reuses the usable report. Each CLI process has a separate adapter cache. */
+    async engine({ backend = null, passive = false } = {}) {
+      const read = async () => {
+        const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
+        if (result.json) return result.json;                  // exit 5 still carries the report and the notice
+        throw failure(result, 'The engine check failed.');
+      };
+      if (!passive || backend) {
+        if (!backend) invalidateEngineStatus();
+        return read();
+      }
+      if (passiveEngineSnapshot && now() - passiveEngineSnapshot.at < PASSIVE_ENGINE_STATUS_MS) {
+        return passiveEngineSnapshot.value;
+      }
+      passiveEngineSnapshot = null;
+      if (passiveEnginePromise) return passiveEnginePromise;
+      const pending = read().then(value => {
+        if (passiveEnginePromise === pending && value.usable) passiveEngineSnapshot = { value, at: now() };
+        return value;
+      }).finally(() => {
+        if (passiveEnginePromise === pending) passiveEnginePromise = null;
+      });
+      passiveEnginePromise = pending;
+      return pending;
     },
     async installedModels({ installDir = null } = {}) {
       const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: 60_000 });
