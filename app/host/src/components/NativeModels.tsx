@@ -89,11 +89,18 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // #7014: opened from a picker row (#/models/<id>): that version is selected once per link, never again over what the person picks afterwards.
     const location = useLocation(), openedFor = useRef('');
     useEffect(() => {
+        if (location.route === 'models' && location.param === MUSE_GLIMMER_FAMILY) {
+            if (museOptions.length && openedFor.current !== MUSE_GLIMMER_FAMILY) {
+                openedFor.current = MUSE_GLIMMER_FAMILY;
+                setFamily(MUSE_GLIMMER_FAMILY); setSize('');
+            }
+            return;
+        }
         const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
         if (!wanted || openedFor.current === wanted.id) return;
         openedFor.current = wanted.id;
         setFamily(wanted.family); setSize(wanted.id);
-    }, [location.route, location.param, families.length]);
+    }, [location.route, location.param, families.length, museOptions.length]);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isMuse = !!museOptions.length && selectedFamily?.family === MUSE_GLIMMER_FAMILY;
     const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);        // Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air: a native program, none of the Flash-Next options

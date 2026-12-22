@@ -1,8 +1,10 @@
+import { api } from '../lib/client';
+import { MUSE_GLIMMER_FAMILY } from '../lib/native-catalog';
 import { useMuseChat, museTitle, phaseName, museControl, museText } from '../lib/muse-run';
 import { tr } from '../lib/i18n';
 import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { modelFamilyIcon } from '../lib/model-icons';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
 import { Bar, Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { go, useLifecycle, loadVariant, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
@@ -30,6 +32,16 @@ export function ChatModelPicker() {
     const running = library?.variants.find(v => v.id === library.loaded);
     const version = library?.variants.find(v => v.id === selected);
     const [apiTab, setApiTab] = useState(!!remote);
+    const [museAvailable, setMuseAvailable] = useState<boolean | null>(null);
+    const discoverMuse = open && !apiTab && !resident && !!native;
+    useEffect(() => {
+        if (!discoverMuse) return;
+        const request = new AbortController();
+        api.get<string[]>('/api/benchmarks/muse', request.signal).then(keys => {
+            if (!request.signal.aborted) setMuseAvailable(keys.length > 0);
+        }).catch(() => { if (!request.signal.aborted) setMuseAvailable(false); });
+        return () => { request.abort(); setMuseAvailable(null); };
+    }, [discoverMuse]);
     const current = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready');
     const backend = engine?.expert?.find(field => field.id === 'runtime.backend')?.value;
     const explicitBackend = offersExternalBackends(engine) && (backend === 'PrismML' || backend === 'TurboQuant');
@@ -104,6 +116,10 @@ export function ChatModelPicker() {
         <button className="menu__item" role="menuitemradio" aria-checked={apiTab} onClick={() => setApiTab(true)}>API{apiTab && <Icon name="check"/>}</button>
       </div>
       {!apiTab ? <>
+      {!resident && museAvailable && <button role="menuitem" className="menu__item" disabled={pending}
+        onClick={() => { setOpen(false); go('models', MUSE_GLIMMER_FAMILY); }}>
+        <Icon name="models"/><span>Muse-Glimmer<small>{museText('GPU設定と読み込み', 'GPU settings and load')}</small></span>
+      </button>}
       {native?.instances.filter(i => i.status !== 'error').map(i => <button key={i.id} className="menu__item" role="menuitemradio" aria-checked={!remote && current?.id === i.id} disabled={busy || i.external || i.status !== 'ready'} onClick={() => void chooseNative(i.model, i.id)}>
         <Icon name="models"/><span>{i.label}{i.custom && <span className="version-tag version-tag--custom">{tr('Custom')}</span>}<small>{i.gpus.map(g => `GPU ${g + 1}`).join(' + ') || tr('Automatic GPU')}</small></span>
       </button>)}
@@ -112,7 +128,7 @@ export function ChatModelPicker() {
             if (native?.servingPolicies?.[m.model] || native?.served?.some(item => item.id === m.model)) void chooseNative(m.model);
             else { setOpen(false); go('models', m.model); }
         }}><span><strong>{pickerNativeName(m)}</strong><small>{m.custom && `${tr('Custom')} · `}{tr('Downloaded')}</small></span></button>)}
-      {tr(!native?.instances.some(i => i.status !== 'error') && !groups.length && !installedNative.length ? <p className="model-picker-empty">{tr("No local models downloaded yet.")}</p> : null)}
+      {tr(!resident && (!native || museAvailable === false) && !native?.instances.some(i => i.status !== 'error') && !groups.length && !installedNative.length ? <p className="model-picker-empty">{tr("No local models downloaded yet.")}</p> : null)}
       {tr(groups.map(({ family, versions }, index) => {
                 const main = versions[0], state = pickerVersionState(main, library!.loaded);
                 const others = versions.slice(1), isExpanded = expanded.includes(family), id = `${groupsId}-${index}`;
