@@ -26,7 +26,6 @@
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -900,35 +899,35 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            queue_.clear();
+            queued_.reset();
         }
         cv_.notify_all();
         th_.join();
     }
     void push(Item&& it) {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return queue_.empty() || stop_; });
+        cv_.wait(lk, [&] { return !queued_ || stop_; });
         if (stop_) return;
-        queue_.push_back(std::move(it));
+        queued_.emplace(std::move(it));
         cv_.notify_all();
     }
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+        cv_.wait(lk, [&] { return (!queued_ && !busy_) || stop_; });
     }
     /// Waits until the queue is drained and no write is in flight, or `deadline` passes.
     /// Returns true only when idle before `deadline`.
     bool wait_idle_until(std::chrono::steady_clock::time_point deadline) {
         std::unique_lock<std::mutex> lk(mu_);
-        return cv_.wait_until(lk, deadline, [&] { return (queue_.empty() && !busy_) || stop_; }) &&
-               queue_.empty() && !busy_;
+        return cv_.wait_until(lk, deadline, [&] { return (!queued_ && !busy_) || stop_; }) &&
+               !queued_ && !busy_;
     }
-    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return !queued_ && !busy_; }
     /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
     /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
     bool wait_done() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        cv_.wait(lk, [&] { return !done_.empty() || (!queued_ && !busy_) || stop_; });
         return !done_.empty();
     }
     /// the written ones, to free or reuse on this thread
@@ -942,8 +941,8 @@ public:
     std::vector<Item> take_queued() {
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<Item> out;
-        for (auto& q : queue_) out.push_back(std::move(q));
-        queue_.clear();
+        if (queued_) out.push_back(std::move(*queued_));
+        queued_.reset();
         cv_.notify_all();
         return out;
     }
@@ -952,7 +951,7 @@ public:
     template <class F>
     void for_each_held(F f) const {
         std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& q : queue_) f(q);
+        if (queued_) f(*queued_);
         if (inflight_) f(*inflight_);
         for (const auto& d : done_) f(d.item);
     }
@@ -961,10 +960,10 @@ private:
     void run() {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            cv_.wait(lk, [&] { return stop_ || queued_.has_value(); });
             if (stop_) return;
-            inflight_.emplace(std::move(queue_.front()));
-            queue_.pop_front();
+            inflight_.emplace(std::move(*queued_));
+            queued_.reset();
             busy_ = true;
             cv_.notify_all();   // (a push waiting for room)
             lk.unlock();
@@ -981,7 +980,7 @@ private:
     std::function<void()> on_start_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<Item> queue_;
+    std::optional<Item> queued_;   // one pending write, no allocation when taking an eviction
     std::optional<Item> inflight_;
     std::vector<Done> done_;
     bool busy_ = false, stop_ = false;
