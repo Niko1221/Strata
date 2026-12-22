@@ -14,6 +14,26 @@ export const NEMOCHONK_ARCH = 'nemochonk';
 export const NEMOCHONK_FAMILY = 'nemochonk';
 /** The two builds (nemochonk_family.BUILDS). */
 export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
+/** GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
+export const NEMOCHONK_GSQRCO_MODELS = Object.freeze(['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
+export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_MODELS, ...NEMOCHONK_GSQRCO_MODELS]);
+export const NEMOCHONK_GSQRCO_RELEASED = false;
+export const NEMOCHONK_GSQRCO_FILES = Object.freeze({
+  'GSQ-2.75': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf',
+  'GSQ-3.0': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf',
+  'GSQ-3.25': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf',
+});
+export const NEMOCHONK_GSQRCO_SIZES = Object.freeze({
+  'GSQ-2.75': 34_051_706_368,
+  'GSQ-3.0': 37_009_231_360,
+  'GSQ-3.25': 39_965_122_048,
+});
+/** True when `path` names one of the GSQ-RCO GGUF builds that run on the unified ncx runtime (not a companion or legacy community GGUF). */
+export const isNemochonkGsqrcoPath = path => {
+  const base = String(path ?? '').replace(/\\/g, '/').split('/').pop().toLowerCase();
+  if (!base.endsWith('.gguf') || base.startsWith('mtp-') || base.startsWith('mmproj-')) return false;
+  return Object.values(NEMOCHONK_GSQRCO_FILES).some(f => f.toLowerCase() === base) || (base.startsWith('nemochonk') && base.includes('gsq-rco'));
+};
 export const NEMOCHONK_TITLE = 'NemoChonk-Nano-95B-A7B';
 export const NEMOCHONK_COMPONENT = 'strata-nemochonk';
 /** The run config's keys for the two shards (nemochonk_family.DMTP5_CONFIG_KEY / VISION_CONFIG_KEY). */
@@ -101,10 +121,11 @@ export function nemochonkVisionPatch(word, card) {
   if (word === 'yes') return { [NEMOCHONK_VISION_DEVICE_KEY]: nemochonkVisionDevice(card, null) };
   return {};
 }
-/** A run config of one of Strata's own packs (`--model X.strata`: the ncx engine reads `--vision FILE --vision-mode cpu|gpu`) as against a community GGUF (the PR engine's `--mmproj FILE`). */
+/** A run config of one of Strata's own `.strata` packs or GSQ-RCO `.gguf` builds (both run on the unified ncx engine with `--vision FILE --vision-mode cpu|gpu`) as against a legacy community GGUF (the PR engine's `--mmproj FILE`). */
 export const nemochonkIsPack = config => {
   const args = (Array.isArray(config?.args) ? config.args : []).map(String), at = args.indexOf('--model');
-  return at >= 0 && at + 1 < args.length && /\.strata$/i.test(args[at + 1]);
+  if (at < 0 || at + 1 >= args.length) return false;
+  return /\.strata$/i.test(args[at + 1]) || isNemochonkGsqrcoPath(args[at + 1]);
 };
 /** The picture-reader flags for a shard file: a pack gets `--vision FILE --vision-mode cpu|gpu`, a GGUF `--mmproj FILE`. */
 export const nemochonkPictureArgs = (config, file, device) => nemochonkIsPack(config) ? ['--vision', String(file), ...(device === 'cpu' || device === 'gpu' ? ['--vision-mode', device] : [])] : ['--mmproj', String(file)];

@@ -6,6 +6,17 @@
  */
 export const NEMOCHONK_FAMILY_ID = 'nemochonk';
 
+/** GSQ-RCO GGUF builds (unified ncx runtime; single metadata mirror of terminal/strata_control/nemochonk_family.py). */
+export const NEMOCHONK_GSQRCO_MODELS = ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25'] as const;
+export const NEMOCHONK_GSQRCO_RELEASED = false;
+export const NEMOCHONK_GSQRCO_META = {
+  'GSQ-2.75': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf', bytes: 34_051_706_368, gib: 31.71, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86 },
+  'GSQ-3.0': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf', bytes: 37_009_231_360, gib: 34.47, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49 },
+  'GSQ-3.25': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf', bytes: 39_965_122_048, gib: 37.22, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16 },
+} as const;
+export const isNemochonkGsqrcoModel = (model: string | null | undefined): boolean =>
+  !!model && (NEMOCHONK_GSQRCO_MODELS as readonly string[]).includes(model);
+
 export const NEMOCHONK_ROW_KEYS = [
   'tier', 'tier_word', 'placement', 'mode', 'words', 'recommended', 'unified', 'context', 'warnings', 'feasible', 'need_more_gb', 'vision', 'dmtp5', 'kv', 'elastic', 'resident_pct',
   'backend', 'mac', 'no_card', 'cards', 'shipped', 'backend_words', 'vision_words', 'vision_device', 'vision_ram_gib', 'drafting_words',

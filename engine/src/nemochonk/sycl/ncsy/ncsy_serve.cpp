@@ -279,7 +279,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
             float ro_a[3];
             if (use_spec_req) {
-                for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
+                for (int s = 0; s < 3; ++s) ro_a[s] = e.hc_read("wide_residual_readout.read_logit", s);
             }
             const bool pp_borrowed = e.pp_borrow_begin(n - reused);
             int o = reused;
