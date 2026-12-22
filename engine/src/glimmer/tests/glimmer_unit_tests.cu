@@ -4429,6 +4429,87 @@ static void test_batch_sync_consolidate_parity() {
     check_zero_ulp_bits(d_ref.download(), d_got.download(), "batch_sync_consolidate per_row_penalties");
     std::printf("[PASS] test_batch_sync_consolidate_parity (0-ULP bit-exact)\n");
 }
+
+static void test_nvfp4_fast_deq_zero_ulp(const cudaDeviceProp& prop) {
+    if (!nvfp4lt::available(prop.major, prop.minor)) {
+        std::printf("[SKIP] test_nvfp4_fast_deq_zero_ulp (requires sm_120/sm_121 + CUDA 12.8+)\n");
+        return;
+    }
+    const int qtypes[] = {12, 18}; // Q4_K, IQ3_XXS
+    const int Ns[] = {16, 144, 512};
+    const int Ks[] = {256, 6656};
+    SplitMix64 rng(0x4f504431ULL);
+
+    for (int qt : qtypes) {
+        const size_t blk_bytes = (qt == 12) ? 144u : 98u;
+        for (int K : Ks) {
+            const size_t rb = nvfp4lt::detail::row_bytes_for_qtype(qt, K);
+            CHECK_TRUE(rb > 0u, "row_bytes_for_qtype returned 0 for qt=" + std::to_string(qt) +
+                                    " K=" + std::to_string(K));
+            const int nb16 = K >> 4;
+            const int kb16_pad = (nb16 + 3) & ~3;
+            for (int N : Ns) {
+                const int rows_pad = (N + 127) & ~127;
+                const size_t wbytes = static_cast<size_t>(N) * rb;
+                const size_t fp4_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 1);
+                const size_t sf_bytes = static_cast<size_t>(rows_pad) * static_cast<size_t>(kb16_pad);
+
+                std::vector<uint8_t> hw(wbytes);
+                for (uint8_t& b : hw) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+                const uint16_t d_pool[] = {0x2800u, 0x2C00u, 0x3400u, 0x1800u, 0x0000u, 0x7E00u};
+                size_t blk_idx = 0;
+                for (size_t off = 0; off < wbytes; off += blk_bytes, ++blk_idx) {
+                    const uint16_t d = (blk_idx < 6u) ? d_pool[blk_idx] : d_pool[blk_idx & 3u];
+                    std::memcpy(hw.data() + off, &d, 2);
+                    if (qt == 12) {
+                        const uint16_t dm = (blk_idx == 4u) ? 0x0000u : d_pool[(blk_idx + 1u) & 3u];
+                        std::memcpy(hw.data() + off + 2, &dm, 2);
+                    }
+                }
+
+                DeviceBuf<uint8_t> dw(wbytes);
+                dw.upload(hw);
+                DeviceBuf<uint8_t> ref_fp4(fp4_bytes), got_fp4(fp4_bytes);
+                DeviceBuf<uint8_t> ref_sf(sf_bytes), got_sf(sf_bytes);
+                GLIMMER_CUDA_CHECK(cudaMemset(ref_fp4.ptr, 0xA5, fp4_bytes));
+                GLIMMER_CUDA_CHECK(cudaMemset(got_fp4.ptr, 0xA5, fp4_bytes));
+                GLIMMER_CUDA_CHECK(cudaMemset(ref_sf.ptr, 0xA5, sf_bytes));
+                GLIMMER_CUDA_CHECK(cudaMemset(got_sf.ptr, 0xA5, sf_bytes));
+
+                CHECK_TRUE(nvfp4lt::dequant_tile_to_nvfp4_lt(qt, dw.ptr, 0, N, K, ref_fp4.ptr, ref_sf.ptr, nullptr, false),
+                           "dequant_tile_to_nvfp4_lt baseline failed qt=" + std::to_string(qt) +
+                               " N=" + std::to_string(N) + " K=" + std::to_string(K));
+                CHECK_TRUE(nvfp4lt::dequant_tile_to_nvfp4_lt(qt, dw.ptr, 0, N, K, got_fp4.ptr, got_sf.ptr, nullptr, true),
+                           "dequant_tile_to_nvfp4_lt fast failed qt=" + std::to_string(qt) +
+                               " N=" + std::to_string(N) + " K=" + std::to_string(K));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+                const auto h_ref_fp4 = ref_fp4.download();
+                const auto h_got_fp4 = got_fp4.download();
+                const auto h_ref_sf = ref_sf.download();
+                const auto h_got_sf = got_sf.download();
+
+                const std::string tag = "qt=" + std::to_string(qt) + " N=" + std::to_string(N) +
+                                        " K=" + std::to_string(K);
+                CHECK_EQ(h_ref_fp4.size(), h_got_fp4.size(), "nvfp4_fast_deq fp4 size " + tag);
+                for (size_t i = 0; i < h_ref_fp4.size(); ++i) {
+                    if (h_ref_fp4[i] != h_got_fp4[i]) {
+                        CHECK_EQ(static_cast<int>(h_ref_fp4[i]), static_cast<int>(h_got_fp4[i]),
+                                 "nvfp4_fast_deq fp4 mismatch " + tag + " byte=" + std::to_string(i));
+                    }
+                }
+                CHECK_EQ(h_ref_sf.size(), h_got_sf.size(), "nvfp4_fast_deq sf size " + tag);
+                for (size_t i = 0; i < h_ref_sf.size(); ++i) {
+                    if (h_ref_sf[i] != h_got_sf[i]) {
+                        CHECK_EQ(static_cast<int>(h_ref_sf[i]), static_cast<int>(h_got_sf[i]),
+                                 "nvfp4_fast_deq sf mismatch " + tag + " byte=" + std::to_string(i));
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_nvfp4_fast_deq_zero_ulp (Q4_K+IQ3_XXS N=16/144/512 K=256/6656 0-ULP bit-exact)\n");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4482,6 +4563,7 @@ int main(int argc, char** argv) {
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
+        run_if("test_nvfp4_fast_deq_zero_ulp", [&]() { test_nvfp4_fast_deq_zero_ulp(prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

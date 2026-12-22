@@ -1101,6 +1101,7 @@ struct GlimmerEngine::Impl {
     bool disable_tc16 = false;
     bool use_q4k_group_repack = false;
     bool use_kvq_tc_split = false;
+    bool use_nvfp4_fast_deq = false;
     bool use_batch_sync_consolidate = false;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
@@ -1486,6 +1487,8 @@ struct GlimmerEngine::Impl {
                                std::atoi(std::getenv("GLIMMER_Q4K_GROUP_REPACK")) != 0),
           use_kvq_tc_split(std::getenv("GLIMMER_KVQ_TC_SPLIT") != nullptr &&
                            std::atoi(std::getenv("GLIMMER_KVQ_TC_SPLIT")) != 0),
+          use_nvfp4_fast_deq(std::getenv("GLIMMER_NVFP4_FAST_DEQ") != nullptr &&
+                             std::atoi(std::getenv("GLIMMER_NVFP4_FAST_DEQ")) != 0),
           use_batch_sync_consolidate(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE") != nullptr &&
                                      std::atoi(std::getenv("GLIMMER_BATCH_SYNC_CONSOLIDATE")) != 0),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
@@ -3103,7 +3106,7 @@ struct GlimmerEngine::Impl {
                             qt, mat.d_ptr, nvfp4_s, a_nvfp4, w.mxfp8_act_sf,
                             y_f32, T, N, K, w.tile_deq_buf, w.tile_deq_panel_bytes,
                             w.stream, w.nvfp4_act_has_dyn_scale ? w.d_act_scale : nullptr,
-                            w.tile_deq_pool_bytes)) {
+                            w.tile_deq_pool_bytes, use_nvfp4_fast_deq)) {
                 return;
             }
         }
