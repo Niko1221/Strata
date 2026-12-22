@@ -54,3 +54,23 @@ cache_paths = [
   "engine/include/strata/core",
   "terminal/setup.py",
 ]
+
+[[validators]]
+id = "hc-soa128-contract"
+track_id = "strata-engine"
+claim = "In-place HC SoA128 repack kernels preserve locked 0-ULP FMA order, wide-kernel rejection guards, tc_mode guards, and gr_parity coverage."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Audit engine/src/kernels/cuda/fused_gr.cu and engine/src/kernels/gr_parity.cpp for SoA128 contract invariants"
+command = "python3 tools/validators/hc_soa128_contract_gate.py --repo ."
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.2
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/hc_soa128_contract_gate.py",
+  "engine/src/kernels/cuda/fused_gr.cu",
+  "engine/src/kernels/gr_parity.cpp",
+]
