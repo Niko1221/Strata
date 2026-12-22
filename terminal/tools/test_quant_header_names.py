@@ -35,7 +35,9 @@ class QuantHeaderNames(unittest.TestCase):
         rt = (ROOT.parent / "engine" / "metal" / "src" / "mtl_rt.mm").read_text(encoding="utf-8")
         self.assertIn('resource2("STRATA_GGML_COMMON", "strata-quant-common.h", "ggml-common.h", STRATA_GGML_COMMON_DEFAULT)', rt)
         cm = (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn("${STRATA_ROOT}/include/strata/quant/strata-quant-common.h", cm)
+        # the fork's Metal build takes the quant header from the vendored third_party/strata-ggml tree (upstream 0.2.17 intake);
+        # include/strata/quant/strata-quant-common.h stays the generated original (gen_quant_header.py)
+        self.assertIn("${STRATA_ROOT}/third_party/strata-ggml/strata-quant-common.h", cm)
 
     def test_the_repo_mac_qwen_package_script_stages_the_real_header_under_both_names(self):
         """packaging/mac/build_engine.sh is the repo version of the release scripts' Mac stage (rel213/scripts/mac_rel213.sh copied third_party/ggml/ggml-common.h,

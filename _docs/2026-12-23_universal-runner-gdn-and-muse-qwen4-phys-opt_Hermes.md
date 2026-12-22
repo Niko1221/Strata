@@ -86,5 +86,14 @@
 - `C:\Strata\universal-build\universal_gguf\strata-universal.exe` — 純ネイティブCPU universal runner（本ログ §1 の修正済み）
 - `C:\Strata\universal-tools\` — ポータブル GCC/CMake/Ninja（再利用可）
 - `C:\Strata\universal-tools\muse_ab.py` / `muse_ab_results.json` — Muse A/B計測ドライバと結果
-- 修正済みソース（未コミット）: `engine/src/universal_gguf/{universal_config.hpp, universal_cpu.hpp, universal_main.cpp}`
-- 変更なし確認: 他エンジン（muse_glimmer/qwen35/q4lite等）には一切触れていない
+- 修正済みソース: `engine/src/universal_gguf/{universal_config.hpp, universal_cpu.hpp, universal_main.cpp}`（v0.13.5リリースコミットに収録済み）
+- 変更なし確認: 他エンジンの既定経路（muse_glimmer/qwen35/q4lite等）には一切触れていない
+
+## 6. v0.13.5 リリース完了（2026-12-23 05:00頃）
+
+- **コミット**: `b67903fd4`（元59f56a5acから大型exe4個をamend除外 - GitHub 100MB制限でpre-receive拒否のため。50MB超blob再走査0件）
+- **push**: `main: 6043358cb → b67903fd4` ✅ / **タグ**: `v0.13.5`（注釈付き）✅
+- **リモート検証**: remote main = remote tag^{} = local HEAD = `b67903fd49f748efe8fb8e5a0cd80910bf9d9dd2` 完全一致 ✅
+- **GitHubリリース**: id 493559149, https://github.com/zapabob/Strata/releases/tag/v0.13.5 ✅
+- **統合ビルド**: muse-opt-build（MSVC 14.44.35207 @ C:\Strata\Dev\VS + SDK @ C:\Strata\Dev\sdk + CUDA 13.5, arch 86;120）を unified-env.cmd 経由で再構成・ビルド。ターゲット: strata / strata-dsv41 / strata-universal / strata-glimmer / strata-muse-glimmer
+- **DSV4.1パッケージ復旧**: 公式v0.2.38はDSV4.1廃止 → フォーク v0.12.5 の Strata-DSV41-ZeroGGML-windows-x64-cuda135.zip を install\engine-dsv41\ に展開・--version 検証済み（arch 86;120a）

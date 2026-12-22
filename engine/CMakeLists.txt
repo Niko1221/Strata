@@ -1588,7 +1588,11 @@ endif()
 # muse-glimmer file (STRATA_HAVE_MUSE_GLIMMER), so the family ships in the one engine binary; the
 # standalone strata-muse-glimmer stays as the module's own development executable.
 # ================================================================================================
-option(STRATA_BUILD_MUSE_GLIMMER "Build the Muse-Glimmer (muse-glimmer) reference module and its runner" ON)
+include(CMakeDependentOption)
+# CUDA-dependent default: the muse-glimmer runner links the CUDA-only muse_glimmer_gpu.cu, so on a CPU-only host
+# (cmake-cpu presets, the CI check) the default must resolve OFF — an ON default here used to leak through the later
+# STRATA_BUILD_GLIMMER alias and FATAL_ERROR every non-CUDA configure ("requires native NVIDIA CUDA").
+cmake_dependent_option(STRATA_BUILD_MUSE_GLIMMER "Build the Muse-Glimmer (muse-glimmer) reference module and its runner" ON "STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906" OFF)
 if(STRATA_BUILD_MUSE_GLIMMER AND TARGET strata_quant)
   add_library(strata_muse_glimmer STATIC src/muse_glimmer/muse_glimmer_main.cpp)
   target_include_directories(strata_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer)

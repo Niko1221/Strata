@@ -9,7 +9,7 @@
 # pinned ggml-cuda headers into the build tree: copies of ggml.h, mmq.cuh, mmq-load-tiles.cuh and the mmq-config-*.cuh with
 # the trellis types added the way IQ2_XS is handled (same Q8_0_16 tile layout, same dot kernels, same configs - the fork's
 # own numbers for them are copies of IQ2_XS's), plus tq.cuh / tq-mmq-tiles.cuh from third_party/strata-ggml/ggml/src/ggml-cuda-tq and the template
-# instances.  Only the strata_mmq target sees the overlay (it comes first on its include path); every other type's
+# Only the MMQ-era build saw the overlay (it came first on its include path); every other type's
 # instances are compiled from the untouched pinned files, and the additions are additive (identity gate: Q2_0, IQ3_XXS).
 #
 # Every edit is anchored on pinned text; if an anchor is missing (another llama.cpp), the script says so and the trellis

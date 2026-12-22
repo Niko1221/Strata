@@ -15,7 +15,7 @@ class Gfx906CMake(unittest.TestCase):
     def test_qwen35_is_not_built_for_gfx906(self):
         # q36_engine.cu calls cublasSgemm / cublasGemmStridedBatchedEx, which the wave64 compat layer does not map; main() guards every use
         # with STRATA_HAVE_QWEN35, so leaving the library out gives a gfx906 build that links
-        block = re.search(r"if\(NOT STRATA_HIP_GFX906\)\n  add_library\(strata_qwen35.*?target_compile_definitions\(strata PRIVATE STRATA_HAVE_QWEN35=1\)\n  endif\(\)", TEXT, re.S)
+        block = re.search(r"if\(NOT STRATA_HIP_GFX906\)\n(?:\s*#[^\n]*\n)*\s*add_library\(strata_qwen35.*?target_compile_definitions\(strata PRIVATE STRATA_HAVE_QWEN35=1\)\n  endif\(\)", TEXT, re.S)
         self.assertIsNotNone(block)
         self.assertIn("add_executable(strata-q36 ", block.group(0))
         self.assertIn("target_link_libraries(strata PRIVATE strata_qwen35)", block.group(0))
