@@ -227,10 +227,11 @@ public:
         int32_t* out_ids,
         float* out_cand_q,
         int32_t anchor_id,
-        const uint8_t* cand_cnt = nullptr) const noexcept {
-        cpu_dflash_selector_chain15<CandT>(
+        const uint8_t* cand_cnt = nullptr,
+        int n_steps = 15) const noexcept {
+        cpu_dflash_selector_chain<CandT>(
             pred_, succ_, cand, gate, out_ids, out_cand_q,
-            anchor_id, rank_, vocab_, cand_cnt);
+            anchor_id, rank_, vocab_, cand_cnt, n_steps);
     }
 
 private:

@@ -2269,6 +2269,8 @@ inline bool gemm_bf16(
         detail::k_hip_dense_gemv_w32<2, 4><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
     } else if (M <= 8) {
         detail::k_hip_dense_gemv_w32<2, 8><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
+    } else if (M <= 16) {
+        detail::k_hip_dense_gemv_w32<2, 16><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
     } else {
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
         detail::k_hip_dense_tiled_gemm<2><<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
@@ -2302,6 +2304,8 @@ inline bool gemm_f16(
         detail::k_hip_dense_gemv_w32<1, 4><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
     } else if (M <= 8) {
         detail::k_hip_dense_gemv_w32<1, 8><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
+    } else if (M <= 16) {
+        detail::k_hip_dense_gemv_w32<1, 16><<<static_cast<unsigned>((N + 3) / 4), 128, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
     } else {
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
         detail::k_hip_dense_tiled_gemm<1><<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, alpha);
