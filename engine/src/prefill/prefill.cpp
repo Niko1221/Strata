@@ -4713,7 +4713,7 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             const bool no_pf_share = std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr &&
                                      std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1';
-            const bool rx7900 = strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx7900Xt;
+            const bool rx7900 = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(dev));
             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
             if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {

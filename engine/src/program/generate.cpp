@@ -5616,7 +5616,9 @@ int main(int argc, char** argv) {
             set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
             set_rdna23_env("STRATA_B6_MMVQ_ROWS", "1", rdna23_user_env.b6_mmvq_rows);
             set_rdna23_env("STRATA_MTP_HIP_PRIO", "1", rdna23_user_env.mtp_hip_prio);
-            set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
+            // #10746: STRATA_FUSE_WAIT=1 regresses decode ~15% on gfx1100 (RX 7900 XT/GRE); keep it off on Navi 31.
+            if (strata::core::rdna23_is_navi22(card))
+                set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
             set_rdna23_env("STRATA_FUSE_HITS", "1", rdna23_user_env.fuse_hits);
             set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
             set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
@@ -5667,7 +5669,7 @@ int main(int argc, char** argv) {
                     set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
                     set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
                 }
-            } else if (card == strata::core::Rdna23Card::Rx7900Xt) {
+            } else if (strata::core::rdna23_is_navi31(card)) {
                 set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                 if (!strata::core::rdna23_exact()) {
                     set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
@@ -12158,10 +12160,20 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // #10791: discrete Linux HIP cards allocate HIP graphs + rocBLAS/hipBLASLt workspaces after the expert cache
+        // (~400-650 MiB on gfx12/RDNA4); pricing at least 512 MiB keeps the requested --vram-reserve-mib honest for Wayland/amdgpu.
+        if (!uma_clamped && !wddm_discrete && spill_discrete_gpu() && !strata::qwen_defaults_026())
+            late_mib = std::max<int64_t>(late_mib, int64_t{512});
+#endif
         // Streamed KV in --batch mode creates per-slot QSA stream_opt graph nodes; reserve modest
         // extra graph-instantiate headroom so tight cards never OOM on verify batch graph capture.
         if (o.kv_resident > 0 && o.batch >= 2)
             late_mib += std::min<int64_t>((int64_t) o.batch * 16, 256);
+        // #10669: leave elastic KV growth headroom in --expert-cache auto so the first decode-time
+        // VMM expansion does not hit 0 MiB free VRAM under WDDM.
+        if (slot_kv_elastic && o.batch >= 2)
+            late_mib += std::min<int64_t>((int64_t) o.batch * 128, 512);
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         g_cache_free_before_sizing_mib.store((int64_t) (free_b >> 20));
@@ -23955,16 +23967,46 @@ int main(int argc, char** argv) {
                 }
             }
             if ((slot_kv_elastic || slot_gdn_elastic) && !in_prompt_read) {
+                bool dropped_any = false;
                 for (int a = 0; a < A; ++a) {
                     const int b = active[a];
-                    if (slot_gdn_elastic && !ensure_slot_gdn(b, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
+                    std::string skv_err;
+                    const bool gdn_fail = slot_gdn_elastic && !ensure_slot_gdn(b, skv_err);
+                    const bool kv_fail = !gdn_fail && slot_kv_elastic && !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, skv_err);
+                    if (gdn_fail || kv_fail) {
+                        // #10669: decode-time elastic KV/GDN expansion OOM must abort only the failing slot
+                        // rather than printing ERR and terminating the engine process.
+                        BSlot& vsl = bs[(size_t) b];
+                        const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
+                        std::fprintf(stderr, "strata batch: %s; ending slot %d (%lld tokens generated) cleanly so the engine keeps serving\n",
+                                     skv_err.c_str(), b, (long long) vsl.produced);
+                        std::printf("BDONE %d %lld length %.1f%s\n", b, (long long) vsl.produced, vms,
+                                    strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
+                        std::fflush(stdout);
+                        if (batch_sfx_on && pending_lookup[(size_t) b].id) {
+                            slot_control[(size_t) b].cancel(pending_lookup[(size_t) b]);
+                            pending_lookup[(size_t) b] = {};
+                        }
+                        vsl.active = false;
+                        vsl.cached = false;
+                        vsl.partial = false;
+                        vsl.commit_pending = false;
+                        vsl.shared_kv_release_pending = false;
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
+                        vsl.checks.clear();
+                        if (slot_kv_elastic) shrink_slot_kv(b, slot_kv_init);
+                        if (slot_gdn_elastic) shrink_slot_gdn(b);
+                        dropped_any = true;
                     }
-                    if (slot_kv_elastic && !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
-                    }
+                }
+                if (dropped_any) {
+                    bool any_left = false;
+                    for (const BSlot& sl : bs) if (sl.active) { any_left = true; break; }
+                    if (!any_left) return true;
+                    next_slot = saved_next_slot;
+                    strata::core::progress().busy.store(was_busy);
+                    goto retry_batch_df2;
                 }
             }
             const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
