@@ -112,23 +112,39 @@ int main() {
         cpu::set_pool_cores({topo.host_core, topo.worker_cores[0]});
         int pfd[2] = {-1, -1};
         std::string err_out;
-        if (pipe(pfd) == 0) {
+        const bool pipe_ok = (pipe(pfd) == 0);
+        expect(pipe_ok, "macOS host-in-list: stderr capture pipe setup");
+        if (pipe_ok) {
             std::fflush(stderr);
             const int saved = dup(STDERR_FILENO);
-            dup2(pfd[1], STDERR_FILENO);
-            close(pfd[1]);
-            {
-                cpu::ExpertPool host_list(0, true, true);
-                expect(host_list.workers() == 2, "macOS host-in-list: two workers");
+            const bool dup_ok = (saved >= 0);
+            expect(dup_ok, "macOS host-in-list: save stderr fd");
+            bool redirected = false;
+            if (dup_ok) {
+                redirected = (dup2(pfd[1], STDERR_FILENO) >= 0);
+                expect(redirected, "macOS host-in-list: redirect stderr");
             }
-            std::fflush(stderr);
-            dup2(saved, STDERR_FILENO);
-            close(saved);
-            char buf[512];
-            for (ssize_t r; (r = read(pfd[0], buf, sizeof buf)) > 0;) err_out.append(buf, (size_t) r);
+            close(pfd[1]);
+            pfd[1] = -1;
+            if (redirected) {
+                {
+                    cpu::ExpertPool host_list(0, true, true);
+                    expect(host_list.workers() == 2, "macOS host-in-list: two workers");
+                }
+                std::fflush(stderr);
+                const bool restored = (dup2(saved, STDERR_FILENO) >= 0);
+                expect(restored, "macOS host-in-list: restore stderr");
+                close(saved);
+                if (restored) {
+                    char buf[512];
+                    for (ssize_t r; (r = read(pfd[0], buf, sizeof buf)) > 0;) err_out.append(buf, (size_t) r);
+                    expect(err_out.find("host thread") == std::string::npos,
+                           "macOS host-in-list: no host-collision warning emitted");
+                }
+            } else if (dup_ok) {
+                close(saved);
+            }
             close(pfd[0]);
-            expect(err_out.find("host thread") == std::string::npos,
-                   "macOS host-in-list: no host-collision warning emitted");
         }
         const cpu::PoolCoresCheck bad_chk = cpu::check_pool_cores({99999, topo.worker_cores[0]}, layout, -1);
         expect(!bad_chk.warnings.empty() && bad_chk.cpus.size() == 1,
