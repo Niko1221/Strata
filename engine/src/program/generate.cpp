@@ -21478,6 +21478,11 @@ int main(int argc, char** argv) {
             if (!(o.batch > 0 && o.batch_groups > 1 && !stages.empty() && piped_mtp && ver.deferred_commit_on())) return false;
             return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();
         }();
+#if defined(STRATA_GPU_METAL)
+        const bool score_cap = false;
+#else
+        const bool score_cap = !multi_gpu && stages.empty() && !o.prefill_head_alias && sp.chunk() > 0 && ss.shared_kv == nullptr;
+#endif
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -21511,7 +21516,7 @@ int main(int argc, char** argv) {
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s score=%d arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d token_mask=2 "
@@ -21526,7 +21531,7 @@ int main(int argc, char** argv) {
                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
-                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
+                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(), score_cap ? 1 : 0,
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -26921,6 +26926,267 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+#if !defined(STRATA_GPU_METAL)
+            if (line == "SCORE" || line.rfind("SCORE ", 0) == 0) {
+                const auto t0 = Clock::now();
+                auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+                auto refuse = [&](const std::string& why) {
+                    std::string one = why;
+                    for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
+                    std::fprintf(stderr, "strata serve: score refused: %s\n", one.c_str());
+                    std::printf("ERR score: %s\n", one.c_str());
+                    std::fflush(stdout);
+                    err.clear();
+                };
+                if (!score_cap) {
+                    refuse("SCORE requires single-GPU prefill without --prefill-head-alias or shared batch K/V");
+                    continue;
+                }
+                if (batch_on() || (piped && pipe_inflight())) {
+                    refuse("cannot score while batch slots are actively decoding");
+                    continue;
+                }
+                int req_cvec = 1;
+                int64_t req_from = 0;
+                const char* p = line.c_str() + 5;
+                bool parse_ok = true;
+                std::string parse_err;
+                const char *ids_start = nullptr, *ids_end = nullptr;
+                for (;;) {
+                    while (*p == ' ') ++p;
+                    if (*p == '\0') break;
+                    const char* start = p;
+                    while (*p != '\0' && *p != ' ') ++p;
+                    const std::string tok(start, (size_t) (p - start));
+                    const size_t eq = tok.find('=');
+                    if (eq == std::string::npos) {
+                        ids_start = start;
+                        ids_end = p;
+                        while (*p == ' ') ++p;
+                        if (*p != '\0') { parse_ok = false; parse_err = "unexpected trailing arguments"; }
+                        break;
+                    }
+                    const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
+                    if (key == "cvec") {
+                        if (val == "0") req_cvec = 0;
+                        else if (val == "1") req_cvec = 1;
+                        else { parse_ok = false; parse_err = "invalid cvec value (expected 0 or 1)"; break; }
+                    } else if (key == "from") {
+                        char* fe = nullptr;
+                        const long long fv = std::strtoll(val.c_str(), &fe, 10);
+                        if (val.empty() || fe == nullptr || *fe != '\0' || fv < 0) {
+                            parse_ok = false; parse_err = "invalid from value"; break;
+                        }
+                        req_from = (int64_t) fv;
+                    } else {
+                        parse_ok = false; parse_err = "unknown option: " + key; break;
+                    }
+                }
+                if (!parse_ok) { refuse(parse_err); continue; }
+                if (ids_start == nullptr || ids_start == ids_end) { refuse("missing token ids"); continue; }
+                std::vector<int64_t> s_ids;
+                for (const char* q = ids_start; q < ids_end;) {
+                    char* qe = nullptr;
+                    const long long v = std::strtoll(q, &qe, 10);
+                    if (qe == q || (qe < ids_end && *qe != ',')) { parse_ok = false; parse_err = "malformed token id list"; break; }
+                    s_ids.push_back((int64_t) v);
+                    if (qe == ids_end) break;
+                    q = qe + 1;
+                    if (q == ids_end) { parse_ok = false; parse_err = "trailing comma in token id list"; break; }
+                }
+                if (!parse_ok) { refuse(parse_err); continue; }
+                const int64_t N = (int64_t) s_ids.size();
+                if (N < 2) { refuse("SCORE requires at least 2 tokens"); continue; }
+                if (N > o.max_context) {
+                    refuse("sequence length (" + std::to_string((long long) N) + ") exceeds context (" +
+                           std::to_string((long long) o.max_context) + ")");
+                    continue;
+                }
+                if (req_from < 0 || req_from > N - 2) {
+                    refuse("from (" + std::to_string((long long) req_from) + ") out of range [0, " +
+                           std::to_string((long long) (N - 2)) + "]");
+                    continue;
+                }
+                bool bad_id = false;
+                for (const int64_t tid : s_ids) if (tid < 0 || tid >= n_vocab) { bad_id = true; break; }
+                if (bad_id) { refuse("token id out of vocabulary range"); continue; }
+
+                strata::core::SharedKvMainUse score_main(main_ss_in_use);
+                strata::core::conversation_checkpoint_join(nullptr);
+                strata::core::conversation_park_join();
+                if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); return 1; }
+                if (!kvg_ensure(N + 16, adapt_quiesce)) { refuse("cannot grow K/V cache for SCORE sequence"); continue; }
+                if (!mrope_identity) {
+                    const int64_t cells = (int64_t) mrope_host.size() / 3;
+                    for (int64_t c = 0; c < cells; ++c)
+                        mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        refuse("failed to restore identity mrope table"); continue;
+                    }
+                    mrope_identity = true;
+                }
+                sp.embd_rows = nullptr;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) sp.set_taps({}, 0, 0);
+#endif
+                live.clear();
+                live_imgs.clear();
+                if (ckpt_pool.on()) for (ConvCheckpoint& c : checks) ckpt_pool.give(std::move(c));
+                checks.clear();
+                tail_ckpt_len = -1;
+                live_ok = false;
+                conversations.take_reuse();
+
+                const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+                cvec_cached = want_cvec;
+                if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+#ifdef STRATA_WITH_LOOP
+                if (strata::kernels::loop_adapter().loaded()) {
+                    const auto& lad = strata::kernels::loop_adapter();
+                    std::string lerr;
+                    if (!ver.set_loop_request(lad.num_passes, lad.cd_omega, lad.cd_thinking, false, lerr)) {
+                        refuse(lerr.empty() ? "failed to reset loop state" : lerr); continue;
+                    }
+                    sp.set_loop_request(lad.num_passes, lad.cd_omega, lad.cd_thinking, false);
+                }
+#endif
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+                if (cudaStreamSynchronize(main_stream) != cudaSuccess) { refuse("failed to reset session state"); continue; }
+
+                struct BusyGuard {
+                    bool prev = strata::core::progress().busy.exchange(true);
+                    ~BusyGuard() { strata::core::progress().busy.store(prev); }
+                } busy_guard;
+                struct KvaBlockGuard {
+                    std::string saved = strata::prefill::kva_engine().blocked;
+                    KvaBlockGuard() { if (saved.empty()) strata::prefill::kva_engine().blocked = "SCORE"; }
+                    ~KvaBlockGuard() { strata::prefill::kva_engine().blocked = std::move(saved); }
+                } kva_guard;
+                struct OnChunkGuard {
+                    strata::prefill::Prefill& pf;
+                    std::function<bool(const float*, int64_t, int64_t, std::string&)> saved;
+                    explicit OnChunkGuard(strata::prefill::Prefill& p) : pf(p), saved(std::move(p.on_chunk)) {}
+                    ~OnChunkGuard() { pf.on_chunk = std::move(saved); }
+                } chunk_guard(sp);
+                strata::core::progress_at("scoring sequence");
+                strata::core::progress_beat();
+
+                adapt_quiesce();
+                std::string score_err;
+                PfPart* borrowed = (!pf_parts.empty() && pf_parts[0].first >= 0) ? &pf_parts[0] : nullptr;
+                if (borrowed != nullptr) {
+                    int32_t first = borrowed->first_now >= 0 ? borrowed->first_now : borrowed->first;
+                    if (N - 1 > borrowed->sp->chunk() && borrowed->first < first) {
+                        if (!borrowed->sp->relayout(o.prefill_chunk, borrowed->cache->device_slot(borrowed->first),
+                                                    part_bytes(*borrowed, borrowed->first), score_err)) {
+                            refuse(score_err.empty() ? "failed to relayout prefill buffers" : score_err); continue;
+                        }
+                        first = borrowed->first;
+                    }
+                    borrowed->first_now = first;
+                    bool any = false;
+                    for (int64_t i = borrowed->lb * g.n_expert; i < borrowed->le * g.n_expert; ++i)
+                        if (host_res[(size_t) i] >= first) {
+                            borrowed->lent.emplace_back((int32_t) i, host_res[(size_t) i]);
+                            host_res[(size_t) i] = strata::core::kNotResident;
+                            any = true;
+                        }
+                    borrowed->lent_chunk = borrowed->sp->chunk();
+                    if (any) res_upload();
+                }
+
+                std::vector<float> h_logits((size_t) n_vocab);
+                std::vector<double> scores;
+                const size_t expected_count = (size_t) (N - 1 - req_from);
+                scores.reserve(expected_count);
+                const size_t row_floats = (size_t) g.hc * (size_t) g.n_embd;
+                const size_t row_bytes = row_floats * sizeof(float), logits_bytes = (size_t) n_vocab * sizeof(float);
+
+                sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                    if (g_prompt_stop_req.load() || stop_req.load()) { e = "cancelled"; return false; }
+                    for (int64_t t = 0; t < T; ++t) {
+                        const int64_t pos = p0 + t;
+                        if (pos < req_from || pos > N - 2) continue;
+                        if (cudaMemcpyAsync(ss.block.R, R_rows + (size_t) t * row_floats, row_bytes,
+                                            cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess) {
+                            e = std::string("residual copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false;
+                        }
+                        err.clear();
+                        if (!run_head(main_cs)) { e = err.empty() ? "run_head failed" : err; return false; }
+                        if (cudaMemcpyAsync(h_logits.data(), d_logits, logits_bytes,
+                                            cudaMemcpyDeviceToHost, main_stream) != cudaSuccess ||
+                            cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                            e = std::string("logits copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false;
+                        }
+                        float mx = -INFINITY;
+                        for (const float v : h_logits) mx = std::max(mx, v);
+                        if (!std::isfinite(mx)) { e = "non-finite logits"; return false; }
+                        double se = 0.0;
+                        for (const float v : h_logits) se += std::exp((double) v - (double) mx);
+                        const double lp = (double) h_logits[(size_t) s_ids[(size_t) (pos + 1)]] - ((double) mx + std::log(se));
+                        if (!std::isfinite(lp)) { e = "non-finite logprob"; return false; }
+                        scores.push_back(lp);
+                        if ((scores.size() & 31u) == 0) strata::core::progress_beat();
+                    }
+                    strata::core::progress_at("scoring sequence, done up to token", p0 + T);
+                    strata::core::progress_beat();
+                    return true;
+                };
+
+                strata::prefill::Prefill::set_pipe_request(-1.0);
+                strata::prefill::Prefill::set_share_blocked(false);
+                const bool run_ok = sp.run(s_ids.data(), N - 1, 0, score_err);
+                if (cudaPeekAtLastError() != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: score GPU fault: %s\n", score_err.c_str());
+                    std::printf("ERR score: %s\n", score_err.c_str());
+                    std::fflush(stdout); std::fflush(stderr); std::_Exit(1);
+                }
+                if (borrowed != nullptr) {
+                    std::string rerr;
+                    bool rok = borrowed->sp->idle(rerr) && borrowed->cache->scrub_loan_boundary(borrowed->first_now, rerr);
+                    const auto& rlay = strata::kernels::cpu::expert_layout();
+                    for (const auto& [i, slot] : borrowed->lent) {
+                        if (!rok) break;
+                        strata::core::BlobPart parts[3];
+                        const int np = srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts);
+                        if (np > 0) {
+                            rok = borrowed->cache->fill_slot_queued_parts(slot, parts, np, rerr);
+                        } else {
+                            const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t nb = (int64_t) rlay.blob_bytes(i / g.n_expert, i % g.n_expert);
+#else
+                            const int64_t nb = (int64_t) rlay.blob_bytes(i / g.n_expert);
+#endif
+                            rok = (b != nullptr) && borrowed->cache->fill_slot_blocking(slot, b, rerr, nb);
+                        }
+                        if (rok) host_res[(size_t) i] = slot;
+                    }
+                    if (rok) rok = borrowed->cache->sync_queued(rerr);
+                    if (borrowed->sp != nullptr) borrowed->sp->reset_borrow_tracking();
+                    const bool had_lent = !borrowed->lent.empty();
+                    borrowed->lent.clear();
+                    borrowed->lent_chunk = 0;
+                    if (!rok) { std::printf("ERR refilling a lent slot failed: %s\n", rerr.c_str()); std::fflush(stdout); return 1; }
+                    if (had_lent) res_upload();
+                }
+                live_ok = false;
+
+                if (!run_ok) { refuse(score_err.empty() ? "prefill run failed" : score_err); continue; }
+                if (scores.size() != expected_count) {
+                    refuse("scored " + std::to_string(scores.size()) + " tokens, expected " + std::to_string(expected_count));
+                    continue;
+                }
+                double sum_lp = 0.0;
+                for (const double lp : scores) sum_lp += lp;
+                std::printf("SC %zu %lld %.6f %.1f", scores.size(), (long long) req_from, -sum_lp / (double) scores.size(), ms());
+                for (const double lp : scores) std::printf(" %.6f", lp);
+                std::printf("\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
