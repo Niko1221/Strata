@@ -736,22 +736,15 @@ __global__ void __launch_bounds__(256) k_ma_select_top_pages(
             }
             __syncthreads();
         }
-        // Tie-fill from the exact final prefix bucket (skipping padding slots where ap[p] < 0)
-        if (s_picked_cnt < k_need) {
-            const uint32_t pmask = s_pmask;
-            const uint32_t pval  = s_pval;
-            for (int p = tid; p < P_slots; p += 256) {
+        // Resolve equal radix prefixes by page number, independent of wave scheduling.
+        if (tid == 0 && s_picked_cnt < k_need) {
+            for (int p = 0; p < P_slots && s_picked_cnt < k_need; ++p) {
                 const float val = ap[p];
-                if (val >= 0.0f) {
-                    const uint32_t bits = __float_as_uint(val);
-                    if ((bits & pmask) == pval) {
-                        const uint32_t idx = atomicAdd(&s_picked_cnt, 1u);
-                        if (idx < k_need) s_picked[idx] = static_cast<uint32_t>(p);
-                    }
-                }
+                if (val >= 0.0f && (__float_as_uint(val) & s_pmask) == s_pval)
+                    s_picked[s_picked_cnt++] = static_cast<uint32_t>(p);
             }
-            __syncthreads();
         }
+        __syncthreads();
     }
 
     // Parallel gather of selected virtual page int4 block lists into LDS, then compact output
@@ -759,7 +752,12 @@ __global__ void __launch_bounds__(256) k_ma_select_top_pages(
     const int4* blks_base = page_blks_all +
         (static_cast<size_t>(slot) * n_kv_heads + kvh) * static_cast<size_t>(cap_segs) * kMaxPagesPerSeg;
     for (int i = tid; i < n_pg; i += 256) {
-        s_picked_blks[i] = blks_base[s_picked[i]];
+        // Atomic reservations order pages differently across runs. Rank the
+        // unique IDs before FlashDecode so its floating-point fold is stable.
+        const uint32_t page = s_picked[i];
+        int rank = 0;
+        for (int j = 0; j < n_pg; ++j) rank += s_picked[j] < page;
+        s_picked_blks[rank] = blks_base[page];
     }
     __syncthreads();
 

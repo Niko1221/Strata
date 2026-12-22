@@ -2657,7 +2657,10 @@ public:
             mapped_attn::Config ma_cfg{};
             std::string ma_warn;
             if (mapped_attn::parse_config(ma_env, ma_cfg, &ma_warn)) {
-                if (c_.head_dim == 128 && c_.n_kv == 8 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_global_visits > 0) {
+                if (dspark_ready()) {
+                    // Speculative verification processes multiple rows densely. Keep the single-row path consistent.
+                    std::fprintf(stderr, "[ink-hip] MappedAttention disabled with an active drafter. Use --draft off for sparse decode.\n");
+                } else if (c_.head_dim == 128 && c_.n_kv == 8 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_global_visits > 0) {
                     auto st = std::make_unique<mapped_attn::State>();
                     std::string ma_err;
                     if (st->init(ma_cfg, mem_info_.is_uma, max_slots_, c_.n_global_visits, c_.n_head, c_.n_kv, ma_err)) {
