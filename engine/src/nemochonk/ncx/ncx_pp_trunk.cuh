@@ -432,6 +432,11 @@ static int8_t* g_pp_ah = nullptr;
 static int8_t* g_pp_al = nullptr;
 static float* g_pp_xs = nullptr;
 static size_t g_pp_rows = 0, g_pp_k = 0;
+static int8_t* g_pp_ah_saved = nullptr;
+static int8_t* g_pp_al_saved = nullptr;
+static float* g_pp_xs_saved = nullptr;
+static size_t g_pp_rows_saved = 0, g_pp_k_saved = 0;
+static bool g_pp_borrowed = false;
 static int g_pp_x16 = 1;
 static int g_pp_major = 0;
 static int g_pp_minor = 0;
@@ -451,7 +456,10 @@ bool pp_trunk_init(int max_rows, int max_k, int x16) {
     if (g_pp_al) { cudaFree(g_pp_al); g_pp_al = nullptr; }
     if (g_pp_xs) { cudaFree(g_pp_xs); g_pp_xs = nullptr; }
     const size_t n = (size_t)max_rows * max_k;
-    if (cudaMalloc(&g_pp_ah, n) != cudaSuccess || cudaMalloc(&g_pp_al, n) != cudaSuccess || cudaMalloc(&g_pp_xs, n / 128 * 4) != cudaSuccess) {
+    const bool ok = cudaMalloc(&g_pp_ah, n) == cudaSuccess &&
+                    (!g_pp_x16 || cudaMalloc(&g_pp_al, n) == cudaSuccess) &&
+                    cudaMalloc(&g_pp_xs, n / 128 * 4) == cudaSuccess;
+    if (!ok) {
         cudaGetLastError();
         if (g_pp_ah) cudaFree(g_pp_ah);
         if (g_pp_al) cudaFree(g_pp_al);
@@ -467,6 +475,33 @@ bool pp_trunk_init(int max_rows, int max_k, int x16) {
 bool pp_trunk_ready(int M, int K) { return g_pp_ah && M >= 9 && (size_t)M <= g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0; }
 int pp_trunk_tile_rows(int M, int K) {
     return g_pp_ah && (size_t)M > g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0 ? (int)g_pp_rows : 0;
+}
+size_t pp_trunk_borrow_bytes(int max_rows, int max_k) {
+    if (g_pp_major < 7 || (g_pp_major == 7 && g_pp_minor < 5) || max_rows <= 0 || max_k <= 0) return 0;
+    const size_t n = (size_t)max_rows * (size_t)max_k;
+    const size_t n_al = (n + 255) & ~(size_t)255;
+    const size_t xs_bytes = (n / 128 * sizeof(float) + 255) & ~(size_t)255;
+    return (g_pp_x16 ? 2 * n_al : n_al) + xs_bytes;
+}
+void pp_trunk_push_borrowed(void* buf, int max_rows, int max_k) {
+    if (!buf || max_rows <= 0 || max_k <= 0 || g_pp_borrowed) return;
+    g_pp_ah_saved = g_pp_ah; g_pp_al_saved = g_pp_al; g_pp_xs_saved = g_pp_xs;
+    g_pp_rows_saved = g_pp_rows; g_pp_k_saved = g_pp_k;
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    const size_t n = (size_t)max_rows * (size_t)max_k;
+    const size_t n_al = (n + 255) & ~(size_t)255;
+    g_pp_ah = reinterpret_cast<int8_t*>(p); p += n_al;
+    if (g_pp_x16) { g_pp_al = reinterpret_cast<int8_t*>(p); p += n_al; }
+    else g_pp_al = nullptr;
+    g_pp_xs = reinterpret_cast<float*>(p);
+    g_pp_rows = (size_t)max_rows; g_pp_k = (size_t)max_k; g_pp_borrowed = true;
+}
+void pp_trunk_pop_borrowed() {
+    if (!g_pp_borrowed) return;
+    g_pp_ah = g_pp_ah_saved; g_pp_al = g_pp_al_saved; g_pp_xs = g_pp_xs_saved;
+    g_pp_rows = g_pp_rows_saved; g_pp_k = g_pp_k_saved;
+    g_pp_ah_saved = nullptr; g_pp_al_saved = nullptr; g_pp_xs_saved = nullptr;
+    g_pp_rows_saved = 0; g_pp_k_saved = 0; g_pp_borrowed = false;
 }
 
 template <bool X16, int NS>
@@ -528,5 +563,8 @@ void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
 bool pp_trunk_init(int, int, int) { return false; }
 bool pp_trunk_ready(int, int) { return false; }
 int pp_trunk_tile_rows(int, int) { return 0; }
+size_t pp_trunk_borrow_bytes(int, int) { return 0; }
+void pp_trunk_push_borrowed(void*, int, int) {}
+void pp_trunk_pop_borrowed() {}
 void launch_pp_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, cudaStream_t) {}
 #endif
