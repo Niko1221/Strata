@@ -1,0 +1,42 @@
+[1-EAGER]
+strata serve: 3111 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 50 ms (618.6 tok/s), 3 generated in 12 ms (245.1 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 833 ms (9884.3 tok/s), 3 generated in 17 ms (181.6 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 115 ms (2049.2 tok/s), 2 generated in 11 ms (176.8 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2893 ms (11340.6 tok/s), 3 generated in 20 ms (153.7 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 132 ms (295.7 tok/s), 128 generated in 159 ms (807.3 tok/s), drafts accepted 105 of 110, 1 checkpoints
+[2-LAZY]
+strata serve: 3437 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 50 ms (614.8 tok/s), 3 generated in 12 ms (247.2 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 835 ms (9858.4 tok/s), 3 generated in 16 ms (182.7 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 112 ms (2103.4 tok/s), 2 generated in 11 ms (176.5 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2843 ms (11538.7 tok/s), 3 generated in 20 ms (153.8 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 127 ms (307.3 tok/s), 128 generated in 159 ms (805.4 tok/s), drafts accepted 105 of 110, 1 checkpoints
+[3-LAZY]
+strata serve: 3437 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 51 ms (607.5 tok/s), 3 generated in 12 ms (247.5 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 822 ms (10013.3 tok/s), 3 generated in 16 ms (182.2 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 119 ms (1980.0 tok/s), 2 generated in 11 ms (176.7 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2851 ms (11508.5 tok/s), 3 generated in 20 ms (153.7 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 110 ms (355.1 tok/s), 128 generated in 159 ms (805.1 tok/s), drafts accepted 105 of 110, 1 checkpoints
+[4-EAGER]
+strata serve: 3111 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 50 ms (614.0 tok/s), 3 generated in 12 ms (246.2 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 828 ms (9940.4 tok/s), 3 generated in 17 ms (181.5 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 115 ms (2055.0 tok/s), 2 generated in 11 ms (177.0 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2847 ms (11523.4 tok/s), 3 generated in 20 ms (153.8 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 123 ms (316.6 tok/s), 128 generated in 158 ms (808.0 tok/s), drafts accepted 105 of 110, 1 checkpoints
+[5-EAGER]
+strata serve: 3111 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 50 ms (618.2 tok/s), 3 generated in 12 ms (247.2 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 831 ms (9901.1 tok/s), 3 generated in 16 ms (182.2 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 115 ms (2045.0 tok/s), 2 generated in 11 ms (177.3 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2893 ms (11341.7 tok/s), 3 generated in 20 ms (153.7 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 122 ms (319.5 tok/s), 128 generated in 158 ms (808.2 tok/s), drafts accepted 105 of 110, 1 checkpoints
+[6-LAZY]
+strata serve: 3437 MiB of VRAM free with everything loaded
+strata serve: prompt 31 tokens = 0 reused + 31 read in 50 ms (617.5 tok/s), 3 generated in 12 ms (242.6 tok/s), drafts accepted 1 of 5, 1 checkpoints
+strata serve: prompt 8232 tokens = 0 reused + 8232 read in 835 ms (9863.2 tok/s), 3 generated in 16 ms (182.7 tok/s), drafts accepted 1 of 4, 1 checkpoints
+strata serve: prompt 236 tokens = 0 reused + 236 read in 112 ms (2113.0 tok/s), 2 generated in 11 ms (176.8 tok/s), drafts accepted 0 of 5, 1 checkpoints
+strata serve: prompt 32807 tokens = 0 reused + 32807 read in 2799 ms (11721.5 tok/s), 3 generated in 19 ms (153.9 tok/s), drafts accepted 0 of 7, 2 checkpoints
+strata serve: prompt 39 tokens = 0 reused + 39 read in 110 ms (355.6 tok/s), 128 generated in 159 ms (805.9 tok/s), drafts accepted 105 of 110, 1 checkpoints

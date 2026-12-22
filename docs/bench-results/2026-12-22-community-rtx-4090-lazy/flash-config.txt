@@ -1,0 +1,9 @@
+# Control config overrides (engine, EAGER arm)
+{"CUDA_MODULE_DATA_LOADING": "EAGER", "CUDA_MODULE_LOADING": "EAGER", "STRATA_ADAPT_OVERLAP": "1", "STRATA_EXPERTS_SEQ_READAHEAD": "1", "STRATA_NATIVE_DENSE_ARENA": "1", "STRATA_UNBUFFERED_LOAD": "1"}
+# Vision overrides in both arms
+{"CUDA_MODULE_DATA_LOADING": "EAGER", "CUDA_MODULE_LOADING": "LAZY", "STRATA_VIT_Q8_REUSE_WORKSPACE": "1"}
+# Vision model + projector
+$ASSETS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf
+$ASSETS/mmproj-Qwen3.8-Flash-Next-Q8_0-trial-20261106.gguf
+# Observed engine argv, paths shortened to basenames
+$ENGINE/strata --serve --pack $ASSETS/UD-IQ4_XS-v31-0157-20261106 --native $ASSETS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf --ple-gguf $ASSETS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf --expert-profile $ASSETS/expert-profile.bin --max-context 262144 --kv int8 --vision --adapt-every 0 --adapt-swaps 80 --adapt-decay 0.97 --conversation-cache-mib 4608 --conversation-cache-slots 3 --conversation-cache-min-free-mib 3072 --vram-segment-mib 128 --conversation-cache-min-tokens 1024 --lookup-max-t 0 --control-vector-scaled $ASSETS/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0 --control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer --resident-budget-gib 40 --vram-elastic --conversation-spill-mib 0 --ple-io direct --ple-row-cache 4194304 --expert-cache 4452 --pcie-frac 0.20 --kv-resident 0 --prefill 8192 --vram-reserve-mib 700 --spec 6 --draft dflash2 --draft-model $ASSETS/qwen3.8-flash-next-dflash2.q4_0-selq4.pack --draft-fallback none --mtp-draft-vocab $ASSETS/draft_vocab.bin --draft-conf 0.7
