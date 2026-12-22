@@ -171,6 +171,7 @@ void test_defaults() {
     assert(!f.prefill_mxfp8 && f.prefill_mxfp8_override == -1);
     assert(f.tap_pinned_override == -1);
     assert(!f.disable_iq_repack);
+    assert(!f.disable_sm86_tiled);
     assert(f.fuse_q8_epi);
     assert(f.pf_q8tile);
     assert(f.nc_deq_mib == -1);
@@ -215,6 +216,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_PREFILL_MXFP8", "true"},
         {"GLIMMER_TAP_PINNED", "1"},
         {"GLIMMER_DISABLE_IQ_REPACK", "true"},
+        {"GLIMMER_DISABLE_SM86_TILED", "1"},
         {"GLIMMER_FUSE_Q8_EPI", "false"},
         {"GLIMMER_PF_Q8TILE", "off"},
         {"GLIMMER_NC_DEQ_MIB", "48"},
@@ -253,6 +255,7 @@ void test_all_env_vars_parsed() {
     assert(f.prefill_mxfp8 && f.prefill_mxfp8_override == 1);
     assert(f.tap_pinned_override == 1);
     assert(f.disable_iq_repack);
+    assert(f.disable_sm86_tiled);
     assert(!f.fuse_q8_epi);
     assert(!f.pf_q8tile);
     assert(f.nc_deq_mib == 48);
