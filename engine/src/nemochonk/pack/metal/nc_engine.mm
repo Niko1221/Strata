@@ -415,6 +415,8 @@ struct Engine {
     }
 
     void reset() {
+        tok_slot = 0;
+        chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
     }
