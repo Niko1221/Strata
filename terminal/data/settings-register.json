@@ -2304,7 +2304,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/sampler.dp.cpp",
-     "line": 1494,
+     "line": 1581,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2323,6 +2323,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/INTEL.md:525",
     "docs/DETAILS.md:1743"
    ],
    "first_commit": "4058aa782b",
@@ -2332,7 +2333,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/DETAILS.md:1434)",
+   "note": "[auto] documented for users (docs/DETAILS.md:1434). On SYCL BMG, Flash-Next can split greedy target and MTP argmax across work-groups without penalties. Set to 0 for one work-group per row.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79097,6 +79098,12 @@
      "fn": "flag"
     },
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 28,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
      "line": 1944,
      "backend": "sycl",
@@ -79481,6 +79488,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 27,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/qsa_verify_batch_parity.cpp",
      "line": 343,
      "backend": "sycl",
@@ -79765,6 +79778,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 22,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
     {
      "file": "engine/sycl/src/kernels/qsa_verify_batch_parity.cpp",
      "line": 342,
@@ -89289,6 +89308,12 @@
      "fn": "flag"
     },
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 28,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
      "line": 2057,
      "backend": "sycl",
@@ -95932,14 +95957,8 @@
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1625,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6277,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 33,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -95952,7 +95971,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:520"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -98634,6 +98655,12 @@
      "fn": "flag"
     },
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 21,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
      "line": 2723,
      "backend": "sycl",
@@ -98695,6 +98722,12 @@
      "line": 89,
      "backend": "cuda-hip",
      "fn": "lookup"
+    },
+    {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 21,
+     "backend": "sycl",
+     "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
@@ -98840,6 +98873,12 @@
      "line": 88,
      "backend": "cuda-hip",
      "fn": "lookup"
+    },
+    {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 19,
+     "backend": "sycl",
+     "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
@@ -99109,14 +99148,20 @@
      "fn": "flag"
     },
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 20,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2722,
+     "line": 2780,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2893,
+     "line": 2989,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -99130,8 +99175,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:340",
+    "docs/INTEL.md:523",
     "docs/DETAILS.md:1338",
+    "docs/AMD_HIP.md:340",
     "docs/TROUBLESHOOTING.md:268"
    ],
    "first_commit": "4058aa782b",

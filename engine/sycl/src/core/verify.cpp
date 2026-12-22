@@ -60,6 +60,8 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "fn_qsa_stream.hpp"
+#include "../flash_next_options.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -2121,13 +2123,30 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     auto* ids = sel_ + size_t(tb) * cap_;
 #ifdef STRATA_Q4S_BMG_AOT
                     const bool native = ar_on() && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
-                    if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
-                        qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
+                    // The selector reads the live KV length from step_. A 4K -> 32K
+                    // transition therefore reuses the captured graph for each T.
+                    const bool stream = strata::flash_next::stream_verify() && !g_stepped && !ep_on() && !next_ && !batch_rec_ &&
+                        n <= 8 && N == 2560 && IQ == 4 && ID == 128 && s.idx_block == 4 && cap_ == 2051 &&
+                        max_blocks_ <= fn_qsa::max_cells / 4 + 2 && fn_qsa::supported(*cs);
+                    if (stream) {
+                        static std::once_flag once;
+                        std::call_once(once, [] {
+                            std::fprintf(stderr, "strata verify: Flash-Next FP32 QSA scores and streaming selection in one graph per width\n");
+                        });
+                        fn_qsa::scores(*cs, st.idx_pooled, st.idx_dead, query,
+                                       steps, n, max_blocks_, scores);
+                        fn_qsa::select512(*cs, scores, steps, n, max_blocks_, cap_, ids);
+                    } else {
 #ifdef STRATA_Q4S_BMG_AOT
-                    if (!native || !q4s_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs, 0))
+                        if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
-                        qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
+                            qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
+#ifdef STRATA_Q4S_BMG_AOT
+                        if (!native || !q4s_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs, 0))
+#endif
+                            qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
+                    }
                     stamp(l, 11, grp);
                     // Resolve selected keys inside the captured graph before either INT8 reader.
                     qsa_kv_resolve(st, *g_, ids, steps, n, cap_, cs);
@@ -2722,7 +2741,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs,
+                          arg_scratch_, argmax_rows_scratch_bytes((int) T));
         }
     }
     stamp(g.n_layers, 1, 0);
