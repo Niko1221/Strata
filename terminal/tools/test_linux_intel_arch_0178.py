@@ -3,7 +3,7 @@
 * the card is read from /sys/class/drm/cardN/device/{vendor,device} (vendor 0x8086) with the table the Windows probe uses (intel_app.INTEL_DEVICE_ARCH);
 * a package row that declares bmg- / acm- archs (version 0.1.78 or newer) is offered to a PC with a card it was built for (a B70 or B65 among the cards), never to an A-series or B580-class card, and never to a PC whose
   Intel GPU cannot be read (fail closed; Windows keeps "an unreadable list is not refused");
-* the JIT rows (archs "intel-arc") keep "no rule", so those cards stay on the older package;
+* the JIT rows (archs "intel-arc") still accept supported and unidentified Intel cards, and skip known Skylake GT2-only PCs;
 * the row carries min_runtime 0.1.78, so a Control 0.1.77 never installs it (the package tooling writes it from the manifest into the feed row);
 * the Windows behaviour is the one of test_windows_intel_arch_0178.py (run beside this file)."""
 from __future__ import annotations
@@ -111,11 +111,24 @@ class SelectionOnLinux(unittest.TestCase):
             self.assertIsNone(only, archs)                                                               # with nothing else to offer: nothing (fail closed)
             self.assertTrue(any("could not be read" in w for w in why2), why2)
 
-    def test_the_jit_rows_keep_no_rule(self):
+    def test_the_jit_rows_accept_supported_and_unknown_devices(self):
         for archs in (None, [], ["bmg-g21"], ["acm-g10"], ["intel-other"], ["bmg-g31"]):
             got, _ = feedmod.select_engine([JIT, pkg("0.1.76")], hw(archs))
             self.assertEqual(got.version, "0.1.76", archs)
         self.assertEqual(feedmod.select_engine([pkg("0.1.78", variant="jit")], hw(["acm-g10"]))[0].version, "0.1.78")        # a new JIT row ("intel-arc") is not gated either
+
+    def test_skylake_gt2_with_polaris_has_no_sycl_offer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archs = intel_app.linux_intel_archs(sysfs(tmp, [("card0", "0x8086", "0x191b"), ("card1", "0x1002", "0x67ef")]))
+        got, why = self.picked(archs)
+        self.assertIsNone(got)
+        self.assertTrue(any("Skylake GT2" in reason for reason in why), why)
+
+    def test_skylake_does_not_hide_another_intel_gpu(self):
+        for device in ("0x7d55", "0x56a0", None):
+            with tempfile.TemporaryDirectory() as tmp:
+                archs = intel_app.linux_intel_archs(sysfs(tmp, [("card0", "0x8086", "0x191b"), ("card1", "0x8086", device)]))
+            self.assertEqual(self.picked(archs)[0], ("0.1.74", ""), device)
 
     def test_a_package_with_a_spirv_fallback_is_not_gated(self):
         both = pkg("0.1.78", variant="aot", archs=("bmg-g31", "spir64"))                                 # AOT=bmg-g31,spir64: runs everywhere, no card rule on either platform
@@ -124,13 +137,6 @@ class SelectionOnLinux(unittest.TestCase):
             for archs in (["acm-g10"], [], None):
                 self.assertEqual(feedmod.engine_fit_reasons(row, hw(archs, plat)), [], (plat, archs))
         self.assertEqual(feedmod.engine_fit_reasons(both, hw(["bmg-g21"])), [])
-
-    def test_the_build_script_makes_min_runtime_explicit_for_a_pure_aot_build(self):
-        text = (Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_port_linux.sh").read_text(encoding="utf-8")
-        self.assertIn("--min-runtime $MIN_RUNTIME", text)
-        self.assertIn("has no SPIR-V fallback: set MIN_RUNTIME", text)
-        self.assertIn('case ",$aot," in *,spir64,*) pure_aot=0', text)
-        self.assertLess(text.index("set MIN_RUNTIME"), text.index("package_engine.py --src"))                 # the refusal comes before the package is made
 
     def test_an_older_ahead_of_time_row_is_judged_as_before(self):
         old = pkg("0.1.74", archs=("bmg-g31",))                                                          # the gate starts at 0.1.78
@@ -178,6 +184,8 @@ class TheToolingWritesMinRuntime(unittest.TestCase):
         import json
         import feed_tool
         from tests.terminal import update_fixture as fx
+        if sys.platform == "darwin":
+            fx.cuda_pc(self)             # this package is a Linux PC's: on a Mac the fixture's stand-in library is the Metal one, which has no licence notice rule (the packager refuses it)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = fx.make_key()

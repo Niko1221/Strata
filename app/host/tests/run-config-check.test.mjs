@@ -47,6 +47,39 @@ test('every key the app edits is a known key', () => {
   for (const field of NATIVE_FIELDS) assert.ok(KNOWN_KEYS.has(field.id), field.id);
 });
 
+test('a Qwen4 kquants run config with its word table choice (qwen4_ple) and a draft-layer sidecar shows no warning (QA 0232: "qwen4_ple" was flagged as not read)', () => {
+  for (const ple of ['default', 'bf16']) {
+    const text = JSON.stringify({ exe: 'e', args: ['--native', 'm'], model_name: 'qwen4-35b-a3b', drafting: 'off', qwen4_ple: ple, qwen4_mtp: '/d/mtp/rt', qwen4_mtp_mode: 'auto', qwen4_mtp_spec: 3, qwen4_mtp_sidecar: '/d/mtp-sidecar.gguf' }, null, 2);
+    assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] }, ple);
+  }
+});
+
+test('a NemoChonk run config with family, nemochonk_plan, nemochonk_vision_ram_gib, nemochonk_tier, and vision_device shows no warning (#10326)', () => {
+  for (const key of ['family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'vision_device']) {
+    assert.ok(KNOWN_KEYS.has(key), key);
+  }
+  const text = JSON.stringify({
+    family: 'nemochonk',
+    nemochonk_plan: { tier: 'hybrid', tier_mode: 'B' },
+    nemochonk_vision_ram_gib: 1.62,
+    nemochonk_tier: 'hybrid',
+    vision_device: 'gpu',
+    exe: 'component:strata-nemochonk',
+    arch: 'nemochonk',
+    args: ['--model', 'NemoChonk-Nano-95B-A7B-Compact.strata', '--ctx', '131072'],
+    port: 8080,
+  }, null, 2);
+  assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] });
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'e', args: ['--model', 'm.strata'], vision_device: 'auto' })).ok, false);
+});
+
+test('every run config key the Qwen4 Control names (qwen4_family.py: NAME_KEY = "...") is a known key or one of the app\'s own ui_* notes', async () => {
+  const family = await readFile(new URL('../../../terminal/strata_control/qwen4_family.py', import.meta.url), 'utf8');
+  const keys = [...family.matchAll(/^[A-Z][A-Z0-9_]*_KEY = "([a-z0-9_]+)"/gm)].map(m => m[1]);
+  assert.ok(keys.includes('qwen4_ple') && keys.includes('qwen4_mtp') && keys.length >= 8, `found ${keys.join(', ')}`);
+  for (const key of keys) assert.ok(KNOWN_KEYS.has(key) || key.startsWith('ui_'), `${key} is written by Control's setup but the settings check calls it unknown`);
+});
+
 test('every key setup itself writes into a run config is a known key, so a freshly set-up model shows no warning in the settings file panel (QA 0213: "args_written" was flagged as unknown)', async () => {
   const setup = await readFile(new URL('../../../terminal/setup.py', import.meta.url), 'utf8');
   const block = /^SETUP_KEYS = frozenset\(\{([^}]*)\}\)/m.exec(setup);
@@ -174,6 +207,14 @@ test('inkling_thinking_budget (Inkling-2-Mini default thinking budget, 0.2.21) i
   assert.equal(ok.issues.filter(i => i.key === 'inkling_thinking_budget').length, 0);
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_thinking_budget: -5 }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_thinking_budget'), 'a negative budget is reported');
+});
+
+test('think_eos_ban (#5839/#9245: opt-in EOS ban inside thinking) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('think_eos_ban'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'think_eos_ban').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: 'yes' }));
+  assert.ok(bad.issues.some(i => i.key === 'think_eos_ban'), 'a string is reported');
 });
 
 test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) is a known key and must be true or false', () => {

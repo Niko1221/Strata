@@ -15,6 +15,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cfloat>
@@ -45,8 +46,8 @@ using sycl::nd_item;
 inline float bf16f(uint16_t h) { return sycl::bit_cast<float>((uint32_t) h << 16); }
 inline float xorf(const sycl::sub_group& sg, float v, int o) { return sycl::permute_group_by_xor(sg, v, (unsigned) o); }
 inline int xori(const sycl::sub_group& sg, int v, int o) { return sycl::permute_group_by_xor(sg, v, (unsigned) o); }
-inline void bar(const nd_item<1>& it) { sycl::group_barrier(it.get_group()); }
-inline void bar(const nd_item<2>& it) { sycl::group_barrier(it.get_group()); }
+inline void bar(const nd_item<1>& it) { it.barrier(sycl::access::fence_space::local_space); }
+inline void bar(const nd_item<2>& it) { it.barrier(sycl::access::fence_space::local_space); }
 
 // one 32-block of one row to the planar activation layout (a sub-group: lane = element)
 inline void quant_block(const sycl::sub_group& sg, float v, int blk, int col, int K, int8_t* xq, float* xd) {
@@ -227,10 +228,29 @@ constexpr int AS4 = 33;   // local row stride of the Q / K / V tiles in float4 (
 constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query] in float4 (36 floats)
 }
 
-bool df2_bf16_ring_supported() { return false; }
+bool df2_bf16_ring_supported() {
+    const char* e = std::getenv("STRATA_DF2_KV_BF16");
+    if (e != nullptr && e[0] != '\0') return e[0] == '1';
+    try {
+        const auto dev = dpct::get_in_order_queue().get_device();
+        return strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage;
+    } catch (...) {
+        return false;
+    }
+}
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
-                   int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+namespace {
+inline sycl::float4 load_ring4(const float* p) {
+    return *reinterpret_cast<const sycl::float4*>(p);
+}
+inline sycl::float4 load_ring4(const uint16_t* p) {
+    const sycl::ushort4 u = *reinterpret_cast<const sycl::ushort4*>(p);
+    return sycl::float4(f32_from_bf16(u.x()), f32_from_bf16(u.y()), f32_from_bf16(u.z()), f32_from_bf16(u.w()));
+}
+
+template <typename RingT>
+void df2_attention_impl(const float* q, const RingT* kring, const RingT* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                        int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
     if (q_heads < 4 || (q_heads % 4) != 0 || kv_heads < 1 || ((q_heads / 4) % kv_heads) != 0)
         throw std::invalid_argument("df2_attention: unsupported q_heads / kv_heads");
     const int nqg = q_heads / 4;
@@ -280,12 +300,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                 const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*2, qg*2+1, dims dg*8 .. +7
                 const int qg = tid >> 4, kg = tid & 15;         // S: queries qg*2 .. +1, keys kg*2 .. +1
                 const int k_end = sycl::min(k_begin + CK, nkeys);
-                auto load_tile = [&](int k0, const float* ring, const float* blk) {
+                auto load_tile = [&](int k0, const RingT* ring, const float* blk) {
 #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         const int i = tid + u * 256, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                         sycl::float4 v(0.f, 0.f, 0.f, 0.f);
-                        if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+                        if (k < nctx) v = load_ring4(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
                         else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
                         Ks[t * AS4 + d4] = v;
                     }
@@ -417,12 +437,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*4 .. +3, dims dg*8 .. +7
             const int k_end = sycl::min(k_begin + CK, nkeys);
             // a tile is 32 keys x 128 dims = 1024 float4: eight per work-item
-            auto load_tile = [&](int k0, const float* ring, const float* blk) {
+            auto load_tile = [&](int k0, const RingT* ring, const float* blk) {
                 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                     sycl::float4 v(0.f, 0.f, 0.f, 0.f);
-                    if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+                    if (k < nctx) v = load_ring4(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
                     else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
                     Ks[t * AS4 + d4] = v;
                 }
@@ -537,6 +557,18 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         quant_block(sg, L > 0.0f ? o / L : 0.0f, (qgrp * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, static_cast<int8_t*>(xq), xd);
     });
 }
+}  // namespace
+
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                   int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    df2_attention_impl<float>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal);
+}
+
+void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                        int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal, int max_chunks) {
+    (void) max_chunks;
+    df2_attention_impl<uint16_t>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal);
+}
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
                    int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
@@ -645,26 +677,28 @@ void gemm4_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float
 // sub-groups, `half` 0 for lanes 0-15 and `half` 1 for lanes 16-31 of the same row group, each lane doing the work of its virtual lane l = half * 16 + l16 exactly
 // (same steps, same fma order).  The xor-16 stage of the shuffle tree is acc[l] + acc[l + 16], an add that commutes, so half 1 hands its sums over through local
 // memory and half 0 finishes the tree (8, 4, 2, 1): bitwise the result of gemm4_launch.
-template <int R, int NC, int PAIRS, int UNR>
-void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
+template <int R, int NC, int PAIRS, int UNR, bool Panels = false>
+void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows, int panels = 1) {
     constexpr int SUBS = 8 / R;
     const size_t pairs = (size_t) (rows / 8) * SUBS;
     q->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> slm((size_t) PAIRS * R * NC * 16, hd);
-        hd.parallel_for(sycl::nd_range<1>((pairs / PAIRS) * PAIRS * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
+        hd.parallel_for(sycl::nd_range<1>(size_t(panels) * pairs * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
             const sycl::sub_group sg = it.get_sub_group();
             const int l16 = (int) sg.get_local_linear_id();
             const int sgi = (int) (it.get_local_id(0) >> 4);
             const int pair = sgi >> 1, half = sgi & 1;
             const int lane = half * 16 + l16;
-            const size_t gp = it.get_group(0) * PAIRS + pair;
+            const size_t index = it.get_group(0) * PAIRS + pair;
+            const size_t gp = Panels ? index % pairs : index;
+            const size_t first = Panels ? index / pairs * NC : 0;
             const int row_g = (int) (gp / SUBS) * 8, sub = (int) (gp % SUBS);
             const Df2Seg sgm = df2_pick(segs, row_g);
             const int row0 = row_g - sgm.row0;
             const int nb = n_in / 32, steps = nb / 16;
             const sycl::uint2* wq = reinterpret_cast<const sycl::uint2*>(sgm.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
             const sycl::half* wd = sgm.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
-            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq) + lane;
+            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq + first * n_in) + lane;
             float acc[R][NC];
 #pragma unroll
             for (int r = 0; r < R; ++r)
@@ -685,7 +719,7 @@ void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const 
                 }
                 float xs[NC];
 #pragma unroll
-                for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+                for (int c = 0; c < NC; ++c) xs[c] = xd[(first + c) * nb + st * 16 + (lane >> 1)];
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const sycl::int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
@@ -716,7 +750,7 @@ void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const 
                         v += xorf(sg, v, 4);
                         v += xorf(sg, v, 2);
                         v += xorf(sg, v, 1);
-                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + row0 + sub * R + r] = v;
+                        if (l16 == 0) sgm.y[(first + c) * sgm.n_out + row0 + sub * R + r] = v;
                     }
             }
         });
@@ -773,6 +807,19 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         sycl::queue* q = strata::q_of(stream);
         static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
         const int v = g_gemm_variant != 0 ? g_gemm_variant : env_v != 0 ? env_v : DF2_Q4_AUTO(rows);
+#ifdef STRATA_Q4S_BMG_AOT
+        // Share one dispatch across full 8-row panels in a native DFlash 2
+        // prompt update. Keep the exact SIMD16 pair reduction for each row.
+        if (ncols - c0 >= 16 && (v == 40 || v == 41)) {
+            const int panels = (ncols - c0) / 8;
+            if (v == 40)
+                gemm4p_launch<1, 8, 2, 2, true>(q, segs, xqp, xdp, n_in, rows, panels);
+            else
+                gemm4p_launch<2, 8, 2, 2, true>(q, segs, xqp, xdp, n_in, rows, panels);
+            c0 += (panels - 1) * 8;
+            continue;
+        }
+#endif
         switch (v) {   // the ids are the CUDA file's (W warps a block, R rows a warp)
             case 10: gemm4_nc<4, 4, 2>(q, segs, xqp, xdp, n_in, rows, nc); break;
             case 11: gemm4_nc<4, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc); break;
@@ -948,6 +995,29 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
             const size_t at = ((size_t) h * slots + slot) * HD + d;
             kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
             vring[at] = vin[((size_t) r * heads + h) * HD + d];
+            if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+        });
+    });
+}
+
+void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows, int heads,
+                      float eps, void* stream, int64_t* tag, const int32_t* epoch_ptr) {
+    sycl::queue* qu = strata::q_of(stream);
+    qu->submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
+        hd.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
+            const int h = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
+            const float x = kin[((size_t) r * heads + h) * HD + d];
+            const float tot = head_norm(it, red, x, eps);
+            const float v = x * sycl::rsqrt(tot / (float) HD + eps) * gk[d];
+            y[d] = v;
+            bar(it);
+            const int i = d & 63;
+            const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+            const int slot = (int) (pos[r] % slots);
+            const size_t at = ((size_t) h * slots + slot) * HD + d;
+            kring[at] = bf16_from_f32(d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn);
+            vring[at] = bf16_from_f32(vin[((size_t) r * heads + h) * HD + d]);
             if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
         });
     });

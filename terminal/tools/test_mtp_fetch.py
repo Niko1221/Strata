@@ -89,8 +89,10 @@ class FetchCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
+        # No real Watchdog: fetch() starts one as a daemon thread that nothing stops, and 5 minutes later (on a slow runner, while later test files still run) it
+        # ends the whole pytest process with exit 6 (SLOW), which tools/check reported as "pytest wrote no result file (exit 6)".
         self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
-                        mock.patch.object(M, "REPO", M.PINNED)]
+                        mock.patch.object(M, "REPO", M.PINNED), mock.patch.object(M, "Watchdog")]
         for p in self.patches:
             p.start()
 

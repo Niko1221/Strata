@@ -105,6 +105,7 @@ class Setting(unittest.TestCase):
                 shutil.rmtree(control)
                 self.assertEqual(setup.source_setting()[0], "modelscope")
 
+    @unittest.skipIf(sys.platform == "darwin", "a Mac runs setup_mac, which says '--set-source is not used on a Mac' (the Download source is for the Terminal and Docker on Windows and Linux)")
     def test_the_terminal_and_docker_keep_it_in_the_users_config_folder(self):
         with tempfile.TemporaryDirectory() as d:
             self.run_set_source("huggingface", APPDATA=d, XDG_CONFIG_HOME=d, HOME=d, USERPROFILE=d)
@@ -151,7 +152,12 @@ class Measure(unittest.TestCase):
         self.assertEqual(DS.choose(r_slow, r_fast)[0], "modelscope")                        # (the fast one stands in for ModelScope here)
 
     def test_the_wait_for_the_first_byte_is_latency_not_speed(self):
-        import time
+        import threading
+
+        # Each reading thread has its own virtual clock that the answers advance: no real sleep, so the pace does not depend on how fast the machine wakes a sleeping
+        # thread (a Mac runner took ~70 ms for the 20 ms sleeps and measured 7 MB/s instead of 26).
+        vt = {}
+        clock = lambda: vt.get(threading.get_ident(), 0.0)      # noqa: E731
 
         class Answer:
             status = 206
@@ -160,7 +166,7 @@ class Measure(unittest.TestCase):
                 self.ttfb, self.blocks = ttfb, list(blocks)
 
             def __enter__(self):
-                time.sleep(self.ttfb)                          # a TLS handshake / a cold range: the host answers late, then fast
+                vt[threading.get_ident()] = clock() + self.ttfb      # a TLS handshake / a cold range: the host answers late, then fast
                 return self
 
             def __exit__(self, *e):
@@ -169,14 +175,14 @@ class Measure(unittest.TestCase):
             def read(self, n):
                 if not self.blocks:
                     return b""
-                time.sleep(0.02)                               # 128 KiB per 20 ms = 6.5 MB/s a connection
+                vt[threading.get_ident()] = clock() + 0.02            # 128 KiB per 20 ms = 6.5 MB/s a connection
                 return self.blocks.pop(0)
 
         def opener_with(ttfb):
             return lambda req, timeout=None: Answer(ttfb, [b"x" * (128 << 10)] * 12)
 
-        fast_start = DS.measure("http://h/x", None, opener_with(0.05), conns=4, per=1_572_864, cap=5.0)
-        late_start = DS.measure("http://h/x", None, opener_with(1.5), conns=4, per=1_572_864, cap=5.0)
+        fast_start = DS.measure("http://h/x", None, opener_with(0.05), conns=4, per=1_572_864, cap=5.0, clock=clock)
+        late_start = DS.measure("http://h/x", None, opener_with(1.5), conns=4, per=1_572_864, cap=5.0, clock=clock)
         self.assertGreater(fast_start, 15 * MB)                                              # 4 x 6.5 MB/s once going
         self.assertGreater(late_start, 15 * MB)                                              # the same pace although every answer came 1.5 s late
         self.assertLess(abs(late_start - fast_start) / fast_start, 0.5)
@@ -226,7 +232,7 @@ class Pick(unittest.TestCase):
 
 class Plan(unittest.TestCase):
     def urls(self, build="UD-Q4_K_XL"):
-        with clean_env(), mock.patch.object(qwen4_family, "sources", lambda: []):
+        with clean_env(), mock.patch.object(qwen4_family, "sources", lambda **_: []):
             return setup.qwen4_gguf_urls("shard1", build)
 
     def test_automatic_puts_the_faster_source_first_and_the_other_after_it(self):
@@ -303,7 +309,8 @@ class Fetch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, clean_env(**({"STRATA_SOURCE": setting} if setting else {})), fresh_choice(), \
                 mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates[0] if "huggingface" in url else rates[1]), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
-                mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []):
+                mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda **_: []), \
+                mock.patch.object(setup, "ms_meta", return_value=None), mock.patch.object(setup, "_QWEN4_MS_META_UNAVAILABLE", set()):
             setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), role, Path(d), False, "UD-Q4_K_XL")
         return calls, warned
 
@@ -466,6 +473,32 @@ class PinOnBothSources(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertFalse((Path(d) / base.NAME).exists())
                 self.assertTrue((Path(d) / (base.NAME + ".bad")).exists())
+
+
+class Qwen4ShippedSourcesFollowHfEndpoint(unittest.TestCase):
+    """#8039 / #8041: the .strata tiers, the PLE tables, -MTP and -Vision come from qwen4_family's shipped list; setup puts it on the HF_ENDPOINT host."""
+
+    def test_a_mirror_in_hf_endpoint(self):
+        with clean_env(HF_ENDPOINT="https://hf-mirror.com/"):
+            got = setup.qwen4_repo_sources()
+            hf = [s for s in got if DS.site_of(s) == DS.SITE_HF]
+            self.assertEqual([s["base"] for s in hf], ["https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])      # still tagged Hugging Face: the Download source setting sees it
+            self.assertEqual(qwen4_family.urls_for("Qwen4-35B-A3B-Ultra.strata", hf[0]),
+                             ["https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Ultra.strata"])
+            ms = [s for s in got if DS.is_modelscope(DS.site_of(s))]
+            self.assertEqual([s["base"] for s in ms], [s["base"] for s in qwen4_family.sources() if DS.is_modelscope(DS.site_of(s))])      # the ModelScope copies are not moved
+
+    def test_unset_or_blank_is_huggingface_co_as_before(self):
+        for env in ({}, {"HF_ENDPOINT": ""}, {"HF_ENDPOINT": "  "}):
+            with clean_env(**env):
+                self.assertEqual(setup.qwen4_sources(), qwen4_family.sources())
+                self.assertEqual(setup.qwen4_repo_sources(), DS.with_endpoint(qwen4_family.sources(), None))
+
+    def test_only_the_huggingface_co_host_itself_moves(self):
+        with clean_env(HF_ENDPOINT="https://hf-mirror.com"):
+            self.assertEqual(setup.hf_rehost(HF_HOST + "/r/resolve/main/a"), "https://hf-mirror.com/r/resolve/main/a")
+            self.assertEqual(setup.hf_rehost("https://huggingface.co.example.invalid/a"), "https://huggingface.co.example.invalid/a")
+            self.assertEqual(setup.hf_rehost("https://example.invalid/a"), "https://example.invalid/a")
 
 
 if __name__ == "__main__":

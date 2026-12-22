@@ -16,6 +16,17 @@ from strata_cli.launch.runner import LaunchError, Runner
 from strata_control import drafting, drafting_fetch
 from tests.terminal.launch_support import HW_12, Home, catalog
 
+_START = mock.patch.object(Runner, "fresh_install", return_value=False)       # these cases are STARTS of an installed model; the install is tests/terminal/test_fetch_at_install.py (owner 2026-12-17)
+
+
+def setUpModule():
+    _START.start()
+
+
+def tearDownModule():
+    _START.stop()
+
+
 WANT = {"data_dir": "D", "mode": "auto", "model_name": "m", "backend": "cuda", "archs": [], "family": "qwen", "klass": "other", "mtp_here": True, "args": []}
 
 

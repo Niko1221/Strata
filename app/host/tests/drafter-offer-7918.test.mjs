@@ -207,8 +207,22 @@ test('6. the download finishes while the model runs: ready from the next load, a
     assert.match(job.result?.summary ?? job.summary, /Draft layer ready: used from the next load/);
     assert.equal(offerOf(f), null);
     assert.equal(f.native.state().instances[0].drafterReady, true);
+    assert.equal(f.native.state().instances[0].drafterReadyKind, 'mtp', '0.2.33: the instance says which drafter came');
     assert.equal(f.state.starts, 1, 'the running model was not restarted');
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('0.2.33 (QA 0232): a DFlash2 drafter downloaded on a loaded model offers "Reload to use DFlash2"; Download & load with DFlash2 fetches it in the same job', () => {
+  const server = readFileSync(join(import.meta.dirname, '../server/native-control.mjs'), 'utf8');
+  assert.match(server, /const kind=drafts\.mtp_needed===true\?'mtp':'dflash2';/);
+  assert.match(server, /instance\.drafterReady=true;instance\.drafterReadyKind=kind;/);
+  assert.match(server, /const what=kind==='dflash2'\?'DFlash2 drafter':'Draft layer';/);
+  assert.match(server, /return loadEngine\(job,\{model,firstLoad:true,[^]*?downloadDrafter:true,multiple:/,
+    '0.2.34 "fetch at install": the load that belongs to an install always carries downloadDrafter, so the plan\'s drafter (Auto included) is fetched with the download');
+  assert.ok(!/\.\.\.\(args\.drafting==='dflash2'\?\{downloadDrafter:true\}:\{\}\),multiple:/.test(server), 'no longer only when DFlash2 was named');
+  const models = readFileSync(join(import.meta.dirname, '../src/components/NativeModels.tsx'), 'utf8');
+  assert.match(models, /loadedSelected\?\.drafterReadyKind === 'dflash2' \? <div className="native-drafter-offer" role="status">/);
+  assert.match(models, /onClick=\{\(\) => load\(\)\}>\{tr\("Reload to use DFlash2"\)\}<\/Btn>/);
 });
 
 test('7. a model from the person\'s own folder: the installer gets the model\'s folder to find its files and asks for the MTP drafter; the layer is Strata\'s (data folder)', async () => {
@@ -249,7 +263,8 @@ test('a restart of stopped models and a tuning run never fetch either', () => {
 const page = readFileSync(join(import.meta.dirname, '../src/components/NativeModels.tsx'), 'utf8');
 test('the Models page: the offer row (sentence, Download, Not now) and the Drafting choice that names the download', () => {
   assert.match(page, /loadedSelected\?\.drafterOffer \? <div className="native-drafter-offer"/);
-  assert.match(page, /tr\("Download the draft layer \(\{0\} GB\) for faster replies"/);
+  assert.match(page, /tr\(loadedSelected\.drafterOffer\.kind === 'dflash2' \? "Download the DFlash2 drafter \(\{0\} GB\) for faster replies" : "Download the draft layer \(\{0\} GB\) for faster replies"/,
+    '0.2.33 (QA 0232): the card names the DFlash2 drafter when that is what is missing; "draft layer" is the MTP word');
   assert.match(page, /kind: 'drafter', args: \{ model: selectedSize!\.id \}/, 'the button is the explicit request');
   assert.match(page, /kind: 'drafter-decline'/);
   assert.match(page, /loadedSelected\?\.drafterMissing\?\.kind === v && \(v === 'mtp' \|\| v === 'dflash2'\) \? tr\("\{0\} \(download \{1\} GB\)"/, 'MTP (download N GB) stays in the dropdown after a "not now"');

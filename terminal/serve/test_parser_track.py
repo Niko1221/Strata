@@ -134,5 +134,41 @@ class TrackTests(unittest.TestCase):
             self.assertEqual(actual.line, "new line")
 
 
+class CodexExecAliasTests(unittest.TestCase):
+    def test_exec_alias_respects_declared_tools_and_quotes(self):
+        block = ("<tool_call>\n<function=exec>\n"
+                 "<parameter=cmd>\nprintf ok\n</parameter>\n"
+                 "<parameter=yield_time_ms>\n1000\n</parameter>\n</function>\n</tool_call>")
+        quoted = "```xml\n" + block + "\n```"
+        cases = (
+            (("exec_command",), block, "exec_command"),
+            (("exec_command",), block.replace("<function=exec>", "<function=exec_command>"), "exec_command"),
+            (("exec_command", "exec"), block, "exec"),
+            (("exec_command", "mcp__other__exec"), block, "mcp__other__exec"),
+            (("exec_command", "mcp__one__exec", "mcp__two__exec"), block, None),
+            (("view_image",), block, None),
+            (("exec_command",), quoted, None),
+        )
+        parameters = {"properties": {"cmd": {"type": "string"}, "yield_time_ms": {"type": "integer"}}}
+        for names, source, expected in cases:
+            for step in (1, 7, len(source)):
+                with self.subTest(names=names, expected=expected, step=step):
+                    tools = [{"name": name, "parameters": parameters} for name in names]
+                    parser = OutputParser(thinking=False, tools=tools, declared_only=True,
+                                          recover=True, stream_tools=True)
+                    events = []
+                    for start in range(0, len(source), step):
+                        events.extend(parser.feed(source[start:start + step]))
+                    events.extend(parser.finish())
+                    calls = [(event.call.name, event.call.arguments) for event in events if event.kind == "tool_call"]
+                    content = "".join(event.text for event in events if event.kind == "content")
+                    if expected:
+                        self.assertEqual(calls, [(expected, {"cmd": "printf ok", "yield_time_ms": 1000})])
+                        self.assertEqual(content, "")
+                    else:
+                        self.assertEqual(calls, [])
+                        self.assertEqual(content, source)
+
+
 if __name__ == "__main__":
     unittest.main()

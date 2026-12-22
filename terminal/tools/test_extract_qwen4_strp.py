@@ -25,6 +25,18 @@ def _compress_zstd(data: bytes) -> bytes:
         return zstd.compress(data)
 
 
+def _zstd_available() -> bool:
+    """The fixture's Section 0 is zstd-compressed and the extractor decompresses it: needs the `zstandard` package or Python 3.14's `compression.zstd`.  Neither is in the Linux test runners' Python 3.12 venv
+    (requirements.txt does not list it): the test then skips there instead of failing on an ImportError of the fixture builder (l620, 2026-12-16)."""
+    for name in ("zstandard", "compression.zstd"):
+        try:
+            __import__(name)
+            return True
+        except ImportError:
+            continue
+    return False
+
+
 def _write_fake_strata(path: Path, recs: list[tuple[int, int, float, float, int]]) -> None:
     """Build a minimal valid `.strata` v1.1 container with Section 0 (zstd manifest) and Section 1 (`sq.expert_profile_strp`)."""
     payload = bytearray(struct.pack("<4sI", b"STRP", len(recs)))
@@ -46,6 +58,7 @@ def _write_fake_strata(path: Path, recs: list[tuple[int, int, float, float, int]
 
 
 class ExtractQwen4StrpTests(unittest.TestCase):
+    @unittest.skipUnless(_zstd_available(), "needs the zstandard package or Python 3.14's compression.zstd (not in the Linux runners' Python 3.12)")
     def test_extracts_and_sorts_real_format_fixture(self):
         # 40 x 256 fixture with distinct non-uniform p_hit and slab_bytes
         recs = []
