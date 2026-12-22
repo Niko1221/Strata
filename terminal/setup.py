@@ -13350,6 +13350,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     ple_cfg_path = home() / f"strata-{tag.lower()}.json"
     ple_choice, ple_explicit = qwen4_gguf_ple_pick(a, model, (ple_cfg_path, adopted))
     ple_role = qwen4_family.gguf_ple_role(model, ple_choice)
+    explicit_ple_path = _explicit_ple_gguf(a, (ple_cfg_path, adopted)) if not getattr(a, "ple", None) else None
+    if explicit_ple_path is not None and not explicit_ple_path.is_file():
+        explicit_ple_path = None
     if ple_choice != "default" and not ple_explicit:                 # the saved choice: used when its table is on the disk; a start or a settings change never downloads a missing one (only the person's own word does)
         pname, psize = qwen4_family.gguf_files(model)[ple_role][:2]
         here = folder / pname.rsplit("/", 1)[-1]
@@ -13373,7 +13376,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
-    roles = ["shard1", ple_role, "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says; the PLE table is the one chosen
+    roles = ["shard1", "mmproj"] if explicit_ple_path is not None else ["shard1", ple_role, "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says; the PLE table is the one chosen (or an explicit on-disk --ple-gguf, #10702)
     files = qwen4_family.gguf_files(model)
     mapped_own = own_file_map(a) if own else {}
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
@@ -13447,7 +13450,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
-    shard2 = qwen4_gguf_fetch(a, ple_role, folder, own, model)          # the PLE table: the build's own (shard 2) or the one the person chose (fetched and checked before the run config points at it)
+    shard2 = explicit_ple_path if explicit_ple_path is not None else qwen4_gguf_fetch(a, ple_role, folder, own, model)          # the PLE table: an explicit on-disk --ple-gguf (#10702), the build's own (shard 2), or the one the person chose
     if qwen4_family.gguf_ple_options(model):
         other_role = "shard2" if ple_role != "shard2" else qwen4_family.gguf_ple_role(model, "bf16")
         other = folder / files[other_role][0].rsplit("/", 1)[-1] if other_role in files else None
@@ -13608,9 +13611,37 @@ def qwen4_loop_wanted(a, build=None, backend=None) -> bool:
     return word == "on" if word in ("on", "off") else bool(qwen4_family.DEFAULT_LOOP)
 
 
+def _explicit_ple_gguf(a, earlier=()) -> Path | None:
+    """Return an explicit `--ple-gguf <path>` passed via engine extra args or saved in `earlier` user_args (#10702)."""
+    sources: list[list[str]] = []
+    for attr in ("engine_args", "extra_args", "args"):
+        raw = getattr(a, attr, None)
+        if isinstance(raw, (list, tuple)):
+            sources.append([str(x) for x in raw])
+    try:
+        ea = explicit_args(a)
+        if isinstance(ea, (list, tuple)):
+            sources.append([str(x) for x in ea])
+    except Exception:  # noqa: BLE001
+        pass
+    for p in earlier:
+        try:
+            data = json.loads(Path(p).read_text(encoding="utf-8")) if p is not None and Path(p).is_file() else {}
+            ua = data.get("user_args")
+            if isinstance(ua, list):
+                sources.append([str(x) for x in ua])
+        except (OSError, ValueError, AttributeError):
+            pass
+    for seq in sources:
+        for i, tok in enumerate(seq[:-1]):
+            if tok == "--ple-gguf" and seq[i + 1] and not seq[i + 1].startswith("--"):
+                return Path(seq[i + 1])
+    return None
+
+
 def qwen4_gguf_ple_pick(a, model: str, earlier=()) -> tuple[str, bool]:
-    """The PLE table a GGUF build runs with: (choice, explicit).  `--ple default|bf16` is the person's word now (explicit); without it the choice of the build's earlier run config (`qwen4_ple`) is kept, else the
-    build's own table.  bf16 only on a build that offers it (qwen4_family.gguf_ple_options); `--ple q4|q8` is the .strata builds' word and does not apply here (one line)."""
+    """The PLE table a GGUF build runs with: (choice, explicit).  `--ple default|bf16` is the person's word now (explicit); without it an explicit `--ple-gguf` pointing at the BF16 table (#10702)
+    or the choice of the build's earlier run config (`qwen4_ple`) is kept, else the build's own table.  bf16 only on a build that offers it (qwen4_family.gguf_ple_options); `--ple q4|q8` is the .strata builds' word and does not apply here (one line)."""
     word = str(getattr(a, "ple", None) or "").strip().lower()
     if word in qwen4_family.PLE_CHOICES:
         if word != "default" and qwen4_family.gguf_ple_choice(model, word) == "default":
@@ -13618,6 +13649,13 @@ def qwen4_gguf_ple_pick(a, model: str, earlier=()) -> tuple[str, bool]:
         return qwen4_family.gguf_ple_choice(model, word), True
     if word:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")
+    # #10702: honor `--ple-gguf <path>` naming the BF16 table even when `--ple` was not explicitly passed
+    ple_override = _explicit_ple_gguf(a, earlier)
+    if ple_override is not None and qwen4_family.gguf_ple_choice(model, "bf16") == "bf16":
+        bf16_role = qwen4_family.gguf_ple_role(model, "bf16")
+        bf16_name = qwen4_family.gguf_files(model)[bf16_role][0].rsplit("/", 1)[-1].lower()
+        if ple_override.name.lower() == bf16_name:
+            return "bf16", True
     for p in earlier:
         try:
             saved = json.loads(Path(p).read_text(encoding="utf-8")).get(qwen4_family.PLE_CHOICE_KEY) if p is not None and Path(p).is_file() else None
