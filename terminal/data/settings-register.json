@@ -36831,6 +36831,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ROCBLAS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_blaslt.hpp",
+     "line": 63,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "inkling2/hip",
+   "note": "strata-inkling HIP, RDNA2 (gfx103x, no hipBLASLt kernels): prompt chunks (M >= 64) run their dense and expert GEMMs through rocBLAS (gemm_ex FP16 in, FP16 out, FP32 accumulate; FP16 out is 1.6-5x faster than FP32 out on gfx103x Tensile). RX 6900 XT SQ-15: prefill 256 -> 662 tok/s at 2K, mean KLD vs CPU 0.0036 (native path 0.0044). =0 keeps the native kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_RTX5060TI",
    "backends": [
     "cuda"

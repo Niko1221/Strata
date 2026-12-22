@@ -37,6 +37,7 @@
 #include "strata/platform/numa_balancing.hpp"
 #endif
 
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1215,10 +1216,13 @@ public:
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
             const int v = std::atoi(ev);
             if (v >= 1) blaslt_min_m_ = v;
+        } else if (blaslt_.is_rocblas()) {
+            blaslt_min_m_ = 64;   // RDNA2 rocBLAS: prompt chunks only; decode and verify keep the graph-captured native kernels
         }
         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
-        blaslt_moe_min_b_ = 999999;
+        blaslt_moe_min_b_ = blaslt_.is_rocblas() ? 64 : 999999;
+        moe_y_f16_ = blaslt_.is_rocblas() && !ep2_active_;   // RDNA2 has no grouped WMMA MoE: unpack-once + rocBLAS for prompt chunks
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
             const int v = std::atoi(ev);
             if (v >= 16) blaslt_moe_min_b_ = v;
@@ -7334,6 +7338,23 @@ private:
                 return;
             }
         }
+        // RDNA2 rocBLAS: BF16 GEMMs run ~6.7 TFLOPS there, FP16-in/FP16-out up to 40: widen W to FP16 per call (N*K*4 bytes of
+        // traffic), X straight from FP32 to FP16, one FP16 GEMM, widen Y (+ bias).
+        if (blaslt_.is_rocblas() && M >= blaslt_min_m_ && N >= 64 && K >= 64 && (static_cast<size_t>(N) * K) % 4 == 0) {
+            const size_t nw = static_cast<size_t>(N) * K, nx = static_cast<size_t>(M) * K, ny = static_cast<size_t>(M) * N;
+            auto grow = [&](GpuBuffer& b, size_t bytes) { if (b.bytes < bytes) { free_gpu_buffer(b); (void)alloc_gpu_buffer(b, bytes, mem_info_.is_uma); } return b.bytes >= bytes; };
+            if (grow(dense_w16_, nw * 2) && grow(dense_x16_, nx * 2) && grow(dense_y16_, ny * 2)) {
+                half_t* w16 = reinterpret_cast<half_t*>(dense_w16_.dev_ptr);
+                half_t* x16 = reinterpret_cast<half_t*>(dense_x16_.dev_ptr);
+                half_t* y16 = reinterpret_cast<half_t*>(dense_y16_.dev_ptr);
+                k_bf16_to_f16_vec4<<<static_cast<unsigned>((nw / 4 + 255) / 256), 256, 0, stream_>>>(W, w16, nw / 4);
+                k_f32_to_f16<<<static_cast<unsigned>((nx + 255) / 256), 256, 0, stream_>>>(X, x16, static_cast<int>(nx));
+                if (blaslt_.gemm_f16_f16(w16, x16, y16, M, N, K, stream_, 1.0f)) {
+                    k_f16_to_f32_bias<<<static_cast<unsigned>((ny + 255) / 256), 256, 0, stream_>>>(y16, bias, Y, M, N);
+                    return;
+                }
+            }
+        }
         if (blaslt_.ready() && M >= blaslt_min_m_ && N >= 64 && K >= 64) {
             const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
             if (sc_x_bf16_.bytes >= need) {
@@ -7380,7 +7401,8 @@ private:
         const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
         float sf4_w13_outer, float sf4_w2_outer,
         const half_t* x_in_f16, float* gu_buf, half_t* act_buf, float* y_out_f32,
-        int m_e, int max_gu_rows, int D, int inter) {
+        int m_e, int max_gu_rows, int D, int inter, half_t* y_out_f16 = nullptr) {
+        // y_out_f16 != nullptr (RDNA2 rocBLAS route): both GEMMs write FP16, SITU and the bucket reduce read FP16.
         half_t* w13_f16 = reinterpret_cast<half_t*>(d_exp_w13_f16_.dev_ptr);
         half_t* w2_f16  = reinterpret_cast<half_t*>(d_exp_w2_f16_.dev_ptr);
         const int n13 = 2 * inter;
@@ -7410,7 +7432,12 @@ private:
             const int cur_m = std::min(chunk_cap, m_e - off);
             const half_t* x_sub = x_in_f16 + static_cast<size_t>(off) * D;
             half_t* act_sub = act_buf + static_cast<size_t>(off) * inter;
-            if (!blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+            if (y_out_f16 && blaslt_.gemm_f16_f16(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+                k_situ_interleaved_sq<half_t><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const half_t*>(gu_buf), sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
+                continue;
+            }
+            if (y_out_f16 || !blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
                 if (gu_code == CODE_SF4) {
                     const uint8_t* p = body_dev + 16;
                     launch_sf4_linear(p, p + static_cast<size_t>(n13) * (D >> 1), sf4_w13_outer, x_sub, gu_buf, cur_m, n13, D, mem_info_.gen, stream_, false);
@@ -7423,7 +7450,7 @@ private:
                 }
             }
             // 2. Fused SITU + optional S_K sq_xd_dn divide directly on FP32 gu_buf -> FP16 act_sub!
-            k_situ_interleaved_sq<<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
+            k_situ_interleaved_sq<float><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
                 gu_buf, sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
         }
 
@@ -7443,6 +7470,26 @@ private:
         } else {
             launch_unpack_sk_paired2_f16_dispatch(body_dev + dn_offset, dn_code, w2_f16, D, inter, stream_);
         }
+        if (y_out_f16) {
+            if (blaslt_.gemm_f16_f16(w2_f16, act_buf, y_out_f16, m_e, D, inter, stream_, alpha2)) return;
+            // rocBLAS refused: native FP32 kernels into gu_buf (2*inter >= D columns), narrowed into the FP16 buckets
+            for (int off = 0; off < m_e; off += chunk_cap) {
+                const int cur_m = std::min(chunk_cap, m_e - off);
+                const half_t* a_sub = act_buf + static_cast<size_t>(off) * inter;
+                if (dn_code == CODE_SF4) {
+                    const uint8_t* p = body_dev + dn_offset;
+                    launch_sf4_linear(p, p + static_cast<size_t>(D) * (inter >> 1), sf4_w2_outer, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_, false);
+                } else if (dn_code == CODE_MX8) {
+                    launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * inter, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_);
+                } else if (dn_code == CODE_GGUF_RAW) {
+                    launch_gguf_linear(body_dev, dn_offset, 0, a_sub, gu_buf, cur_m, D, inter, inter, stream_);
+                } else {
+                    launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), a_sub, gu_buf, cur_m, D, inter, stream_);
+                }
+                k_f32_to_f16<<<(cur_m * D + 255) / 256, 256, 0, stream_>>>(gu_buf, y_out_f16 + static_cast<size_t>(off) * D, cur_m * D);
+            }
+            return;
+        }
         if (!blaslt_.gemm_f16_f32(w2_f16, act_buf, y_out_f32, m_e, D, inter, stream_, alpha2)) {
             if (dn_code == CODE_SF4) {
                 const uint8_t* p = body_dev + dn_offset;
@@ -7453,6 +7500,87 @@ private:
                 launch_gguf_linear(body_dev, dn_offset, 0, act_buf, y_out_f32, m_e, D, inter, inter, stream_);
             } else {
                 launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), act_buf, y_out_f32, m_e, D, inter, stream_);
+            }
+        }
+    }
+
+    // RDNA2 rocBLAS prompt route: run the VRAM experts with 1..min_rows-1 rows in two grouped native launches (FP32 rows into
+    // sc_bucket_y32_), before the per-expert rocBLAS loop. Returns whether expert e was done here (host view of the same rule).
+    std::array<bool, 128> run_small_experts_grouped(int ip, const int32_t* h_off, int32_t* d_off, const int32_t* d_btk,
+                                                    const float* mlpin, half_t* d_act, int B) {
+        std::array<bool, 128> done{};
+        const int D = c_.hidden;
+        bool any = false;
+        for (int e = 0; e < c_.n_experts && e < 128; ++e) {
+            const int m = h_off[e + 1] - h_off[e];
+            done[e] = m > 0 && m < rocblas_min_rows_ && h_layer_exps_[ip][e].body != nullptr;
+            any = any || done[e];
+        }
+        auto* d_small = reinterpret_cast<GpuExpertDesc*>(sc_small_exps_.dev_ptr);
+        k_moe_small_descs<<<1, 128, 0, stream_>>>(reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr), d_off, d_small, rocblas_min_rows_);
+        if (!any) return done;
+        half_t* mlpf16 = reinterpret_cast<half_t*>(sc_mlp_f16_.dev_ptr);
+        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+        k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
+            d_small, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+        k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+            d_small, d_off, d_act, reinterpret_cast<float*>(sc_bucket_y32_.dev_ptr), D, c_.inter);
+        return done;
+    }
+
+    void reduce_buckets_f16_route(const float* d_by, const int32_t* d_s2b, const int32_t* tk_i, const float* tk_w, float* moeout, int B) {
+        const int D = c_.hidden;
+        k_moe_reduce_buckets_mixed<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+            reinterpret_cast<const half_t*>(d_by), reinterpret_cast<const float*>(sc_bucket_y32_.dev_ptr),
+            reinterpret_cast<const GpuExpertDesc*>(sc_small_exps_.dev_ptr), tk_i, d_s2b, tk_w, moeout, B, c_.top_k, D);
+    }
+
+    // CSR expert buckets of a batch. RDNA2 rocBLAS route, B >= 16: the parallel count/prefix/scatter kernels; the serial single-block builder
+    // loops over all B * top_k pairs per thread. The order inside a bucket differs, the per-row results and the reduce do not.
+    void build_moe_buckets(const int32_t* tk_i, int32_t* d_off, int32_t* d_btk, int32_t* d_s2b, int B) {
+        const int tot_pairs = B * c_.top_k;
+        if (moe_y_f16_ && B >= 16) {
+            int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
+            (void)hipMemsetAsync(d_off, 0, 129 * sizeof(int32_t), stream_);
+            k_moe_count_buckets<<<std::min(64, (tot_pairs + 255) / 256), 256, 0, stream_>>>(tk_i, d_off, tot_pairs);
+            k_moe_prefix_buckets<<<1, 128, 0, stream_>>>(d_off, d_off, d_cur);
+            k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
+        } else {
+            k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+        }
+    }
+
+    // Per-expert native kernels (no FP16 unpack): the hybrid prompt route's path for experts with few rows. y_out is FP32 [m_e, D].
+    void run_single_expert_native(const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
+                                  float sf4_w13, float sf4_w2, const half_t* x_slice, float* d_gu, half_t* d_act, float* y_slice, int m_e) {
+        const int D = c_.hidden;
+        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
+        for (int off = 0; off < m_e; off += sc_moe_gu_cap_) {
+            const int cur_m = std::min(sc_moe_gu_cap_, m_e - off);
+            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
+            float* y_sub = y_slice + static_cast<size_t>(off) * D;
+            if (gu_code == CODE_SF4) {
+                const uint8_t* p = body_dev + 16;
+                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
+            } else if (gu_code == CODE_MX8) {
+                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+            } else if (gu_code == CODE_GGUF_RAW) {
+                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
+            } else {
+                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, gu_code, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+            }
+            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
+                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
+            if (dn_code == CODE_SF4) {
+                const uint8_t* p = body_dev + dn_offset;
+                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
+            } else if (dn_code == CODE_MX8) {
+                launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
+            } else if (dn_code == CODE_GGUF_RAW) {
+                launch_gguf_linear(body_dev, dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
+            } else {
+                launch_sk_paired2_linear(body_dev + dn_offset, dn_code,
+                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
             }
         }
     }
@@ -7739,6 +7867,8 @@ private:
             !re(sc_slotk_bidx_, static_cast<size_t>(B) * c_.top_k * 4) ||
             !re(sc_bucket_x_f16_, static_cast<size_t>(b_bx16) * c_.top_k * D * sizeof(half_t)) ||
             !re(sc_bucket_y_, static_cast<size_t>(B) * c_.top_k * D * 4) ||
+            (moe_y_f16_ && !re(sc_bucket_y32_, static_cast<size_t>(B) * c_.top_k * D * 4)) ||
+            (moe_y_f16_ && !re(sc_small_exps_, 128 * sizeof(GpuExpertDesc))) ||
             !re(sc_moe_out_, static_cast<size_t>(B) * D * 4) || !re(sc_m_sconv_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_exp_tok_idx_, static_cast<size_t>(moe_gu_cap) * 4) || !re(sc_exp_tok_w_, static_cast<size_t>(moe_gu_cap) * 4) ||
             !re(sc_h_norm_, static_cast<size_t>(B) * D * 4) ||
@@ -10327,7 +10457,7 @@ private:
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
 
-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
                     mlpin, d_btk, d_bx, B * c_.top_k, D);
 
@@ -10337,6 +10467,8 @@ private:
                     return false;
                 }
                 const auto& dir = adj_dir_;
+                std::array<bool, 128> small_done{};
+                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B);
                 for (int eid = 0; eid < c_.n_experts; ++eid) {
                     const int beg = h_off[eid];
                     const int m_e = h_off[eid + 1] - beg;
@@ -10353,16 +10485,22 @@ private:
                                                halo_->slab_arena.h_dev_ptrs[dir_idx] != nullptr)
                                                   ? halo_->slab_arena.h_dev_ptrs[dir_idx]
                                                   : (expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx]);
+                    if (small_done[eid]) continue;
                     run_single_expert_blaslt(
                         body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
                         expert_sf4_outer_[dir_idx].first, expert_sf4_outer_[dir_idx].second,
                         d_bx + static_cast<size_t>(beg) * D,
                         d_gu, d_act, d_by + static_cast<size_t>(beg) * D,
-                        m_e, sc_moe_gu_cap_, D, c_.inter);
+                        m_e, sc_moe_gu_cap_, D, c_.inter,
+                        moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(beg) * D : nullptr);
                 }
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (moe_y_f16_) {
+                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             } else if (lgpu) {
                 const GpuExpertDesc* d_exps0 = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
@@ -11044,7 +11182,7 @@ private:
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
 
-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
                     mlpin, d_btk, d_bx, B * c_.top_k, D);
 
@@ -11055,6 +11193,8 @@ private:
                 }
 
                 const auto& dir = adj_dir_;
+                std::array<bool, 128> small_done{};
+                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, d_act, B);
                 struct ActiveExp {
                     int eid, dir_idx, beg, m_e;
                     const uint8_t* dev_ptr;
@@ -11117,39 +11257,21 @@ private:
                     }
                     const half_t* x_slice = d_bx + static_cast<size_t>(ae.beg) * D;
                     float* y_slice = d_by + static_cast<size_t>(ae.beg) * D;
-                    if (blaslt_.ready() && ae.m_e >= 8 && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
+                    if (blaslt_.ready() && ae.m_e >= (moe_y_f16_ ? rocblas_min_rows_ : 8) && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
                         run_single_expert_blaslt(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
-                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter);
+                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter,
+                                                 moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D : nullptr);
+                    } else if (moe_y_f16_) {
+                        // few rows: the native kernels beat an FP16 unpack of the whole expert; FP32 into the unused upper half of
+                        // the FP16 bucket buffer, then narrowed into the expert's FP16 bucket rows
+                        float* scratch = d_by + static_cast<size_t>(B) * c_.top_k * D / 2;
+                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
+                                                 x_slice, d_gu, d_act, scratch, ae.m_e);
+                        k_f32_to_f16<<<(ae.m_e * D + 255) / 256, 256, 0, stream_>>>(
+                            scratch, reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D, ae.m_e * D);
                     } else {
-                        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
-                        for (int off = 0; off < ae.m_e; off += sc_moe_gu_cap_) {
-                            const int cur_m = std::min(sc_moe_gu_cap_, ae.m_e - off);
-                            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
-                            float* y_sub = y_slice + static_cast<size_t>(off) * D;
-                            if (ent.gu_code_id == CODE_SF4) {
-                                const uint8_t* p = body_dev + 16;
-                                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
-                            } else if (ent.gu_code_id == CODE_MX8) {
-                                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
-                            } else if (ent.gu_code_id == CODE_GGUF_RAW) {
-                                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
-                            } else {
-                                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, ent.gu_code_id, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
-                            }
-                            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
-                                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
-                            if (ent.dn_code_id == CODE_SF4) {
-                                const uint8_t* p = body_dev + ent.dn_offset;
-                                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
-                            } else if (ent.dn_code_id == CODE_MX8) {
-                                launch_mx8_linear(body_dev + ent.dn_offset, body_dev + ent.dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
-                            } else if (ent.dn_code_id == CODE_GGUF_RAW) {
-                                launch_gguf_linear(body_dev, ent.dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
-                            } else {
-                                launch_sk_paired2_linear(body_dev + ent.dn_offset, ent.dn_code_id,
-                                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
-                            }
-                        }
+                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
+                                                 x_slice, d_gu, d_act, y_slice, ae.m_e);
                     }
                     return true;
                 };
@@ -11164,6 +11286,7 @@ private:
                     (void)hipMemsetAsync(d_by, 0, static_cast<size_t>(B) * c_.top_k * D * sizeof(float), stream_);
                 }
                 for (const auto& ge : gpu_exps) {
+                    if (small_done[ge.eid]) continue;
                     if (!exec_one(ge, ge.dev_ptr)) return false;
                 }
 
@@ -11190,8 +11313,12 @@ private:
                     (void)hipStreamSynchronize(stream_);
                 }
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (moe_y_f16_) {
+                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             }
             if (ep2_active_ && !layer_all_ep2_[ip]) {
                 if (!finish_peer_moe_add(B, moeout, err)) return false;
@@ -15173,6 +15300,7 @@ private:
         elastic_n_evicted_ = 0; elastic_small_ready_ = elastic_stage_ready_ = false;
         free_gpu_buffer(d_exp_stage_);
         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
+        free_gpu_buffer(dense_w16_); free_gpu_buffer(dense_x16_); free_gpu_buffer(dense_y16_); free_gpu_buffer(sc_bucket_y32_); free_gpu_buffer(sc_small_exps_);
         free_gpu_buffer(d_dspark_state_); free_gpu_buffer(d_dspark_state2_); free_gpu_buffer(d_dspark_latent_);
         free_gpu_buffer(d_dspark_corr_); free_gpu_buffer(d_dspark_toks_);
         free_gpu_buffer(d_dspark_blk_v_); free_gpu_buffer(d_dspark_blk_i_);
@@ -15291,6 +15419,10 @@ private:
     bool topup_moe_ = false;
     int topup_maxb_ = 256;
     bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
+    bool moe_y_f16_ = false;   // RDNA2 rocBLAS prompt route: expert GEMMs write FP16 buckets
+    GpuBuffer dense_w16_, dense_x16_, dense_y16_;   // RDNA2 rocBLAS dense route scratch
+    GpuBuffer sc_bucket_y32_, sc_small_exps_;   // grouped small experts of the RDNA2 rocBLAS route
+    static constexpr int rocblas_min_rows_ = 16;   // RDNA2 rocBLAS prompt route: experts with fewer rows stay on the native kernels
     bool use_i8_moe_wmma_ = true;
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;

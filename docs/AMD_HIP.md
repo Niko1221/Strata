@@ -638,6 +638,11 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
+**Inkling-2-Mini prompts on rocBLAS (`STRATA_INK_ROCBLAS`, on by default on RDNA2).** Prompt chunks of 64 or more tokens run
+their dense and expert GEMMs through rocBLAS with FP16 input and output instead of the native kernels; decode keeps the native
+kernels. RX 6900 XT, SQ-15, 2,048-token prompt: 256 -> 662 tok/s. Output is not bit-identical; the mean KLD against the CPU
+reference went from 0.0044 to 0.0036. `=0`, or no rocBLAS library, keeps the native kernels.
+
 ## RX 7900 XT, Navi 22 cards, RX 6800 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
