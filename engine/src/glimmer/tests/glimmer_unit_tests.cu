@@ -4122,7 +4122,15 @@ static void test_vision_cuda_parity() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string filter;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
+        }
+    }
     try {
         int dev_count = 0;
         const cudaError_t err = cudaGetDeviceCount(&dev_count);
@@ -4140,24 +4148,34 @@ int main() {
         std::printf("[glimmer_unit_tests] GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
 
         TempDir tmp("run");
-        test_image_placeholder_policy();
-        test_vision_cuda_parity();
-        test_dp4a_t16_and_pp_parity(prop);
-        test_kv_flash_fp32_prefill_causal_isolation(prop);
-        test_swa_causal_leak_and_wraparound(tmp);
-        test_prefix_eviction_and_loader(tmp);
-        test_selector_and_topk16_edges();
-        test_verify_parity_with_and_without_drafts();
-        test_kernel_cpu_reference_parity(tmp, prop);
-        test_all24_quants_nan_sentinel(prop);
-        test_qad_kv_q4_1_and_nvfp4(prop);
-        test_host_selector_vs_gpu();
-        test_suffix_peek_commit();
-        test_cpu_ffn_and_shared_kv_pool(tmp);
-        test_ada_sm89_kernels(prop);
-        test_iq_repack_r4(prop);
+        int ran = 0;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (!filter.empty() && std::string(name).find(filter) == std::string::npos) return;
+            ++ran;
+            fn();
+        };
+        run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
+        run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
+        run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
+        run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
+        run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
+        run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
+        run_if("test_kernel_cpu_reference_parity", [&]() { test_kernel_cpu_reference_parity(tmp, prop); });
+        run_if("test_all24_quants_nan_sentinel", [&]() { test_all24_quants_nan_sentinel(prop); });
+        run_if("test_qad_kv_q4_1_and_nvfp4", [&]() { test_qad_kv_q4_1_and_nvfp4(prop); });
+        run_if("test_host_selector_vs_gpu", [&]() { test_host_selector_vs_gpu(); });
+        run_if("test_suffix_peek_commit", [&]() { test_suffix_peek_commit(); });
+        run_if("test_cpu_ffn_and_shared_kv_pool", [&]() { test_cpu_ffn_and_shared_kv_pool(tmp); });
+        run_if("test_ada_sm89_kernels", [&]() { test_ada_sm89_kernels(prop); });
+        run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
 
-        std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
+        if (!filter.empty() && ran == 0) {
+            std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
+            return 1;
+        }
+        std::printf("[glimmer_unit_tests] ALL %d SELECTED TESTS PASSED\n", ran);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[glimmer_unit_tests] %s\n", e.what());
