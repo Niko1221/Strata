@@ -548,6 +548,7 @@ struct GlimmerEngine::Impl {
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
+    int kv_valid_end = 0;
     bool kv_corrupted = false;
     bool use_suffix = true;
     SuffixDrafter suffix;
@@ -556,6 +557,36 @@ struct GlimmerEngine::Impl {
     std::string mmproj_path;
     std::unique_ptr<GlimmerVision> vision;
     std::unordered_map<uint64_t, CachedImageEmb> ram_img_cache;
+    std::vector<uint64_t> ram_img_order;
+    size_t ram_img_bytes = 0;
+    size_t ram_img_budget = 512ULL * 1024ULL * 1024ULL;
+
+    void put_ram_image_cache(uint64_t hash, int tokens, const std::vector<uint16_t>& bf16) {
+        if (ram_img_budget == 0) return;
+        const size_t entry_bytes = bf16.size() * sizeof(uint16_t);
+        if (entry_bytes > ram_img_budget) return;
+        auto existing = ram_img_cache.find(hash);
+        if (existing != ram_img_cache.end()) {
+            ram_img_bytes -= existing->second.bf16.size() * sizeof(uint16_t);
+            ram_img_cache.erase(existing);
+            ram_img_order.erase(std::remove(ram_img_order.begin(), ram_img_order.end(), hash), ram_img_order.end());
+        }
+        while (!ram_img_order.empty() && ram_img_bytes + entry_bytes > ram_img_budget) {
+            const uint64_t victim = ram_img_order.front();
+            ram_img_order.erase(ram_img_order.begin());
+            auto vit = ram_img_cache.find(victim);
+            if (vit != ram_img_cache.end()) {
+                ram_img_bytes -= vit->second.bf16.size() * sizeof(uint16_t);
+                ram_img_cache.erase(vit);
+            }
+        }
+        CachedImageEmb ce;
+        ce.tokens = tokens;
+        ce.bf16 = bf16;
+        ram_img_cache[hash] = std::move(ce);
+        ram_img_order.push_back(hash);
+        ram_img_bytes += entry_bytes;
+    }
 
     bool prof_rounds = false;
     bool prof_ops = false;
@@ -695,6 +726,9 @@ struct GlimmerEngine::Impl {
         slots.resize(static_cast<size_t>(n_batch_slots));
 
         // 4. Optional Vision mmproj (CPU ViT-G/14: 0 GPU VRAM, fast multi-threaded ARM64!)
+        ram_img_budget = (opt.image_cache_mib > 0)
+            ? static_cast<size_t>(opt.image_cache_mib) * 1024ULL * 1024ULL
+            : 0ULL;
         if (!opt.mmproj_path.empty()) {
             mmproj_path = opt.mmproj_path;
             vision = std::make_unique<GlimmerVision>();
@@ -2339,7 +2373,16 @@ struct GlimmerEngine::Impl {
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
+        kv_valid_end = 0;
         kv_corrupted = true;
+    }
+
+    void clear_solo_prefix_for_slot0_batch() {
+        cached_prompt.clear();
+        target_swa_oldest = 0;
+        draft_kv_oldest = 0;
+        draft_kv_valid_from = 0;
+        kv_valid_end = 0;
     }
 };
 
@@ -2390,8 +2433,15 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (pos0 < 0 || pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens out of range");
     }
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (impl_->active_slot_count() > 0) {
+        throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
+    }
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
+            impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
     }
     impl_->cached_prompt.clear();
     impl_->ensure_global_kv_capacity(pos0 + T);
@@ -2399,6 +2449,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
         impl_->kv_corrupted = false;
     }
     const bool use_df = impl_->df_cfg.enabled;
@@ -2412,6 +2463,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
             return;
         }
     }
+    impl_->kv_valid_end = pos0 + T;
 }
 
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
@@ -2420,8 +2472,15 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (pos0 < 0 || pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings out of range");
     }
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (impl_->active_slot_count() > 0) {
+        throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
+    }
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
+            impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
     }
     impl_->cached_prompt.clear();
     impl_->ensure_global_kv_capacity(pos0 + T);
@@ -2429,6 +2488,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
         impl_->kv_corrupted = false;
     }
     const bool use_df = impl_->df_cfg.enabled;
@@ -2444,43 +2504,46 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
             return;
         }
     }
+    impl_->kv_valid_end = pos0 + T;
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
     return match_prefix_ids(
-        impl_->cached_prompt, expanded_ids, !impl_->kv_corrupted && reuse_prefix, clamp_fn,
+        impl_->cached_prompt, expanded_ids,
+        !impl_->kv_corrupted && impl_->active_slot_count() == 0 && reuse_prefix, clamp_fn,
         impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
         impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
         impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
 }
 
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
-                                  std::vector<float>* out_emb, std::string& err) {
+                                  std::vector<uint16_t>* out_bf16, std::string& err) {
     out_hash = 0;
     out_tokens = 0;
-    if (out_emb) out_emb->clear();
+    if (out_bf16) out_bf16->clear();
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
     }
+    std::vector<uint8_t> file_bytes;
+    if (!read_file_bytes(image_path, file_bytes, err)) return false;
+    const uint64_t hash = hash_image_bytes(file_bytes.data(), file_bytes.size());
     const auto mix_cfg = [&](uint64_t h) {
         return mix_vision_config_hash(h, impl_->vision->image_size(), impl_->vision->patch_size(),
                                       impl_->vision->merge_size(), impl_->vision->proj_dim());
     };
-    bool have_hash = false;
-    uint64_t hash = fnv1a_file_hash(image_path, have_hash);
     const int dim = impl_->vision->proj_dim();
-    if (have_hash) {
-        auto it = impl_->ram_img_cache.find(hash);
-        if (it != impl_->ram_img_cache.end() && dim == impl_->cfg.n_embd && it->second.tokens > 0) {
-            out_hash = mix_cfg(hash);
-            out_tokens = it->second.tokens;
-            return true;
-        }
+    auto it = impl_->ram_img_cache.find(hash);
+    if (it != impl_->ram_img_cache.end() && dim == impl_->cfg.n_embd && it->second.tokens > 0 &&
+        it->second.bf16.size() == static_cast<size_t>(it->second.tokens) * static_cast<size_t>(dim)) {
+        out_hash = mix_cfg(hash);
+        out_tokens = it->second.tokens;
+        if (out_bf16) *out_bf16 = it->second.bf16;
+        return true;
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err)) return false;
     if (res.proj_dim != impl_->cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;
@@ -2489,65 +2552,32 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
         err = "vision encoder produced empty embeddings";
         return false;
     }
-    if (!have_hash) {
-        uint64_t h = 14695981039346656037ULL;
-        const auto* bytes = reinterpret_cast<const uint8_t*>(res.emb.data());
-        for (size_t i = 0; i < res.emb.size() * sizeof(float); ++i) {
-            h ^= bytes[i];
-            h *= 1099511628211ULL;
-        }
-        hash = h;
-    } else {
-        CachedImageEmb ce;
-        ce.tokens = res.n_tokens;
-        ce.bf16 = pack_f32_to_bf16_rne(res.emb);
-        impl_->ram_img_cache[hash] = std::move(ce);
-    }
+    std::vector<uint16_t> bf16 = pack_f32_to_bf16_rne(res.emb);
+    impl_->put_ram_image_cache(hash, res.n_tokens, bf16);
     out_hash = mix_cfg(hash);
     out_tokens = res.n_tokens;
-    if (out_emb) *out_emb = std::move(res.emb);
+    if (out_bf16) *out_bf16 = std::move(bf16);
     return true;
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
                                             const std::function<bool(int done, int total)>& on_chunk) {
-    if (!impl_->vision || !impl_->vision->loaded()) {
-        err = "no_mmproj";
-        return false;
+    if (impl_->active_slot_count() > 0) {
+        throw std::runtime_error("Cannot run solo encode_and_ingest_image while batch slots are active");
     }
-    bool have_hash = false;
-    const uint64_t hash = fnv1a_file_hash(image_path, have_hash);
-    const int dim = impl_->vision->proj_dim();
-    if (have_hash) {
-        auto it = impl_->ram_img_cache.find(hash);
-        if (it != impl_->ram_img_cache.end() && dim == impl_->cfg.n_embd) {
-            std::vector<float> emb(it->second.bf16.size());
-            for (size_t i = 0; i < emb.size(); ++i) emb[i] = bf16_bits_to_f32(it->second.bf16[i]);
-            ingest_embeddings(emb.data(), it->second.tokens, pos0, on_chunk);
-            out_tokens = it->second.tokens;
-            return true;
-        }
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
+            impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
     }
-    VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
-    if (res.proj_dim != impl_->cfg.n_embd) {
-        err = "mmproj proj_dim mismatch";
-        return false;
-    }
-    if (res.n_tokens <= 0 || res.emb.size() != static_cast<size_t>(res.n_tokens) * static_cast<size_t>(res.proj_dim)) {
-        err = "vision encoder produced empty embeddings";
-        return false;
-    }
-    if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
-        CachedImageEmb ce;
-        ce.tokens = res.n_tokens;
-        ce.bf16.resize(res.emb.size());
-        for (size_t i = 0; i < res.emb.size(); ++i) ce.bf16[i] = f32_to_bf16_rne(res.emb[i]);
-        impl_->ram_img_cache[hash] = std::move(ce);
-    }
-    ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk);
-    out_tokens = res.n_tokens;
+    uint64_t hash = 0;
+    std::vector<uint16_t> bf16;
+    if (!prepare_image(image_path, hash, out_tokens, &bf16, err)) return false;
+    std::vector<float> emb = unpack_bf16_to_f32(bf16);
+    ingest_embeddings(emb.data(), out_tokens, pos0, on_chunk);
     return true;
 }
 
@@ -2663,6 +2693,16 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
+    if (impl_->active_slot_count() > 0) {
+        throw std::runtime_error("Cannot run solo generate while batch slots are active");
+    }
+    if (const char* ce = validate_explicit_continuation(
+            pos0_override, start_pos + n_prompt, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->cfg.sliding_window, impl_->swa_ring_cap, impl_->target_swa_oldest,
+            impl_->df_cfg.enabled, impl_->df_cfg.sliding_window, impl_->df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true)) {
+        throw std::runtime_error(ce);
+    }
 
     const bool use_dflash = impl_->df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
@@ -2678,11 +2718,13 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool keep_override_cache =
         cache_prefix_override != nullptr &&
         pos0_override >= 0 &&
+        impl_->active_slot_count() == 0 &&
         static_cast<int>(cache_prefix_override->size()) == pos0_override + n_prompt;
     if (cached == 0 && start_pos == 0) {
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
 
     stats = RunStats{};
@@ -2748,9 +2790,15 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.rounds = 1;
 
     if (on_delta && !on_delta({tok})) {
-        if (pos0_override < 0) impl_->cached_prompt = prompt_ids;
-        else if (keep_override_cache) impl_->cached_prompt = *cache_prefix_override;
-        else impl_->invalidate_cache();
+        if (pos0_override < 0) {
+            impl_->cached_prompt = prompt_ids;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        } else if (keep_override_cache) {
+            impl_->cached_prompt = *cache_prefix_override;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        } else {
+            impl_->invalidate_cache();
+        }
         stats.generated_tokens = 1;
         stats.wall_s = now_sec() - t_start;
         return generated;
@@ -3017,11 +3065,13 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (generated.size() > 1) {
             impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         }
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else if (keep_override_cache) {
         impl_->cached_prompt = *cache_prefix_override;
         if (generated.size() > 1) {
             impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         }
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->invalidate_cache();
     }
@@ -3050,6 +3100,12 @@ bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids
         return false;
     }
     impl_->ensure_global_kv_capacity(n_prompt + max_tokens);
+    // Slot 0 shares physical KV storage with solo generation: invalidate solo prefix metadata
+    // BEFORE the first batch KV write so immediate 1-token completions, exceptions, or cancels
+    // never leave a stale solo prefix matchable over overwritten slot-0 cells.
+    if (slot == 0) {
+        impl_->clear_solo_prefix_for_slot0_batch();
+    }
 
     const double t0 = now_sec();
     const bool greedy = (opts.temperature <= 0.0f && !opts.penalties_active());

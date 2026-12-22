@@ -589,6 +589,7 @@ struct GlimmerEngine::Impl {
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
+    int kv_valid_end = 0;
 
     struct CacheInvalidateGuard {
         Impl* impl = nullptr;
@@ -603,6 +604,7 @@ struct GlimmerEngine::Impl {
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
+        kv_valid_end = 0;
         kv_corrupted = true;
     }
 
@@ -2866,30 +2868,30 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
 }
 
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
-                                  std::vector<float>* out_emb, std::string& err) {
+                                  std::vector<uint16_t>* out_bf16, std::string& err) {
     out_hash = 0;
     out_tokens = 0;
-    if (out_emb) out_emb->clear();
+    if (out_bf16) out_bf16->clear();
     if (!impl_->vision || !impl_->vision->loaded()) { err = "no_mmproj"; return false; }
+    std::vector<uint8_t> file_bytes;
+    if (!read_file_bytes(image_path, file_bytes, err)) return false;
+    const uint64_t hash = hash_image_bytes(file_bytes.data(), file_bytes.size());
     const auto mix_cfg = [&](uint64_t h) {
         return mix_vision_config_hash(h, impl_->vision->image_size(), impl_->vision->patch_size(),
                                       impl_->vision->merge_size(), impl_->vision->proj_dim());
     };
-    uint64_t hash = 0;
-    const bool have_hash = nc_file_hash(image_path, hash);
     const int dim = impl_->vision->proj_dim();
-    if (have_hash) {
-        if (const auto* hit = impl_->image_cache.get(hash)) {
-            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
-                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
-                out_hash = mix_cfg(hash);
-                out_tokens = hit->tokens;
-                return true;
-            }
+    if (const auto* hit = impl_->image_cache.get(hash)) {
+        if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
+            hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
+            out_hash = mix_cfg(hash);
+            out_tokens = hit->tokens;
+            if (out_bf16) *out_bf16 = hit->bf16;
+            return true;
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;
@@ -2898,63 +2900,29 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
         err = "vision encoder produced empty embeddings";
         return false;
     }
-    if (!have_hash) {
-        hash = nc_bytes_hash(reinterpret_cast<const char*>(res.emb.data()), res.emb.size() * sizeof(float));
-    } else {
-        impl_->image_cache.put(hash, pack_f32_to_bf16_rne(res.emb), res.n_tokens, true);
-    }
+    std::vector<uint16_t> bf16 = pack_f32_to_bf16_rne(res.emb);
+    impl_->image_cache.put(hash, bf16, res.n_tokens, true);
     out_hash = mix_cfg(hash);
     out_tokens = res.n_tokens;
-    if (out_emb) *out_emb = std::move(res.emb);
+    if (out_bf16) *out_bf16 = std::move(bf16);
     return true;
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
                                             const std::function<bool(int done, int total)>& on_chunk) {
-    if (!impl_->vision || !impl_->vision->loaded()) { err = "no_mmproj"; return false; }
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
     }
     uint64_t hash = 0;
-    const bool have_hash = nc_file_hash(image_path, hash);
-    const int dim = impl_->vision->proj_dim();
-    if (have_hash) {
-        if (const auto* hit = impl_->image_cache.get(hash)) {
-            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
-                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
-                std::vector<float> emb(hit->bf16.size());
-                for (size_t i = 0; i < hit->bf16.size(); ++i) {
-                    const uint32_t bits = static_cast<uint32_t>(hit->bf16[i]) << 16;
-                    std::memcpy(&emb[i], &bits, sizeof(float));
-                }
-                ingest_embeddings(emb.data(), hit->tokens, pos0, on_chunk);
-                out_tokens = hit->tokens;
-                return true;
-            }
-        }
-    }
-    VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
-    if (res.proj_dim != impl_->model.cfg.n_embd) {
-        err = "mmproj proj_dim mismatch";
-        return false;
-    }
-    if (res.n_tokens <= 0 || res.emb.size() != static_cast<size_t>(res.n_tokens) * static_cast<size_t>(res.proj_dim)) {
-        err = "vision encoder produced empty embeddings";
-        return false;
-    }
-    if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
-        std::vector<uint16_t> bf16(res.emb.size());
-        for (size_t i = 0; i < res.emb.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &res.emb[i], sizeof(float));
-            bf16[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
-        }
-        impl_->image_cache.put(hash, bf16, res.n_tokens, true);
-    }
-    ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk);
-    out_tokens = res.n_tokens;
+    std::vector<uint16_t> bf16;
+    if (!prepare_image(image_path, hash, out_tokens, &bf16, err)) return false;
+    std::vector<float> emb = unpack_bf16_to_f32(bf16);
+    ingest_embeddings(emb.data(), out_tokens, pos0, on_chunk);
     return true;
 }
 
@@ -2962,6 +2930,16 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
     if (pos0 < 0 || pos0 + T > impl_->max_ctx) throw std::runtime_error("prefill_tokens out of range");
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
+    }
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+        throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
+    }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -2969,6 +2947,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -2982,6 +2961,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         }
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
+    impl_->kv_valid_end = pos0 + T;
     inv_guard.disarm();
 }
 
@@ -2989,6 +2969,16 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
     if (pos0 < 0 || pos0 + T > impl_->max_ctx) throw std::runtime_error("ingest_embeddings out of range");
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0 + T, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, false)) {
+        throw std::runtime_error(ce);
+    }
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+        throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
+    }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -2996,6 +2986,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -3011,6 +3002,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         }
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
+    impl_->kv_valid_end = pos0 + T;
     inv_guard.disarm();
 }
 
@@ -3136,6 +3128,16 @@ std::vector<int32_t> GlimmerEngine::generate(
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     if (opts.penalties_active()) Impl::validate_penalties(opts);
+    if (const char* ce = validate_explicit_continuation(
+            pos0_override, start_pos + n_prompt, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->target_swa_ring_cap, impl_->target_swa_oldest,
+            impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true)) {
+        throw std::runtime_error(ce);
+    }
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
+        throw std::runtime_error("Cannot run solo generate while batch slots are active");
+    }
 
     const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
@@ -3228,14 +3230,17 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (on_delta && !on_delta({tok})) {
         if (pos0_override < 0 && !impl_->paged_batch_active) {
             impl_->cached_prompt = prompt_ids;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else if (keep_override_cache) {
             impl_->cached_prompt = *cache_prefix_override;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
         }
         stats.generated_tokens = 1;
         stats.wall_s = now_sec() - t_start;
@@ -3519,17 +3524,20 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (generated.size() > 1) {
             impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         }
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else if (keep_override_cache) {
         impl_->cached_prompt = *cache_prefix_override;
         if (generated.size() > 1) {
             impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         }
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     inv_guard.disarm();
     return generated;

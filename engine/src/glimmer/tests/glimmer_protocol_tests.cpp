@@ -290,11 +290,55 @@ static void test_ids_and_helpers() {
     CHECK_TRUE(glimmer_image_prefix_id(h1, 0, vocab) != glimmer_image_prefix_id(h1, 1, vocab),
                "distinct patch positions must map to distinct synthetic IDs");
 
-    const std::vector<float> f32 = {0.0f, 1.0f, -2.5f, 3.1415926f};
+    const std::vector<float> f32 = {0.0f, 1.0f, -2.5f, 3.1415926f, 65.000999f};
     const auto bf16 = pack_f32_to_bf16_rne(f32);
     CHECK_EQ(bf16.size(), f32.size(), "bf16 length");
     CHECK_EQ(bf16[1], static_cast<uint16_t>(0x3F80), "1.0f -> 0x3F80");
-    std::printf("[PASS] test_ids_and_helpers\n");
+    // M1: canonical BF16 round-trip must be idempotent across miss & cache-hit paths
+    const auto unpacked1 = unpack_bf16_to_f32(bf16);
+    const auto unpacked2 = unpack_bf16_to_f32(pack_f32_to_bf16_rne(unpacked1));
+    CHECK_TRUE(unpacked1 == unpacked2, "canonical BF16 unpack/repack must be bit-identical");
+
+    // H3: uniform explicit continuation checks (corruption, extent gap, SWA floor, DFlash-2 floor)
+    CHECK_TRUE(validate_explicit_continuation(0, 100, true, 0, 2048, 3072, 0, true, 2048, 16, 0, 0, true) == nullptr,
+               "pos0=0 always allowed");
+    CHECK_TRUE(validate_explicit_continuation(10, 50, true, 100, 2048, 3072, 0, true, 2048, 16, 0, 0, true) != nullptr,
+               "corrupted KV must reject pos0>0");
+    CHECK_TRUE(validate_explicit_continuation(120, 150, false, 100, 2048, 3072, 0, true, 2048, 16, 0, 0, true) != nullptr,
+               "pos0 beyond kv_valid_end must be rejected");
+    CHECK_TRUE(validate_explicit_continuation(2500, 2600, false, 4500, 2048, 3072, 1428, false, 2048, 16, 0, 0, true) != nullptr,
+               "pos0 below target SWA ring floor must be rejected");
+    CHECK_TRUE(validate_explicit_continuation(3900, 3950, false, 4500, 2048, 3072, 1428, true, 2048, 16, 2420, 0, true) != nullptr,
+               "pos0 below DFlash-2 draft ring floor must be rejected at generate()");
+    CHECK_TRUE(validate_explicit_continuation(3900, 3950, false, 4500, 2048, 3072, 1428, true, 2048, 16, 2420, 0, false) == nullptr,
+               "prefill check_draft_floor=false permits valid target SWA continuation");
+    CHECK_TRUE(validate_explicit_continuation(4400, 4500, false, 4500, 2048, 3072, 1428, true, 2048, 16, 2420, 2450, true) == nullptr,
+               "valid explicit continuation within both target and draft rings must pass");
+
+    // H1: single immutable byte snapshot helper read_file_bytes + hash_image_bytes
+    {
+        const std::string tmp_path = "/tmp/glimmer_proto_h1_test.bin";
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            out.write("IMG_A_BYTES_12345", 17);
+        }
+        std::vector<uint8_t> snap_a;
+        std::string err;
+        CHECK_TRUE(read_file_bytes(tmp_path, snap_a, err), "read_file_bytes A");
+        const uint64_t ha = hash_image_bytes(snap_a.data(), snap_a.size());
+        // Overwrite file on disk after snapshot: snapshot hash & bytes remain immutable
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            out.write("IMG_B_BYTES_99999", 17);
+        }
+        std::vector<uint8_t> snap_b;
+        CHECK_TRUE(read_file_bytes(tmp_path, snap_b, err), "read_file_bytes B");
+        const uint64_t hb = hash_image_bytes(snap_b.data(), snap_b.size());
+        CHECK_TRUE(ha != hb, "distinct equal-length image files must hash distinctly");
+        CHECK_EQ(hash_image_bytes(snap_a.data(), snap_a.size()), ha, "immutable snapshot A unchanged after disk swap");
+        std::remove(tmp_path.c_str());
+    }
+    std::printf("[PASS] test_ids_and_helpers (incl. H1 snapshot, H3 continuation, M1 canonical BF16)\n");
 }
 
 static void test_matrix_15_cases() {

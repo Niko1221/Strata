@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
 #include "glimmer_vision.hpp"
+#include "glimmer_protocol.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
 #if defined(STRATA_VISION_CUDA)
@@ -676,10 +677,21 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    std::vector<uint8_t> bytes;
+    if (!read_file_bytes(image_path, bytes, err)) return false;
+    return encode_image_bytes(bytes.data(), bytes.size(), out, err);
+}
+
+bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionImageResult& out, std::string& err) const {
+    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    if (!data || size == 0 || size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        err = "failed to decode image: invalid buffer";
+        return false;
+    }
 
     int img_w = 0, img_h = 0, img_c = 0;
-    unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
-    if (!raw) { err = "failed to decode image: " + image_path; return false; }
+    unsigned char* raw = stbi_load_from_memory(data, static_cast<int>(size), &img_w, &img_h, &img_c, 3);
+    if (!raw) { err = "failed to decode image bytes"; return false; }
 
     const int P = impl_->patch_size;
     const int H = impl_->n_embd;

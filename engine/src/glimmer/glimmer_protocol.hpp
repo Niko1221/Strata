@@ -5,7 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <functional>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace strata::glimmer {
@@ -46,6 +49,56 @@ inline std::vector<uint16_t> pack_f32_to_bf16_rne(const std::vector<float>& src)
         out[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
     }
     return out;
+}
+
+inline std::vector<float> unpack_bf16_to_f32(const std::vector<uint16_t>& src) {
+    std::vector<float> out(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+        std::memcpy(&out[i], &bits, sizeof(float));
+    }
+    return out;
+}
+
+// Read one immutable byte snapshot from disk so hashing and decoding observe identical bytes.
+inline bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        err = "failed to open image: " + path;
+        return false;
+    }
+    const std::streamoff sz = f.tellg();
+    if (sz < 0) {
+        err = "failed to stat image: " + path;
+        return false;
+    }
+    if (sz == 0) {
+        err = "empty image file: " + path;
+        return false;
+    }
+    if (sz > static_cast<std::streamoff>(std::numeric_limits<int>::max())) {
+        err = "image file too large: " + path;
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(out.data()), sz)) {
+        out.clear();
+        err = "failed to read image: " + path;
+        return false;
+    }
+    return true;
+}
+
+// 64-bit FNV-1a mixed with length; matches nc_bytes_hash / nc_file_hash byte-for-byte.
+inline uint64_t hash_image_bytes(const uint8_t* data, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ull;
+    }
+    return h ^ (static_cast<uint64_t>(n) * 0x9E3779B97F4A7C15ull);
 }
 
 // Content-addressed synthetic prefix ID for vision token `j` of an image with 64-bit hash `h`.
@@ -203,6 +256,41 @@ inline int match_prefix_ids(const std::vector<int32_t>& cached_prompt,
         target_sw_win, target_swa_ring_cap, target_swa_oldest,
         use_dflash, draft_sw_win, draft_block_size,
         draft_kv_oldest, draft_kv_valid_from);
+}
+
+// Validate explicit pos0 > 0 continuation against KV corruption, initialized extent, target SWA ring,
+// and (when check_draft_floor is true at generate()) DFlash-2 draft KV ring bounds.
+inline const char* validate_explicit_continuation(
+    int pos0, int total_end_pos, bool kv_corrupted, int kv_valid_end,
+    int target_sw_win, int target_swa_ring_cap, int64_t target_swa_oldest,
+    bool use_dflash, int draft_sw_win, int draft_block_size,
+    int64_t draft_kv_oldest, int64_t draft_kv_valid_from,
+    bool check_draft_floor) {
+    if (pos0 <= 0) return nullptr;
+    if (kv_corrupted) {
+        return "KV cache invalidated by previous cancellation; start from pos0=0";
+    }
+    if (pos0 > kv_valid_end) {
+        return "Explicit pos0 exceeds initialized KV extent";
+    }
+    if (target_swa_ring_cap > 0 && target_swa_oldest > 0) {
+        const int64_t earliest_target = std::max<int64_t>(
+            0, static_cast<int64_t>(pos0) + 1 - target_sw_win);
+        if (earliest_target < target_swa_oldest) {
+            return "Explicit pos0 needs SWA keys older than the live ring";
+        }
+    }
+    if (check_draft_floor && use_dflash) {
+        const int64_t earliest_df = (draft_sw_win > 0)
+            ? std::max<int64_t>(
+                  0, static_cast<int64_t>(total_end_pos) + draft_block_size - draft_sw_win)
+            : 0;
+        const int64_t df_floor = std::max(draft_kv_oldest, draft_kv_valid_from);
+        if (earliest_df < df_floor) {
+            return "Explicit pos0 needs DFlash-2 draft keys older than the live ring";
+        }
+    }
+    return nullptr;
 }
 
 } // namespace strata::glimmer

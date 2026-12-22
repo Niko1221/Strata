@@ -149,12 +149,11 @@ public:
     void ingest_embeddings(const float* emb_f32, int T, int pos0,
                            const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
-    // Prepare an image for multimodal prefix planning: hashes the file and checks the RAM/disk
-    // embedding cache (returning out_tokens without BF16->F32 conversion on a cache hit); on a
-    // cache miss, encodes via --mmproj, populates the cache, and optionally returns the F32
-    // embeddings in out_emb so the caller avoids re-encoding or BF16 round-tripping.
+    // Read one immutable byte snapshot of an image, resolve its content+vision-config hash and token
+    // count without touching KV state, and return an owned canonical BF16 embedding snapshot in out_bf16
+    // (on both cache hit and cache miss) so ingestion never re-reads disk or diverges from planned identity.
     bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
-                       std::vector<float>* out_emb, std::string& err);
+                       std::vector<uint16_t>* out_bf16, std::string& err);
 
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
