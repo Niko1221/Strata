@@ -5,6 +5,13 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP)
+#include "strata/kernels/dp4a.hpp"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+#undef __dp4a
+#define __dp4a(a, b, c) strata_dp4a((a), (b), (c))
+#endif
+#endif
 #if defined(STRATA_USE_HIP)
 // HIP streaming (non-temporal) 16-byte load: native v4u32 on gfx12 (global_load_b128 nt), 4 x uint32_t on gfx11/gfx103x
 // to avoid LLVM vector nontemporal lowering hazards on RDNA2/RDNA3.

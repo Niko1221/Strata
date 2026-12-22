@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, RDNA4, RDNA3, RDNA35, RDNA2 };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2 };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -38,6 +38,7 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::TURING: return "Turing";
         case ArchClass::VOLTA: return "Volta";
         case ArchClass::PASCAL: return "Pascal";
+        case ArchClass::PASCAL_SM60: return "Pascal-sm60";
         case ArchClass::RDNA4: return "RDNA4";
         case ArchClass::RDNA3: return "RDNA3";
         case ArchClass::RDNA35: return "RDNA3.5";
@@ -113,7 +114,8 @@ inline ArchClass classify_arch(int sm, int sm_count, bool integrated) {
     if (sm == 86 || sm == 87 || sm == 80) return ArchClass::AMPERE;
     if (sm == 75) return ArchClass::TURING;
     if (sm == 70 || sm == 72) return ArchClass::VOLTA;
-    if (sm == 60 || sm == 61 || sm == 62) return ArchClass::PASCAL;
+    if (sm == 60) return ArchClass::PASCAL_SM60;
+    if (sm == 61 || sm == 62) return ArchClass::PASCAL;
     (void)integrated;
     return ArchClass::UNKNOWN;
 }
@@ -145,6 +147,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
                                                             {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
+                                                            {"pascal-sm60", ArchClass::PASCAL_SM60},
                                                             {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
@@ -274,6 +277,15 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            break;
+        case ArchClass::PASCAL_SM60:
+            // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
+            k.w1_rows_per_warp = 2; k.default_tmax = 1024;
+            k.expert_int8 = false; k.expert_i8 = 0; k.trunk_dp = false;
+            k.pp_dp4a = false; k.grouped_dp4a = 0;
+            k.bf16_f32 = true;
+            k.measured = true;
+            k.source = "Tesla P100 (sm_60, no DP4A): FP32 cuBLAS prefill + float expert path, W1R=2";
             break;
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:

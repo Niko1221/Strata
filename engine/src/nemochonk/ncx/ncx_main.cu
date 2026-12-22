@@ -62,6 +62,17 @@ using bf16 = __nv_bfloat16;
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(e_)); \
+            if (e_ == cudaErrorNoKernelImageForDevice) {                                                   \
+                int dev_ = 0, maj_ = 0, min_ = 0;                                                          \
+                if (cudaGetDevice(&dev_) == cudaSuccess) {                                                 \
+                    cudaDeviceGetAttribute(&maj_, cudaDevAttrComputeCapabilityMajor, dev_);                \
+                    cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, dev_);                \
+                }                                                                                          \
+                std::fprintf(stderr,                                                                       \
+                             "[ncx] GPU%d has compute capability sm_%d%d, which is not included in this binary's CUDA images. " \
+                             "Rebuild with -DCMAKE_CUDA_ARCHITECTURES=%d%d (e.g. CUDA 11.8/12.x for sm_60/sm_61).\n", \
+                             dev_, maj_, min_, maj_, min_);                                                \
+            }                                                                                              \
             std::exit(2);                                                                                  \
         }                                                                                                  \
     } while (0)
@@ -3174,6 +3185,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     }
     pos += M_tot;
     if (n_stg > 0) pp_super_had_prev = true;
+    CK(cudaGetLastError());
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
