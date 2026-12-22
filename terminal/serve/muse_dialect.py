@@ -23,6 +23,7 @@ quoted example, and the same call repeated in a tool or answer channel is one to
 from __future__ import annotations
 
 import json
+import math
 import re
 
 MSG = "<|message|>"
@@ -72,9 +73,12 @@ def flat_tool_template(source: str) -> str | None:
 
 def flat_tools(tools: list[dict]) -> bool:
     for tool in tools:
-        if tool.get("type") == "namespace":
+        if not isinstance(tool, dict) or tool.get("type") == "namespace":
             return False
-        name = tool.get("function", tool).get("name")
+        fn = tool.get("function", tool)
+        if not isinstance(fn, dict):
+            return False
+        name = fn.get("name")
         if not isinstance(name, str) or not name or "." in name:
             return False
     return bool(tools)
@@ -116,6 +120,21 @@ def force_text(force):
     return f'{LEAD}{name}{MSG}<atem:function_calls>\n<atem:invoke name="{name}">\n'
 
 
+def _reject_nonfinite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+
+def _parse_json(text: str):
+    return json.loads(text, parse_float=_parse_finite_float, parse_constant=_reject_nonfinite)
+
+
 def _typed(value: str):
     """A parameter's text as the value it means: true / false / null literal, JSON for a list or object, else the text itself."""
     s = value.strip()
@@ -127,7 +146,7 @@ def _typed(value: str):
         return None
     if s[:1] in ("[", "{"):
         try:
-            return json.loads(s)
+            return _parse_json(s)
         except ValueError:
             pass
     return value
@@ -149,8 +168,18 @@ def tool_types(tools) -> dict:
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
             continue
-        props = ((fn.get("parameters") or {}).get("properties") or {})
-        out[fn["name"].strip()] = {k: str(v.get("type")) for k, v in props.items() if isinstance(v, dict) and v.get("type")}
+        schema = fn.get("parameters")
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        parsed = {}
+        if isinstance(props, dict):
+            for key, value in props.items():
+                kind = value.get("type") if isinstance(value, dict) else None
+                if isinstance(kind, list):
+                    others = [t for t in kind if t != "null"]
+                    kind = others[0] if len(others) == 1 else None
+                if isinstance(kind, str):
+                    parsed[key] = kind
+        out[fn["name"].strip()] = parsed
     exact = dict(out)
     claimed: dict[str, set] = {}
     for name in exact:
@@ -197,12 +226,12 @@ def _coerced(value: str, want: str | None):
         return text == "true" if text in ("true", "false") else value
     if want in ("object", "array"):
         try:
-            return json.loads(text)
+            return _parse_json(text)
         except ValueError:
             return value
     if want in ("number", "integer"):
         try:
-            return int(text) if want == "integer" else float(text)
+            return int(text) if want == "integer" else _parse_finite_float(text)
         except ValueError:
             return value
     return _typed(value)
@@ -249,7 +278,7 @@ def _params(inner: str, types: dict | None = None) -> dict:
     for _, _, name, value, _ in scanned:
         if name is None:                                     # a JSON arguments block
             try:
-                params = json.loads(value)
+                params = _parse_json(value)
             except ValueError:
                 params = {"input": value.strip()}
             return params if isinstance(params, dict) else {"input": params}
@@ -269,9 +298,11 @@ def calls_in(block: str, types: dict | None = None) -> list[str]:
         name = next(g for g in m.groups() if g)
         inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        if not any(c in inner for c in closes):
+        values = [(a, b) for a, b, _, _, _ in _scan(inner)]
+        if not any(not any(a <= match.start() < b for a, b in values)
+                   for c in closes for match in re.finditer(re.escape(c), inner)):
             continue                                          # incomplete invocation: text, never a call
-        out.append(call_text(name, json.dumps(_params(inner, (types or {}).get(name.strip())), ensure_ascii=False)))
+        out.append(call_text(name, json.dumps(_params(inner, (types or {}).get(name.strip())), ensure_ascii=False, allow_nan=False)))
     return out
 
 
@@ -329,7 +360,7 @@ class MuseDialect:
         self.recipient = ""
         self.types = tool_types(tools)
         self._call_seen = {}         # call text -> "reasoning" | "channel": a repeat across the channel split is one tool use
-        self._in_fence = False
+        self._in_fence = 0
         self._in_inline_ticks = 0
         self._in_quote = ""
         self._in_blockquote = False
@@ -339,7 +370,7 @@ class MuseDialect:
         self._pending_ws = ""
 
     def _reset_content_state(self) -> None:
-        self._in_fence = False
+        self._in_fence = 0
         self._in_inline_ticks = 0
         self._in_quote = ""
         self._in_blockquote = False
@@ -629,9 +660,9 @@ class MuseDialect:
         kind = "reasoning" if reasoning else "content"
         if not self.buf:
             return False
-        fence = "```"
         # Channel boundary ends any open example region.
         if self._in_fence:
+            fence = "`" * self._in_fence
             tags = (EOM, EOT, fence)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
@@ -645,14 +676,25 @@ class MuseDialect:
                     self.buf = self.buf[cut:]
                     return True
                 return False
-            self._emit_content(out, self.buf[:i] + (fence if tag == fence else ""), kind=kind if reasoning else "literal")
-            self.buf = self.buf[i + len(tag):]
             if tag == fence:
-                self._in_fence = False
-            else:
-                self._reset_content_state()
-                self.state = "lead" if tag == EOM else "end"
-                out.append(("boundary", ""))
+                run_end = i + len(fence)
+                while run_end < len(self.buf) and self.buf[run_end] == "`":
+                    run_end += 1
+                if run_end == len(self.buf) and not final:
+                    if i:
+                        self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
+                        self.buf = self.buf[i:]
+                        return True
+                    return False
+                self._emit_content(out, self.buf[:run_end], kind=kind if reasoning else "literal")
+                self.buf = self.buf[run_end:]
+                self._in_fence = 0
+                return True
+            self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
+            self.buf = self.buf[i + len(tag):]
+            self._reset_content_state()
+            self.state = "lead" if tag == EOM else "end"
+            out.append(("boundary", ""))
             return True
 
         if self._in_inline_ticks:
@@ -684,7 +726,7 @@ class MuseDialect:
 
         if self._in_quote:
             q = self._in_quote
-            tags = (EOM, EOT, q)
+            tags = (EOM, EOT, q, "\n")
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -697,10 +739,12 @@ class MuseDialect:
                     self.buf = self.buf[cut:]
                     return True
                 return False
-            if tag == q:
+            if tag in (q, "\n"):
                 self._emit_content(out, self.buf[:i + 1], kind=kind if reasoning else "literal")
                 self.buf = self.buf[i + 1:]
                 self._in_quote = ""
+                if tag == "\n":
+                    self._at_line_start = True
                 return True
             self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
             self.buf = self.buf[i + len(tag):]
@@ -786,7 +830,7 @@ class MuseDialect:
                 break
             if ch in ("'", '"'):
                 prev = self._prev_char if idx == 0 else self.buf[idx - 1]
-                if not (prev.isalnum() or prev == "_"):
+                if not (prev.isalnum() or prev in "_.,!?)]}"):
                     if idx + 1 >= len(self.buf):
                         if not final:
                             if idx > 0:
@@ -834,13 +878,13 @@ class MuseDialect:
             run = 0
             while run < len(self.buf) and self.buf[run] == "`":
                 run += 1
-            if run == len(self.buf) and not final and run < 3:
+            if run == len(self.buf) and not final:
                 return False
             ticks = self.buf[:run]
             self.buf = self.buf[run:]
             self._emit_content(out, ticks, kind=kind if reasoning else "literal")
             if run >= 3:
-                self._in_fence = True
+                self._in_fence = run
             else:
                 self._in_inline_ticks = run
             return True

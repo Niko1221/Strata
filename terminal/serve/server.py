@@ -1657,7 +1657,7 @@ class StrataEngine:
             if isinstance(tp, (int, float)) and float(tp) < 1.0:
                 keys += f" top_p={float(tp)!r}"
             tk = sampling.get("top_k")
-            if isinstance(tk, int) and not isinstance(tk, bool) and 1 <= tk:
+            if isinstance(tk, int) and not isinstance(tk, bool) and 0 <= tk:
                 keys += f" top_k={tk}"
             mp = sampling.get("min_p")
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
@@ -11051,6 +11051,9 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 if done.returncode == 0 and (tpath / "vocab.json").is_file():
                     print(f"[strata] exported missing tokenizer via {exe.name} -> {tpath}", flush=True)
                     return True
+                if done.returncode:
+                    detail = " ".join((done.stderr or "").split())[:300]
+                    print(f"[strata] Muse tokenizer export exited {done.returncode}: {detail}", file=sys.stderr, flush=True)
         except Exception:                               # noqa: BLE001
             pass
         return False

@@ -818,5 +818,116 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertIn("to=test", eng.seen_prompts[1])
 
 
+class ImportedMuseHardeningTest(unittest.TestCase):
+    def test_nullable_union_string_schema_preserves_text(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {
+            "val": {"type": ["string", "null"]}}}}]
+        body = ('<atem:function_calls><atem:invoke name="echo">'
+                '<atem:parameter name="val">true</atem:parameter>'
+                '</atem:invoke></atem:function_calls>')
+        p = MuseOutputParser(tools=tools)
+        ev = p.feed(" to=echo" + MSG + body + "<|eot|>") + p.finish()
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("echo", {"val": "true"})])
+
+    def test_flat_tools_handles_none_function_entry(self):
+        self.assertFalse(D.flat_tools([{"type": "function", "function": None}]))
+        self.assertFalse(D.flat_tools([None]))
+        self.assertTrue(D.flat_tools([{"type": "function", "function": {"name": "Bash"}}]))
+
+    def test_closing_quote_punctuation_before_tool_call_still_parses(self):
+        tools = [{"name": "bash", "parameters": {"type": "object", "properties": {}}}]
+        for punct in (".", "!", "?"):
+            text = f' to=user{MSG}He said "done{punct}"{XML_CALL}<|eot|>'
+            for size in (1, 5, len(text)):
+                with self.subTest(punct=punct, size=size):
+                    p = MuseOutputParser(tools=tools)
+                    ev = []
+                    for i in range(0, len(text), size):
+                        ev += p.feed(text[i:i + size])
+                    ev += p.finish()
+                    calls = [e.call for e in ev if e.kind == "tool_call"]
+                    self.assertEqual([c.name for c in calls], ["bash"])
+                    self.assertEqual(calls[0].arguments, {"command": "ls -la /"})
+
+    def test_unclosed_quote_before_angle_resets_on_newline(self):
+        tools = [{"name": "bash", "parameters": {"type": "object", "properties": {}}}]
+        text = f' to=user{MSG}Note: "<example\n{XML_CALL}<|eot|>'
+        for size in (1, 4, len(text)):
+            with self.subTest(size=size):
+                p = MuseOutputParser(tools=tools)
+                ev = []
+                for i in range(0, len(text), size):
+                    ev += p.feed(text[i:i + size])
+                ev += p.finish()
+                calls = [e.call for e in ev if e.kind == "tool_call"]
+                self.assertEqual([c.name for c in calls], ["bash"])
+                self.assertEqual(calls[0].arguments, {"command": "ls -la /"})
+
+    def test_nonfinite_json_params_stay_valid_rfc8259(self):
+        import json
+        def reject(tok):
+            raise ValueError(f"non-finite {tok}")
+        cases = [
+            '<atem:invoke name="f"><atem:parameter name="x">NaN</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">[NaN, Infinity, -Infinity]</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">{"v": Infinity}</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">{"v": 1e999}</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">[-1e999]</atem:parameter></atem:invoke>',
+            '<tool_call><function=f><arguments>{"v": NaN}</arguments></function></tool_call>',
+            '<function=f><arguments>{"x":1e999}</arguments></function>',
+            '<function=f><arguments>{"x":-1e999}</arguments></function>',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                calls = D.calls_in(body)
+                self.assertEqual(len(calls), 1)
+                raw = calls[0].split("<arguments>", 1)[1].split("</arguments>", 1)[0]
+                parsed = json.loads(raw, parse_constant=reject)
+                self.assertIsInstance(parsed, dict)
+
+    def test_dispatch_flushes_held_angle_before_literal_and_boundary(self):
+        p = MuseOutputParser(tools=[{"name": "echo", "parameters": {"type": "object", "properties": {}}}])
+        ev = p.feed(" to=user" + MSG + "a <")
+        ev += p.feed("`code`<|eom|>")
+        ev += p.feed(" to=self" + MSG + "think<|eot|>")
+        ev += p.finish()
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "a <`code`")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "think")
+
+        p2 = MuseOutputParser(tools=[{"name": "echo", "parameters": {"type": "object", "properties": {}}}])
+        ev2 = p2.feed(" to=user" + MSG + "x <")
+        ev2 += p2.feed("<|eom|> to=user" + MSG + "y<|eot|>")
+        ev2 += p2.finish()
+        content_events = [e.text for e in ev2 if e.kind == "content"]
+        self.assertEqual("".join(content_events), "x <y")
+        self.assertEqual(content_events.index("<") < len(content_events) - 1, True)
+
+    def test_calls_in_ignores_closing_tag_inside_parameter_value(self):
+        unclosed = '<atem:invoke name="echo"><atem:parameter name="text">a </atem:invoke> b</atem:parameter>'
+        self.assertEqual(D.calls_in(unclosed), [])
+
+    def test_four_backtick_fence_not_closed_by_nested_triple_backtick(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        text = (
+            " to=user" + MSG
+            + "````md\n```xml\n"
+            + '<atem:function_calls><atem:invoke name="echo"></atem:invoke></atem:function_calls>\n'
+            + "```\n"
+            + '<atem:function_calls><atem:invoke name="echo"></atem:invoke></atem:function_calls>\n'
+            + "````\n"
+            + '<atem:function_calls><atem:invoke name="echo"></atem:invoke></atem:function_calls><|eot|>'
+        )
+        for size in (1, 2, 3, 4, 5, len(text)):
+            with self.subTest(size=size):
+                p = MuseOutputParser(tools=tools)
+                ev = []
+                for i in range(0, len(text), size):
+                    ev += p.feed(text[i:i + size])
+                ev += p.finish()
+                calls = [e.call.name for e in ev if e.kind == "tool_call"]
+                self.assertEqual(calls, ["echo"])
+
+
 if __name__ == "__main__":
     unittest.main()

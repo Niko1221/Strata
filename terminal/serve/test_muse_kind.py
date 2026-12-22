@@ -156,6 +156,13 @@ class UnifiedBinaryTest(unittest.TestCase):
 
 
 class ServeParityTest(unittest.TestCase):
+    def test_top_k_zero_is_sent_instead_of_falling_back_to_engine_default(self):
+        from serve import server
+        keys = server.StrataEngine.sampling_keys
+        self.assertIn(" top_k=0", keys({"top_k": 0}, muse=True))
+        self.assertNotIn("top_k=", keys({}, muse=True))
+        self.assertNotIn("top_k=", keys({"top_k": False}, muse=True))
+
     def test_default_model_name_and_prefix(self):
         from serve import server
         from serve.server_parts import http_api
