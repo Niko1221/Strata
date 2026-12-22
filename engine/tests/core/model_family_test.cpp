@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -273,6 +275,117 @@ int main(int argc, char** argv) {
         fixture::write(missing, shortkv, {});
         check(strata::check_architecture(strata::GgufFile(missing.string())).find("attention.sliding_window") != std::string::npos,
               "a muse-glimmer file without attention.sliding_window is refused, naming the key");
+        check(e.find("CUDA or HIP") != std::string::npos &&
+                  e.find("STRATA_BUILD_MUSE_GLIMMER") != std::string::npos,
+              "Muse Glimmer refusal names CUDA/HIP and the enhanced engine build flag");
+
+        auto make_muse_kv = [](const std::string& arch) {
+            const std::string p = arch + ".";
+            return std::vector<Kv>{
+                fixture::str("general.architecture", arch),
+                fixture::u32(p + "block_count", 52),
+                fixture::u32(p + "embedding_length", 6656),
+                fixture::u32(p + "feed_forward_length", 19968),
+                fixture::u32(p + "attention.head_count", 32),
+                fixture::u32(p + "attention.head_count_kv", 2),
+                fixture::u32(p + "attention.key_length", 128),
+                fixture::u32(p + "attention.value_length", 128),
+                fixture::u32(p + "rope.dimension_count", 128),
+                fixture::u32(p + "attention.sliding_window", 2048),
+                fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-5f),
+                fixture::f32(p + "logit_scale", 0.196116f),
+            };
+        };
+        // Zero integer geometry rejected across all required integer keys
+        for (const char* zero_key : {"block_count", "embedding_length", "feed_forward_length",
+                                     "attention.head_count", "attention.head_count_kv",
+                                     "attention.key_length", "attention.value_length",
+                                     "attention.sliding_window"}) {
+            std::vector<Kv> zkv = make_muse_kv("muse-glimmer");
+            const std::string full_key = std::string("muse-glimmer.") + zero_key;
+            for (auto& item : zkv) {
+                if (item.key == full_key) { item.u = 0; break; }
+            }
+            const fs::path zp = d.path / ("muse-zero-" + std::string(zero_key) + ".gguf");
+            fixture::write(zp, zkv, {});
+            const std::string zerr = strata::check_architecture(strata::GgufFile(zp.string()));
+            check(zerr.find(full_key) != std::string::npos, "muse-glimmer zero " + std::string(zero_key) + " is refused");
+        }
+
+        // Negative integer geometry rejected
+        {
+            std::vector<Kv> nkv = make_muse_kv("muse-glimmer");
+            for (auto& item : nkv) {
+                if (item.key == "muse-glimmer.embedding_length") {
+                    item = fixture::i32("muse-glimmer.embedding_length", (uint64_t)(int64_t)-64);
+                    break;
+                }
+            }
+            const fs::path np = d.path / "muse-neg-embd.gguf";
+            fixture::write(np, nkv, {});
+            check(strata::check_architecture(strata::GgufFile(np.string())).find("muse-glimmer.embedding_length") != std::string::npos,
+                  "muse-glimmer negative embedding_length is refused");
+        }
+
+        // Non-finite or non-positive rms_eps and non-finite logit_scale rejected
+        for (float bad : {0.0f, -1e-5f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            std::vector<Kv> ekv = make_muse_kv("muse-glimmer");
+            for (auto& item : ekv) {
+                if (item.key == "muse-glimmer.attention.layer_norm_rms_epsilon") { item.f = bad; break; }
+            }
+            const fs::path ep = d.path / "muse-bad-eps.gguf";
+            fixture::write(ep, ekv, {});
+            check(strata::check_architecture(strata::GgufFile(ep.string())).find("layer_norm_rms_epsilon") != std::string::npos,
+                  "muse-glimmer invalid rms_eps (" + std::to_string(bad) + ") is refused");
+        }
+        for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+            std::vector<Kv> lkv = make_muse_kv("muse-glimmer");
+            for (auto& item : lkv) {
+                if (item.key == "muse-glimmer.logit_scale") { item.f = bad; break; }
+            }
+            const fs::path lp = d.path / "muse-bad-ls.gguf";
+            fixture::write(lp, lkv, {});
+            check(strata::check_architecture(strata::GgufFile(lp.string())).find("logit_scale") != std::string::npos,
+                  "muse-glimmer non-finite logit_scale (" + std::to_string(bad) + ") is refused");
+        }
+
+        // MetaType::BOOL rejected for integer, rms_eps, and logit_scale keys
+        auto write_bool_override = [&](const fs::path& out, const std::string& arch, const std::string& bool_key) {
+            std::vector<uint8_t> b;
+            auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
+            auto put32 = [&](uint32_t v) { put(&v, 4); };
+            auto put64 = [&](uint64_t v) { put(&v, 8); };
+            auto puts = [&](const std::string& s) { put64(s.size()); put(s.data(), s.size()); };
+            const std::vector<Kv> base = make_muse_kv(arch);
+            put32(0x46554747u);
+            put32(3);
+            put64(0);
+            put64(base.size());
+            for (const auto& item : base) {
+                puts(item.key);
+                if (item.key == bool_key) {
+                    put32(7); // MetaType::BOOL
+                    const uint8_t bv = 1;
+                    put(&bv, 1);
+                } else {
+                    put32(item.type);
+                    if (item.type == 8) puts(item.s);
+                    else if (item.type == 4 || item.type == 5) { const uint32_t v = (uint32_t) item.u; put(&v, 4); }
+                    else if (item.type == 6) put(&item.f, 4);
+                }
+            }
+            const size_t data_start = (b.size() + 31) / 32 * 32;
+            b.resize(data_start, 0);
+            std::ofstream f(out, std::ios::binary | std::ios::trunc);
+            f.write((const char*) b.data(), (std::streamsize) b.size());
+        };
+        for (const char* bkey : {"embedding_length", "attention.layer_norm_rms_epsilon", "logit_scale"}) {
+            const std::string full = std::string("muse-glimmer.") + bkey;
+            const fs::path bp = d.path / "muse-bool.gguf";
+            write_bool_override(bp, "muse-glimmer", full);
+            check(strata::check_architecture(strata::GgufFile(bp.string())).find(full) != std::string::npos,
+                  "muse-glimmer BOOL " + std::string(bkey) + " is refused");
+        }
     }
     {
         // Test architecture recognition separately from engine availability.
