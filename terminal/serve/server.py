@@ -998,7 +998,8 @@ class StrataEngine:
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine) and k == "--model")}
-        self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
+        muse_model = muse_kind.model_path({"args": args}) if self.muse_engine else None
+        self.model_path = str(muse_model) if muse_model is not None else (paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full"))
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
@@ -10958,13 +10959,10 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     args = cfg.get("args")
     if not isinstance(args, list):
         return
-    model_val = None
-    for i, tok in enumerate(args):
-        if tok in ("--native", "--model") and i + 1 < len(args):
-            model_val = str(args[i + 1])
-            break
-    if not model_val:
+    model_path = muse_kind.model_path(cfg)
+    if model_path is None:
         return
+    model_val = str(model_path)
     base = model_val.replace("\\", "/").rsplit("/", 1)[-1].lower()
     exe = str(cfg.get("exe") or "")
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -10987,7 +10985,9 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     elif muse_kind.is_muse_model_path(model_val):
         if cfg.get("arch") != muse_kind.ARCH:
             cfg["arch"] = muse_kind.ARCH
-        # the unified strata binary runs Muse Glimmer in-process; no separate component to resolve
+        # The unified component is the default; keep every explicit engine path.
+        if not exe:
+            cfg["exe"] = "component:strata-engine"
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
             cfg["arch"] = inkling_kind.ARCH
@@ -11006,7 +11006,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    model_flag_path = muse_kind.model_path(cfg)
+    model_raw = str(model_flag_path) if model_flag_path is not None else None
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     is_muse = muse_kind.is_muse(cfg)                     # Muse Glimmer 30B: the GGUF's own metadata, written by `strata-muse --export-tokenizer`
     if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse:

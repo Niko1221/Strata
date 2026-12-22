@@ -42,14 +42,83 @@ def _named(base: str) -> bool:
     return any(stem.startswith(p) for p in EXE_PREFIXES) and not stem.endswith("-ref")
 
 
+_TWO_VALUE_FLAGS = frozenset({
+    "--export-tokenizer",
+    "--control-vector-layer-range",
+    "--loop-cd-think-ids",
+})
+
+# Kept aligned with engine/src/program/generate.cpp:strata_cli_value_arity().
+_ONE_VALUE_FLAGS = frozenset({
+    "--adapt-async", "--adapt-decay", "--adapt-every", "--adapt-min-gain", "--adapt-swaps",
+    "--aux-cpus", "--batch", "--batch-groups", "--capacity", "--chunk",
+    "--control-vector", "--control-vector-scaled",
+    "--conversation-cache-mib", "--conversation-cache-min-free-mib", "--conversation-cache-min-tokens",
+    "--conversation-cache-park-gain", "--conversation-cache-rewind-keep", "--conversation-cache-slots",
+    "--conversation-cache-swap-block-mib", "--conversation-spill-dir", "--conversation-spill-idle-s",
+    "--conversation-spill-mib", "--cpu-experts", "--cvec-dir", "--cvec-mode",
+    "--draft", "--draft-cap", "--draft-conf", "--draft-costs", "--draft-costs-key",
+    "--draft-fallback", "--draft-model", "--draft-mtp-min-p", "--draft-mtp-spec",
+    "--draft-rule", "--draft-tap", "--draft-tokens",
+    "--dump-final-r", "--dump-halves", "--dump-layers", "--dump-logits", "--dump-mixed",
+    "--dump-residual", "--dump-routing", "--elastic", "--embd-gguf", "--eos-ids",
+    "--expert-cache", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+    "--expert-cache-remote-placement", "--expert-profile", "--expert-profile-save",
+    "--expert-profile-save-every", "--expert-support", "--gpu", "--gpus", "--host-core", "--ids",
+    "--image-cache-dir", "--image-cache-disk-days", "--image-cache-disk-mib", "--image-cache-mib",
+    "--kv", "--kv-init", "--kv-resident", "--layer-split", "--logits-stride",
+    "--lookup-chain", "--lookup-chain-min", "--lookup-max-t", "--lookup-sizes",
+    "--loop-adapter", "--loop-cd-omega", "--loop-coda", "--loop-passes", "--loop-pullback",
+    "--max-context", "--max-new", "--max-tokens", "--memory-limit-mib", "--mmproj", "--mmproj-ram",
+    "--dflash", "--ctx", "--image", "--ids-file", "--n",
+    "--model", "--mtp", "--mtp-draft-vocab", "--mtp-hnorm", "--mtp-max-t", "--mtp-q4", "--mtp-window",
+    "--native", "--native-dense-gguf", "--native-head-gguf", "--pack",
+    "--pcie-frac", "--pcie-mode", "--peer-adapt-swaps", "--peer-device", "--peer-prefill-rows",
+    "--peer-reserve-mib", "--peer-slots", "--pipeline-windows",
+    "--ple-delay-us", "--ple-gguf", "--ple-inflight", "--ple-io", "--ple-row-cache",
+    "--pool-affinity", "--pool-cores", "--pool-tasks", "--pool-workers",
+    "--prefill", "--prefill-pipe", "--prefill-until", "--prefill-yield-tokens", "--prompt",
+    "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root", "--ram-keep-gib",
+    "--rope-freq-base", "--rope-freq-scale", "--rope-scale", "--rope-scaling",
+    "--seed", "--session-min-free-mib", "--shared-expert-arena", "--short-read", "--slots",
+    "--spec", "--spec-corrupt", "--spec-follow", "--spec-long-ctx", "--spec-min-p", "--spec-oracle",
+    "--split-device", "--split-layer", "--suffix-draft", "--tail-role-token",
+    "--temp", "--temperature", "--tier-hot", "--tier-slots", "--tokens", "--tokens-file",
+    "--top-k", "--top-p", "--turn-token",
+    "--vram-reserve-later-mib", "--vram-reserve-mib", "--vram-segment-mib", "--window-hashes",
+    "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow", "--yarn-ext-factor", "--yarn-orig-ctx",
+})
+
+
+def _has_flag(args, flag: str) -> bool:
+    """True when `flag` appears as a standalone flag in `args`, matching generate.cpp:strata_cli_value_arity()."""
+    if not isinstance(args, (list, tuple)):
+        return False
+    skip = 0
+    for tok in args:
+        if skip > 0:
+            skip -= 1
+            continue
+        s = str(tok)
+        if s == "--":
+            break
+        if s == flag:
+            return True
+        if s in _TWO_VALUE_FLAGS:
+            skip = 2
+        elif s in _ONE_VALUE_FLAGS:
+            skip = 1
+    return False
+
+
 def is_muse(cfg: dict | None) -> bool:
     """A run config for the Muse Glimmer engine: its arch, or its program."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == ARCH:
+    if cfg.get("arch") in (ARCH, "muse_glimmer"):
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _named(_base(exe))
+    return exe == REFERENCE or _named(_base(exe)) or (_unified(exe) and _has_flag(cfg.get("args"), "--glimmer"))
 
 
 def is_muse_exe(exe) -> bool:
@@ -62,12 +131,16 @@ def uses_muse_reader(exe) -> bool:
     return exe == REFERENCE or (base.startswith(EXE_PREFIX) and not base.removesuffix(".exe").endswith("-ref"))
 
 
+def _unified(exe) -> bool:
+    stem = _base(exe).removeprefix("component:").removesuffix(".exe")
+    return stem == "strata" or stem.startswith("strata-engine")
+
+
 def uses_muse_reader_cfg(exe, args=()) -> bool:
     """The image protocol the unified `strata` will dispatch to, not just the executable's name."""
     if uses_muse_reader(exe):
         return True
-    name = _base(exe).split("component:", 1)[-1].removesuffix(".exe")
-    return (name == "strata" or name.startswith("strata-engine")) and "--glimmer" not in (args or ())
+    return _unified(exe) and not _has_flag(args, "--glimmer")
 
 
 _MUSE_MODEL_RE = re.compile(r"muse[-_]glimmer(?:[-_.].*)?\.gguf$")
@@ -93,11 +166,38 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def model_path(cfg: dict) -> Path | None:
-    args = cfg.get("args") or []
-    for key in ("--model", "--native"):
-        if key in args and args.index(key) + 1 < len(args):
-            return Path(args[args.index(key) + 1])
-    return None
+    """Extract the model path with last-wins semantics across --model/--native (and = forms), matching generate.cpp."""
+    args = (cfg or {}).get("args")
+    if not isinstance(args, (list, tuple)):
+        return None
+    found: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        s = str(args[i])
+        if s == "--":
+            break
+        if s in ("--model", "--native"):
+            if i + 1 < n:
+                found = str(args[i + 1])
+                i += 2
+                continue
+            break
+        if s.startswith("--model=") and len(s) > 8:
+            found = s[8:]
+            i += 1
+            continue
+        if s.startswith("--native=") and len(s) > 9:
+            found = s[9:]
+            i += 1
+            continue
+        if s in _TWO_VALUE_FLAGS:
+            i += 3
+        elif s in _ONE_VALUE_FLAGS:
+            i += 2
+        else:
+            i += 1
+    return Path(found) if found else None
 
 
 def refuse(engine, req: dict) -> None:

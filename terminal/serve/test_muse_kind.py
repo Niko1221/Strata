@@ -30,6 +30,28 @@ class DetectTest(unittest.TestCase):
         self.assertFalse(K.is_muse_exe("build/strata-muse-ref.exe"))
         self.assertFalse(K.is_muse_exe(r"C:\bin\strata-glimmer-ref.exe"))
 
+    def test_has_flag_matches_generate_cpp_arity_and_double_dash(self):
+        self.assertFalse(K._has_flag(["--draft", "--glimmer", "--model", "other.gguf"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--image-cache-dir", "--glimmer"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--export-tokenizer", "m.gguf", "--glimmer"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--model", "x.gguf", "--", "--glimmer"], "--glimmer"))
+        self.assertTrue(K._has_flag(["--export-tokenizer", "m.gguf", "out", "--glimmer"], "--glimmer"))
+        self.assertTrue(K._has_flag(["--draft", "d.gguf", "--glimmer", "--model", "m.gguf"], "--glimmer"))
+        self.assertFalse(K.is_muse({"exe": "strata", "args": ["--draft", "--glimmer", "--model", "other.gguf"]}))
+        self.assertFalse(K.is_muse({"exe": "strata", "args": ["--model", "x.gguf", "--", "--glimmer"]}))
+
+    def test_arity_tables_match_generate_cpp(self):
+        import re
+        gen_cpp = TERMINAL.parent / "engine" / "src" / "program" / "generate.cpp"
+        text = gen_cpp.read_text(encoding="utf-8")
+        m = re.search(r"static int strata_cli_value_arity\(.*?\n\}\n", text, re.S)
+        self.assertIsNotNone(m)
+        body = m.group(0)
+        two = set(re.findall(r'"(--[^"]+)"', body.split("one_val")[0]))
+        one = set(re.findall(r'"(--[^"]+)"', body.split("one_val")[1]))
+        self.assertEqual(K._TWO_VALUE_FLAGS, two)
+        self.assertEqual(K._ONE_VALUE_FLAGS, one)
+
     def test_other_engines(self):
         self.assertFalse(K.is_muse(None))
         self.assertFalse(K.is_muse({}))
@@ -42,7 +64,14 @@ class ModelPathTest(unittest.TestCase):
         cfg = {"args": ["--tier-hot", "52", "--model", "/m/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf"]}
         self.assertEqual(K.model_path(cfg), Path("/m/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf"))
         self.assertEqual(K.model_path({"args": ["--native", "/m/x.gguf"]}), Path("/m/x.gguf"))
+        self.assertEqual(K.model_path({"args": ["--model=/m/eq1.gguf"]}), Path("/m/eq1.gguf"))
+        self.assertEqual(K.model_path({"args": ["--native=/m/eq2.gguf"]}), Path("/m/eq2.gguf"))
+        self.assertEqual(K.model_path({"args": ["--native", "a", "--model", "b"]}), Path("b"))
+        self.assertEqual(K.model_path({"args": ["--model", "a", "--native", "b"]}), Path("b"))
+        self.assertEqual(K.model_path({"args": ["--model", "a", "--", "--model", "b"]}), Path("a"))
+        self.assertIsNone(K.model_path({"args": ["--draft", "--model", "foo"]}))
         self.assertIsNone(K.model_path({"args": ["--model"]}))
+        self.assertIsNone(K.model_path({"args": ["--model="]}))
         self.assertIsNone(K.model_path({}))
 
     def test_model_path_detection(self):
@@ -86,6 +115,20 @@ class UnifiedBinaryTest(unittest.TestCase):
         self.assertFalse(K.uses_muse_reader_cfg("/opt/strata", ["--glimmer", "--model", "Muse.gguf"]))
         self.assertTrue(K.uses_muse_reader_cfg("/opt/strata-muse.exe", []))
         self.assertFalse(K.uses_muse_reader_cfg("C:/bin/strata-glimmer.exe", []))
+
+    def test_blank_muse_exe_resolves_unified_component(self):
+        from unittest.mock import patch
+        from serve import server
+        cfg = {"exe": "", "args": ["--model", "qwen.gguf", "--native=Muse-Glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual(cfg["arch"], K.ARCH)
+        self.assertEqual(cfg["exe"], "component:strata-engine")
+        with patch("serve.server_parts.http_api._component_exe", return_value="/opt/bin/strata") as resolve:
+            resolved = server.with_component_engine(cfg)
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[0], "component:strata-engine")
+        self.assertEqual(resolved["exe"], "/opt/bin/strata")
+        self.assertTrue(K.uses_muse_reader_cfg(resolved["exe"], resolved["args"]))
 
     def test_generic_strata_exe_is_kept_for_muse_models(self):
         # the unified strata binary runs Muse Glimmer in-process: arch is filled in, exe is not rewritten to a component

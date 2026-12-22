@@ -1562,6 +1562,9 @@ void usage() {
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
                  "                       so a caller never has to export environment variables\n"
+#if defined(STRATA_HAVE_GLIMMER)
+                 "  --glimmer            explicitly select the alternate Glimmer runtime\n"
+#endif
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
@@ -4181,6 +4184,75 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
+static int strata_dispatch_muse(int argc, char** argv) {
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    return strata::museglimmer::run(argc, argv);
+#else
+    (void) argc;
+    (void) argv;
+    std::fprintf(stderr, "strata: Muse Glimmer (GGUF) requires a CUDA or HIP build with "
+                         "-DSTRATA_BUILD_MUSE_GLIMMER=ON. This build does not include it.\n");
+    return 2;
+#endif
+}
+
+// Returns how many separate argv values a known option consumes, so early pre-scans never treat
+// a flag value (for example `--prompt --glimmer` or `--prompt --export-tokenizer`) as a switch.
+static int strata_cli_value_arity(const char* flag) {
+    if (!flag || flag[0] != '-' || flag[1] != '-') return 0;
+    static const char* const two_val[] = {
+        "--export-tokenizer",
+        "--control-vector-layer-range",
+        "--loop-cd-think-ids",
+    };
+    for (const char* k : two_val) {
+        if (std::strcmp(flag, k) == 0) return 2;
+    }
+    static const char* const one_val[] = {
+        "--adapt-async", "--adapt-decay", "--adapt-every", "--adapt-min-gain", "--adapt-swaps",
+        "--aux-cpus", "--batch", "--batch-groups", "--capacity", "--chunk",
+        "--control-vector", "--control-vector-scaled",
+        "--conversation-cache-mib", "--conversation-cache-min-free-mib", "--conversation-cache-min-tokens",
+        "--conversation-cache-park-gain", "--conversation-cache-rewind-keep", "--conversation-cache-slots",
+        "--conversation-cache-swap-block-mib", "--conversation-spill-dir", "--conversation-spill-idle-s",
+        "--conversation-spill-mib", "--cpu-experts", "--cvec-dir", "--cvec-mode",
+        "--draft", "--draft-cap", "--draft-conf", "--draft-costs", "--draft-costs-key",
+        "--draft-fallback", "--draft-model", "--draft-mtp-min-p", "--draft-mtp-spec",
+        "--draft-rule", "--draft-tap", "--draft-tokens",
+        "--dump-final-r", "--dump-halves", "--dump-layers", "--dump-logits", "--dump-mixed",
+        "--dump-residual", "--dump-routing", "--elastic", "--embd-gguf", "--eos-ids",
+        "--expert-cache", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+        "--expert-cache-remote-placement", "--expert-profile", "--expert-profile-save",
+        "--expert-profile-save-every", "--expert-support", "--gpu", "--gpus", "--host-core", "--ids",
+        "--image-cache-dir", "--image-cache-disk-days", "--image-cache-disk-mib", "--image-cache-mib",
+        "--kv", "--kv-init", "--kv-resident", "--layer-split", "--logits-stride",
+        "--lookup-chain", "--lookup-chain-min", "--lookup-max-t", "--lookup-sizes",
+        "--loop-adapter", "--loop-cd-omega", "--loop-coda", "--loop-passes", "--loop-pullback",
+        "--max-context", "--max-new", "--max-tokens", "--memory-limit-mib", "--mmproj", "--mmproj-ram",
+        "--dflash", "--ctx", "--image", "--ids-file", "--n",
+        "--model", "--mtp", "--mtp-draft-vocab", "--mtp-hnorm", "--mtp-max-t", "--mtp-q4", "--mtp-window",
+        "--native", "--native-dense-gguf", "--native-head-gguf", "--pack",
+        "--pcie-frac", "--pcie-mode", "--peer-adapt-swaps", "--peer-device", "--peer-prefill-rows",
+        "--peer-reserve-mib", "--peer-slots", "--pipeline-windows",
+        "--ple-delay-us", "--ple-gguf", "--ple-inflight", "--ple-io", "--ple-row-cache",
+        "--pool-affinity", "--pool-cores", "--pool-tasks", "--pool-workers",
+        "--prefill", "--prefill-pipe", "--prefill-until", "--prefill-yield-tokens", "--prompt",
+        "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root", "--ram-keep-gib",
+        "--rope-freq-base", "--rope-freq-scale", "--rope-scale", "--rope-scaling",
+        "--seed", "--session-min-free-mib", "--shared-expert-arena", "--short-read", "--slots",
+        "--spec", "--spec-corrupt", "--spec-follow", "--spec-long-ctx", "--spec-min-p", "--spec-oracle",
+        "--split-device", "--split-layer", "--suffix-draft", "--tail-role-token",
+        "--temp", "--temperature", "--tier-hot", "--tier-slots", "--tokens", "--tokens-file",
+        "--top-k", "--top-p", "--turn-token",
+        "--vram-reserve-later-mib", "--vram-reserve-mib", "--vram-segment-mib", "--window-hashes",
+        "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow", "--yarn-ext-factor", "--yarn-orig-ctx",
+    };
+    for (const char* k : one_val) {
+        if (std::strcmp(flag, k) == 0) return 1;
+    }
+    return 0;
+}
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -4190,24 +4262,6 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-    // the engine's own tool flags run before this program's argument parser sees them (`strata --export-tokenizer`), the
-    // same way the family dispatch below hands the model flags over
-    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--export-tokenizer") == 0; }))
-        return strata::museglimmer::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_GLIMMER)
-    // --glimmer runs this family on the second implementation inside the same binary: one program, two
-    // engines, chosen by a flag while the namespace and port work retires the duplicate.
-    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--glimmer") == 0; })) {
-        std::vector<char*> f;
-        f.push_back(argv[0]);
-        for (int i = 1; i < argc; ++i)
-            if (std::strcmp(argv[i], "--glimmer") != 0) f.push_back(argv[i]);
-        f.push_back(nullptr);
-        return strata::glimmer::run_cli((int) f.size() - 1, f.data());
-    }
-#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
@@ -4244,6 +4298,7 @@ int main(int argc, char** argv) {
 #endif
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
+        if (std::strcmp(argv[i], "--") == 0) break;
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
             std::printf("strata %s\n", STRATA_VERSION);
             return 0;
@@ -4290,6 +4345,7 @@ int main(int argc, char** argv) {
             std::printf("%s\n", ok ? "supported" : "unsupported");
             return ok ? 0 : 3;
         }
+        i += strata_cli_value_arity(argv[i]);
     }
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
     // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
@@ -4361,8 +4417,18 @@ int main(int argc, char** argv) {
     // --gpu LIST pins the visible GPUs (nvidia-smi/PCI order) from the command line instead of the caller's
     // environment: CUDA_VISIBLE_DEVICES is read at the first CUDA call, so this has to happen here, before
     // anything else.  The value itself is consumed again by the option loop below.
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) != "--gpu") continue;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--") == 0) break;
+        const char* gpu_val = nullptr;
+        if (std::strcmp(argv[i], "--gpu") == 0) {
+            if (i + 1 >= argc) break;
+            gpu_val = argv[i + 1];
+        } else if (std::strncmp(argv[i], "--gpu=", 6) == 0 && argv[i][6] != '\0') {
+            gpu_val = argv[i] + 6;
+        } else {
+            i += strata_cli_value_arity(argv[i]);
+            continue;
+        }
         // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
         // would otherwise silently lose to the flag).
         const char* envname = "CUDA_VISIBLE_DEVICES";
@@ -4370,14 +4436,14 @@ int main(int argc, char** argv) {
         envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
 #endif
         const char* prev = ::strata::program::RuntimeConfig::value(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
+        if (prev && prev[0] && std::string(prev) != gpu_val)
+            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", gpu_val, envname, prev);
 #if defined(_WIN32)
         _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-        _putenv_s(envname, argv[i + 1]);
+        _putenv_s(envname, gpu_val);
 #else
         setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
+        setenv(envname, gpu_val, 1);
 #endif
         break;
     }
@@ -4436,43 +4502,98 @@ int main(int argc, char** argv) {
                                  "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
         }
     }
-    // Dispatch models with dedicated engines before entering the Flash-Next path.
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
-        strata::ModelFamily family = strata::ModelFamily::Unknown;
-        try {
-            // A split model carries general.architecture in its first shard only, and the flag may name any
-            // shard, so resolve the set before reading the header.
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            family = strata::model_family(meta);
-        } catch (const std::exception&) {
-            // not readable here: the normal path below reports it
+    // Dispatch explicit --glimmer and dedicated model families after backend setup.
+    {
+        bool explicit_glimmer = false;
+        const char* model_path = nullptr;
+        int export_tok_arg = 0;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--") == 0) break;
+            if (std::strcmp(argv[i], "--glimmer") == 0) {
+                explicit_glimmer = true;
+                continue;
+            }
+            if (std::strncmp(argv[i], "--model=", 8) == 0 && argv[i][8] != '\0') {
+                model_path = argv[i] + 8;
+                continue;
+            }
+            if (std::strncmp(argv[i], "--native=", 9) == 0 && argv[i][9] != '\0') {
+                model_path = argv[i] + 9;
+                continue;
+            }
+            const int arity = strata_cli_value_arity(argv[i]);
+            if (i + 1 < argc &&
+                (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0)) {
+                model_path = argv[i + 1];
+            } else if (!export_tok_arg && std::strcmp(argv[i], "--export-tokenizer") == 0) {
+                if (i + 2 >= argc) {
+                    std::fprintf(stderr, "--export-tokenizer wants GGUF and output directory\n");
+                    return 2;
+                }
+                export_tok_arg = i;
+            }
+            i += arity;
         }
+        if (export_tok_arg) {
+            strata::ModelFamily family = strata::ModelFamily::Unknown;
+            try {
+                const strata::GgufFile meta(strata::gguf_split_paths(argv[export_tok_arg + 1]).front());
+                family = strata::model_family(meta);
+            } catch (const std::exception&) {
+                // not readable here: leave non-Muse handling untouched
+            }
+            if (family == strata::ModelFamily::MuseGlimmer) {
+                char* export_argv[] = {argv[0], argv[export_tok_arg], argv[export_tok_arg + 1],
+                                       argv[export_tok_arg + 2], nullptr};
+                return strata_dispatch_muse(4, export_argv);
+            }
+        }
+        if (explicit_glimmer) {
+            std::vector<char*> filtered;
+            filtered.reserve((size_t) argc + 1);
+            filtered.push_back(argv[0]);
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--") == 0) {
+                    for (int j = i; j < argc; ++j) filtered.push_back(argv[j]);
+                    break;
+                }
+                if (std::strcmp(argv[i], "--glimmer") == 0) continue;
+                filtered.push_back(argv[i]);
+                const int arity = strata_cli_value_arity(argv[i]);
+                for (int j = 0; j < arity && i + 1 < argc; ++j) filtered.push_back(argv[++i]);
+            }
+            filtered.push_back(nullptr);
+#if defined(STRATA_HAVE_GLIMMER)
+            return strata::glimmer::run_cli((int) filtered.size() - 1, filtered.data());
+#else
+            return strata_dispatch_muse((int) filtered.size() - 1, filtered.data());
+#endif
+        }
+        if (model_path) {
+            strata::ModelFamily family = strata::ModelFamily::Unknown;
+            try {
+                // A split model carries general.architecture in its first shard only, and the flag may name any
+                // shard, so resolve the set before reading the header.
+                const strata::GgufFile meta(strata::gguf_split_paths(model_path).front());
+                family = strata::model_family(meta);
+            } catch (const std::exception&) {
+                // not readable here: the normal path below reports it
+            }
 #if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+            if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
 #endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-        if (family == strata::ModelFamily::MuseGlimmer) return strata::museglimmer::run(argc, argv);
-#else
-        if (family == strata::ModelFamily::MuseGlimmer) {
-            std::fprintf(stderr, "strata: this engine build has no Muse Glimmer (GGUF) support. Muse Glimmer GGUF runs "
-                                 "in the NVIDIA (CUDA) and AMD (HIP) builds of Strata; the Metal, Intel (SYCL) and "
-                                 "CPU-only builds do not include it. Use a CUDA or HIP engine (a build with "
-                                 "-DSTRATA_BUILD_MUSE_GLIMMER=ON), or a model this engine runs.\n");
-            return 2;
-        }
-#endif
+            if (family == strata::ModelFamily::MuseGlimmer) return strata_dispatch_muse(argc, argv);
 #if defined(STRATA_HAVE_HY4_FLASH)
-        if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
+            if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
 #else
-        if (family == strata::ModelFamily::Hy4Flash) {
-            std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
-                                 "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
-                                 "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
-            return 2;
-        }
+            if (family == strata::ModelFamily::Hy4Flash) {
+                std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
+                                     "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
+                                     "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
+                return 2;
+            }
 #endif
-        break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
+        }
     }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // #5162 / #5649 / #5718 / #6127: ROCm/TheRock dynamic queue assignment can colocate prompt H2D copy streams
@@ -4503,6 +4624,7 @@ int main(int argc, char** argv) {
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
+        else if (a.rfind("--gpu=", 0) == 0 && a.size() > 6) {}
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
         else if (a == "--tokens") {
@@ -4580,6 +4702,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-router") o.native_router = true;
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
         else if (a == "--native") o.native_preset = next("--native");
+        else if (a.rfind("--native=", 0) == 0 && a.size() > 9) o.native_preset = a.substr(9);
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));

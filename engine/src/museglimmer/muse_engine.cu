@@ -952,7 +952,10 @@ int run(int argc, char** argv) {
             const std::string dir = next();
             return export_tokenizer(path, dir);
         }
+        if (a == "--") break;
         if (a == "--model" || a == "--native") model_path = next();
+        else if (a.rfind("--model=", 0) == 0 && a.size() > 8) model_path = a.substr(8);
+        else if (a.rfind("--native=", 0) == 0 && a.size() > 9) model_path = a.substr(9);
         else if (a == "--mmproj") mmproj_path = next();
         else if (a == "--image") image_path = next();
         else if (a == "--dflash") assistant = next();
@@ -980,6 +983,7 @@ int run(int argc, char** argv) {
             const std::string v = next();
             chunk = v == "auto" ? 512 : std::atoi(v.c_str());
         } else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA_VISIBLE_DEVICES)
+        else if (a.rfind("--gpu=", 0) == 0 && a.size() > 6) {}
         else if (a == "--tier-hot") {
             const std::string v = next();
             tier_hot_auto = v == "auto";
