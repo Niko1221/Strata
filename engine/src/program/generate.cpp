@@ -12228,7 +12228,7 @@ int main(int argc, char** argv) {
         const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
-        if (uma_clamped) uma_cache_cap_b = std::max<int64_t>(slots, 0) * blob;   // in the blob the slots were counted in (the mean one on a mixed pack)
+        if (uma_clamped) uma_cache_cap_b = strata::core::uma_auto_cache_cap_bytes(slots, (int64_t) free_b, reserve, post_cache_late_b);   // #10935: actual UMA room after reserves (not slots * floor(avg_blob))
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -15376,7 +15376,20 @@ int main(int argc, char** argv) {
     auto kvg_return_from_slot = [&](int64_t& slots_back) -> bool {
         slots_back = 0;
         if (kvg.spare.empty()) return true;
-        if (kvg.from_cache && kvg.lo < kvg.top) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+        const bool can_remap_cache = !hip_keep_kv;
+#else
+        constexpr bool can_remap_cache = true;
+#endif
+        if (can_remap_cache && kvg.from_cache && kvg.lo < kvg.top) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -15617,6 +15630,20 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+#if defined(STRATA_USE_HIP)
+        // #7884 / #10938: on Linux ROCm, unmapping grown K/V chunks and remapping them back into the expert cache
+        // triggers UTCL2 page faults on the next SDMA/shader write (e.g. immediately after conversation-cache park).
+        // Keep grown K/V chunks mapped like q4lite (`STRATA_Q4_ELASTIC_KEEP=0` restores hand-back).
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+        if (hip_keep_kv) return true;
+#endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
