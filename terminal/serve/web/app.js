@@ -119,12 +119,12 @@ $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
   apiKey = normalizeApiKey($("api-key").value);        // usable even when browser storage is blocked or full
   if ($("api-key").value !== apiKey) $("api-key").value = apiKey;
-  keyWarned = false;
+  if (typeof keyWarned !== "undefined") keyWarned = false;
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
     else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
-    if (tab === "about") loadConfig();
+    if (typeof tab !== "undefined" && tab === "about" && typeof loadConfig === "function") loadConfig();
   }
 }
 $("api-key").oninput = () => saveApiKey();
