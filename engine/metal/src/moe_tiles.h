@@ -20,17 +20,25 @@ namespace strata::metal_engine {
 // the kernel-name suffix of a routed GEMM tile, and the output columns one of its threadgroups writes
 struct MoeTile { const char* name; int tn; };
 
-// the v2 (no M5 right-input layout) expert tiles: the K-quants need TK 128, Q8_0 / IQ4_XS TK 32 (their 32-value
-// units), the rest TK 16
+// the v2 (no M5 right-input layout) expert tiles: the K-quants need TK 128, Q8_0 / IQ4_XS / Q3_K / Q2_K / Q2_0 TK 32
 inline MoeTile gu2_tile(int t) {
     if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return {"_16_16_128_2", 16};   // the M4's best (513fc615)
-    if (t == ref::Q8_0 || t == ref::IQ4_XS || t == ref::Q3_K || t == ref::Q2_K) return {"_16_64_32_2", 64};
+    if (t == ref::Q8_0 || t == ref::IQ4_XS || t == ref::Q3_K || t == ref::Q2_K || t == ref::Q2_0) return {"_16_64_32_2", 64};
     return {"_16_64_16_2", 64};
 }
 inline MoeTile dn2_tile(int t) {
     if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return {"_16_32_128_2", 32};   // 16 cols/sg: 2x HS reuse & half grid_x
-    if (t == ref::Q3_K || t == ref::Q2_K || t == ref::IQ4_XS) return {"_16_64_32_2", 64};
+    if (t == ref::Q3_K || t == ref::Q2_K || t == ref::IQ4_XS || t == ref::Q2_0) return {"_16_64_32_2", 64};
     return {t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q5_0 || t == ref::Q8_0 ? "_16_64_32_2" : "_16_64_16_2", 64};
+}
+
+// Metal 3 ragged-tile v6 (mm_scan6 + mm_gu6_m3_F_4_32_64_4 / mm_down6_m3_F_4_64_64_4): contiguous formats with UNIT <= 32
+inline bool gu6_m3_ok(int t) {
+    return t == ref::Q3_K || t == ref::Q2_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q8_0 || t == ref::NVFP4 || t == ref::Q5_K;
+}
+inline bool dn6_m3_ok(int t) {
+    return t == ref::Q3_K || t == ref::Q2_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q8_0 ||
+           t == ref::IQ4_NL || t == ref::Q5_0 || t == ref::Q5_1 || t == ref::NVFP4;
 }
 
 // the v3 (M5, COOP_K4) tiles: the gate/up GEMM covers SG simdgroups per threadgroup on top of TN columns, the down
