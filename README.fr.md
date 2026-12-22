@@ -1,23 +1,25 @@
 ﻿# Hakua / Strata
 
-> La version de test Windows `Strata-0.13.3-windows-x64-setup.exe` n’est pas encore publiée.
+> La version de test Windows `Strata-0.13.4-windows-x64-setup.exe` n’est pas encore publiée.
 
 > **Hakua 0.13.0 est publiée comme version manuelle non signée pour Windows x64, et le paquet tout-en-un All-Engines 0.13.0a est publié lui aussi.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Bonjour, je suis Hakua (はくあ), votre guide aux oreilles de chat. Cette variante de Strata vise surtout Windows. Pour discuter en local ou connecter une aide à la programmation, commencez par un modèle adapté à votre machine.
 
 
-## À propos de Nekomimi Hakua (猫耳はくあ) · Version v0.13.3
+## À propos de Nekomimi Hakua (猫耳はくあ) · Version v0.13.4
 
 ![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
 
 **Nekomimi Hakua (猫耳はくあ)** est la mascotte aux oreilles de chat et l'assistante IA locale du fork Hakua / Strata, conçue pour exploiter toute la bande passante multi-GPU locale avec des noyaux CUDA cleanroom.
 
-### Nouveautés de la v0.13.3 (Fusion 3-way Strata v0.2.38 + Optimisations)
+### Nouveautés de la v0.13.4 (Fusion 3-way Strata v0.2.38 + Optimisations)
+- **Menu d'actions des dossiers dans la barre latérale gauche et normalisation des chemins Windows** : Restauration du menu visible (`…`) sur chaque dossier d'espace de travail (CRUD fichiers, corbeille, nettoyage des discussions).
+- **Sélecteur de contexte (CTX) pour Muse (`4K–256K`)** : Choix de la taille de contexte (`4K–256K`) de bout en bout dans Muse MoE / DeepSeek V4.1, Host et Terminal (`--ctx` / `--max-context`).
 - **Fusion 3-way Strata v0.2.38 (moteur 0.1.90)** : Intègre `strata-glimmer`, durcissement DP4A/softmax/SWA, Vision GPU sans cuBLAS et `strata update` tout en préservant l'intégralité des fonctionnalités Hakua.
 - **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32** : **301,4 tok/s Prefill (2,21×)** et **93,9 tok/s Decode (2,04×)**.
 - **DSV4.1 DSE1 N-gram × mHC-Q8 GGUF unique (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** et **cache strict O(1) à 4 voies** câblés dans le moteur, la CLI et l'interface graphique.

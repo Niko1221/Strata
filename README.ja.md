@@ -1,17 +1,19 @@
 ﻿# Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> Windows 版の `Strata-0.13.3-windows-x64-setup.exe` は未公開のテスト候補です。
+> Windows 版の `Strata-0.13.4-windows-x64-setup.exe` は未公開のテスト候補です。
 
 
-## 猫耳はくあ（Nekomimi Hakua）について · v0.13.3 リリース
+## 猫耳はくあ（Nekomimi Hakua）について · v0.13.4 リリース
 
 ![猫耳はくあ (Nekomimi Hakua)](docs/media/hakua-v0133-nekomimi-release.jpg)
 
 **猫耳はくあ（Nekomimi Hakua）** は、ローカル推論を「速く・賢く・手元で完結させる」ために生まれた Hakua / Strata フォークのマスコット＆パーソナル AI アシスタントです。白銀の猫耳とローカル GPU の物理限界を引き出すクリーンルーム CUDA / 研究プリミティブをトレードマークに、RTX 3080 + RTX 5060 Ti のようなコンシューマーマルチ GPU 環境でも 30B〜100B+ クラスのモデルを軽快に動かすことを目指しています。
 
-### v0.13.3 の主なアップデート（公式 Strata v0.2.38 3-way マージ＋独自最適化）
+### v0.13.4 の主なアップデート（公式 Strata v0.2.38 3-way マージ＋独自最適化）
+- **左側ワークスペースフォルダー操作メニュー復元 & Windows パス正規化**: サイドバーのワークスペース行に常時表示のアクションメニュー（`…`）を復元し、ファイル一覧・新規作成・移動・ゴミ箱・一括削除へワンクリックでアクセス可能にしました。
+- **独自実装 Muse コンテキスト長 (CTX) 選択対応 (`4K–256K`)**: モデル画面の Muse MoE / DeepSeek V4.1 パネルから `4K / 8K / 8K(8224 既定) / 16K / 32K / 64K / 128K / 256K` を自由に選択でき、常駐チャット・ベンチマーク・ワーカー (`--ctx` / `--max-context`) へ一貫反映されます。
 - **公式 Strata v0.2.38 (engine 0.1.90) 3-way マージ**: 公式 `strata-glimmer`（Ampere/Ada/Blackwell/HIP/Metal/SYCL）、DP4A/softmax/SWA ハードニング、zero-cuBLAS GPU Vision、ATEM dialect 修正、single-pass `strata update` を統合しつつ、Hakua 独自機能（DeepSeek-V4.1-Flash-1214、Qwen3.8 Dense、Activation Steering、光円錐・Sinkhorn 二重確率行列研究プリミティブ）を完全維持。
 - **Muse-Glimmer Top-2 ゼロ同期 CUDA Graph & DB-TC32 最適化**: Top-2 スパース MoE の 52 回/tok 同期を撤廃し、CUDA Graph リプレイ・ダブルバッファ TC32 プリフィル・融合 Gate+Up / Down / QG / KV / PostFFN により実機 **Prefill `301.4 tok/s` (2.21×) / Decode `93.9 tok/s` (2.04×)** を達成。
 - **公式 `strata-glimmer` + Hakua `strata-muse-glimmer` 両対応 DSV4.1-1214 Engram (`--engram-corr` / `--dsv41-shard3`) & QSA インデクサー (`--qsa-index`)**: Muse ⇄ DSV4.1 両トークナイザ整合 `Q4D4 v2` マップ（Fast-path 97.7%）同梱の単一 GGUF v3 補正器と、光円錐 (`MuseCone`) 時間境界付き QSA スパース注意インデクサー (`MGQSA001`) を公式版 Muse (`strata-glimmer`) を含む Engine・CLI (`muse_kind.py`)・GUI (`glimmer.mjs` / `native-control.mjs`) へ完全結線。
@@ -32,7 +34,7 @@
 - `--family` の後ろに一覧の名前を指定します。NemoChonk では GGUF が `nemochonk`、専用の .strata パックは `ncx` です。Qwen4 Lite には `--geometry` が `q4_lite` と表示されるビルドが必要です。
 - [Windows の導入方法](docs/HAKUA_INSTALL.md)、[対応モデル](docs/MODELS.md)、[複数 GPU の使い方](docs/MULTI_GPU.md)を参照してください。Windows 用の配布物にモデルの重みは含まれません。
 
-## Muse-Glimmer をローカルで試す（v0.13.3 CUDA 13.5 統合エンジン最適化）
+## Muse-Glimmer をローカルで試す（v0.13.4 CUDA 13.5 統合エンジン最適化）
 
 [12月22日の実装・検証記録](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) および [12月22日の最適化ログ](_docs/2026-12-22_muse-moe-opt_Gemini.md) に、統合 `strata.exe`（`sm_86` RTX 3080 + `sm_120` RTX 5060 Ti）へ組み込んだクリーンルーム CUDA 13.5 カーネル群と実測結果をまとめました：
 
@@ -91,7 +93,7 @@ Ryzen 5 5500F、RTX 3080 と RTX 5060 Ti で QSA を有効にし、各課題を1
 
 [同一条件での計測結果](docs/bench-results/muse-20261222/verification.json) · [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907) · [π > 3.05](docs/bench-results/muse-20261222/pi-proof.txt)
 
-[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパート（25.16B 活性パラメータ、15.24 GB Q4_K/トークン）を使います。RTX 3080 (760 GB/s) + RTX 5060 Ti (448 GB/s) のバッチ1 デコード理論帯域上限は `37.0–38.9 tok/s`（`25.7–27.0 ms`）であり、v0.13.3 の 1M コンテキスト（`READY 1048576`）実測では Pagoda プリフィル **`1,226.43 tok/s`（ベースライン比 4.57×）**・デコード **`27.99 tok/s`（+42%）**、π > 3.05 デコード **`32.08 tok/s`（+34%）**、ペリカン プリフィル **`664.45 tok/s`（2.35×）**・デコード最大 **`34.68 tok/s`（帯域上限の 93.7%）** に到達しています。
+[Muse-Glimmer 1.5 30B MoE-4 Q4_K の実験版](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF) は全4エキスパート（25.16B 活性パラメータ、15.24 GB Q4_K/トークン）を使います。RTX 3080 (760 GB/s) + RTX 5060 Ti (448 GB/s) のバッチ1 デコード理論帯域上限は `37.0–38.9 tok/s`（`25.7–27.0 ms`）であり、v0.13.4 の 1M コンテキスト（`READY 1048576`）実測では Pagoda プリフィル **`1,226.43 tok/s`（ベースライン比 4.57×）**・デコード **`27.99 tok/s`（+42%）**、π > 3.05 デコード **`32.08 tok/s`（+34%）**、ペリカン プリフィル **`664.45 tok/s`（2.35×）**・デコード最大 **`34.68 tok/s`（帯域上限の 93.7%）** に到達しています。
 
 入力と出力はトークン数、速度はトークン/秒です。入力処理に最初の予測を含め、生成速度は残りのトークン数を所要時間で割りました。モデル読み込みは除外しています。
 

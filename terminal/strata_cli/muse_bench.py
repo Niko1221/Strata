@@ -203,6 +203,7 @@ def configure(parser):
     device.add_argument("--device", type=int)
     device.add_argument("--gpus", help="one or two CUDA ordinals or PCI bus IDs, helper first (auto-detect by default)")
     configure_julietta(parser)
+    parser.add_argument("--ctx", type=int, default=None, help="context length in tokens (1024-1048576, default 8224)")
     parser.add_argument("--vram-only", action="store_true", help="no weight streaming or CPU hidden-state relay after load")
     parser.add_argument("--vram-budget-mib", type=int)
     parser.add_argument("--ram-budget-mib", type=int)
@@ -306,7 +307,24 @@ def run(args):
     return guarded_run(_run, args)
 
 
+def _resolve_ctx(args):
+    raw = getattr(args, "ctx", None)
+    if raw is None:
+        env_raw = os.getenv("STRATA_MUSE_CTX")
+        if env_raw:
+            try:
+                raw = int(env_raw)
+            except ValueError as exc:
+                raise ValueError("STRATA_MUSE_CTX must be an integer") from exc
+        else:
+            raw = 8224
+    if not 1024 <= raw <= 1048576:
+        raise ValueError("--ctx must be between 1024 and 1048576")
+    return raw
+
+
 def _deepseek_bench(args, engine):
+    ctx = _resolve_ctx(args)
     tok, _ = deepseek.tokenizer(args.dsv41_pack)
     if args.prompt_env:
         args.prompt = os.environ.pop("STRATA_MUSE_INPUT", "")
@@ -317,11 +335,12 @@ def _deepseek_bench(args, engine):
         ids, limit = [0, user_id], 4
     else:
         ids, limit = tok.encode(args.prompt), 32
-        if not 1 <= len(ids) <= 8192:
-            raise ValueError("Text must contain 1 to 8192 tokens")
+        max_prompt = max(1, ctx - limit)
+        if not 1 <= len(ids) <= max_prompt:
+            raise ValueError(f"Text must contain 1 to {max_prompt} tokens")
     selector = str(args.device) if args.device is not None else args.gpus
     selected = cards(engine, selector, env=deepseek.environment())
-    with deepseek.session(engine, args.dsv41_pack, selected, timeout=1800) as (proc, ready):
+    with deepseek.session(engine, args.dsv41_pack, selected, timeout=1800, ctx=ctx) as (proc, ready):
         proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
         proc.stdin.flush()
         lines = [ready]
@@ -360,7 +379,8 @@ def _run(args):
                 check_experts(args, model, GGUFFile(model))
             finally:
                 sys.path.pop(0)
-        cmd = [str(args.engine.resolve(strict=True)), "--model", str(model), "--serve", "--ctx", "8224"]
+        ctx = _resolve_ctx(args)
+        cmd = [str(args.engine.resolve(strict=True)), "--model", str(model), "--serve", "--ctx", str(ctx)]
         flags = gpu_flags(args)
         if args.julietta_draft is not None and (not flags or (args.device is not None and args.device < 0)):
             raise ValueError("--julietta-draft requires a CUDA device")
@@ -388,8 +408,9 @@ def _run(args):
             from strata_tokenizer import Tokenizer
             tokenizer = Tokenizer.from_gguf(args.model_path)
             ids = tokenizer.encode(args.prompt)
-            if not 1 <= len(ids) <= 8192:
-                raise ValueError("Text must contain 1 to 8192 tokens")
+            max_prompt = max(1, ctx - 32)
+            if not 1 <= len(ids) <= max_prompt:
+                raise ValueError(f"Text must contain 1 to {max_prompt} tokens")
             request = "GEN 32 temperature=0 " + ",".join(map(str, ids)) + "\n"
         proc = subprocess.run(cmd, input=request, text=True,
                               stdout=subprocess.PIPE, timeout=1800, check=True, env=deepseek.worker_environment())

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Hakua product version 0.13.3, engine 0.13.3 (Metal source 0.13.3-metal). The desktop app, Terminal, Control and native engine share VERSION. This candidate remains unpublished. The following version line refers to upstream.
+Hakua product version 0.13.4, engine 0.13.4 (Metal source 0.13.4-metal). The desktop app, Terminal, Control and native engine share VERSION. This candidate remains unpublished. The following version line refers to upstream.
 
 Version 0.2.38, engine 0.1.90. Shipped public model families include
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,

@@ -65,3 +65,25 @@ test('resident chat keeps draft opt-in and separate from Top-3', () => {
     }
   }
 });
+
+test('resident chat forwards custom --ctx and announces matching contextMax', async () => {
+  const child = worker();
+  const withCtx = { ...local, STRATA_MUSE_CTX: '32768' };
+  let seenArgs = [];
+  start('moe4', { local: withCtx, chosen, qsa: true, ctx: 32768 }, (_, args) => {
+    seenArgs = args;
+    return child;
+  });
+  assert.equal(seenArgs[seenArgs.indexOf('--ctx') + 1], '32768');
+  assert.equal(status().ctx, 32768);
+  child.stdout.write(JSON.stringify({ type: 'ready', pid: 22, cards: chosen }) + '\n');
+  const controller = new AbortController();
+  const frames = [];
+  const promise = chat(22, [{ role: 'user', content: 'hi' }], f => frames.push(f), controller.signal);
+  child.stdout.write(JSON.stringify({ type: 'done', turns: 1, tokensIn: 10, tokensOut: 4, prefillTps: 100, tps: 50 }) + '\n');
+  await promise;
+  assert.equal(frames[0].contextMax, 32768);
+  assert.equal(frames[1].contextMax, 32768);
+  stop();
+  child.emit('close');
+});

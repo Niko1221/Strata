@@ -21,8 +21,10 @@ export function stop() {
   job.force.unref();
 }
 
-export function start(key, {local, chosen, qsa}, launch = spawn) {
+export function start(key, {local, chosen, qsa, ctx}, launch = spawn) {
   if (current || busy()) throw Error('Muse unavailable');
+  const contextMax = Number.isSafeInteger(ctx) && ctx >= 1024 && ctx <= 1048576
+    ? ctx : (Number.isSafeInteger(Number(local?.STRATA_MUSE_CTX)) && Number(local.STRATA_MUSE_CTX) >= 1024 ? Number(local.STRATA_MUSE_CTX) : 8224);
   const args = ['-I','-B',join(dirname(local.STRATA_MUSE_SCRIPT),'muse_chat.py'),'serve',
     ...(key === dsv41 ? ['--engine',local.STRATA_MUSE_ENGINE] : []),
     ...modelArgs(key, local, qsa), ...placementArgs(local, chosen, key)];
@@ -30,8 +32,8 @@ export function start(key, {local, chosen, qsa}, launch = spawn) {
   const detail = (key.includes('-julietta') ? ' · Julietta 4/4' : '') + (key.endsWith('-draft') ? ' · Julietta draft' : '');
   const model = key === dsv41 ? 'DeepSeek V4.1 Flash · 1214' : key.startsWith('moe4-q8_0') ? 'Muse-Glimmer 1.5 30B · MoE-4 Q8_0 · isichan-ai' + detail
     : 'Muse-Glimmer 30B · ' + key;
-  const info = {key,cards:chosen,phase:'loading',turns:0};
-  const job = current = {child,info,model};
+  const info = {key,cards:chosen,phase:'loading',turns:0,ctx:contextMax};
+  const job = current = {child,info,model,ctx:contextMax};
   failed = null;
   function fail() {
     if (current !== job || info.phase === 'stopping') return;
@@ -71,7 +73,7 @@ export function start(key, {local, chosen, qsa}, launch = spawn) {
         if (frame.type === 'done') {
           info.turns = frame.turns;
           info.last = frame;
-          job.pending.send({...frame,contextMax:8224,contextTokens:frame.tokensIn+frame.tokensOut,
+          job.pending.send({...frame,contextMax:job.ctx,contextTokens:frame.tokensIn+frame.tokensOut,
             promptTps:frame.prefillTps,usageSource:'reported'});
           job.pending.resolve();
         } else job.pending.reject(Error(frame.message || 'Muse error'));
@@ -90,7 +92,7 @@ export async function chat(pid,messages,send,signal) {
   const abort = ()=>{ if (current === job && job.pending) stop(); };
   signal.addEventListener('abort',abort,{once:true});
   try {
-    send({type:'start',model:job.model,contextMax:8224,demo:false});
+    send({type:'start',model:job.model,contextMax:job.ctx,demo:false});
     await new Promise((resolve,reject)=>{
       job.pending = {send,resolve,reject};
       job.child.stdin.write(JSON.stringify({messages})+'\n');

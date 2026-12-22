@@ -19,8 +19,15 @@ test('Muse preserves helper-first PCI order and excludes off cards',async()=>{
  assert.equal(one.local.STRATA_MUSE_RAM_BUDGET_MIB,undefined);
 });
 test('Muse rejects stale, duplicate, malformed and missing cards or budgets',async()=>{
- for(const diff of [{cards:[main,main]},{cards:[{...main,bus:'0000:04:00.0'}]},{cards:[]},{cards:[{...main,name:'GPU B'}]},{ram:-1},{vram:'--model'}])
+ for(const diff of [{cards:[main,main]},{cards:[{...main,bus:'0000:04:00.0'}]},{cards:[]},{cards:[{...main,name:'GPU B'}]},{ram:-1},{vram:'--model'},{ctx:512},{ctx:2000000},{ctx:'32768'}])
    await assert.rejects(museSelection({...options,...diff},{},query));
+});
+test('Muse accepts valid context length and forwards STRATA_MUSE_CTX',async()=>{
+ const res=await museSelection({...options,ctx:32768},{},query);
+ assert.equal(res.ctx,32768);
+ assert.equal(res.local.STRATA_MUSE_CTX,'32768');
+ const def=await museSelection(options,{},query);
+ assert.equal(def.ctx,8224);
 });
 test('expert catalog retains the v0.2.35 field and speed switch ids',()=>{
  const ids=new Set([...NATIVE_FIELDS,...SPEED_SWITCHES].map(f=>f.id));

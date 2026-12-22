@@ -322,6 +322,120 @@ __global__ void __launch_bounds__(128) k_q4k_q8_1_moe_gu_fused(
     if (lane == 0) y_base[row] = acc;
 }
 
+// Single-launch zero-intermediate fused Top-K Gate + Up + SwiGLU + Q8_1 decode GEMV (rows == 1):
+// Each block (4 warps = 128 threads) computes one 32-row Q8_1 output block for one active expert slot
+// (grid = (FF / 32, 1, top_k)). Each warp loops over 8 rows, reading x_q8 ONCE per block for both Gate
+// and Up weights, computes SwiGLU in registers, and warp 0 quantizes the 32 values directly to Q8_1
+// in xq_all without ever writing moe_fg_ or moe_up_ to VRAM.
+__global__ void __launch_bounds__(128) k_q4k_q8_1_moe_gu_swiglu_q8_fused(
+    const uint8_t* __restrict__ gate_w,
+    const uint8_t* __restrict__ up_w,
+    const unsigned* __restrict__ x_q8,
+    MuseBlockQ8_1* __restrict__ out_q8_all,
+    int nb, int n_out,
+    const int* __restrict__ expert_idx_dev,
+    size_t expert_stride_bytes) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int slot = int(blockIdx.z);
+    const int q8_blk = int(blockIdx.x);
+    const int row_base = q8_blk * 32;
+    if (row_base >= n_out) return;
+
+    const size_t e_off = size_t(expert_idx_dev[slot]) * expert_stride_bytes;
+    const uint4* g_base = reinterpret_cast<const uint4*>(gate_w + e_off);
+    const uint4* u_base = reinterpret_cast<const uint4*>(up_w + e_off);
+    const int pair = lane & 3;
+    const int b0 = lane >> 2;
+    const size_t row_stride_u4 = size_t(nb) * 9;
+
+    __shared__ float sm_xi[32];
+
+    muse_pdl_wait();
+
+#pragma unroll 1
+    for (int r_local = warp; r_local < 32; r_local += 4) {
+        const int row = row_base + r_local;
+        const uint4* g_row = g_base + size_t(row) * row_stride_u4;
+        const uint4* u_row = u_base + size_t(row) * row_stride_u4;
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+#pragma unroll 1
+        for (int b = b0; b < nb; b += 8) {
+            const unsigned* q_lo_p = x_q8 + size_t(b) * 72 + size_t(pair) * 18;
+            const unsigned* q_hi_p = q_lo_p + 9;
+            const float2 ds_lo = q4_batch::detail85::halves(__ldg(q_lo_p));
+            const float2 ds_hi = q4_batch::detail85::halves(__ldg(q_hi_p));
+            int ql[8], qh[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                ql[j] = int(__ldg(q_lo_p + 1 + j));
+                qh[j] = int(__ldg(q_hi_p + 1 + j));
+            }
+
+            // Gate projection
+            {
+                const uint4* blk = g_row + size_t(b) * 9;
+                const uint4 h = __ldg(blk);
+                const float2 dm = q4_batch::detail85::halves(h.x);
+                int2 u, v;
+                q4_batch::detail85::unpack(h, pair, u, v);
+                const uint4 q0 = __ldg(blk + 1 + pair * 2);
+                const uint4 q1 = __ldg(blk + 2 + pair * 2);
+                const unsigned ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                int dot_lo = 0, dot_hi = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const unsigned wv = ws[j];
+                    dot_lo = __dp4a(int(wv & 0x0f0f0f0fu), ql[j], dot_lo);
+                    dot_hi = __dp4a(int((wv >> 4) & 0x0f0f0f0fu), qh[j], dot_hi);
+                }
+                const float d_lo = dm.x * float(u.x), m_lo = dm.y * float(u.y);
+                const float d_hi = dm.x * float(v.x), m_hi = dm.y * float(v.y);
+                acc_g = fmaf(d_lo * ds_lo.x, float(dot_lo), fmaf(-m_lo, ds_lo.y, acc_g));
+                acc_g = fmaf(d_hi * ds_hi.x, float(dot_hi), fmaf(-m_hi, ds_hi.y, acc_g));
+            }
+
+            // Up projection (reuses ql/qh/ds_lo/ds_hi in registers)
+            {
+                const uint4* blk = u_row + size_t(b) * 9;
+                const uint4 h = __ldg(blk);
+                const float2 dm = q4_batch::detail85::halves(h.x);
+                int2 u, v;
+                q4_batch::detail85::unpack(h, pair, u, v);
+                const uint4 q0 = __ldg(blk + 1 + pair * 2);
+                const uint4 q1 = __ldg(blk + 2 + pair * 2);
+                const unsigned ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                int dot_lo = 0, dot_hi = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const unsigned wv = ws[j];
+                    dot_lo = __dp4a(int(wv & 0x0f0f0f0fu), ql[j], dot_lo);
+                    dot_hi = __dp4a(int((wv >> 4) & 0x0f0f0f0fu), qh[j], dot_hi);
+                }
+                const float d_lo = dm.x * float(u.x), m_lo = dm.y * float(u.y);
+                const float d_hi = dm.x * float(v.x), m_hi = dm.y * float(v.y);
+                acc_u = fmaf(d_lo * ds_lo.x, float(dot_lo), fmaf(-m_lo, ds_lo.y, acc_u));
+                acc_u = fmaf(d_hi * ds_hi.x, float(dot_hi), fmaf(-m_hi, ds_hi.y, acc_u));
+            }
+        }
+
+        acc_g = muse_warp_sum(acc_g);
+        acc_u = muse_warp_sum(acc_u);
+        if (lane == 0) {
+            sm_xi[r_local] = __fmul_rn(acc_g / (1.0f + expf(-acc_g)), acc_u);
+        }
+    }
+
+    __syncthreads();
+    muse_pdl_trigger();
+    if (warp == 0) {
+        const long long dst_i = (long long) slot * (long long) n_out + (long long) row_base + lane;
+        muse_q8_1_store(sm_xi[lane], out_q8_all, dst_i);
+    }
+}
+
 // Single-launch fused Top-K Down + weighted-sum decode GEMV (rows == 1):
 // Loops over all top_k active experts inside one kernel, accumulating w_scale_dev[slot] * acc_slot
 // in registers and writing out[row] ONCE (zero global read-modify-write, 1 launch per layer).

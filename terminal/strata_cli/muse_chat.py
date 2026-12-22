@@ -21,6 +21,27 @@ else:
         sys.path.pop(0)
 
 
+DEFAULT_CTX = 8224
+MIN_CTX = 1024
+MAX_CTX = 1048576
+
+
+def resolve_ctx(args):
+    raw = getattr(args, "ctx", None)
+    if raw is None:
+        env_raw = os.getenv("STRATA_MUSE_CTX")
+        if env_raw:
+            try:
+                raw = int(env_raw)
+            except ValueError as exc:
+                raise ValueError("STRATA_MUSE_CTX must be an integer") from exc
+        else:
+            raw = DEFAULT_CTX
+    if not MIN_CTX <= raw <= MAX_CTX:
+        raise ValueError(f"--ctx must be between {MIN_CTX} and {MAX_CTX}")
+    return raw
+
+
 def configure(parser):
     parser.add_argument("mode", choices=["chat", "serve", "info"],
                         help="interactive chat, JSON Lines, or a local DeepSeek pack check without loading weights")
@@ -30,6 +51,7 @@ def configure(parser):
         key = flag.replace("-", "_").upper()
         parser.add_argument("--" + flag, default=os.getenv("STRATA_MUSE_" + key))
     muse.configure_julietta(parser)
+    parser.add_argument("--ctx", type=int, default=None, help=f"context length in tokens ({MIN_CTX}-{MAX_CTX}, default {DEFAULT_CTX})")
     parser.add_argument("--ram-budget-mib", type=int)
     parser.add_argument("--vram-budget-mib", type=int)
     parser.add_argument("--vram-only", action="store_true")
@@ -40,7 +62,7 @@ def configure(parser):
 cards = muse.cards
 
 
-def prompt_ids(tokenizer, template, messages, limit):
+def prompt_ids(tokenizer, template, messages, limit, ctx=DEFAULT_CTX):
     deepseek = getattr(tokenizer, "pre", None) == "deepseek3"
     if not isinstance(messages, list) or not messages or len(messages) > 512:
         raise ValueError("Invalid history")
@@ -49,14 +71,14 @@ def prompt_ids(tokenizer, template, messages, limit):
         if not isinstance(item, dict) or item.get("role") not in ("user", "assistant", "system"):
             raise ValueError("Text turns only")
         text = item.get("content")
-        if not isinstance(text, str) or len(text) > 65536:
+        if not isinstance(text, str) or len(text) > max(65536, ctx * 4):
             raise ValueError("Text turns only")
         if deepseek:
             text = re.sub(r"<(?=｜|/?think>)", "<\u200b", text)
         else:
             text = text.replace("<|", "<\u200b|")
         normalized.append(dict(role=item["role"], content=text))
-    if normalized[-1]["role"] != "user" or sum(len(m["content"]) for m in normalized) > 100000:
+    if normalized[-1]["role"] != "user" or sum(len(m["content"]) for m in normalized) > max(100000, ctx * 8):
         raise ValueError("Invalid last turn or history too long")
     if deepseek:
         text = template.render(normalized, thinking_mode="chat", enable_thinking=False, add_generation_prompt=True)
@@ -65,8 +87,8 @@ def prompt_ids(tokenizer, template, messages, limit):
         ids = tokenizer.encode(text, parse_special=True)
         if not ids or ids[0] != 0 or ids.count(0) != 1:
             raise ValueError("Invalid DeepSeek beginning of text")
-        if len(ids) + limit > muse.deepseek.CONTEXT:
-            raise ValueError("History exceeds the 8224-token context. Start a new conversation.")
+        if len(ids) + limit > ctx:
+            raise ValueError(f"History exceeds the {ctx}-token context. Start a new conversation.")
         return ids
     bos = "<|begin_of_text|>"
     text = template.render(bos_token=bos, messages=normalized, reasoning_effort="low", add_generation_prompt=True)
@@ -76,8 +98,8 @@ def prompt_ids(tokenizer, template, messages, limit):
     bos_id = tokenizer.special_tokens[bos]
     if not ids or ids[0] != bos_id or ids.count(bos_id) != 1:
         raise ValueError("Invalid Muse beginning of text")
-    if len(ids) + limit > 8224:
-        raise ValueError("History exceeds the 8224-token context. Start a new conversation.")
+    if len(ids) + limit > ctx:
+        raise ValueError(f"History exceeds the {ctx}-token context. Start a new conversation.")
     return ids
 
 
@@ -157,7 +179,8 @@ def generate(proc, tokenizer, ids, limit, stops, send):
 
 
 def engine_command(args, engine, model, selected):
-    cmd = [str(engine), "--model", str(model), "--serve", "--ctx", "8224", "--gpus",
+    ctx = resolve_ctx(args)
+    cmd = [str(engine), "--model", str(model), "--serve", "--ctx", str(ctx), "--gpus",
            ",".join(c["bus"] for c in selected)]
     if args.vram_only or os.getenv("STRATA_MUSE_VRAM_ONLY") == "1":
         cmd.append("--vram-only")
@@ -238,22 +261,24 @@ def _run(args):
 
 
 def _deepseek_chat(args, engine):
+    ctx = resolve_ctx(args)
     tokenizer, template = muse.deepseek.tokenizer(args.dsv41_pack)
     # Validate the template before starting a model or asking CUDA for the device list.
-    prompt_ids(tokenizer, template, [dict(role="user", content="Hi")], args.max_tokens)
+    prompt_ids(tokenizer, template, [dict(role="user", content="Hi")], args.max_tokens, ctx=ctx)
     selected = cards(engine, args.gpus, env=muse.deepseek.environment())
-    with muse.deepseek.session(engine, args.dsv41_pack, selected) as (proc, _):
+    with muse.deepseek.session(engine, args.dsv41_pack, selected, ctx=ctx) as (proc, _):
         return _interact(args, proc, selected, tokenizer, template, {1})
 
 
 def _interact(args, proc, selected, tokenizer, template, stops):
+    ctx = resolve_ctx(args)
     machine = args.mode == "serve"
     turns = 0
     history = []
     last = None
 
     def status(kind):
-        return dict(type=kind, pid=proc.pid, cards=sensors(selected), turns=turns, last=last)
+        return dict(type=kind, pid=proc.pid, cards=sensors(selected), turns=turns, last=last, ctx=ctx)
 
     output(status("ready"))
     if not machine:
@@ -278,7 +303,7 @@ def _interact(args, proc, selected, tokenizer, template, stops):
             if machine and action != "chat":
                 raise ValueError("Unknown action")
             messages = request.get("messages") if machine else history + [dict(role="user", content=line.strip())]
-            ids = prompt_ids(tokenizer, template, messages, args.max_tokens)
+            ids = prompt_ids(tokenizer, template, messages, args.max_tokens, ctx=ctx)
         except (TypeError, ValueError) as exc:
             output(dict(type="error", message=str(exc)))
             continue

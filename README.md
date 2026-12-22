@@ -1,17 +1,19 @@
 # Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.3-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.4-windows-x64-setup.exe` is an unpublished test candidate.
 
 
-## Meet Nekomimi Hakua (猫耳はくあ) · v0.13.3 Release
+## Meet Nekomimi Hakua (猫耳はくあ) · v0.13.4 Release
 
 ![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
 
 **Nekomimi Hakua (猫耳はくあ)** is the cat-eared mascot and local AI companion of the Hakua / Strata fork — built to push consumer multi-GPU workstations (such as RTX 3080 + RTX 5060 Ti) to their physical roofline with 100% cleanroom CUDA kernels, zero external inference servers, and full local privacy.
 
-### What's New in v0.13.3 (Upstream Strata v0.2.38 3-Way Merge + Cleanroom Optimizations)
+### What's New in v0.13.4 (Upstream Strata v0.2.38 3-Way Merge + Cleanroom Optimizations)
+- **Left Sidebar Workspace Folder Actions Restored & Windows Path Normalization**: Restored the always-visible workspace action menu (`…`) on every sidebar folder row (including single-workspace mode) for one-click file CRUD, trash recovery, and batch chat cleanup.
+- **Custom Muse Context Length (CTX) Selector (`4K–256K`)**: Added end-to-end context-length selection (`4K / 8K / 8K(8224 default) / 16K / 32K / 64K / 128K / 256K`) in the Muse MoE / DeepSeek V4.1 UI, Host (`STRATA_MUSE_CTX`), and Terminal workers (`--ctx` / `--max-context`).
 - **Full 3-Way Merge of Official Strata v0.2.38 (engine 0.1.90)**: Integrates upstream `strata-glimmer` (CUDA/HIP/Metal/SYCL), DP4A/softmax/SWA hardening, zero-cuBLAS GPU Vision, ATEM dialect fixes, and single-pass `strata update` while preserving 100% of Hakua's unique capabilities (DeepSeek-V4.1-Flash-1214, Qwen3.8 Dense, Activation Steering, Light-Cone & Sinkhorn doubly-stochastic research primitives).
 - **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & Double-Buffered TC32**: Eliminates 52 host-device syncs/token and fuses Gate+Up, Down, Q+G/K+V, and Post-FFN norms — reaching **301.4 tok/s Prefill (2.21×)** and **93.9 tok/s Decode (2.04×)** on dual consumer GPUs.
 - **Official `strata-glimmer` & Hakua `strata-muse-glimmer` DSV4.1-1214 Engram (`--engram-corr` / `--dsv41-shard3`) & QSA Indexer (`--qsa-index`)**: Connects DeepSeek-V4.1-Flash-1214 Layer 1/14 Q8_0 Engram features via a Birkhoff doubly-stochastic Sinkhorn-Knopp mHC-Q8 standalone GGUF (embedded `Q4D4 v2` map, 97.7% O(1) fast-path) plus the Light-Cone (`MuseCone`) QSA Sparse Attention Indexer (`MGQSA001`) across official `strata-glimmer`, `strata-muse-glimmer`, CLI (`muse_kind.py`), and GUI (`glimmer.mjs` / `native-control.mjs`).

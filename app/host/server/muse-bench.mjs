@@ -117,6 +117,7 @@ export function placementArgs(env, chosen, key) {
   const gpus = chosen?.map(c => c.bus).join(',') || env.STRATA_MUSE_GPUS;
   if (gpus) args.push('--gpus', gpus);
   else if (env.STRATA_MUSE_DEVICE) args.push('--device', env.STRATA_MUSE_DEVICE);
+  if (env.STRATA_MUSE_CTX) args.push('--ctx', String(env.STRATA_MUSE_CTX));
   if (key === dsv41) return args;
   if (env.STRATA_MUSE_VRAM_BUDGET_MIB) args.push('--vram-budget-mib', env.STRATA_MUSE_VRAM_BUDGET_MIB);
   if (env.STRATA_MUSE_VRAM_ONLY === '1') args.push('--vram-only');

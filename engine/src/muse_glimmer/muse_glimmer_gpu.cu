@@ -671,9 +671,8 @@ public:
                     cuda_check(cudaMemcpy(L.jt_router_52, jt_router_all.data() + size_t(l) * per_layer,
                                           per_layer * sizeof(float), cudaMemcpyHostToDevice),
                                "upload Julietta 52L sparse router");
-                } else if (jt_router_loaded_ && L.router.tier == Tier::kVram &&
-                           L.router.type == 0 && L.router.resident.raw) {
-                    L.jt_router_52 = const_cast<float*>(static_cast<const float*>(L.router.resident.raw));
+                } else if (jt_router_loaded_ && L.router.tier == Tier::kVram && L.router.resident.f32) {
+                    L.jt_router_52 = L.router.resident.f32;
                 }
                 const bool q8_route = l == 0 && routed && FF == 4992;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
@@ -727,6 +726,8 @@ public:
                 const auto paired = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.paired; });
                 std::fprintf(stderr, "CUDA %d Muse paired gate/up for %lld layers\n", dev_, (long long) paired);
             }
+        } else if (top_k_ > 0 && FF > 0) {
+            moe_up_ = alloc((size_t) (4 * FF));
         }
         if (last_ == g.n_layers) stream_order_.push_back(&out_);
         for (size_t i = 0; i < stream_order_.size(); ++i) stream_order_[i]->order = (int64_t) i;
@@ -1803,23 +1804,33 @@ private:
                     const size_t dn_exp_bytes = size_t(N) * kernels::iq_row_bytes(12, int(FF));
                     const bool pdl_now = pdl_ && sm_ >= 90;
                     if (rows == 1 && moe_fg_ && moe_up_) {
-                        // Zero-sync Decode fast path (3 launches total for all top_k experts):
-                        // GPU router -> 1x Q8_1 quant -> 1x fused Top-K Gate+Up -> 1x fused Top-K SwiGLU+Q8_1 -> 1x fused Top-K Down+weighted sum.
+                        // Zero-sync Decode fast path:
+                        // GPU router -> 1x Q8_1 quant(h) -> 1x fused Top-K Gate+Up+SwiGLU+Q8_1 (zero VRAM intermediates) -> 1x fused Top-K Down+weighted sum.
                         k_jt_route_52<<<1, 128, 0, stream>>>(
                             h_, L.jt_router_52, 1, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_, jt_router_apply_mix_);
                         packed_current_ = false;
-                        kernels::quantize_q8_1_rows(h_, 1, N, xq_, stream);
+                        void* xq_in = xq_h_ ? xq_h_ : xq_;
+                        kernels::quantize_q8_1_rows(h_, 1, N, xq_in, stream);
+                        const auto* xq_in_u = reinterpret_cast<const unsigned*>(xq_in);
                         const auto* xq_u = reinterpret_cast<const unsigned*>(xq_);
-                        const dim3 gu_grid(unsigned((FF + 3) / 4), 1u, unsigned(2 * top_k_));
                         const dim3 dn_grid(unsigned((N + 3) / 4), 1u, 1u);
                         const dim3 blk(32u, 4u);
-                        muse_launch(k_q4k_q8_1_moe_gu_fused, gu_grid, blk, 0, stream, pdl_now,
-                                    static_cast<const uint8_t*>(G.raw), static_cast<const uint8_t*>(U.raw),
-                                    xq_u, moe_fg_, moe_up_, int(N / 256), int(FF),
-                                    jt_route_idx_dev_, gu_exp_bytes);
-                        const long long total_k_ff = (long long) top_k_ * FF;
-                        k_swiglu_q8_1<<<(unsigned)((total_k_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-                            moe_fg_, moe_up_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_k_ff);
+                        if (xq_h_ && (FF % 32 == 0)) {
+                            const dim3 gu_q8_grid(unsigned(FF / 32), 1u, unsigned(top_k_));
+                            muse_launch(k_q4k_q8_1_moe_gu_swiglu_q8_fused, gu_q8_grid, blk, 0, stream, pdl_now,
+                                        static_cast<const uint8_t*>(G.raw), static_cast<const uint8_t*>(U.raw),
+                                        xq_in_u, reinterpret_cast<MuseBlockQ8_1*>(xq_), int(N / 256), int(FF),
+                                        jt_route_idx_dev_, gu_exp_bytes);
+                        } else {
+                            const dim3 gu_grid(unsigned((FF + 3) / 4), 1u, unsigned(2 * top_k_));
+                            muse_launch(k_q4k_q8_1_moe_gu_fused, gu_grid, blk, 0, stream, pdl_now,
+                                        static_cast<const uint8_t*>(G.raw), static_cast<const uint8_t*>(U.raw),
+                                        xq_in_u, moe_fg_, moe_up_, int(N / 256), int(FF),
+                                        jt_route_idx_dev_, gu_exp_bytes);
+                            const long long total_k_ff = (long long) top_k_ * FF;
+                            k_swiglu_q8_1<<<(unsigned)((total_k_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                moe_fg_, moe_up_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_k_ff);
+                        }
                         muse_launch(k_q4k_q8_1_moe_down_fused, dn_grid, blk, 0, stream, pdl_now,
                                     static_cast<const uint8_t*>(Dn.raw), xq_u, fd_,
                                     int(FF / 256), int(N), top_k_,

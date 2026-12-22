@@ -13,11 +13,17 @@ function draftHelp(key: string) {
     'Check the Julietta draft file and GPU. All weights must fit in VRAM on SM 86 or SM 120 CUDA GPUs.');
 }
 
+const MUSE_CONTEXTS: readonly number[] = [4096, 8192, 8224, 16384, 32768, 65536, 131072, 262144];
+function formatCtxLabel(ctx: number) {
+  if (ctx === 8224) return t('8K (8224 · 既定)', '8K (8224 · default)');
+  return ctx >= 1024 && ctx % 1024 === 0 ? `${ctx / 1024}K (${ctx.toLocaleString()})` : String(ctx);
+}
+
 export function MuseStatus() {
   const run = useMuseRun();
   const chat = useMuseChat();
   if (chat) return <div className="stack" role="status">
-    <strong>{museTitle(chat.key)} · {phaseName(chat)} {chat.pid && ' · PID '+chat.pid}</strong>
+    <strong>{museTitle(chat.key)} · {phaseName(chat)}{chat.ctx ? ` · CTX ${chat.ctx >= 1024 && chat.ctx % 1024 === 0 ? `${chat.ctx / 1024}K` : chat.ctx}` : ''}{chat.pid && ' · PID '+chat.pid}</strong>
     {chat.cards.map((c,i)=><small key={c.bus ?? c.index}>{i===chat.cards.length-1 ? t("メイン","Main") : t("ヘルパー","Helper")} · GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
     {chat.last && <small>{chat.turns} {t('ターン','turns')} · {t('プリフィル','Prefill')} {chat.last.prefillTps} tok/s · {t('デコード','Decode')} {chat.last.tps} tok/s</small>}
     {chat.phase==='error' && <p className="inline-error">{chat.key === DSV41 ? t('DeepSeek のパック、トークナイザー、GPU の設定を確認してください。','Check the DeepSeek pack, tokenizer and GPUs.') : chat.key.endsWith('-draft') ? draftHelp(chat.key) : t('GPUとモデルの設定を確認してください。','Check GPU and model settings.')}</p>}
@@ -44,13 +50,15 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
   const [only, setOnly] = useKept('muse.only',false);
   const [ram, setRam] = useKept('muse.ram','');
   const [vram, setVram] = useKept('muse.vram','');
+  const [ctx, setCtx] = useKept<number>('muse.ctx', 8224);
   const [propose, setDraft] = useKept('muse.draft',false);
   const {variants, variant, q8, routed, available, draft, key} = museVariant(options, chosen, propose);
   const [qsa, setQsa] = q8 ? q8Qsa : regularQsa;
   const deepseek = variant === DSV41;
   const [pack, setPack] = useState<{loadable:boolean; missing:number; short:number} | 'error' | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const selection = deepseek ? {cards,qsa:false,vramOnly:false,ram:null,vram:null} : { cards, qsa, vramOnly:only, ram:!only && ram ? Number(ram) : null, vram:vram ? Number(vram) : null };
+  const safeCtx = MUSE_CONTEXTS.includes(ctx) ? ctx : 8224;
+  const selection = deepseek ? {cards,qsa:false,vramOnly:false,ram:null,vram:null,ctx:safeCtx} : { cards, qsa, vramOnly:only, ram:!only && ram ? Number(ram) : null, vram:vram ? Number(vram) : null, ctx:safeCtx };
   const chat = useMuseChat();
   const busy = !!run?.busy || blocked || !!chat;
   useEffect(() => {
@@ -71,6 +79,10 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
     <label className="input-field"><span>{t('バージョン','Version')}</span>
       <Select ariaLabel={t('Museのバージョン','Muse version')} value={variant} disabled={busy}
         options={variants.map(value => ({value,label:museLabel(value)}))} onChange={value=>{choose(value);setDraft(false);}}/></label>
+    <label className="input-field"><span>{t('コンテキスト長 (CTX)','Context length (CTX)')}</span>
+      <Select ariaLabel={t('Museのコンテキスト長','Muse context length')} value={String(safeCtx)} disabled={busy}
+        options={MUSE_CONTEXTS.map(value => ({value:String(value),label:formatCtxLabel(value)}))}
+        onChange={value=>setCtx(Number(value))}/></label>
     {deepseek && <div className="stack">
       <small>{t('統合エンジンで DeepSeek V4.1 Flash 1214 の専用パックと語彙を使います。Muse 用の QSA と Julietta は適用されません。',
         'The integrated engine uses the DeepSeek V4.1 Flash 1214 pack and tokenizer. Muse QSA and Julietta settings do not apply.')}</small>
@@ -131,7 +143,7 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
     <label className="input-field"><span>{t('テキスト補完（任意）','Text completion (optional)')}</span>
       <textarea className="st-input" rows={3} style={{height:'auto',resize:'vertical'}} value={prompt} maxLength={12000} disabled={busy}
         onChange={e=>setPrompt(e.target.value)} placeholder={t('空欄でベンチマークを実行','Leave empty for the benchmark')}/></label>
-    <small className="muted">{prompt ? t('入力は最大8192トークン、出力は32トークンです。','Up to 8192 input tokens and 32 output tokens.') : t('入力2トークン、出力4トークンの動作確認です。','Quick check with two input and four output tokens.')}</small>
+    <small className="muted">{prompt ? t(`入力は最大${Math.max(1, safeCtx - 32)}トークン、出力は32トークンです。`, `Up to ${Math.max(1, safeCtx - 32)} input tokens and 32 output tokens.`) : t('入力2トークン、出力4トークンの動作確認です。','Quick check with two input and four output tokens.')}</small>
     <div className="native-model-actions"><Btn onClick={onMonitor}>{t('モニター','Monitor')}</Btn>
       <Btn variant="primary" disabled={!canRun}
         onClick={()=>void runMuse(key,prompt,selection)}>

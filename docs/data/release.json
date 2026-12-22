@@ -1,9 +1,9 @@
 {
-  "_about": "Hakua 0.13.2 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
-  "tag": "v0.13.3",
-  "product_version": "0.13.3",
-  "control_version": "0.13.3",
-  "engine_version": "0.13.3",
+  "_about": "Hakua 0.13.4 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
+  "tag": "v0.13.4",
+  "product_version": "0.13.4",
+  "control_version": "0.13.4",
+  "engine_version": "0.13.4",
   "planned_families": [
     "ling32"
   ],
@@ -16,11 +16,11 @@
   ],
   "additional_assets_qualified": false,
   "installer_names": [
-    "Strata-0.13.3-windows-x64-setup.exe"
+    "Strata-0.13.4-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.13.3-windows-x64-setup.exe",
-    "Strata-0.13.3-windows-x64-portable.zip",
+    "Strata-0.13.4-windows-x64-setup.exe",
+    "Strata-0.13.4-windows-x64-portable.zip",
     "SHA256SUMS"
   ],
   "upstream": {
@@ -558,8 +558,8 @@
       ]
     }
   ],
-  "terminal_version": "0.13.3",
-  "engine_source_version": "0.13.3",
+  "terminal_version": "0.13.4",
+  "engine_source_version": "0.13.4",
   "status": "unreleased",
   "upstream_patch": {
     "tag": "v0.2.38",

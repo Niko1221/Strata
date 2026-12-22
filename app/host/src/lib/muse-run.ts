@@ -20,7 +20,7 @@ export function museLabel(key: string) {
 export type MuseCard = {index: number; name: string; bus?: string};
 type Result = { text?: string; tokens: number[]; decode_tps: number; prefill_tps: number; cards: MuseCard[] };
 type Run = { key: string; busy: boolean; cards: MuseCard[]; result?: Result; error?: boolean };
-type Options = { cards: MuseCard[]; ram: number | null; vram: number | null; vramOnly: boolean; qsa: boolean };
+type Options = { cards: MuseCard[]; ram: number | null; vram: number | null; vramOnly: boolean; qsa: boolean; ctx?: number | null };
 const listeners = new Set<() => void>();
 let state: Run | null = null;
 const subscribe = (listener: () => void) => {
@@ -46,7 +46,7 @@ export async function runMuse(key: string, prompt: string, options: Options) {
 }
 
 type Resident = { key:string; pid?:number; phase:'loading'|'ready'|'generating'|'stopping'|'error';
-  turns:number; cards:(MuseCard & {memoryMiB?:string; utilizationPct?:string; temperatureC?:string})[];
+  turns:number; ctx?:number; cards:(MuseCard & {memoryMiB?:string; utilizationPct?:string; temperatureC?:string})[];
   last?:{tps:number;prefillTps:number} };
 let resident:Resident|null = null;
 let serial = 0;

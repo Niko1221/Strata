@@ -5,9 +5,10 @@ const pci = value => /^(?:0000)?([\da-f]{4}:[\da-f]{2}:[01][\da-f]\.[0-7])$/i.ex
 
 // Only the host resolves physical devices. No paths or raw engine flags come from HTTP.
 export async function museSelection(options, env = process.env, query = run) {
-  const { cards, qsa, vramOnly, ram, vram } = options;
+  const { cards, qsa, vramOnly, ram, vram, ctx } = options;
   if (!Array.isArray(cards) || ![1, 2].includes(cards.length) ||
       typeof qsa !== 'boolean' || typeof vramOnly !== 'boolean') throw Error('Invalid options');
+  if (ctx != null && (!Number.isSafeInteger(ctx) || ctx < 1024 || ctx > 1048576)) throw Error('Invalid context');
   const { stdout } = await query('nvidia-smi', ['--query-gpu=index,pci.bus_id,name', '--format=csv,noheader,nounits'],
     { windowsHide:true, timeout:5000 });
   const inventory = stdout.trim().split(/\r?\n/).map(row => {
@@ -36,5 +37,7 @@ export async function museSelection(options, env = process.env, query = run) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 1048576) throw Error('Invalid budget');
     local['STRATA_MUSE_'+key+'_BUDGET_MIB'] = String(value);
   }
-  return { local, chosen, qsa };
+  const resolvedCtx = ctx ?? (Number.isSafeInteger(Number(local.STRATA_MUSE_CTX)) && Number(local.STRATA_MUSE_CTX) >= 1024 ? Number(local.STRATA_MUSE_CTX) : 8224);
+  if (ctx != null) local.STRATA_MUSE_CTX = String(ctx);
+  return { local, chosen, qsa, ctx: resolvedCtx };
 }

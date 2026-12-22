@@ -704,6 +704,13 @@ body {
 .ws__row > .st-btn--icon:nth-last-child(3) {
   right: 58px;
 }
+/* fourth action (New chat when Rename, Remove and the menu trigger share the row) */
+.ws__row > .st-btn--icon:nth-last-child(4) {
+  right: 86px;
+}
+.ws__row .ws__name {
+  padding-right: 32px;
+}
 .ws__row:hover > .st-btn--icon,
 .ws__row:focus-within > .st-btn--icon {
   opacity: 1;
@@ -797,13 +804,14 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
 }
 /* Workspace CRUD must also be discoverable without hover or a mouse. */
 .ws__row > .workspace-menu-trigger.st-btn--icon {
-  position: static;
-  translate: none;
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  translate: 0 -50%;
   opacity: 1;
   pointer-events: auto;
-  flex: none;
-  width: var(--st-s-8);
-  height: var(--st-s-8);
+  width: 28px;
+  height: 28px;
 }
 .ws__group .ws__session .session-overflow { opacity: 1; pointer-events: auto; }
 .ws__group .ws__session .navsession { padding-right: var(--st-s-8); }

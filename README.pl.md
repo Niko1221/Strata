@@ -1,23 +1,25 @@
 ﻿# Hakua / Strata
 
-> Wersja testowa `Strata-0.13.3-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
+> Wersja testowa `Strata-0.13.4-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
 
 > **Hakua 0.13.0 jest opublikowana jako niepodpisane ręczne wydanie dla Windows x64, podobnie jak pakiet all-in-one All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.3 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Cześć, jestem Hakua (はくあ), twoja przewodniczka z kocimi uszami. Ta odmiana Strata powstaje głównie z myślą o Windows. Do lokalnego czatu lub pracy z asystentem programowania wybierz najpierw model, który zmieści się w pamięci komputera.
 
 
-## Poznaj Nekomimi Hakua (猫耳はくあ) · Wydanie v0.13.3
+## Poznaj Nekomimi Hakua (猫耳はくあ) · Wydanie v0.13.4
 
 ![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
 
 **Nekomimi Hakua (猫耳はくあ)** to maskotka z kocimi uszami i lokalny asystent AI forka Hakua / Strata, stworzony do maksymalnego wykorzystania lokalnych konfiguracji multi-GPU w czystych jądrach CUDA.
 
-### Nowości w v0.13.3 (3-drożny merge Strata v0.2.38 + Optymalizacje)
+### Nowości w v0.13.4 (3-drożny merge Strata v0.2.38 + Optymalizacje)
+- **Przywrócone menu akcji folderów w lewym pasku bocznym i normalizacja ścieżek Windows**: Przywrócono zawsze widoczne menu (`…`) dla folderów obszarów roboczych (CRUD plików, kosz, czyszczenie czatów).
+- **Wybór długości kontekstu (CTX) dla Muse (`4K–256K`)**: Pełny wybór długości kontekstu (`4K–256K`) w panelu Muse MoE / DeepSeek V4.1, Host oraz Terminal (`--ctx` / `--max-context`).
 - **3-drożny merge Strata v0.2.38 (silnik 0.1.90)**: Integruje `strata-glimmer`, utwardzenie DP4A/softmax/SWA, GPU Vision bez cuBLAS oraz `strata update` przy zachowaniu 100% funkcji Hakua.
 - **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32**: **301,4 tok/s Prefill (2,21×)** oraz **93,9 tok/s Decode (2,04×)**.
 - **DSV4.1 DSE1 N-gram × mHC-Q8 pojedynczy GGUF (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** i **ścisła pamięć podręczna O(1) 4-way** podłączone do silnika, CLI i GUI.
