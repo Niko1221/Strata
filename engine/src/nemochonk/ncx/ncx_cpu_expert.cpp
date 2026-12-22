@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -224,6 +225,16 @@ struct NcxCpuExpertPool::Impl {
         void quant(const float* x, int n, size_t off, const uint8_t* perm) {
             quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
         }
+        void quant_code(const float* x, int n, size_t off, int code, const uint8_t* perm, bool avx2_ok) {
+#if defined(NCX_CPUX_HAVE_X86)
+            if (avx2_ok) {
+                quant_act_code_avx2(x, n, code, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
+                return;
+            }
+#endif
+            (void)code; (void)avx2_ok;
+            quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
+        }
     };
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
     std::vector<int> q1idx;      // job -> row of q1
@@ -231,8 +242,9 @@ struct NcxCpuExpertPool::Impl {
 
     // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
     // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
-    static constexpr int UMAX = 8;
+    static constexpr int UMAX = 16;
     RowsDotMFn dotm = rows_dot_m_scalar;
+    RowsDotQMFn qdotm = nullptr;
     Post128Fn post = post128_scalar;
     bool group = true;
     int nu = 0;
@@ -270,14 +282,24 @@ struct NcxCpuExpertPool::Impl {
             } else {
                 float* outs[UMAX];
                 for (int m = 0; m < M; ++m) outs[m] = h[m];
-                dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+                if (use_q && qdotm) {
+                    QAct qa[UMAX];
+                    for (int m = 0; m < M; ++m) qa[m] = q1.at((size_t)q1idx[(size_t)mj[m]] * W1_COLS);
+                    qdotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, qa, M, outs);
+                } else {
+                    dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+                }
             }
             for (int m = 0; m < M; ++m) {
                 float* hm = h[m];
                 post(hm, pmode);
                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
-                std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
-                if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
+                if (use_q && (j0.c2 == DC_E8P || j0.c2 == DC_S3 || j0.c2 == DC_MX)) {
+                    q2.quant_code(hm, P1_BLK, off, j0.c2, s3perm, qdot == rows_dot_q_avx2);
+                } else {
+                    std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
+                    if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
+                }
             }
         }
     }
@@ -297,7 +319,13 @@ struct NcxCpuExpertPool::Impl {
         const float* xs[UMAX];
         float* outs[UMAX];
         for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
-        dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        if (use_q && qdotm) {
+            QAct qa[UMAX];
+            for (int m = 0; m < M; ++m) qa[m] = q2.at((size_t)mj[m] * W1_ROWS);
+            qdotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, qa, M, outs);
+        } else {
+            dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        }
     }
 
     void do_item(int it) {
@@ -420,6 +448,7 @@ bool NcxCpuExpertPool::set_int8(bool on) {
         I.use_q = true;
     } else if (on && I.dot == rows_dot_avx2) {
         I.qdot = rows_dot_q_avx2;
+        I.qdotm = rows_dot_qm_avx2;
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
         I.use_q = true;
     }
@@ -443,7 +472,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.mem.clear();
     I.ustart.clear();
     I.ulen.clear();
-    if (I.group && !I.use_q && n > 1) {
+    if (I.group && (!I.use_q || I.qdotm != nullptr) && n > 1) {
         I.sortbuf.resize((size_t)n);
         for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
         std::sort(I.sortbuf.begin(), I.sortbuf.end());
@@ -461,7 +490,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     // Item layout. Many units: one item = one whole unit (long sequential slab streams, no phase wait). Few units:
     // row-split items, sized for ~4 items per thread in each phase.
     const int nt = I.nthreads;
-    I.whole = (nt == 1) || (nu >= 2 * nt);
+    I.whole = (nt == 1) || (nu >= nt);
     I.m1 = 1;
     I.m2 = 1;
     if (!I.whole) {
@@ -488,38 +517,89 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     size_t zi = 0;
     // whole-unit layout: H z is computed by the worker that runs the unit (keeps this serial setup short)
     const bool lazy_zh = I.whole && !I.use_q;
+    std::unordered_map<const float*, const float*> zh_map;
+    if (n > 32 && !lazy_zh) zh_map.reserve((size_t)n);
     for (int j = 0; j < n; ++j) {
         const NcxCpuExpertJob& jb = jobs[j];
         if (!(jb.flags & 1)) { I.x1[(size_t)j] = jb.z; continue; }
         if (jb.zh) { I.x1[(size_t)j] = jb.zh; continue; }
         if (lazy_zh) { I.x1[(size_t)j] = nullptr; continue; }
-        // jobs sharing the same z (same token, adjacent in the list) share one transform
         const float* found = nullptr;
-        for (int k = std::max(0, j - 16); k < j; ++k)
-            if (jobs[k].z == jb.z && (jobs[k].flags & 1)) { found = I.x1[(size_t)k]; break; }
+        if (n > 32) {
+            auto it = zh_map.find(jb.z);
+            if (it != zh_map.end()) found = it->second;
+        } else {
+            for (int k = std::max(0, j - 16); k < j; ++k)
+                if (jobs[k].z == jb.z && (jobs[k].flags & 1)) { found = I.x1[(size_t)k]; break; }
+        }
         if (found) { I.x1[(size_t)j] = found; continue; }
         float* d = I.zh_buf.data() + zi * W1_COLS;
         ++zi;
         std::memcpy(d, jb.z, W1_COLS * sizeof(float));
         for (int b = 0; b < W1_COLS; b += 128) I.post(d + b, 2);
         I.x1[(size_t)j] = d;
+        if (n > 32) zh_map.emplace(jb.z, d);
     }
     if (I.use_q) {
-        // quantise each distinct W1 input once
+        // quantise each distinct W1 input once (O(n) map when n > 32 for prefill batches)
         I.q1idx.resize((size_t)n);
-        I.q1.resize((size_t)n * W1_COLS);
         I.q2.resize((size_t)n * W1_ROWS);
         int nq = 0;
-        for (int j = 0; j < n; ++j) {
-            int found = -1;
-            for (int k = std::max(0, j - 16); k < j; ++k)
-                if (I.x1[(size_t)k] == I.x1[(size_t)j]) { found = I.q1idx[(size_t)k]; break; }
-            if (found < 0) {
-                found = nq++;
-                const size_t off = (size_t)found * W1_COLS;
-                I.q1.quant(I.x1[(size_t)j], W1_COLS, off, I.s3perm);
+        std::vector<const float*> uniq_x;
+        std::vector<int> uniq_cmask;
+        if (n > 32) {
+            std::unordered_map<const float*, int> qmap;
+            qmap.reserve((size_t)n);
+            uniq_x.reserve((size_t)n);
+            uniq_cmask.reserve((size_t)n);
+            for (int j = 0; j < n; ++j) {
+                const float* xp = I.x1[(size_t)j];
+                auto it = qmap.find(xp);
+                int idx;
+                if (it == qmap.end()) {
+                    idx = nq++;
+                    qmap.emplace(xp, idx);
+                    uniq_x.push_back(xp);
+                    uniq_cmask.push_back(1 << (jobs[j].c1 & 15));
+                } else {
+                    idx = it->second;
+                    uniq_cmask[(size_t)idx] |= (1 << (jobs[j].c1 & 15));
+                }
+                I.q1idx[(size_t)j] = idx;
             }
-            I.q1idx[(size_t)j] = found;
+            I.q1.resize((size_t)nq * W1_COLS);
+            for (int u = 0; u < nq; ++u) {
+                const size_t off = (size_t)u * W1_COLS;
+                if (I.qdot == rows_dot_q_avx2) {
+                    const int cmask = uniq_cmask[(size_t)u];
+                    if (cmask & (1 << DC_E8P)) I.q1.quant_code(uniq_x[(size_t)u], W1_COLS, off, DC_E8P, I.s3perm, true);
+                    if (cmask & (1 << DC_S3))  I.q1.quant_code(uniq_x[(size_t)u], W1_COLS, off, DC_S3,  I.s3perm, true);
+                    if (cmask & (1 << DC_MX))  I.q1.quant_code(uniq_x[(size_t)u], W1_COLS, off, DC_MX,  I.s3perm, true);
+                } else {
+                    I.q1.quant(uniq_x[(size_t)u], W1_COLS, off, I.s3perm);
+                }
+            }
+        } else {
+            I.q1.resize((size_t)n * W1_COLS);
+            for (int j = 0; j < n; ++j) {
+                int found = -1;
+                for (int k = std::max(0, j - 16); k < j; ++k)
+                    if (I.x1[(size_t)k] == I.x1[(size_t)j]) { found = I.q1idx[(size_t)k]; break; }
+                if (found < 0) {
+                    found = nq++;
+                    const size_t off = (size_t)found * W1_COLS;
+                    if (I.qdot == rows_dot_q_avx2) {
+                        int cmask = 0;
+                        for (int jj = 0; jj < n; ++jj) if (I.x1[(size_t)jj] == I.x1[(size_t)j]) cmask |= (1 << (jobs[jj].c1 & 15));
+                        if (cmask & (1 << DC_E8P)) I.q1.quant_code(I.x1[(size_t)j], W1_COLS, off, DC_E8P, I.s3perm, true);
+                        if (cmask & (1 << DC_S3))  I.q1.quant_code(I.x1[(size_t)j], W1_COLS, off, DC_S3,  I.s3perm, true);
+                        if (cmask & (1 << DC_MX))  I.q1.quant_code(I.x1[(size_t)j], W1_COLS, off, DC_MX,  I.s3perm, true);
+                    } else {
+                        I.q1.quant(I.x1[(size_t)j], W1_COLS, off, I.s3perm);
+                    }
+                }
+                I.q1idx[(size_t)j] = found;
+            }
         }
     }
     I.done.store(0, std::memory_order_relaxed);

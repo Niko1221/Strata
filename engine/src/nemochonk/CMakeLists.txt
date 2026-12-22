@@ -270,7 +270,8 @@ if(_nc_is_x86)
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
-    target_compile_options(ncx_cpuexp PRIVATE -O3)
+    option(NCX_CPU_NATIVE "ncx_cpuexp: tune host CPU expert kernels with -march=native -mtune=native (local builds only)" OFF)
+    target_compile_options(ncx_cpuexp PRIVATE -O3 $<$<BOOL:${NCX_CPU_NATIVE}>:-march=native -mtune=native>)
     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
