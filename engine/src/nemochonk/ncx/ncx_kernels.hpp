@@ -139,6 +139,9 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
+bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
+                                     const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                     int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                               const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
                               float* ssm, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
