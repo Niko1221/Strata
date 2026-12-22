@@ -668,8 +668,8 @@ inline bool row_scale_enabled() {
 
 namespace {
 bool g_model_has_input_scale = true;
-bool g_dm16_want = false;
-bool g_dm16_used = false;
+thread_local bool g_dm16_want = false;
+thread_local bool g_dm16_used = false;
 }
 
 bool built() { return true; }
