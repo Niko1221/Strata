@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -507,11 +508,18 @@ void rms_norm_inplace_no_weight(float* x, int T, int H, float eps) noexcept {
     }
 }
 
+inline bool env_flag_enabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v && *v && std::atoi(v) != 0;
+}
+
 } // namespace
 
 struct GlimmerVision::Impl {
     GgufReader reader;
     mutable std::vector<std::vector<uint8_t>> owned_bufs;
+    mutable std::mutex gpu_mu;
+    mutable vision_detail::CudaVisionStatePtr gpu_state;
 
     int image_size = 896;
     int patch_size = 14;
@@ -603,7 +611,28 @@ void GlimmerVision::set_use_gpu(bool enable) {
     use_gpu_ = enable;
 }
 
+void GlimmerVision::set_gpu_mode(VisionGpuMode mode) {
+    gpu_opt_explicit_ = true;
+    gpu_mode_ = mode;
+    if (mode != VisionGpuMode::Resident && impl_) {
+        std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+        impl_->gpu_state.reset();
+    }
+}
+
+void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
+    if (!enabled) {
+        set_gpu_mode(VisionGpuMode::Off);
+    } else {
+        set_gpu_mode(resident ? VisionGpuMode::Resident : VisionGpuMode::Stream2Slot);
+    }
+}
+
 void GlimmerVision::release_gpu_cache() {
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+        impl_->gpu_state.reset();
+    }
 #if defined(STRATA_VISION_CUDA)
     vision_cuda::clear_cache();
 #endif
@@ -675,7 +704,24 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 }
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
+    return encode_image_file_traced(image_path, out, nullptr, err);
+}
+
+bool GlimmerVision::encode_image_file_traced(const std::string& image_path, VisionImageResult& out,
+                                             VisionTrace* trace, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
+
+    VisionGpuMode mode = gpu_mode_;
+    if (!gpu_opt_explicit_) {
+        if (env_flag_enabled("GLIMMER_VISION_GPU_FAST")) {
+            mode = env_flag_enabled("GLIMMER_VISION_GPU_RESIDENT")
+                       ? VisionGpuMode::Resident
+                       : VisionGpuMode::Stream2Slot;
+        } else {
+            mode = VisionGpuMode::Off;
+        }
+    }
+    const bool use_gpu_fast = (mode != VisionGpuMode::Off);
 
     int img_w = 0, img_h = 0, img_c = 0;
     unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
@@ -788,6 +834,90 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         }
     }
 
+    // Opt-in two-mode cuBLAS BF16 ViT path (strictly OFF by default; activated only via
+    // GLIMMER_VISION_GPU_FAST=1 or explicit set_gpu_mode/set_gpu_options).
+    if (use_gpu_fast) {
+        auto to_view = [](const RawTensor& t) -> vision_detail::TensorView {
+            vision_detail::TensorView v;
+            v.data = t.data;
+            v.type = t.qtype;
+            v.n_in = t.n_in;
+            v.n_out = t.n_out;
+            v.row_bytes = t.row_bytes;
+            return v;
+        };
+        std::vector<vision_detail::LayerView> lviews(static_cast<size_t>(impl_->n_layers));
+        for (int l = 0; l < impl_->n_layers; ++l) {
+            const auto& lw = impl_->layers[static_cast<size_t>(l)];
+            auto& lv = lviews[static_cast<size_t>(l)];
+            lv.ln1_w = Impl::as_f32(lw.ln1_w, "ln1_w");
+            lv.ln1_b = Impl::as_f32(lw.ln1_b, "ln1_b");
+            lv.ln2_w = Impl::as_f32(lw.ln2_w, "ln2_w");
+            lv.ln2_b = Impl::as_f32(lw.ln2_b, "ln2_b");
+            lv.q_w = to_view(lw.q_w);
+            lv.q_b = Impl::as_f32(lw.q_b, "q_b");
+            lv.k_w = to_view(lw.k_w);
+            lv.k_b = Impl::as_f32(lw.k_b, "k_b");
+            lv.v_w = to_view(lw.v_w);
+            lv.v_b = Impl::as_f32(lw.v_b, "v_b");
+            lv.out_w = to_view(lw.out_w);
+            lv.out_b = Impl::as_f32(lw.out_b, "out_b");
+            lv.ffn_up_w = to_view(lw.ffn_up_w);
+            lv.ffn_up_b = Impl::as_f32(lw.ffn_up_b, "ffn_up_b");
+            lv.ffn_down_w = to_view(lw.ffn_down_w);
+            lv.ffn_down_b = Impl::as_f32(lw.ffn_down_b, "ffn_down_b");
+        }
+        vision_detail::ModelView mv;
+        mv.n_embd = H;
+        mv.n_ff = I;
+        mv.n_layers = impl_->n_layers;
+        mv.n_head = n_head;
+        mv.merge_size = M;
+        mv.proj_dim = impl_->mm2.n_out;
+        mv.eps = impl_->eps;
+        mv.pre_ln_w = Impl::as_f32(impl_->pre_ln_w, "pre_ln_w");
+        mv.pre_ln_b = Impl::as_f32(impl_->pre_ln_b, "pre_ln_b");
+        mv.post_ln_w = Impl::as_f32(impl_->post_ln_w, "post_ln_w");
+        mv.post_ln_b = Impl::as_f32(impl_->post_ln_b, "post_ln_b");
+        mv.mm0 = to_view(impl_->mm0);
+        mv.mm1 = to_view(impl_->mm1);
+        mv.mm2 = to_view(impl_->mm2);
+        mv.layers = lviews.data();
+
+        vision_detail::GpuResult gres;
+        {
+            std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid, mode,
+                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+                return false;
+            }
+        }
+        const int nx = grid / M;
+        const int ny = grid / M;
+        out.n_tokens = nx * ny;
+        out.nx = nx;
+        out.ny = ny;
+        out.proj_dim = impl_->mm2.n_out;
+        out.emb = std::move(gres.proj_out);
+        if (trace) {
+            trace->grid = grid;
+            trace->n_patches = n_patches;
+            trace->n_embd = H;
+            trace->n_layers = impl_->n_layers;
+            trace->mid_layer = impl_->n_layers / 2;
+            trace->final_layer = impl_->n_layers - 1;
+            trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
+            layer_norm_batch(x.data(), mv.pre_ln_w, mv.pre_ln_b,
+                             trace->patch_out.data(), n_patches, H, impl_->eps);
+            trace->layer0_out = std::move(gres.layer0_out);
+            trace->mid_out = std::move(gres.mid_out);
+            trace->final_out = std::move(gres.final_out);
+            trace->merged_out = std::move(gres.merged_out);
+            trace->proj_out = out.emb;
+        }
+        return true;
+    }
+
     // Pre-LN
     std::vector<float> norm(static_cast<size_t>(n_patches) * H);
     std::vector<float> q(static_cast<size_t>(n_patches) * H);
@@ -800,6 +930,17 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     layer_norm_batch(x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
                      Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
+
+    const int mid_layer = impl_->n_layers / 2;
+    if (trace) {
+        trace->grid = grid;
+        trace->n_patches = n_patches;
+        trace->n_embd = H;
+        trace->n_layers = impl_->n_layers;
+        trace->mid_layer = mid_layer;
+        trace->final_layer = impl_->n_layers - 1;
+        trace->patch_out = x;
+    }
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     for (int l = 0; l < impl_->n_layers; ++l) {
@@ -902,12 +1043,20 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         for (float& val : ffn) val = gelu_f32(val);
         linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads, gpu_on);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
+
+        if (trace) {
+            if (l == 0) trace->layer0_out = x;
+            if (l == mid_layer) trace->mid_out = x;
+        }
     }
 
     // Post-LN
     layer_norm_batch(x.data(), Impl::as_f32(impl_->post_ln_w, "post_ln_w"),
                      Impl::as_f32(impl_->post_ln_b, "post_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
+    if (trace) {
+        trace->final_out = x;
+    }
 
     // 2x2 pixel-shuffle downsample -> [nx * ny, H * 4] channel-outer: out[c*(ds*ds)+s]
     const int nx = grid / M;
@@ -933,6 +1082,9 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     }
 
     // Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2 -> perception_emb_norm (weight-less RMSNorm, eps=1e-5)
+    if (trace) {
+        trace->merged_out = merged;
+    }
     std::vector<float> h0(static_cast<size_t>(n_tok) * impl_->mm0.n_out);
     std::vector<float> h1(static_cast<size_t>(n_tok) * impl_->mm1.n_out);
     out.n_tokens = n_tok;
@@ -949,7 +1101,30 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 
     constexpr float kPerceptionEmbNormEps = 1e-5f;
     rms_norm_inplace_no_weight(out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);
+    if (trace) {
+        trace->proj_out = out.emb;
+    }
     return true;
 }
+
+#if !defined(STRATA_VISION_CUDA)
+namespace vision_detail {
+
+struct CudaVisionState {};
+
+void CudaVisionStateDeleter::operator()(CudaVisionState*) const noexcept {}
+
+bool cuda_vision_available() noexcept {
+    return false;
+}
+
+bool cuda_vision_encode(const ModelView&, const float*, int, VisionGpuMode, bool,
+                        CudaVisionStatePtr&, GpuResult&, std::string& err) {
+    err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
+    return false;
+}
+
+} // namespace vision_detail
+#endif
 
 } // namespace strata::glimmer
