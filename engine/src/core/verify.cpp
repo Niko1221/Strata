@@ -24,6 +24,7 @@
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -776,7 +777,7 @@ bool mapped(size_t bytes, void** h, void** d) {
         return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
     }
 #endif
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
+    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;   // portable: safe for any peer GPU / strict Linux IOMMU mapping
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
@@ -1182,6 +1183,7 @@ void Verifier::set_split_tap_forward(float* landing, int landing_device) {
 void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     tap_fwd_rows_ = 0;
     if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
+    if (!strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;   // defer to host-staged gather_taps under strict IOMMU / PHB
     const OnDevice on_stage(device_);
     if (tap_cs_ == nullptr &&
         (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -1247,17 +1249,37 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            for (int r = 0; r < rows; ++r) {
-                const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
-                float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-                const cudaError_t ce = v->device_ == landing_device
-                    ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                    : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+            if (v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
+                const size_t row_bytes = (size_t) (nv * N) * 4;
+                std::vector<uint8_t> stage((size_t) rows * row_bytes);
+                for (int r = 0; r < rows; ++r) {
+                    const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                    const cudaError_t ce = cudaMemcpyAsync(stage.data() + (size_t) r * row_bytes, src, row_bytes, cudaMemcpyDeviceToHost, v->tap_cs_);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather D2H copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                const cudaError_t se = cudaStreamSynchronize(v->tap_cs_);
+                if (se != cudaSuccess) { err = std::string("verify: the tap gather D2H sync: ") + cudaGetErrorString(se); return false; }
+                const OnDevice on_dst(landing_device);
+                for (int r = 0; r < rows; ++r) {
+                    float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                    const cudaError_t ce = cudaMemcpyAsync(dst, stage.data() + (size_t) r * row_bytes, row_bytes, cudaMemcpyHostToDevice, wait_stream);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather H2D copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                const cudaError_t hs = cudaStreamSynchronize(wait_stream);
+                if (hs != cudaSuccess) { err = std::string("verify: the tap gather H2D sync: ") + cudaGetErrorString(hs); return false; }
+            } else {
+                for (int r = 0; r < rows; ++r) {
+                    const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                    float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                    const cudaError_t ce = v->device_ == landing_device
+                        ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
+                        : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
-            const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
     }
