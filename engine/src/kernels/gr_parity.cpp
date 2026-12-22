@@ -1898,6 +1898,10 @@ int main(int argc, char** argv) {
             const char* bfe = std::getenv("STRATA_HC_BF16TC");
             if (bfe != nullptr && bfe[0] != '\0' && std::atoi(bfe) != 0) {
                 // Compare single-pass wide BF16 TC HC (T = 9, 12, 16, 17, 24) against T <= 8 slices.
+                constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+                constexpr int HC = (int) strata::core::kCompiledGeometry.hc;
+                constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
+                constexpr int D = HC * N;
                 const int MAX_BT = 24;
                 const size_t qrow_b = strata::kernels::native_q8_1_bytes(N, 1);
                 float *b_r = nullptr, *b_bo = nullptr, *b_ip = nullptr, *b_xn = nullptr, *b_lo = nullptr, *b_rs = nullptr, *b_inj = nullptr, *b_mix = nullptr;
