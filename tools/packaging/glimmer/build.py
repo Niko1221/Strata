@@ -429,6 +429,15 @@ def execute(plan: Plan, args) -> int:
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
             sh(cmd)
+        elif plat.startswith("windows") and backend == "sycl":
+            sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
+            # The Unified Runtime loads its Level Zero adapter by name at run time (not an import of the exe):
+            # stage the release ur_*.dll and umf*.dll alongside strata-glimmer.exe (skip debug *d.dll builds).
+            for pattern in ("ur_*.dll", "umf*.dll"):
+                for dll in sorted(sbin.glob(pattern)):
+                    if dll.stem.lower().endswith("d"):
+                        continue
+                    shutil.copy2(dll, stage / dll.name)
         first = version_line(stage, plan)
         words = first.split()
         if len(words) < 2 or words[0] != PROGRAM or words[1] != plan["version"]:
