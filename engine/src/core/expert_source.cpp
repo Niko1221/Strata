@@ -4243,14 +4243,18 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    const GpuFillFn* gpu_fill) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     const bool cache_open = cache.valid();
     if (cache_open) {
-        if (cache.fills() != cache.resident()) {
+        // The unified startup pass (gpu_fill set) fills the GPU cache from this call's region reads, so the cache is
+        // admitted-but-empty on entry; the fully-filled check is the two-pass flow's, and the caller verifies the fill
+        // completed once this returns.
+        if (!gpu_fill && cache.fills() != cache.resident()) {
             err = "FileExpertSource: the GPU expert cache is not fully filled";
             return false;
         }
@@ -5028,11 +5032,13 @@ bool FileExpertSource::pin_cache_complement(
                                   wave_bufs[(size_t) slot][2] };
                 if (!read_layer_regions(lay, d, skips[(size_t) slot])) wave_ok = false;
             };
-            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read
+            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read -
+            // unless the unified startup pass (gpu_fill) needs that layer's GPU slots filled from them too
             std::vector<int64_t> wanted;
             for (int64_t l = 0; l < n_layers_; ++l)
                 for (int64_t e = 0; e < n_expert_; ++e)
-                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement) {
+                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement ||
+                        (gpu_fill != nullptr && cache.slot_of(l, e) != kNotResident)) {
                         wanted.push_back(l);
                         break;
                     }
@@ -5066,6 +5072,20 @@ bool FileExpertSource::pin_cache_complement(
                             strata::aux_cpus::pin_current_thread();
                             read_layer(l1, s1);
                         });
+                    // The unified startup pass (gpu_fill set): fill this layer's GPU cache slots from the same
+                    // region buffers the arena copies below are about to use - one drive read feeds both.  The
+                    // fill syncs the layer's H2D before returning, so the buffer is free for the arena copy and
+                    // for the next layer's read to reuse.  A fill failure fails the complement build the way any
+                    // fill failure does; the caller exits, as the profile fill's post-wave failures do.
+                    if (gpu_fill != nullptr && !failed.load()) {
+                        uint8_t* cur[3] = { wave_bufs[(size_t) (wi & 1)][0], wave_bufs[(size_t) (wi & 1)][1],
+                                            wave_bufs[(size_t) (wi & 1)][2] };
+                        if (!(*gpu_fill)(l, cur, skips[(size_t) (wi & 1)])) {
+                            fail("FileExpertSource: the unified startup GPU fill failed");
+                            resume = l;
+                            break;
+                        }
+                    }
                     // the layer's copies run while the next wanted layer's regions are being read
                     const uint64_t role_at[3] = { 0,
                                                   role_bytes_[(size_t) (3 * l + 0)],
