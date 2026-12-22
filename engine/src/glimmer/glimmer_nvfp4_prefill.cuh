@@ -410,13 +410,32 @@ __global__ void __launch_bounds__(256) k_repack_nvfp4_to_lt(
 #endif
 }
 
-#if GLIMMER_NVFP4LT_DEV
-
+// Unified 2-threads-per-16-element direct GGUF -> cuBLASLt NVFP4 kernel covering all non-NVFP4 formats.
+// Prescales weights by kGenericWeightScale (64.0f) so typical transformer weights land in normal UE4M3.
 template <int QTYPE>
-__device__ __forceinline__ void dequant_generic_v8(
-    const uint8_t* row_ptr, int kb32, int sub32,
-    bool aligned4, bool aligned8, bool aligned16, float (&v)[8]) {
+__global__ void __launch_bounds__(256) k_dequant_generic_to_nvfp4_lt(
+    const uint8_t* __restrict__ w, size_t row_bytes, int rows, int rows_pad,
+    int K, int nb16, int kb16_pad, bool aligned4, bool aligned8, bool aligned16,
+    uint8_t* __restrict__ out_fp4, uint8_t* __restrict__ out_sf) {
+#if GLIMMER_NVFP4LT_DEV
     namespace iq = strata::nemochonk::iq;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int blk_in_cta = tid >> 1; // 0..127 blocks of 16 elements per CTA
+    const int sub = tid & 1;         // 0..1: 8 contiguous elements per thread
+    const int kb16 = static_cast<int>(blockIdx.y) * 128 + blk_in_cta;
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows_pad || kb16 >= kb16_pad) return;
+
+    if (r >= rows || kb16 >= nb16) {
+        if (sub == 0) out_sf[sf_swizzle_off(r, kb16, kb16_pad)] = 0x00u;
+        return;
+    }
+
+    const int kb32 = kb16 >> 1;
+    const int sub32 = ((kb16 & 1) << 1) | sub;
+    const uint8_t* row_ptr = w + static_cast<size_t>(r) * row_bytes;
+    float v[8];
+
     if constexpr (QTYPE == 0) { // F32
         const float* p = reinterpret_cast<const float*>(row_ptr) + static_cast<size_t>(kb32) * 32u + sub32 * 8;
         if (aligned16) {
@@ -842,35 +861,6 @@ __device__ __forceinline__ void dequant_generic_v8(
 #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] = 0.0f;
     }
-}
-
-#endif // GLIMMER_NVFP4LT_DEV
-
-// Unified 2-threads-per-16-element direct GGUF -> cuBLASLt NVFP4 kernel covering all non-NVFP4 formats.
-// Prescales weights by kGenericWeightScale (64.0f) so typical transformer weights land in normal UE4M3.
-template <int QTYPE>
-__global__ void __launch_bounds__(256) k_dequant_generic_to_nvfp4_lt(
-    const uint8_t* __restrict__ w, size_t row_bytes, int rows, int rows_pad,
-    int K, int nb16, int kb16_pad, bool aligned4, bool aligned8, bool aligned16,
-    uint8_t* __restrict__ out_fp4, uint8_t* __restrict__ out_sf) {
-#if GLIMMER_NVFP4LT_DEV
-    const int tid = static_cast<int>(threadIdx.x);
-    const int blk_in_cta = tid >> 1; // 0..127 blocks of 16 elements per CTA
-    const int sub = tid & 1;         // 0..1: 8 contiguous elements per thread
-    const int kb16 = static_cast<int>(blockIdx.y) * 128 + blk_in_cta;
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= rows_pad || kb16 >= kb16_pad) return;
-
-    if (r >= rows || kb16 >= nb16) {
-        if (sub == 0) out_sf[sf_swizzle_off(r, kb16, kb16_pad)] = 0x00u;
-        return;
-    }
-
-    const int kb32 = kb16 >> 1;
-    const int sub32 = ((kb16 & 1) << 1) | sub;
-    const uint8_t* row_ptr = w + static_cast<size_t>(r) * row_bytes;
-    float v[8];
-    dequant_generic_v8<QTYPE>(row_ptr, kb32, sub32, aligned4, aligned8, aligned16, v);
 
     float amax = 0.0f;
 #pragma unroll
@@ -889,78 +879,6 @@ __global__ void __launch_bounds__(256) k_dequant_generic_to_nvfp4_lt(
                            static_cast<size_t>(kb16) * 8u + static_cast<size_t>(sub) * 4u;
     *reinterpret_cast<uint32_t*>(out_fp4 + out_off) = pack8_f32_to_e2m1_u32(v, inv);
     if (sub == 0) out_sf[sf_swizzle_off(r, kb16, kb16_pad)] = ue4m3;
-#else
-    (void)w; (void)row_bytes; (void)rows; (void)rows_pad; (void)K; (void)nb16; (void)kb16_pad;
-    (void)aligned4; (void)aligned8; (void)aligned16; (void)out_fp4; (void)out_sf;
-#endif
-}
-
-// Opt-in 0-ULP bit-exact fast variant of k_dequant_generic_to_nvfp4_lt:
-// - Halves encode_ue4m3 + FP32 1.0f / s_sub divisions (computed on sub == 0, broadcast to sub == 1).
-// - Coalesces 4 consecutive swizzled UE4M3 scale-factor bytes (rk = 0..3) into 1 aligned uint32_t store.
-// - Zero early returns before full-mask warp shuffles so partial tail warps stay divergence-safe.
-template <int QTYPE>
-__global__ void __launch_bounds__(256) k_dequant_generic_to_nvfp4_lt_fast(
-    const uint8_t* __restrict__ w, size_t row_bytes, int rows, int rows_pad,
-    int K, int nb16, int kb16_pad, bool aligned4, bool aligned8, bool aligned16,
-    uint8_t* __restrict__ out_fp4, uint8_t* __restrict__ out_sf) {
-#if GLIMMER_NVFP4LT_DEV
-    const int tid = static_cast<int>(threadIdx.x);
-    const int blk_in_cta = tid >> 1; // 0..127 blocks of 16 elements per CTA
-    const int sub = tid & 1;         // 0..1: 8 contiguous elements per thread
-    const int kb16 = static_cast<int>(blockIdx.y) * 128 + blk_in_cta;
-    const int r = static_cast<int>(blockIdx.x);
-    const bool in_bounds = (r < rows_pad) && (kb16 < kb16_pad);
-    const bool valid = (r < rows) && (kb16 < nb16);
-
-    float v[8];
-    float amax = 0.0f;
-    if (valid) {
-        const int kb32 = kb16 >> 1;
-        const int sub32 = ((kb16 & 1) << 1) | sub;
-        const uint8_t* row_ptr = w + static_cast<size_t>(r) * row_bytes;
-        dequant_generic_v8<QTYPE>(row_ptr, kb32, sub32, aligned4, aligned8, aligned16, v);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float x = isfinite(v[j]) ? (v[j] * kGenericWeightScale) : 0.0f;
-            v[j] = x;
-            amax = fmaxf(amax, fabsf(x));
-        }
-    }
-
-    // All 32 lanes participate in every warp shuffle (never early-return before shuffles).
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-
-    uint8_t ue4m3 = 0x00u;
-    float inv = 0.0f;
-    if (valid && sub == 0) {
-        float s_sub = 0.0f;
-        ue4m3 = encode_ue4m3(amax * (1.0f / 6.0f), s_sub);
-        inv = (s_sub > 0.0f && isfinite(s_sub)) ? (1.0f / s_sub) : 0.0f;
-    }
-    const float inv_peer = __shfl_xor_sync(0xffffffffu, inv, 1);
-    if (sub == 1) inv = inv_peer;
-
-    if (valid) {
-        const size_t out_off = static_cast<size_t>(r) * static_cast<size_t>(K >> 1) +
-                               static_cast<size_t>(kb16) * 8u + static_cast<size_t>(sub) * 4u;
-        *reinterpret_cast<uint32_t*>(out_fp4 + out_off) = pack8_f32_to_e2m1_u32(v, inv);
-    }
-
-    // Pack rk = 0,1,2,3 from sub == 0 lanes (grp_base + {0,2,4,6}) into one aligned uint32_t store.
-    // blockIdx.y * 128 and kb16_pad are multiples of 4, and out_sf is 16B-aligned, so at
-    // (lane & 7) == 0, kb16 is a multiple of 4 and sf_swizzle_off(r, kb16, kb16_pad) is 4B-aligned
-    // with all 4 bytes contiguous and strictly in bounds whenever in_bounds holds.
-    const int lane = tid & 31;
-    const int grp_base = lane & ~7;
-    const uint32_t sf_u32 = static_cast<uint32_t>(ue4m3);
-    const uint32_t s1 = __shfl_sync(0xffffffffu, sf_u32, grp_base + 2);
-    const uint32_t s2 = __shfl_sync(0xffffffffu, sf_u32, grp_base + 4);
-    const uint32_t s3 = __shfl_sync(0xffffffffu, sf_u32, grp_base + 6);
-    if (in_bounds && ((lane & 7) == 0)) {
-        const uint32_t packed_sf = sf_u32 | (s1 << 8) | (s2 << 16) | (s3 << 24);
-        *reinterpret_cast<uint32_t*>(out_sf + sf_swizzle_off(r, kb16, kb16_pad)) = packed_sf;
-    }
 #else
     (void)w; (void)row_bytes; (void)rows; (void)rows_pad; (void)K; (void)nb16; (void)kb16_pad;
     (void)aligned4; (void)aligned8; (void)aligned16; (void)out_fp4; (void)out_sf;
@@ -1686,8 +1604,7 @@ inline bool repack_nvfp4_tile_to_lt(const void* raw_w, int row0, int tile_n, int
 }
 
 inline bool dequant_tile_to_nvfp4_lt(int qtype, const void* raw_w, int row0, int tile_n, int K,
-                                     uint8_t* out_fp4, uint8_t* out_sf, cudaStream_t stream,
-                                     bool fast_deq = false) {
+                                     uint8_t* out_fp4, uint8_t* out_sf, cudaStream_t stream) {
 #if GLIMMER_NVFP4LT_HAS_TOOLKIT
     if (!raw_w || !out_fp4 || !out_sf || row0 < 0 || tile_n <= 0 || K < 32 || (K & 31) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(out_fp4) & 15u) != 0u ||
@@ -1711,13 +1628,8 @@ inline bool dequant_tile_to_nvfp4_lt(int qtype, const void* raw_w, int row0, int
 
 #define GLIMMER_NVFP4LT_DEQ_CASE(QT) \
     case QT: \
-        if (fast_deq) { \
-            detail::k_dequant_generic_to_nvfp4_lt_fast<QT><<<grid, 256, 0, stream>>>( \
-                src, rb, tile_n, rows_pad, K, nb16, kb16_pad, aligned4, aligned8, aligned16, out_fp4, out_sf); \
-        } else { \
-            detail::k_dequant_generic_to_nvfp4_lt<QT><<<grid, 256, 0, stream>>>( \
-                src, rb, tile_n, rows_pad, K, nb16, kb16_pad, aligned4, aligned8, aligned16, out_fp4, out_sf); \
-        } \
+        detail::k_dequant_generic_to_nvfp4_lt<QT><<<grid, 256, 0, stream>>>( \
+            src, rb, tile_n, rows_pad, K, nb16, kb16_pad, aligned4, aligned8, aligned16, out_fp4, out_sf); \
         return cudaGetLastError() == cudaSuccess
 
     switch (qtype) {
@@ -1751,7 +1663,6 @@ inline bool dequant_tile_to_nvfp4_lt(int qtype, const void* raw_w, int row0, int
 #undef GLIMMER_NVFP4LT_DEQ_CASE
 #else
     (void)qtype; (void)raw_w; (void)row0; (void)tile_n; (void)K; (void)out_fp4; (void)out_sf; (void)stream;
-    (void)fast_deq;
     return false;
 #endif
 }
@@ -1762,8 +1673,7 @@ inline bool run_tiled_gemm(NvFp4PlanCache& cache, cublasLtHandle_t lt, void* lt_
                            float* y_f32, int T, int N, int K,
                            uint8_t* tile_pool, size_t panel_bytes, cudaStream_t stream,
                            const float* d_act_scale = nullptr,
-                           size_t total_pool_bytes = 0u,
-                           bool fast_deq = false) {
+                           size_t total_pool_bytes = 0u) {
 #if GLIMMER_NVFP4LT_HAS_TOOLKIT
     if (!lt || !raw_w || !a_fp4 || !a_sf || !y_f32 || !tile_pool) return false;
     if (T <= 0 || N <= 0 || K < 32 || (N & 15) != 0 || (K & 31) != 0) return false;
@@ -1834,7 +1744,7 @@ inline bool run_tiled_gemm(NvFp4PlanCache& cache, cublasLtHandle_t lt, void* lt_
         uint8_t* w_fp4 = panel;
         uint8_t* w_sf = panel + fp4_b;
 
-        if (!dequant_tile_to_nvfp4_lt(qtype, raw_w, row0, tile_n, K, w_fp4, w_sf, stream, fast_deq)) {
+        if (!dequant_tile_to_nvfp4_lt(qtype, raw_w, row0, tile_n, K, w_fp4, w_sf, stream)) {
             return false;
         }
         if (T_al > 0) {
@@ -1883,7 +1793,7 @@ inline bool run_tiled_gemm(NvFp4PlanCache& cache, cublasLtHandle_t lt, void* lt_
 #else
     (void)cache; (void)lt; (void)lt_ws; (void)lt_ws_bytes; (void)qtype; (void)raw_w; (void)nvfp4_scale;
     (void)a_fp4; (void)a_sf; (void)y_f32; (void)T; (void)N; (void)K; (void)tile_pool; (void)panel_bytes;
-    (void)stream; (void)d_act_scale; (void)total_pool_bytes; (void)fast_deq;
+    (void)stream; (void)d_act_scale; (void)total_pool_bytes;
     return false;
 #endif
 }
