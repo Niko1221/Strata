@@ -113,6 +113,27 @@ class Sidecars(unittest.TestCase):
                 self.assertEqual("--mtp" in args, mode == "on")
                 self.assertEqual(args.count("--batch-mtp"), expected)
 
+    def test_gguf_own_draft_vocab_follows_the_active_sidecar(self):
+        (self.td / "dense.bin").touch()
+        flag, own = "--mtp-draft-vocab", str(self.td / "my_vocab.bin")
+        by_hand = {"args": GGUF["args"] + [flag, own], "args_written": GGUF["args"]}
+        by_setup = {"args": GGUF["args"] + [flag, own], "args_written": GGUF["args"] + [flag, own]}
+        for name, more, expected in (
+            ("user_args", {"user_args": [flag, own]}, [own]),
+            ("added to args by hand", by_hand, [own]),
+            ("drafting mtp: one copy", {"user_args": [flag, own], "drafting": "mtp"}, [own]),
+            ("over the config's subset name", {"user_args": [flag, own], F.MTP_DRAFT_VOCAB_CONFIG_KEY: "en"}, [own]),
+            ("over the default of --mtp-q4", {"user_args": [flag, own], F.MTP_Q4_CONFIG_KEY: "all"}, [own]),
+            ("written by setup", by_setup, []),
+            ("no value", {"user_args": [flag]}, []),
+            ("not set", {}, []),
+            ("draft layer off", {"user_args": [flag, own], F.MTP_MODE_KEY: "off"}, []),
+        ):
+            with self.subTest(name), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.td), F.MTP_MODE_KEY: "on", **more})
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == flag], expected)
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]

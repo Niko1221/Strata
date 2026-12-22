@@ -455,6 +455,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            # The person's own token subset file, taken out with the MTP flags by "drafting": "off" (#8752): it wins over the config's subset name and the default below. The Metal engine has no such option.
+            if gguf and be != "metal" and "--mtp-draft-vocab" not in args:
+                from strata_control import user_args
+                own = [g for g in user_args.groups(user_args.capture(cfg)) if g[0] == "--mtp-draft-vocab" and len(g) == 2]
+                if own:
+                    args += own[-1]
             if "--mtp-draft-vocab" not in args:
                 from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
                 choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
