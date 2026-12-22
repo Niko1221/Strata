@@ -50,7 +50,7 @@ inline uint16_t rd_u16_avx2(const uint8_t* p) noexcept {
 }
 
 inline float e8m0_to_f32_avx2(uint8_t e) noexcept {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     float f;
     std::memcpy(&f, &bits, sizeof(f));

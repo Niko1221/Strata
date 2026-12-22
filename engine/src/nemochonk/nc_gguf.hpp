@@ -211,7 +211,7 @@ inline uint16_t f32_to_bf16_rn(float f) noexcept {
 }
 
 inline float e8m0_to_f32(uint8_t e) noexcept {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;  // e = 255 decodes as Inf (0x7F800000); treat as 0.0f
     uint32_t u = (uint32_t)e << 23;
     float f; std::memcpy(&f, &u, 4); return f;
 }

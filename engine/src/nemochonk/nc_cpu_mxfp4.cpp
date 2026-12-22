@@ -72,7 +72,7 @@ const char* active_mxfp4_cpu_isa() noexcept {
 }
 
 static inline float e8m0_to_f32(uint8_t e) noexcept {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     float v;
     std::memcpy(&v, &bits, sizeof(float));

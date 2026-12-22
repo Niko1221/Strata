@@ -1,6 +1,6 @@
 # engine/src/nemochonk/CMakeLists.txt - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B).
 # No third-party tensor-library dependency. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
-# Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120), plus Pascal (sm_61) on CUDA 11.8/12.x.
+# Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120), plus Pascal (sm_61) and Volta (sm_70) on CUDA 11.8/12.x.
 cmake_minimum_required(VERSION 3.24)
 
 # Standalone vs parent Strata engine/CMakeLists.txt detection

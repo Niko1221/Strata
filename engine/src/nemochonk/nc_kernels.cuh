@@ -293,7 +293,7 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // 1..8 generic grouped; up to 64 on WMMA TC (enforced by planner)
 };
 
 void nc_mxfp4_w1_act_grouped(
