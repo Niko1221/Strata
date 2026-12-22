@@ -45,6 +45,9 @@
 #ifndef CUBLAS_GEMM_DEFAULT_TENSOR_OP
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
 #endif
+#ifndef cublasGemmAlgo_t
+#define cublasGemmAlgo_t hipblasGemmAlgo_t
+#endif
 #ifndef cudaDataType
 #define cudaDataType hipDataType
 #endif
