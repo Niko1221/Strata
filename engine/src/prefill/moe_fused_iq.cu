@@ -69,6 +69,7 @@
 namespace strata::prefill::fp4_tc {
 bool available();
 bool wanted();
+bool model_has_input_scale();
 }  // namespace strata::prefill::fp4_tc
 #endif
 
