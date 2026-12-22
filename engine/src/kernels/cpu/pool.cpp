@@ -1137,9 +1137,10 @@ std::string ExpertPool::placement_line() const {
     if (n_ <= 0) return "";
 #if defined(__APPLE__)
     // The macOS affinity shim leaves thread placement to the scheduler, even with --pool-cores.
+    const bool sized_by_list = explicit_cores_ && plan_limit_ != nullptr && plan_limit_[0] != '\0';
     return std::to_string(n_) + (n_ == 1 ? " pool worker" : " pool workers") +
            ". macOS places the workers and the host thread" +
-           (explicit_cores_ ? " (--pool-cores is used only for sizing)" : "");
+           (sized_by_list ? " (--pool-cores is used only for sizing)" : "");
 #else
     if (!pinned_) return "CPU workers: " + std::to_string(n_) + " workers, not pinned to logical processors (the OS places them)";
     // a worker beyond the cores listed runs unpinned (more --pool-workers than --pool-cores entries)

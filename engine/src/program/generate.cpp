@@ -1821,8 +1821,9 @@ void usage() {
                  "                       3 per participating thread; positive counts are capped by row count.\n"
 #if defined(__APPLE__)
                  "  --host-core WHERE    macOS places the host thread.\n"
-                 "  --pool-cores LIST    Use the list length as the worker count unless --pool-workers is set.\n"
-                 "                       macOS places the workers. STRATA_POOL_CORES also sets the list.\n"
+                 "  --pool-cores LIST    Use the count of distinct usable entries as the worker count unless\n"
+                 "                       --pool-workers or a worker cap sets it. macOS places the workers.\n"
+                 "                       STRATA_POOL_CORES also sets the list.\n"
 #else
                  "  --host-core WHERE    The host thread's core: first (the default: the first physical core, as always) or\n"
                  "                       last (the last physical core, the workers on the others).  Windows sends a GPU's\n"

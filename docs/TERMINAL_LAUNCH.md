@@ -101,7 +101,7 @@ strata launch --show-key
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
 | `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
 | `--vram-reserve-mib N` | Ask the engine to leave `N` MiB of graphics memory free. For example, `--vram-reserve-mib 8192` asks for 8 GiB. This is the same as `--set vram-reserve-mib=N`. |
-| `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). On macOS the list sets the default worker count. macOS chooses where the threads run. |
+| `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). On macOS the distinct usable entries set the default worker count unless overridden. macOS chooses where the threads run. |
 | `--access local\|lan\|cloudflare\|tailscale`, `--port N` | Who can reach the server. |
 | `--api-key KEY`, `--api-key-env NAME`, `--new-key`, `--no-api-key` | The key clients must send. |
 | `--save-preset NAME`, `--list-presets`, `--delete-preset NAME` | Presets. |
