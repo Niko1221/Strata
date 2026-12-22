@@ -114,6 +114,46 @@ resource_lock = "cpu:local"
 cache_paths = ["tools/validators/low_vram_wddm_budget.py"]
 
 [[validators]]
+id = "sim-vram-16-24gb-gate"
+track_id = "strata-engine"
+claim = "Multi-slot (1,2,4,8) KV pool growth with expert borrow/return fallback avoids OOM and meets resident expert floors on simulated 16 GB WDDM and 24 GB GPUs."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate constrained 16 GB WDDM and 24 GB consumer multi-slot VRAM behavior"
+command = "python3 tools/validators/sim_vram_gate.py --host-vram-mib 32607 --slots 1,2,4,8 --kv-per-slot-mib 512 --expert-pack-gib 18.6 --fixed-dense-mib 2400 --has-expert-borrow-fallback"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/sim_vram_gate.py"]
+
+[[validators]]
+id = "portable-validator-tests"
+track_id = "strata-engine"
+claim = "All unit tests for the five standalone portable validators pass offline."
+method = "execution"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Run unit tests for the five standalone validator tools"
+command = "python3 -m unittest tools/test_cuda_capability_gate.py tools/test_msvc_wddm_portability.py tools/test_hc_soa128_contract_gate.py tools/test_low_vram_wddm_budget.py tools/test_sim_vram_gate.py"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 1.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators",
+  "tools/test_cuda_capability_gate.py",
+  "tools/test_msvc_wddm_portability.py",
+  "tools/test_hc_soa128_contract_gate.py",
+  "tools/test_low_vram_wddm_budget.py",
+  "tools/test_sim_vram_gate.py",
+  "validators.toml",
+]
+
+[[validators]]
 id = "msvc-wddm-portability-engine"
 track_id = "strata-engine"
 claim = "Full engine source tree audit for MSVC/WDDM/CUDA portability findings (explicit because platform-specific Metal/HIP files have baseline hits)."
