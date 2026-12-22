@@ -20,6 +20,10 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X, 31.6 GB RAM, Windows 11](bench-results/2026-12-22-community-rx9070xt-qwen4-compact-v3/README.md):
+  Control `0.1.90`, Qwen4-35B-A3B engine `0.1.89` (q4_lite shape), `Qwen4-35B-A3B` **Compact v3** `.strata` pack + PLE-Q4 + MTP, 131,072-token context, int8 KV, MTP drafting on; 14/14 clean at stock `--vram-reserve-mib 1536` with no environment overrides (the #8387 crash does not reproduce on this engine), prefill 2,878–3,126 tok/s from 12K to 117K and decode 103.8–153.6; with `--vram-reserve-mib 768` + `STRATA_ATTN_LANECELL=0` the same pack reaches 4,402 tok/s prefill and 14.5 s TTFT at 64K; coding decode 112.3 tok/s.
+- [2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 7 7700X, ~32 GB RAM, Windows 11](bench-results/2026-12-22-community-moongate-nemochonk/README.md):
+  Mistral 5 **NemoChonk Nano 95B-A7B**, `.strata` **v3.1 Compact** pack on the **ncx** engine (terminal serve bridge), 131,072-token context, bf16 elastic KV, drafting off (ncx gates speculative decode at 40% experts-in-VRAM; this card reaches 20%), experts tiered VRAM → RAM → NVMe; 14/14 clean, prefill flat at 1,711–1,837 tok/s from 12K to 111K, decode 30.5–40.5 tok/s, TTFT 6.4 s at 12K rising to 64.0 s at 111K.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
