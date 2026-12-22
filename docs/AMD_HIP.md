@@ -453,6 +453,12 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   The engine prints the chosen step once at start. `STRATA_INK_R9700_CHUNK=N` written out always wins over this rule. On any other card the flag prints one line and changes nothing. A request
   that samples (temperature above 0) always takes the exact full-vocabulary rows, and a prefill step whose scratch cannot be
   allocated is read again in smaller pieces. The switches are in [SETTINGS.md](SETTINGS.md).
+- **Inkling-2-Mini opt-in sparse global decode (`STRATA_INK_MAPPED_ATTN`, off by default, approximate):** `STRATA_INK_MAPPED_ATTN=1`
+  (with optional `top=N`, `local=N`, `sink=N`, `min=N`, `mode=semantic|contiguous`) implements MappedAttention Sec. 3.3
+  (Ye et al., arXiv:2612.30315) on Inkling-2-Mini's 8 pure-NoPE global attention visits during decode past `min` tokens (default `4096`).
+  Physical KV pools stay untouched; remote 4-token blocks between the prefix sinks (`64`) and exact local window (`1024`, preserving all
+  non-zero relative bias distances) are clustered online on GPU into 16-token virtual pages, scored per GQA group, and top-K selected
+  (`64` pages = `1024` remote tokens by default) inside the HIP decode graph. Unset or `0` adds zero allocations and preserves bit-exact baseline output.
 - **Build and tests:** `-DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSTRATA_BUILD_TESTS=ON`. On an R9700,
   `ple_parity` (needs the Q2_0 fixture) and `expert_multi_test` (needs AVX-512) fail for reasons outside the GPU.
 - **Architecture check:** a gfx1100-only build stops on a gfx1201 card at startup with a plain message.
