@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -77,6 +78,9 @@ class OpenAIPictures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
             post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": content(png_b64())}]})
             path = Path(urllib.parse.unquote(image_keys(h)[0]))
+            deadline = time.monotonic() + 10.0                                   # the handler deletes it just after the reply is sent
+            while path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertFalse(path.exists(), "the picture file of a finished request is deleted")
 
     def test_two_pictures_keep_their_order_and_a_text_request_has_no_key(self):
