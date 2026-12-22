@@ -439,18 +439,55 @@ _SETTINGS_NEW = ("{%- if model_settings is defined and model_settings is not non
                  "{%- elif ns.reasoning_effort is not none -%}\n"
                  "    {{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + ns.reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}\n"
                  "{%- endif -%}")
+_TOOL_OLD = ("    {%- elif msg[\"role\"] == \"tool\" -%}\n"
+             "        {{- \"[TOOL_RESULTS]\" -}}\n"
+             "        {%- if msg[\"content\"] is string -%}\n"
+             "            {{- msg[\"content\"] -}}\n"
+             "        {%- else -%}\n"
+             "            {{- msg[\"content\"] | tojson -}}\n"
+             "        {%- endif -%}\n"
+             "        {{- \"[/TOOL_RESULTS]\" -}}")
+_TOOL_NEW = ("    {%- elif msg[\"role\"] == \"tool\" -%}\n"
+             "        {{- \"[TOOL_RESULTS]\" -}}\n"
+             "        {%- if msg[\"content\"] is string -%}\n"
+             "            {{- msg[\"content\"] -}}\n"
+             "        {%- elif msg[\"content\"] is iterable and msg[\"content\"] is not mapping -%}\n"
+             "            {%- set has_img = namespace(v=false) -%}\n"
+             "            {%- for part in msg[\"content\"] -%}\n"
+             "                {%- if part is mapping and part.get(\"type\") in (\"image\", \"image_url\", \"input_image\") -%}\n"
+             "                    {%- set has_img.v = true -%}\n"
+             "                {%- endif -%}\n"
+             "            {%- endfor -%}\n"
+             "            {%- if has_img.v -%}\n"
+             "                {%- for part in msg[\"content\"] -%}\n"
+             "                    {%- if part is mapping and part.get(\"type\") in (\"text\", \"input_text\") -%}\n"
+             "                        {{- part.get(\"text\", \"\") -}}\n"
+             "                    {%- elif part is mapping and part.get(\"type\") in (\"image\", \"image_url\", \"input_image\") -%}\n"
+             "                        {{- \"[IMG]\" -}}\n"
+             "                    {%- endif -%}\n"
+             "                {%- endfor -%}\n"
+             "            {%- else -%}\n"
+             "                {{- msg[\"content\"] | tojson -}}\n"
+             "            {%- endif -%}\n"
+             "        {%- else -%}\n"
+             "            {{- msg[\"content\"] | tojson -}}\n"
+             "        {%- endif -%}\n"
+             "        {{- \"[/TOOL_RESULTS]\" -}}")
 #: what `response_format: {"type": "json_object"}` puts in the settings (mistral_common's own constant)
 JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def pinned_template(source: str) -> str | None:
-    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in), or None when `source` is not the pinned
-    template (then nothing is changed).  With no `model_settings` the template renders exactly as before."""
+    """The pack's template extended to accept `model_settings` and render `[IMG]` placeholders for images inside tool
+    results (#10650), or None when `source` is not the pinned template. Text-only tool results render unchanged."""
     import hashlib
     text = str(source or "").replace("\r\n", "\n")
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
         return None
-    return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+    out = text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+    if out.count(_TOOL_OLD) == 1:
+        out = out.replace(_TOOL_OLD, _TOOL_NEW)
+    return out
 
 
 def canonical_tools(tools) -> list | None:
