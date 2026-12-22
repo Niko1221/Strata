@@ -7433,6 +7433,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     for (float x : o.w) if (ovr_bad.empty() && !std::isfinite(x)) ovr_bad = "a weight that is not finite";
                                     if (ovr_bad.empty() && !mp.emplace(std::make_pair(h[0], h[1]), std::move(o)).second) ovr_bad = "two records for one layer and position";
                                 }
+                                if (ovr_bad.empty() && std::ferror(f) != 0) ovr_bad = "the file could not be read to the end";
                                 if (ovr_bad.empty() && got != 0) ovr_bad = "the last record is cut short";
                                 if (ovr_bad.empty() && mp.empty()) ovr_bad = "no records";
                                 std::fclose(f);
