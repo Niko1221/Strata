@@ -373,9 +373,10 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     auto same = [&](const Snapshot& a, const Snapshot& b) {
         if (v3)   // `lo` is the default kernels' workspace between down and up; the split read keeps it in shared memory
             return close(a.r_out, b.r_out) && close(a.rs, b.rs) && close(a.inject, b.inject) && close(a.mixed, b.mixed);
+        // STRATA_HC_BF16TC=1 rounds xn (inject) and lo (mixed) to BF16 (1 ULP = 7.8e-3) vs FP32 single-token ref.
         if (bf16tc)
             return close_tol(a.r_out, b.r_out, 2e-4) && close_tol(a.rs, b.rs, 2e-4) &&
-                   close_tol(a.inject, b.inject, 2e-4) && close_tol(a.mixed, b.mixed, 2e-4);
+                   close_tol(a.inject, b.inject, 5e-3) && close_tol(a.mixed, b.mixed, 1e-2);
         return same_exact(a, b);
     };
 
