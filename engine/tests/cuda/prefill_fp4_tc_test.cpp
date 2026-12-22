@@ -779,6 +779,129 @@ int main(int argc, char** argv) {
     run_long_dense_case(45056, s);
     run_long_moe_case(24576, s);
     run_long_moe_case(45056, s);
+    // Verify DM16 (FP16 dm output) and STRATA_PF_FP4_ROW_SCALE=1 (per-row g_row) parity against FP32 output.
+    {
+        auto run_dm_mode = [&](bool dm16, bool row_scale, int T, int E) {
+            const size_t gu_row = (size_t) (N / 64) * BS;
+            const size_t d_row = (size_t) (FF / 64) * BS;
+            const size_t up_off = (size_t) FF * gu_row;
+            const size_t down_off = (size_t) (2 * FF) * gu_row;
+            const size_t tail_off = down_off + (size_t) N * d_row;
+            const size_t stride = ((tail_off + 16 + 63) / 64) * 64;
+            std::mt19937 rng(4242u);
+            std::uniform_real_distribution<float> xdist(-1.2f, 1.2f);
+            std::vector<uint8_t> h_blobs((size_t) E * stride, 0);
+            for (int e = 0; e < E; ++e) {
+                uint8_t* bp = h_blobs.data() + (size_t) e * stride;
+                const size_t total_blocks = (2 * (size_t) FF * (N / 64)) + ((size_t) N * (FF / 64));
+                for (size_t b = 0; b < total_blocks; ++b) {
+                    uint8_t* blk = bp + b * BS;
+                    for (int sub = 0; sub < 4; ++sub) blk[sub] = (uint8_t) (0x24 + (rng() % 28));
+                    for (int q = 0; q < 32; ++q) blk[4 + q] = (uint8_t) (rng() & 0xffu);
+                }
+                const float scales[4] = {0.012f, 0.014f, 0.011f, 0.0f};
+                std::memcpy(bp + tail_off, scales, 16);
+            }
+            std::vector<float> h_x((size_t) T * N, 0.0f);
+            for (int i = 0; i < T * N; ++i) h_x[(size_t) i] = xdist(rng);
+            const int64_t rows = (int64_t) T * K;
+            std::vector<int32_t> h_ids((size_t) rows);
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k) h_ids[(size_t) t * K + k] = (t * 3 + k) % E;
+
+            DevBuf d_blobs(h_blobs.size());
+            DevBuf d_x(h_x.size() * sizeof(float));
+            DevBuf d_ids(h_ids.size() * sizeof(int32_t));
+            DevBuf d_gu(fused::group_bytes(rows, E));
+            DevBuf d_slot((size_t) rows * sizeof(int32_t));
+            DevBuf d_src((size_t) rows * sizeof(int32_t));
+            DevBuf d_xq(fused::act_bytes(T, N));
+            DevBuf d_hq(fused::act_bytes(rows, FF));
+            DevBuf d_dm_ref((size_t) rows * N * sizeof(float));
+            DevBuf d_dm_tst((size_t) rows * N * sizeof(float));
+
+            ck(cudaMemcpyAsync(d_blobs.p, h_blobs.data(), h_blobs.size(), cudaMemcpyHostToDevice, s), "H2D blobs");
+            ck(cudaMemcpyAsync(d_x.p, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, s), "H2D x");
+            ck(cudaMemcpyAsync(d_ids.p, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s), "H2D ids");
+            ck(cudaMemsetAsync(d_dm_ref.p, 0, (size_t) rows * N * sizeof(float), s), "zero ref");
+            ck(cudaMemsetAsync(d_dm_tst.p, 0, (size_t) rows * N * sizeof(float), s), "zero tst");
+
+            fused::group(d_ids.as<int32_t>(), rows, K, E, d_gu.p, d_slot.as<int32_t>(), d_src.as<int32_t>(), s);
+            const fused::NativeGeom ng{T_NVFP4, T_NVFP4, gu_row, d_row, up_off, down_off};
+            fused::Batch b;
+            b.e0 = 0;
+            b.e1 = E;
+            for (int e = 0; e < E; ++e) b.blob[e] = d_blobs.as<uint8_t>() + (size_t) e * stride;
+
+#if !defined(_WIN32)
+            unsetenv("STRATA_PF_FP4_ROW_SCALE");
+#endif
+            fp4_tc::want_dm_f16(false);
+            fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_ref.as<float>(), s);
+            if (fp4_tc::dm_f16_used()) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: dm_f16_used unexpectedly true\n");
+                std::exit(1);
+            }
+
+#if !defined(_WIN32)
+            if (row_scale) setenv("STRATA_PF_FP4_ROW_SCALE", "1", 1);
+#endif
+            fp4_tc::want_dm_f16(dm16);
+            fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_tst.as<float>(), s);
+            const bool used16 = fp4_tc::dm_f16_used();
+            fp4_tc::want_dm_f16(false);
+#if !defined(_WIN32)
+            unsetenv("STRATA_PF_FP4_ROW_SCALE");
+#endif
+            if (used16 != dm16) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: dm_f16_used=%d want %d\n", (int) used16, (int) dm16);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(s), "dm_mode sync");
+            std::vector<float> h_ref((size_t) rows * N);
+            ck(cudaMemcpy(h_ref.data(), d_dm_ref.p, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H ref");
+            double num = 0.0, den = 0.0;
+            size_t nonfin = 0;
+            if (dm16) {
+                std::vector<__half> h_t16((size_t) rows * N);
+                ck(cudaMemcpy(h_t16.data(), d_dm_tst.p, h_t16.size() * sizeof(__half), cudaMemcpyDeviceToHost), "D2H tst16");
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    const float v = __half2float(h_t16[i]);
+                    if (!std::isfinite(v)) ++nonfin;
+                    const double df = (double) v - (double) h_ref[i];
+                    num += df * df;
+                    den += (double) h_ref[i] * (double) h_ref[i];
+                }
+            } else {
+                std::vector<float> h_t32((size_t) rows * N);
+                ck(cudaMemcpy(h_t32.data(), d_dm_tst.p, h_t32.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H tst32");
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    const float v = h_t32[i];
+                    if (!std::isfinite(v)) ++nonfin;
+                    const double df = (double) v - (double) h_ref[i];
+                    num += df * df;
+                    den += (double) h_ref[i] * (double) h_ref[i];
+                }
+            }
+            const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+            const double lim = row_scale ? 0.25 : 1e-3;
+            std::printf("  FP4 MODE dm16=%d row_scale=%d T=%d E=%d: nonfin=%zu rel_vs_fp32=%.6f\n",
+                        (int) dm16, (int) row_scale, T, E, nonfin, rel);
+            if (nonfin > 0 || !std::isfinite(rel) || rel > lim) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: mode dm16=%d row_scale=%d failed (nonfin=%zu rel=%.6f > %.6f)\n",
+                             (int) dm16, (int) row_scale, nonfin, rel, lim);
+                std::exit(1);
+            }
+        };
+        run_dm_mode(true, false, 17, 16);
+        run_dm_mode(true, false, 65, 16);
+#if !defined(_WIN32)
+        run_dm_mode(false, true, 17, 16);
+        run_dm_mode(true, true, 65, 16);
+#endif
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         run_bench_case(512, 512, s);
         run_bench_case(2048, 512, s);

@@ -35,6 +35,10 @@ bool wanted();
 void set_model_has_input_scale(bool has_scale);
 bool model_has_input_scale();
 
+/// Request/query FP16 `dm` output (DM16) for the next `experts()` call.
+void want_dm_f16(bool on);
+bool dm_f16_used();
+
 /// Quantize x [rows][cols] FP32 (cols a multiple of 64) into `xa` (fused::act_bytes(rows, cols): 80 bytes per 64 values).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 

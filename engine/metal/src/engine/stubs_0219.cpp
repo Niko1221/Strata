@@ -66,5 +66,7 @@ bool Gemm::init(void*, int64_t, std::string&) { return false; }
 namespace fp4_tc {
 void set_model_has_input_scale(bool) {}
 bool model_has_input_scale() { return true; }
+void want_dm_f16(bool) {}
+bool dm_f16_used() { return false; }
 }  // namespace fp4_tc
 }  // namespace strata::prefill

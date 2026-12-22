@@ -15,6 +15,7 @@
 //     using only a single __syncthreads() per K=64 step (~21.2 KB smem, 0 spills).
 #include "strata/prefill/moe_fp4_tc.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -186,10 +187,70 @@ __global__ void quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, 
 #endif
 }
 
+// Optional per-row outer scale (STRATA_PF_FP4_ROW_SCALE=1): 1 warp/row over all cols so g_row is constant across the K-loop.
+// Stores g_row in block 0's outer-scale slot (offset 36) to stay 100% compatible with AB=80 buffer layout.
+__global__ void quant_act_fp4_row_kernel(const float* __restrict__ x, int64_t rows, int cols, uint8_t* __restrict__ xa) {
+#if defined(STRATA_FP4_TC_DEV)
+    const int lane = threadIdx.x & 31;
+    const int sub = lane >> 3;
+    const int j = lane & 7;
+    const int64_t warps_per_blk = (int64_t) (blockDim.x >> 5);
+    const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
+    const int nb = cols / K_STEP;
+    const size_t row_bytes = (size_t) nb * AB;
+
+    for (int64_t r = (int64_t) blockIdx.x * warps_per_blk + (threadIdx.x >> 5); r < rows; r += stride) {
+        const float* xr = x + r * (int64_t) cols;
+        float am_row = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = xr + b * K_STEP;
+            const float r0 = xb[16 * sub + j];
+            const float r1 = xb[16 * sub + 8 + j];
+            const float v0 = isfinite(r0) ? fabsf(r0) : 0.0f;
+            const float v1 = isfinite(r1) ? fabsf(r1) : 0.0f;
+            am_row = fmaxf(am_row, fmaxf(v0, v1));
+        }
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) am_row = fmaxf(am_row, __shfl_xor_sync(0xffffffffu, am_row, o));
+
+        const float g_row = (am_row > 0.0f && isfinite(am_row)) ? (am_row * (1.0f / (6.0f * 448.0f))) : 0.0f;
+        uint8_t* out_row = xa + (size_t) r * row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = xr + b * K_STEP;
+            const float r0 = xb[16 * sub + j];
+            const float r1 = xb[16 * sub + 8 + j];
+            const float v0 = isfinite(r0) ? r0 : 0.0f;
+            const float v1 = isfinite(r1) ? r1 : 0.0f;
+
+            float am_sub = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) am_sub = fmaxf(am_sub, __shfl_xor_sync(0xffffffffu, am_sub, o));
+
+            float s_sub = 0.0f;
+            const float ratio = (g_row > 0.0f && isfinite(g_row)) ? (am_sub / (g_row * 6.0f)) : 0.0f;
+            const uint8_t d_code = encode_ue4m3(isfinite(ratio) ? ratio : 0.0f, s_sub);
+            const float denom = g_row * s_sub;
+            const float inv = (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
+            const float q0 = v0 * inv;
+            const float q1 = v1 * inv;
+
+            uint8_t* out = out_row + (size_t) b * AB;
+            out[lane] = pack_e2m1x2(isfinite(q0) ? q0 : 0.0f, isfinite(q1) ? q1 : 0.0f);
+            if (j == 0) out[32 + sub] = d_code;
+            if (lane == 0) *(float*) (out + 36) = (b == 0) ? g_row : 1.0f;
+        }
+    }
+#else
+    (void) x; (void) rows; (void) cols; (void) xa;
+#endif
+}
+
 // Persistent Blackwell mxf4nvf4 MoE kernel (v4):
 //   - 512 threads (16 warps): wf = warp >> 2 (0..3: 64 weight rows each = 256 rows), wn = warp & 3 (0..3: 16 routed rows each = 64 rows).
 //   - Halves CTA tile count (5 GU tiles, 10 Down tiles) and halves global activation traffic vs WR=128 (~35 KB static smem, 0 spills).
-template <bool GU>
+//   - DM16: coalesced SMEM-staged FP16 (or FP32) down-projection epilogue reusing s_wqs (0 extra SMEM).
+//   - ROW_SCALE: GU-only per-row outer scale g_row hoisted out of the K-loop (0 scalar fmaf per warp per K-step).
+template <bool GU, bool DM16 = false, bool ROW_SCALE = false>
 __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, Tables tb, const uint8_t* __restrict__ act,
                                                        const int32_t* __restrict__ src, uint8_t* __restrict__ out,
                                                        float* __restrict__ dm) {
@@ -275,7 +336,11 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
 
         __syncthreads();
         if (tid < TR) {
-            s_row[tid] = tid < nrows ? (GU ? src[row0 + tid] : (row0 + tid)) : -1;
+            const int sr = tid < nrows ? (GU ? src[row0 + tid] : (row0 + tid)) : -1;
+            s_row[tid] = sr;
+            if constexpr (GU && ROW_SCALE) {
+                s_agb[0][tid] = (sr >= 0) ? *(const float*) (act + (size_t) sr * ACT_ROW_BYTES + 36) : 0.0f;
+            }
             if (tid >= nrows) {
                 s_asc[0][tid] = 0u; s_asc[1][tid] = 0u;
                 s_agb[0][tid] = 0.0f; s_agb[1][tid] = 0.0f;
@@ -299,9 +364,13 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                 const int r = tid - 2 * TR;
                 if (r < nrows) {
                     const uint8_t* ap = act + (size_t) s_row[r] * ACT_ROW_BYTES + (size_t) st * AB;
-                    const uint2 meta = *(const uint2*) (ap + 32);
-                    s_asc[buf][r] = meta.x;
-                    s_agb[buf][r] = __uint_as_float(meta.y);
+                    if constexpr (GU && ROW_SCALE) {
+                        s_asc[buf][r] = *(const uint32_t*) (ap + 32);
+                    } else {
+                        const uint2 meta = *(const uint2*) (ap + 32);
+                        s_asc[buf][r] = meta.x;
+                        s_agb[buf][r] = __uint_as_float(meta.y);
+                    }
                 }
             }
             cp_commit();
@@ -360,10 +429,13 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                 ldsm4(bq, s_aqs[buf] + b_off);
                 const uint32_t sfb0 = s_asc[buf][nb0 + g];
                 const uint32_t sfb1 = on1 ? s_asc[buf][nb0 + 8 + g] : 0u;
-                const float gb00 = s_agb[buf][nb0 + 2 * tig + 0];
-                const float gb01 = s_agb[buf][nb0 + 2 * tig + 1];
-                const float gb10 = on1 ? s_agb[buf][nb0 + 8 + 2 * tig + 0] : 0.0f;
-                const float gb11 = on1 ? s_agb[buf][nb0 + 8 + 2 * tig + 1] : 0.0f;
+                float gb00 = 0.0f, gb01 = 0.0f, gb10 = 0.0f, gb11 = 0.0f;
+                if constexpr (!(GU && ROW_SCALE)) {
+                    gb00 = s_agb[buf][nb0 + 2 * tig + 0];
+                    gb01 = s_agb[buf][nb0 + 2 * tig + 1];
+                    gb10 = on1 ? s_agb[buf][nb0 + 8 + 2 * tig + 0] : 0.0f;
+                    gb11 = on1 ? s_agb[buf][nb0 + 8 + 2 * tig + 1] : 0.0f;
+                }
 
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -371,20 +443,27 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                     ldsm4(a, s_wqs[buf] + a_off + 16 * i * W_STRIDE);
                     const uint32_t sfa = s_wsc[buf][64 * wf + 16 * i + tidx_a];
 
-                    float d0[4] = {};
-                    mma_nvfp4_m16n8k64(d0, a, bq[0], bq[1], sfa, sfb0);
-                    acc[i][0][0] = fmaf(d0[0], gb00, acc[i][0][0]);
-                    acc[i][0][1] = fmaf(d0[1], gb01, acc[i][0][1]);
-                    acc[i][0][2] = fmaf(d0[2], gb00, acc[i][0][2]);
-                    acc[i][0][3] = fmaf(d0[3], gb01, acc[i][0][3]);
+                    if constexpr (GU && ROW_SCALE) {
+                        mma_nvfp4_m16n8k64(acc[i][0], a, bq[0], bq[1], sfa, sfb0);
+                        if (on1) {
+                            mma_nvfp4_m16n8k64(acc[i][1], a, bq[2], bq[3], sfa, sfb1);
+                        }
+                    } else {
+                        float d0[4] = {};
+                        mma_nvfp4_m16n8k64(d0, a, bq[0], bq[1], sfa, sfb0);
+                        acc[i][0][0] = fmaf(d0[0], gb00, acc[i][0][0]);
+                        acc[i][0][1] = fmaf(d0[1], gb01, acc[i][0][1]);
+                        acc[i][0][2] = fmaf(d0[2], gb00, acc[i][0][2]);
+                        acc[i][0][3] = fmaf(d0[3], gb01, acc[i][0][3]);
 
-                    if (on1) {
-                        float d1[4] = {};
-                        mma_nvfp4_m16n8k64(d1, a, bq[2], bq[3], sfa, sfb1);
-                        acc[i][1][0] = fmaf(d1[0], gb10, acc[i][1][0]);
-                        acc[i][1][1] = fmaf(d1[1], gb11, acc[i][1][1]);
-                        acc[i][1][2] = fmaf(d1[2], gb10, acc[i][1][2]);
-                        acc[i][1][3] = fmaf(d1[3], gb11, acc[i][1][3]);
+                        if (on1) {
+                            float d1[4] = {};
+                            mma_nvfp4_m16n8k64(d1, a, bq[2], bq[3], sfa, sfb1);
+                            acc[i][1][0] = fmaf(d1[0], gb10, acc[i][1][0]);
+                            acc[i][1][1] = fmaf(d1[1], gb11, acc[i][1][1]);
+                            acc[i][1][2] = fmaf(d1[2], gb10, acc[i][1][2]);
+                            acc[i][1][3] = fmaf(d1[3], gb11, acc[i][1][3]);
+                        }
                     }
                 }
             }
@@ -404,10 +483,13 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                     if (n == 1 && !on1) break;
 #pragma unroll
                     for (int c = 0; c < 2; ++c) {
+                        const int r_g = nb0 + 8 * n + 2 * tig + c;
+                        const float sg_r = ROW_SCALE ? (s_gate * ((r_g < TR) ? s_agb[0][r_g] : 0.0f)) : s_gate;
+                        const float su_r = ROW_SCALE ? (s_up * ((r_g < TR) ? s_agb[0][r_g] : 0.0f)) : s_up;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            const float gt = acc[i][n][c] * s_gate;
-                            const float up = acc[i][n][2 + c] * s_up;
+                            const float gt = acc[i][n][c] * sg_r;
+                            const float up = acc[i][n][2 + c] * su_r;
                             const float hv = (gt / (1.0f + __expf(-gt))) * up;
                             h_val[n][c][i] = isfinite(hv) ? hv : 0.0f;
                         }
@@ -464,22 +546,54 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                     }
                 }
             }
-        } else if (on0) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        } else {
+            // Coalesced SMEM-staged down epilogue reusing s_wqs (24,576 B >= 16 warps * 8 * 36 * 4 B = 18,432 B).
+            __syncthreads();
+            if (on0) {
+                float* ep_all = reinterpret_cast<float*>(s_wqs);
+                float* ep32 = ep_all + warp * (8 * 36);
+                const int c_lane = lane & 7;
+                const int r_off = lane >> 3;
+                const int col_base = rbase + 64 * wf;
 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
                     if (n == 1 && !on1) break;
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) {
-                            dm[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] =
-                                acc[i][n][q] * s_down;
+                    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                        for (int ii = 0; ii < 2; ++ii) {
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                ep32[(2 * tig + (q & 1)) * 36 + 16 * ii + 8 * (q >> 1) + g] =
+                                    acc[2 * p + ii][n][q] * s_down;
+                            }
                         }
+                        __syncwarp();
+                        const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                        for (int rh = 0; rh < 2; ++rh) {
+                            const int lr = r_off + 4 * rh;
+                            const int r = nb0 + 8 * n + lr;
+                            if (r < nrows) {
+                                const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                                if constexpr (DM16) {
+                                    const __half2 lo = __floats2half2_rn(v4.x, v4.y);
+                                    const __half2 hi = __floats2half2_rn(v4.z, v4.w);
+                                    uint2 pk;
+                                    pk.x = *reinterpret_cast<const uint32_t*>(&lo);
+                                    pk.y = *reinterpret_cast<const uint32_t*>(&hi);
+                                    *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(dm) +
+                                                              (size_t) (row0 + r) * kMoeEmbd + col) = pk;
+                                } else {
+                                    *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                                }
+                            }
+                        }
+                        __syncwarp();
                     }
                 }
             }
+            __syncthreads();
         }
     }
 #else
@@ -491,7 +605,9 @@ struct DevState {
     bool ok = false;
     int sms = 0;
     int occ_gu = 1;
+    int occ_gu_rs = 1;
     int occ_d = 1;
+    int occ_d16 = 1;
 };
 
 const DevState& dev_state() {
@@ -513,17 +629,23 @@ const DevState& dev_state() {
             const int mj = strata::cc_major_of(major);
             const int mn = strata::cc_minor_of(minor);
             if (kShapeOk && mj == 12 && (mn == 0 || mn == 1) && sms > 0) {
-                cudaFuncAttributes attr_gu{}, attr_d{};
-                int o_gu = 0, o_d = 0;
-                if (cudaFuncGetAttributes(&attr_gu, fp4_tc_kernel<true>) == cudaSuccess &&
-                    cudaFuncGetAttributes(&attr_d, fp4_tc_kernel<false>) == cudaSuccess &&
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_gu, fp4_tc_kernel<true>, NT, 0) == cudaSuccess &&
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_d, fp4_tc_kernel<false>, NT, 0) == cudaSuccess &&
-                    o_gu > 0 && o_d > 0) {
+                cudaFuncAttributes attr_gu{}, attr_gu_rs{}, attr_d{}, attr_d16{};
+                int o_gu = 0, o_gu_rs = 0, o_d = 0, o_d16 = 0;
+                if (cudaFuncGetAttributes(&attr_gu, fp4_tc_kernel<true, false, false>) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr_gu_rs, fp4_tc_kernel<true, false, true>) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr_d, fp4_tc_kernel<false, false, false>) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr_d16, fp4_tc_kernel<false, true, false>) == cudaSuccess &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_gu, fp4_tc_kernel<true, false, false>, NT, 0) == cudaSuccess &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_gu_rs, fp4_tc_kernel<true, false, true>, NT, 0) == cudaSuccess &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_d, fp4_tc_kernel<false, false, false>, NT, 0) == cudaSuccess &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o_d16, fp4_tc_kernel<false, true, false>, NT, 0) == cudaSuccess &&
+                    o_gu > 0 && o_gu_rs > 0 && o_d > 0 && o_d16 > 0) {
                     st.ok = true;
                     st.sms = sms;
                     st.occ_gu = o_gu;
+                    st.occ_gu_rs = o_gu_rs;
                     st.occ_d = o_d;
+                    st.occ_d16 = o_d16;
                 } else {
                     (void) cudaGetLastError();
                 }
@@ -537,10 +659,17 @@ const DevState& dev_state() {
     return per[dev];
 }
 
+inline bool row_scale_enabled() {
+    const char* v = std::getenv("STRATA_PF_FP4_ROW_SCALE");
+    return v != nullptr && v[0] == '1';
+}
+
 }  // namespace
 
 namespace {
 bool g_model_has_input_scale = true;
+bool g_dm16_want = false;
+bool g_dm16_used = false;
 }
 
 bool built() { return true; }
@@ -550,6 +679,10 @@ bool available() { return dev_state().ok; }
 void set_model_has_input_scale(bool has_scale) { g_model_has_input_scale = has_scale; }
 
 bool model_has_input_scale() { return g_model_has_input_scale; }
+
+void want_dm_f16(bool on) { g_dm16_want = on; }
+
+bool dm_f16_used() { return g_dm16_used; }
 
 bool wanted() {
     if (!available()) return false;
@@ -582,6 +715,12 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
                      (long long) rows, (long long) cols);
         std::exit(1);
     }
+    if (row_scale_enabled()) {
+        const unsigned grid = (unsigned) ((rows + 7) / 8);
+        quant_act_fp4_row_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, rows, (int) cols, (uint8_t*) xa);
+        ck(cudaGetLastError(), "fp4_tc::quantize_act(row_scale)");
+        return;
+    }
     const int64_t nblk = rows * blocks_per_row;
     // Each warp handles one 64-value block. Large prefill chunks need more than 65535 CTAs in grid.x.
     const unsigned grid = (unsigned) ((nblk + 7) / 8);
@@ -591,6 +730,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 
 void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
              const int32_t* src, void* ha, float* dm, void* stream) {
+    g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevState& d = dev_state();
     if (!d.ok || g.gu_type != T_NVFP4 || g.d_type != T_NVFP4) {
@@ -600,11 +740,24 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables_of(scratch, n_expert);
+    const bool use_rs = row_scale_enabled();
+    const bool use_dm16 = g_dm16_want && (((uintptr_t) dm & 7u) == 0u);
     const int64_t tiles = (n + TR - 1) / TR + (b.e1 - b.e0);
-    const unsigned grid_gu = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (GU_ROWS_N / WR), (int64_t) d.sms * d.occ_gu));
-    const unsigned grid_d = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (D_ROWS_N / WR), (int64_t) d.sms * d.occ_d));
-    fp4_tc_kernel<true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
-    fp4_tc_kernel<false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
+    const unsigned grid_gu = (unsigned) std::max<int64_t>(
+        1, std::min<int64_t>(tiles * (GU_ROWS_N / WR), (int64_t) d.sms * (use_rs ? d.occ_gu_rs : d.occ_gu)));
+    const unsigned grid_d = (unsigned) std::max<int64_t>(
+        1, std::min<int64_t>(tiles * (D_ROWS_N / WR), (int64_t) d.sms * (use_dm16 ? d.occ_d16 : d.occ_d)));
+    if (use_rs) {
+        fp4_tc_kernel<true, false, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
+    } else {
+        fp4_tc_kernel<true, false, false><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
+    }
+    if (use_dm16) {
+        fp4_tc_kernel<false, true, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
+        g_dm16_used = true;
+    } else {
+        fp4_tc_kernel<false, false, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
+    }
     ck(cudaGetLastError(), "fp4_tc::experts");
 }
 
