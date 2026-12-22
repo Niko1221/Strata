@@ -382,10 +382,22 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (!defaults026) {
             t.push_back({"STRATA_KQ_EXPERT_SM60", "1"});
             t.push_back({"STRATA_KQ_DENSE_SM60", "1"});
-            t.push_back({"STRATA_Q8_SM60", "1"});
-            t.push_back({"STRATA_Q8_SM60_EXACT", "1"});
+            t.push_back({"STRATA_Q8_INPLACE", "1"});
+            t.push_back({"STRATA_Q8_INPLACE_MIN_OUT", "128"});
             t.push_back({"STRATA_ATTN_SM60_HFMA2", "1"});
             t.push_back({"STRATA_HGEMM_SM60", "3"});
+            t.push_back({"STRATA_SCORES_DX_HFMA2", "1"});
+            t.push_back({"STRATA_SELECT_SIMT", "3"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+            t.push_back({"STRATA_GR_NORM_FAST", "1"});
+            t.push_back({"STRATA_QSA_ROWS", "1"});
+            t.push_back({"STRATA_ATTN_DAILY", "1"});
+            t.push_back({"STRATA_ARGMAX_ROWS_SM70", "1"});
+            t.push_back({"STRATA_HC_UPMIX", "1"});
+            t.push_back({"STRATA_SH_STREAM", "1"});
+            t.push_back({"STRATA_TSUM", "1"});
+            t.push_back({"STRATA_LFUSE", "1"});
+            t.push_back({"STRATA_DEQUANT_SIDE", "1"});
             t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
             t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
             t.push_back({"STRATA_PF_SG_DOT", "1"});

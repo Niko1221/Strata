@@ -1607,6 +1607,124 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
     }
 }
 
+#if !defined(__HIPCC__)
+// Pascal GP100 (sm_60) HFMA2 tiled scorer (STRATA_SELECT_SIMT=3):
+// Same 32 x 128 tile geometry as block_scores_simt2_kernel, packing pairs of adjacent dims into __half2:
+// - Half the shared memory (16.9 KB vs 33.8 KB), half the LDS.128 loads, 2x native GP100 HFMA2 throughput (18.7 TFLOPS),
+// - 32-dim FP32 flush preserves score precision (0 FP16 overflow).
+template <int QT, int NB>
+__global__ void __launch_bounds__(256, 1) block_scores_simt2_hfma2_kernel(const float* __restrict__ pooled,
+                                                                          const float* __restrict__ q_idx,
+                                                                          const int32_t* __restrict__ steps, int64_t nq,
+                                                                          int64_t max_blocks, int64_t reach,
+                                                                          float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    constexpr int ROWS = QT * IDX_HEADS, RI = ROWS / 16, CJ = NB / 16, QS = ROWS + 4, KS = NB + 4;
+    constexpr int K2 = S2_KC / 2;
+    constexpr int QL = ROWS * S2_KC / 4 / 256, KL = NB * S2_KC / 4 / 256;
+    static_assert(RI % 4 == 0 && CJ % 4 == 0 && QL >= 1 && KL >= 1, "tile");
+    __shared__ __align__(16) __half2 Qs[K2][QS];
+    __shared__ __align__(16) __half2 Ks[K2][KS];
+    const int64_t q0 = (int64_t) blockIdx.y * QT, b0 = (int64_t) blockIdx.x * NB;
+    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
+    if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    float acc[RI][CJ];
+#pragma unroll
+    for (int i = 0; i < RI; ++i)
+#pragma unroll
+        for (int j = 0; j < CJ; ++j) acc[i][j] = 0.0f;
+    float4 qv[QL], kv[KL];
+    auto load = [&](int kc) {
+#pragma unroll
+        for (int i = 0; i < QL; ++i) {
+            const int idx = tid + i * 256, r = idx >> 3, k4 = idx & 7;
+            qv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (q0 + (r >> 2) < nq)
+                qv[i] = __ldg(reinterpret_cast<const float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + kc + k4 * 4));
+        }
+#pragma unroll
+        for (int i = 0; i < KL; ++i) {
+            const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
+            kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + c < reach) kv[i] = __ldg(reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4));
+        }
+    };
+    load(0);
+#pragma unroll 1
+    for (int kc = 0; kc < IDX_DIM; kc += S2_KC) {
+#pragma unroll
+        for (int i = 0; i < QL; ++i) {
+            const int idx = tid + i * 256, r = idx >> 3, k4 = idx & 7;
+            Qs[k4 * 2 + 0][r] = __floats2half2_rn(qv[i].x, qv[i].y);
+            Qs[k4 * 2 + 1][r] = __floats2half2_rn(qv[i].z, qv[i].w);
+        }
+#pragma unroll
+        for (int i = 0; i < KL; ++i) {
+            const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
+            Ks[k4 * 2 + 0][c] = __floats2half2_rn(kv[i].x, kv[i].y);
+            Ks[k4 * 2 + 1][c] = __floats2half2_rn(kv[i].z, kv[i].w);
+        }
+        __syncthreads();
+        if (kc + S2_KC < IDX_DIM) load(kc + S2_KC);
+        __half2 hacc[RI][CJ];
+#pragma unroll
+        for (int i = 0; i < RI; ++i)
+#pragma unroll
+            for (int j = 0; j < CJ; ++j) hacc[i][j] = __float2half2_rn(0.0f);
+#pragma unroll 4
+        for (int k2 = 0; k2 < K2; ++k2) {
+            __half2 qr[RI], kr[CJ];
+#pragma unroll
+            for (int m = 0; m < RI / 4; ++m) {
+                const uint4 a = *reinterpret_cast<const uint4*>(&Qs[k2][ty * RI + 4 * m]);
+                const __half2* ah = reinterpret_cast<const __half2*>(&a);
+                qr[4 * m + 0] = ah[0]; qr[4 * m + 1] = ah[1]; qr[4 * m + 2] = ah[2]; qr[4 * m + 3] = ah[3];
+            }
+#pragma unroll
+            for (int g = 0; g < CJ / 4; ++g) {
+                const uint4 b = *reinterpret_cast<const uint4*>(&Ks[k2][g * 64 + tx * 4]);
+                const __half2* bh = reinterpret_cast<const __half2*>(&b);
+                kr[4 * g + 0] = bh[0]; kr[4 * g + 1] = bh[1]; kr[4 * g + 2] = bh[2]; kr[4 * g + 3] = bh[3];
+            }
+#pragma unroll
+            for (int i = 0; i < RI; ++i)
+#pragma unroll
+                for (int j = 0; j < CJ; ++j) hacc[i][j] = __hfma2(qr[i], kr[j], hacc[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < RI; ++i)
+#pragma unroll
+            for (int j = 0; j < CJ; ++j) {
+                const float2 f = __half22float2(hacc[i][j]);
+                acc[i][j] += f.x + f.y;
+            }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int qi = 0; qi < RI / 4; ++qi) {
+        const int64_t q = q0 + ty * (RI / 4) + qi;
+        if (q >= nq) continue;
+        const int64_t n_bid = steps[q * kStepCount + kStepNBid];
+#pragma unroll
+        for (int j = 0; j < CJ; ++j) {
+            const int64_t b = b0 + (j >> 2) * 64 + tx * 4 + (j & 3);
+            if (b >= n_bid || b >= max_blocks) continue;
+            float sc = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float d = acc[qi * 4 + h][j];
+                sc += d > 0.0f ? d : 0.0f;
+            }
+            out[q * max_blocks + b] = sc;
+        }
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+#endif
+}
+#endif
+
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -3712,6 +3830,106 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
     }
 }
 
+#if !defined(__HIPCC__)
+// Pascal GP100 (sm_60) HFMA2 decode block scorer (STRATA_SCORES_DX_HFMA2, default 1 on sm_60):
+constexpr int DX_HKS = (IDX_DIM / 2) + 4;   // 68 half2 = 272 B (multiple of 16 B, 4 mod 32 banks -> 0 conflicts)
+
+template <int NQ>
+__global__ void __launch_bounds__(DX_T, 3) block_scores_dx_hfma2_kernel(const float* __restrict__ pooled,
+                                                                        const float* __restrict__ q_idx,
+                                                                        const int32_t* __restrict__ steps,
+                                                                        int64_t max_blocks, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    extern __shared__ __align__(16) float dx_hsmem[];
+    __half2* Ks = reinterpret_cast<__half2*>(dx_hsmem);
+    __half2* Qs = Ks + DX_NB * DX_HKS;
+    float* Ds = reinterpret_cast<float*>(Qs + NQ * IDX_HEADS * (IDX_DIM / 2));
+    __shared__ int64_t s_nbid[NQ];
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5;
+    if (t < NQ) s_nbid[t] = steps[t * kStepCount + kStepNBid];
+    __syncthreads();
+    int64_t top = 0;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if (top > max_blocks) top = max_blocks;
+    if ((int64_t) blockIdx.x * DX_NB >= top) return;
+    for (int i = t; i < NQ * IDX_HEADS * (IDX_DIM / 4); i += DX_T) {
+        const float4 f = __ldg(reinterpret_cast<const float4*>(q_idx) + i);
+        Qs[2 * i + 0] = __floats2half2_rn(f.x, f.y);
+        Qs[2 * i + 1] = __floats2half2_rn(f.z, f.w);
+    }
+    const uint4* krow4 = reinterpret_cast<const uint4*>(Ks + lane * DX_HKS);
+    constexpr int PF = DX_NB * (IDX_DIM / 4) / DX_T;
+    float4 pre[PF];
+    const int64_t stride = (int64_t) gridDim.x * DX_NB;
+    auto fetch = [&](int64_t tb) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int idx = t + i * DX_T, row = idx / (IDX_DIM / 4), c4 = idx % (IDX_DIM / 4);
+            pre[i] = tb + row < top ? __ldg(reinterpret_cast<const float4*>(pooled + (tb + row) * IDX_DIM) + c4)
+                                    : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    fetch((int64_t) blockIdx.x * DX_NB);
+    for (int64_t b0 = (int64_t) blockIdx.x * DX_NB; b0 < top; b0 += stride) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int idx = t + i * DX_T, row = idx / (IDX_DIM / 4), c4 = idx % (IDX_DIM / 4);
+            Ks[row * DX_HKS + c4 * 2 + 0] = __floats2half2_rn(pre[i].x, pre[i].y);
+            Ks[row * DX_HKS + c4 * 2 + 1] = __floats2half2_rn(pre[i].z, pre[i].w);
+        }
+        __syncthreads();
+        if (b0 + stride < top) fetch(b0 + stride);
+        float acc[NQ];
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) acc[q] = 0.0f;
+#pragma unroll
+        for (int blk32 = 0; blk32 < 4; ++blk32) {
+            __half2 hacc[NQ];
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) hacc[q] = __float2half2_rn(0.0f);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int idx4 = blk32 * 4 + u;
+                const uint4 kv = krow4[idx4];
+                const __half2* kh = reinterpret_cast<const __half2*>(&kv);
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
+                    const uint4 qv = reinterpret_cast<const uint4*>(Qs + (q * IDX_HEADS + h) * (IDX_DIM / 2))[idx4];
+                    const __half2* qh = reinterpret_cast<const __half2*>(&qv);
+                    hacc[q] = __hfma2(kh[0], qh[0], hacc[q]);
+                    hacc[q] = __hfma2(kh[1], qh[1], hacc[q]);
+                    hacc[q] = __hfma2(kh[2], qh[2], hacc[q]);
+                    hacc[q] = __hfma2(kh[3], qh[3], hacc[q]);
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const float2 f = __half22float2(hacc[q]);
+                acc[q] += f.x + f.y;
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) Ds[(q * IDX_HEADS + h) * DX_NB + lane] = acc[q];
+        __syncthreads();
+        for (int q = h; q < NQ; q += IDX_HEADS) {
+            const int64_t b = b0 + lane;
+            if (b >= s_nbid[q]) continue;
+            float score = 0.0f;
+#pragma unroll
+            for (int hh = 0; hh < IDX_HEADS; ++hh) {
+                const float d = Ds[(q * IDX_HEADS + hh) * DX_NB + lane];
+                score += d > 0.0f ? d : 0.0f;
+            }
+            out[q * max_blocks + b] = score;
+        }
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) max_blocks; (void) out;
+#endif
+}
+#endif
+
 // ---- the decode top-k over several CTAs per query without clusters (any CUDA card; on sm_6x by default under
 // STRATA_SELECT_LONG).  A decode
 // window's 1-5 queries otherwise run one 1,024-thread CTA each (block_topk_wide_kernel past ~135K cells) on one SM
@@ -4511,13 +4729,29 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             // no TF32 tensor cores: the FP32 tiled kernel, opt-in (STRATA_SELECT_SIMT=1): its sum order differs from the
             // warp kernel's, so the default stays the caller's warp kernel and the output bytes stay the same
             // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
+            // STRATA_SELECT_SIMT=3: Pascal GP100 HFMA2 tiled scorer (2x TFLOPS, 32-dim FP32 flush)
             static const int simt = [] {
                 const char* v = std::getenv("STRATA_SELECT_SIMT");
-                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : 0;
             }();
             if (!simt) return false;
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-            if (simt == 2) {
+            if (simt == 3 && dev_cc_val == 60) {
+                static std::atomic<bool> said_hfma2{false};
+                if (!said_hfma2.exchange(true))
+                    std::fprintf(stderr, "qsa select: Pascal GP100 HFMA2 tiled scorer active (STRATA_SELECT_SIMT=3)\n");
+                const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
+                if (grid.y > 65535) return false;
+                strata::dispatch::Stats::get().note("qsa_pf_simt3_hfma2");
+                block_scores_simt2_hfma2_kernel<32, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                    pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks,
+                                                                                        scores);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt3-hfma2): %s\n", cudaGetErrorString(e)); std::exit(1); }
+                return true;
+            }
+            if (simt == 2 || simt == 3) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
                 static const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
                 if (tile != 2) {
@@ -5412,9 +5646,58 @@ static bool scores_dx_device(int& sms) {
 #endif
 }
 
+#if !defined(__HIPCC__)
+static bool scores_dx_hfma2_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_SCORES_DX_HFMA2");
+        if (v != nullptr && *v != '\0') return std::atoi(v);
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            maj == 6 && mnr == 0)
+            return 1;
+        return 0;
+    }();
+    return env > 0;
+}
+#endif
+
 template <int NQ>
 static bool scores_dx_launch(const float* pooled, const float* q_idx, const int32_t* steps, int64_t max_blocks,
                              float* scores, int sms, cudaStream_t st) {
+#if !defined(__HIPCC__)
+    if (scores_dx_hfma2_enabled() && NQ <= 16) {
+        const size_t smem_h = (size_t) (DX_NB * DX_HKS + NQ * IDX_HEADS * (IDX_DIM / 2)) * sizeof(__half2) +
+                              (size_t) (NQ * IDX_HEADS * DX_NB) * sizeof(float);
+        static thread_local int per_sm_h[64][17] = {};
+        int dev_h = 0;
+        cudaGetDevice(&dev_h);
+        int& occ_h = per_sm_h[dev_h & 63][NQ];
+        if (occ_h == 0) {
+            cudaFuncAttributes fa{};
+            const bool fa_ok = cudaFuncGetAttributes(&fa, block_scores_dx_hfma2_kernel<NQ>) == cudaSuccess;
+            const size_t total = smem_h + (fa_ok ? fa.sharedSizeBytes : 0);
+            if (!fa_ok || total > 48 * 1024) {
+                cudaGetLastError();
+                occ_h = -1;
+            } else if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_h, block_scores_dx_hfma2_kernel<NQ>, DX_T, smem_h) !=
+                           cudaSuccess || occ_h < 1) {
+                cudaGetLastError();
+                occ_h = 3;
+            }
+        }
+        if (occ_h > 0) {
+            static std::atomic<bool> said_dx_hfma2{false};
+            if (!said_dx_hfma2.exchange(true))
+                std::fprintf(stderr, "qsa select: Pascal GP100 HFMA2 decode block scorer active (STRATA_SCORES_DX_HFMA2=1)\n");
+            const int64_t tiles = (max_blocks + DX_NB - 1) / DX_NB, want = (int64_t) occ_h * sms;
+            const unsigned grid = (unsigned) (want < tiles ? want : tiles);
+            block_scores_dx_hfma2_kernel<NQ><<<grid, DX_T, smem_h, st>>>(pooled, q_idx, steps, max_blocks, scores);
+            return true;
+        }
+    }
+#endif
     const size_t smem = (size_t) (DX_NB * DX_KS + NQ * IDX_HEADS * IDX_DIM + NQ * IDX_HEADS * DX_NB) * sizeof(float);
     static thread_local int per_sm[64][17] = {};          // CTAs per multiprocessor, by device and NQ (1..8, 16)
     int dev = 0;
