@@ -15,7 +15,7 @@ test('every language covers every interface key and preserves interpolation slot
   for(const [id,source] of Object.entries(english)){
    const translated=catalogs[language][id];assert.equal(typeof translated,'string',`${language}:${id}`);
    assert(translated.trim()||language==='zh'&&['s2376','s2440'].includes(id),`${language}:${id} is empty`);
-   const expected=slots(source).filter(slot=>!(language!=='en'&&language!=='sv'&&id==='s2463'&&slot==='{1}'));
+   const expected=slots(source).filter(slot=>!(language!=='en'&&id==='s2463'&&slot==='{1}'));
    assert.deepEqual(slots(translated),expected,`${language}:${id}`);
   }
  }
@@ -30,6 +30,7 @@ test('language switching translates static and formatted UI without changing sup
   assert.equal(tr('Qwen3.8-Flash-Next'),'Qwen3.8-Flash-Next');assert.equal(tr('/goal'),'/goal');
   assert.equal(tr('unrecognized user content Ω'),'unrecognized user content Ω');assert.equal(tr(42),42);assert.equal(tr(null),null);
   assert(!tr('Since {0}: {1} requests · {2} prompt tokens · {3} output tokens',['12:30',2,2048,100]).includes('{'));
+  if(language==='sv')assert.equal(tr('{0} file{1} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.',[2,'s were']), 'Överhoppade filer: 2. Lägg till upp till 64 textfiler, med totalt 256 KB text. Foton och PDF-filer kan öppnas separat.');
  }
  setTranslationLanguage('en');assert.equal(tr('Privacy &amp; security'),'Privacy & security');
 });
