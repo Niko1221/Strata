@@ -18,6 +18,89 @@ struct VisionImageResult {
     std::vector<float> emb; // [n_tokens, proj_dim] row-major
 };
 
+struct VisionTrace {
+    int grid = 0;
+    int n_patches = 0;
+    int n_embd = 0;
+    int n_layers = 0;
+    int mid_layer = 0;
+    int final_layer = 0;
+    std::vector<float> patch_out;  // [n_patches, n_embd] after patch + pos_embd + pre_ln
+    std::vector<float> layer0_out; // [n_patches, n_embd] after layer 0
+    std::vector<float> mid_out;    // [n_patches, n_embd] after layer n_layers / 2
+    std::vector<float> final_out;  // [n_patches, n_embd] after last layer + post_ln
+    std::vector<float> merged_out; // [n_tokens, merge * merge * n_embd] after pixel-shuffle
+    std::vector<float> proj_out;   // [n_tokens, proj_dim] final projector output
+};
+
+namespace vision_detail {
+
+struct TensorView {
+    const std::uint8_t* data = nullptr;
+    int type = 0;
+    int n_in = 0;
+    int n_out = 0;
+    std::size_t row_bytes = 0;
+};
+
+struct LayerView {
+    const float* ln1_w = nullptr;
+    const float* ln1_b = nullptr;
+    const float* ln2_w = nullptr;
+    const float* ln2_b = nullptr;
+    TensorView q_w;
+    const float* q_b = nullptr;
+    TensorView k_w;
+    const float* k_b = nullptr;
+    TensorView v_w;
+    const float* v_b = nullptr;
+    TensorView out_w;
+    const float* out_b = nullptr;
+    TensorView ffn_up_w;
+    const float* ffn_up_b = nullptr;
+    TensorView ffn_down_w;
+    const float* ffn_down_b = nullptr;
+};
+
+struct ModelView {
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_layers = 0;
+    int n_head = 0;
+    int merge_size = 0;
+    int proj_dim = 0;
+    float eps = 1e-5f;
+    const float* pre_ln_w = nullptr;
+    const float* pre_ln_b = nullptr;
+    const float* post_ln_w = nullptr;
+    const float* post_ln_b = nullptr;
+    TensorView mm0;
+    TensorView mm1;
+    TensorView mm2;
+    const LayerView* layers = nullptr;
+};
+
+struct GpuResult {
+    std::vector<float> layer0_out;
+    std::vector<float> mid_out;
+    std::vector<float> final_out;
+    std::vector<float> merged_out;
+    std::vector<float> proj_out;
+};
+
+struct CudaVisionState;
+struct CudaVisionStateDeleter {
+    void operator()(CudaVisionState* p) const noexcept;
+};
+using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDeleter>;
+
+bool cuda_vision_available() noexcept;
+bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
+                        VisionGpuMode mode, bool capture_trace,
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err);
+
+} // namespace vision_detail
+
 class GlimmerVision {
 public:
     GlimmerVision();
@@ -30,13 +113,30 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
+    // Configure opt-in GPU BF16 execution (default: VisionGpuMode::Off, CPU path unchanged).
+    // Stream2Slot uses ~141 MiB transient VRAM per call (0 MiB held idle).
+    // Resident caches BF16 weights persistently in GlimmerVision::Impl (~3.5 GiB VRAM) until
+    // release_gpu_cache(), mode change, reload, or destruction.
+    void set_gpu_mode(VisionGpuMode mode);
+    void set_gpu_options(bool enabled, bool resident = false);
+    VisionGpuMode gpu_mode() const { return gpu_mode_; }
+    bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
+    bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
+    void release_gpu_cache() noexcept;
+
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
+
+    // Encode with optional per-stage trace capture (never alters arithmetic).
+    bool encode_image_file_traced(const std::string& image_path, VisionImageResult& out,
+                                  VisionTrace* trace, std::string& err) const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;
+    bool gpu_opt_explicit_ = false;
+    VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
     int proj_dim_ = 0;
     int image_size_ = kMuseGlimmerDescriptor.default_image_size;
     int patch_size_ = kMuseGlimmerDescriptor.default_patch_size;

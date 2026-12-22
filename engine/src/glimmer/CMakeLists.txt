@@ -7,7 +7,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_sources hip/glimmer_hip.cu)
   set_source_files_properties(hip/glimmer_hip.cu PROPERTIES LANGUAGE HIP)
 else()
-  set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu)
+  set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu glimmer_vision_cuda.cu)
 endif()
 
 # Single static library compiled once and linked by both `strata-glimmer` (via glimmer_exe_main.cpp)
@@ -26,6 +26,7 @@ if(STRATA_ENABLE_CUDA)
   target_compile_options(strata_glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
   )
+  target_compile_definitions(strata_glimmer PRIVATE STRATA_GLIMMER_VISION_CUDA=1)
 endif()
 set(_strata_glimmer_avx2_default OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64|X64)$"
@@ -106,8 +107,10 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
     glimmer_vision.cpp
+    glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
   )
+  target_compile_definitions(glimmer_unit_tests PRIVATE STRATA_GLIMMER_VISION_CUDA=1)
   strata_utf8_manifest(glimmer_unit_tests)
   target_include_directories(glimmer_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -161,4 +164,25 @@ if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
   endforeach()
   set_tests_properties(glimmer_protocol_test PROPERTIES
     PASS_REGULAR_EXPRESSION "^DONE 16 32 125\\.0 500\\.0 length 7 11 19 0 0 0 0 0\\.0 13 0\r?\n$")
+endif()
+
+if(STRATA_BUILD_TESTS)
+  add_executable(glimmer_vision_ref_test
+    "${CMAKE_SOURCE_DIR}/tests/glimmer_vision_ref_test.cpp"
+    glimmer_vision.cpp
+  )
+  target_include_directories(glimmer_vision_ref_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+  )
+  target_link_libraries(glimmer_vision_ref_test PRIVATE
+    strata_artifact
+    Threads::Threads
+  )
+  if(MSVC)
+    target_compile_options(glimmer_vision_ref_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(glimmer_vision_ref_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME glimmer_vision_ref_test COMMAND glimmer_vision_ref_test)
 endif()

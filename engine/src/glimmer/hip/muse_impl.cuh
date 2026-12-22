@@ -280,7 +280,8 @@ __global__ void k_gemm(const uint8_t* W, size_t row_bytes, int n_in, const float
 }
 
 /// x as int8 with a scale per 32 values, for the dp4a gemv (grid = n / 32 blocks of 32 threads).
-__global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n) {
+/// When xsum is non-null, writes two signed int16 16-element half-sums per group (never merged in FP32).
+__global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n, int16_t* xsum = nullptr) {
     const int c = blockIdx.x;
     float amax = 0.f;
     int nonfinite = 0;
@@ -297,8 +298,19 @@ __global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n) {
     nonfinite = __shfl_sync(0xffffffffu, nonfinite, 0);
     const float d = nonfinite ? NAN : (amax / 127.f);
     if (threadIdx.x == 0) dx[c] = d;
-    for (int i = threadIdx.x; i < 32; i += blockDim.x)
-        q[(size_t) c * 32 + i] = (int8_t) ((!nonfinite && d > 0.f) ? lrintf(x[(size_t) c * 32 + i] * (127.f / amax)) : 0.f);
+    const float inv_scale = (!nonfinite && d > 0.f) ? (127.f / amax) : 0.f;
+    const bool valid_scale = isfinite(inv_scale) && inv_scale > 0.f;
+    int hs = 0;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        const int8_t qv = static_cast<int8_t>(valid_scale ? lrintf(x[(size_t) c * 32 + i] * inv_scale) : 0);
+        q[(size_t) c * 32 + i] = qv;
+        hs += (int) qv;
+    }
+    if (xsum && blockDim.x == 32) {
+        for (int s = 8; s; s >>= 1) hs += __shfl_down_sync(0xffffffffu, hs, s, 16);
+        if (threadIdx.x == 0) xsum[(size_t) c * 2] = static_cast<int16_t>(hs);
+        if (threadIdx.x == 16) xsum[(size_t) c * 2 + 1] = static_cast<int16_t>(hs);
+    }
 }
 
 /// y[o] = W[o] . x for IQ4_XS, the int8 dot (dp4a): one warp per row, eight rows a block, so every lane walks
@@ -1050,8 +1062,10 @@ struct Scratch {
     int iq4rp = 0;
     int8_t* xq = nullptr;     // int8 activation scratch of the dp4a gemv (n_ff values)
     float* dxq = nullptr;
+    int16_t* xsum = nullptr;  // two signed int16 16-element half-sums per 32-element group
     int8_t* xqb = nullptr;    // batched form: xqb_rows rows of n_ff, with their 32-value scales
     float* dxqb = nullptr;
+    int16_t* xsumb = nullptr;
     size_t xqb_rows = 0;
 };
 
@@ -1069,7 +1083,7 @@ bool can_gemv_q(const Scratch& sc, const Tensor& w) {
 /// A projection whose activation is already in sc.xq/sc.dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
 /// the two FFN input projections share one quantization without changing the generic-type fallback.
 void gemv_rows_q(const Scratch& sc, const Tensor& w, float* y) {
-    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xq, sc.dxq, y, 1);
+    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xq, sc.dxq, sc.xsum, y, 1);
     const int n_in = (int) w.shape[0];
     if (w.type == T_IQ4_XS)
         k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, sc.xq,
@@ -1084,7 +1098,7 @@ void gemv_rows_q(const Scratch& sc, const Tensor& w, float* y) {
 void gemv_rows(const Scratch& sc, const Tensor& w, const float* x, float* y) {
     if (can_gemv_q(sc, w)) {
         const int n_in = (int) w.shape[0];
-        k_quant_x<<<n_in / 32, 32>>>(x, sc.xq, sc.dxq, n_in);
+        k_quant_x<<<n_in / 32, 32>>>(x, sc.xq, sc.dxq, n_in, sc.xsum);
         gemv_rows_q(sc, w, y);
         return;
     }
@@ -1150,7 +1164,7 @@ __device__ __forceinline__ void q6_deq_i(const uint8_t* row, int c, int8_t* wv, 
 }
 
 /// x as int8 for many rows (the batched gemm): grid = (rows * n / 32) blocks of 32 threads.
-__global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n) {
+__global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n, int16_t* xsum = nullptr) {
     const size_t c = blockIdx.x;
     float amax = 0.f;
     int nonfinite = 0;
@@ -1166,8 +1180,19 @@ __global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n) {
     amax = __shfl_sync(0xffffffffu, amax, 0);
     nonfinite = __shfl_sync(0xffffffffu, nonfinite, 0);
     if (threadIdx.x == 0) dx[c] = nonfinite ? NAN : (amax / 127.f);
-    for (int i = threadIdx.x; i < 32; i += blockDim.x)
-        q[c * 32 + i] = (int8_t) ((!nonfinite && amax > 0.f) ? lrintf(x[c * 32 + i] * (127.f / amax)) : 0.f);
+    const float inv_scale = (!nonfinite && amax > 0.f) ? (127.f / amax) : 0.f;
+    const bool valid_scale = isfinite(inv_scale) && inv_scale > 0.f;
+    int hs = 0;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        const int8_t qv = static_cast<int8_t>(valid_scale ? lrintf(x[c * 32 + i] * inv_scale) : 0);
+        q[c * 32 + i] = qv;
+        hs += (int) qv;
+    }
+    if (xsum && blockDim.x == 32) {
+        for (int s = 8; s; s >>= 1) hs += __shfl_down_sync(0xffffffffu, hs, s, 16);
+        if (threadIdx.x == 0) xsum[c * 2] = static_cast<int16_t>(hs);
+        if (threadIdx.x == 16) xsum[c * 2 + 1] = static_cast<int16_t>(hs);
+    }
 }
 
 constexpr int kGemmRows = 32;   // output rows a block of the batched dp4a gemm covers
@@ -1265,7 +1290,7 @@ bool can_gemm_q(const Scratch& sc, const Tensor& w, int nt) {
 
 /// The batched form of gemv_rows_q: sc.xqb/sc.dxqb already contain all nt rows of the activation.
 void gemm_rows_q(const Scratch& sc, const Tensor& w, float* y, int nt) {
-    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xqb, sc.dxqb, y, nt);
+    if (w.type == T_Q4_K) return muse_q4_hip(w, sc.xqb, sc.dxqb, sc.xsumb, y, nt);
     const int n_in = (int) w.shape[0];
     const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
     if (w.type == T_IQ4_XS)
@@ -1279,7 +1304,7 @@ void gemm_rows_q(const Scratch& sc, const Tensor& w, float* y, int nt) {
 void gemm_rows(const Scratch& sc, const Tensor& w, const float* x, float* y, int nt) {
     if (can_gemm_q(sc, w, nt)) {
         const int n_in = (int) w.shape[0];
-        k_quant_xb<<<nt * (n_in / 32), 32>>>(x, sc.xqb, sc.dxqb, n_in);
+        k_quant_xb<<<nt * (n_in / 32), 32>>>(x, sc.xqb, sc.dxqb, n_in, sc.xsumb);
         gemm_rows_q(sc, w, y, nt);
         return;
     }
@@ -1843,6 +1868,7 @@ struct State : Scratch {
         gateb = attb = fgb = fub = fhb = nullptr;
         xq = xqb = nullptr;
         dxq = dxqb = nullptr;
+        xsum = xsumb = nullptr;
         xqb_rows = 0;
         btime = false;
         kc.clear();
@@ -1871,7 +1897,7 @@ void init_state(const Model& m, State& s, int batch = 1) {
         throw std::runtime_error("strata-muse: invalid sliding_window metadata");
     }
     const size_t B = (size_t) s.batch;
-    s.owned.reserve((size_t) m.n_layers * 2 + 27);
+    s.owned.reserve((size_t) m.n_layers * 2 + 29);
     auto take = [&](DevBuf buf) -> void* {
         void* raw = buf.get();
         s.owned.push_back(std::move(buf));
@@ -1903,8 +1929,10 @@ void init_state(const Model& m, State& s, int batch = 1) {
     s.fhb = dallocf(B * FF);
     s.xq = static_cast<int8_t*>(take(dev_alloc_bytes((size_t) m.n_ff, false)));
     s.dxq = static_cast<float*>(take(dev_alloc_bytes((size_t) (m.n_ff / 32) * 4, false)));
+    s.xsum = static_cast<int16_t*>(take(dev_alloc_bytes((size_t) (m.n_ff / 32) * 2 * sizeof(int16_t), false)));
     s.xqb = static_cast<int8_t*>(take(dev_alloc_bytes(B * (size_t) m.n_ff, false)));
     s.dxqb = static_cast<float*>(take(dev_alloc_bytes(B * (size_t) (m.n_ff / 32) * 4, false)));
+    s.xsumb = static_cast<int16_t*>(take(dev_alloc_bytes(B * (size_t) (m.n_ff / 32) * 2 * sizeof(int16_t), false)));
     s.xqb_rows = B;
     s.kc.reserve((size_t) m.n_layers);
     s.vc.reserve((size_t) m.n_layers);
@@ -2062,7 +2090,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
         const int nq = can_gemv_q(s, wq) + can_gemv_q(s, wk) + can_gemv_q(s, wv) + can_gemv_q(s, wg);
         if (nq >= 2) {
-            k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N);
+            k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N, s.xsum);
             auto proj = [&](const Tensor& w, float* y) {
                 if (can_gemv_q(s, w)) gemv_rows_q(s, w, y);
                 else gemv(m, s, w, s.h, y);
@@ -2164,7 +2192,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             };
             Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
             const bool pair_q = can_gemv_q(s, wfg) && can_gemv_q(s, wfu);
-            if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N);
+            if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, s.xq, s.dxq, N, s.xsum);
             gv("ffn_gate.weight", wfg, s.h, s.fg, pair_q);
             gv("ffn_up.weight", wfu, s.h, s.fu, pair_q);
             k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
@@ -2292,7 +2320,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
         const int nq = can_gemm_q(s, wq, n) + can_gemm_q(s, wk, n) + can_gemm_q(s, wv, n) + can_gemm_q(s, wg, n);
         if (nq >= 2) {
-            k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N);
+            k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N, s.xsumb);
             auto proj = [&](const Tensor& w, float* y) {
                 if (can_gemm_q(s, w, n)) gemm_rows_q(s, w, y, n);
                 else gemm_rows(s, w, s.hb, y, n);
@@ -2373,7 +2401,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         };
         Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
         const bool pair_q = can_gemm_q(s, wfg, n) && can_gemm_q(s, wfu, n);
-        if (pair_q) k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N);
+        if (pair_q) k_quant_xb<<<n * (N / 32), 32>>>(s.hb, s.xqb, s.dxqb, N, s.xsumb);
         gv("ffn_gate.weight", wfg, s.hb, s.fgb, pair_q);
         gv("ffn_up.weight", wfu, s.hb, s.fub, pair_q);
         k_swiglu<<<(n * FF + B - 1) / B, B>>>(s.fgb, s.fub, s.fhb, n * FF);
@@ -2397,6 +2425,52 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
     }
     CK(cudaDeviceSynchronize());
     s.pos += n;
+}
+
+// Exact lossless on-GPU greedy argmax reduction for penalty-free greedy paths.
+// Preserves std::max_element lowest-index tie-breaking (including -0.0f == +0.0f)
+// and propagates any NaN / +/-Inf entry in a row via nonfinite != 0.
+struct GreedyRow {
+    float score;
+    int id;
+    int nonfinite;
+};
+
+__host__ __device__ __forceinline__ GreedyRow greedy_merge(GreedyRow a, GreedyRow b) {
+    if (a.nonfinite | b.nonfinite) return {0.f, -1, 1};
+    if (a.id < 0) return b;
+    if (b.id < 0) return a;
+    if (b.score > a.score || (b.score == a.score && b.id < a.id)) return b;
+    return a;
+}
+
+constexpr int kGreedyChunks = 32;
+
+template <bool First>
+__global__ void k_greedy_argmax(const float* scores, const GreedyRow* parts,
+                                GreedyRow* out, int limit) {
+    constexpr int Threads = 256;
+    __shared__ GreedyRow sh[Threads];
+    const int t = threadIdx.x;
+    const int row = blockIdx.y;
+    GreedyRow best{0.f, -1, 0};
+    for (int i = blockIdx.x * Threads + t; i < limit; i += gridDim.x * Threads) {
+        GreedyRow v;
+        if constexpr (First) {
+            const float x = scores[(size_t) row * limit + i];
+            v = isfinite(x) ? GreedyRow{x, i, 0} : GreedyRow{0.f, -1, 1};
+        } else {
+            v = parts[(size_t) row * limit + i];
+        }
+        best = greedy_merge(best, v);
+    }
+    sh[t] = best;
+    __syncthreads();
+    for (int step = Threads / 2; step > 0; step >>= 1) {
+        if (t < step) sh[t] = greedy_merge(sh[t], sh[t + step]);
+        __syncthreads();
+    }
+    if (t == 0) out[(size_t) row * gridDim.x + blockIdx.x] = sh[0];
 }
 
 std::vector<int> parse_ids(const std::string& s) {

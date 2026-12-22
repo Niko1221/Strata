@@ -69,6 +69,19 @@ __device__ __forceinline__ void decode_k4_scale_min(const uint8_t* sc, int b, fl
     }
 }
 
+__device__ __forceinline__ void decode_k4_scale_min_u32(uint32_t sc0, uint32_t sc1, uint32_t sc2,
+                                                        int b, float& s, float& m) {
+    const uint32_t sh = static_cast<uint32_t>(b & 3) * 8u;
+    if (b < 4) {
+        s = static_cast<float>((sc0 >> sh) & 63u);
+        m = static_cast<float>((sc1 >> sh) & 63u);
+    } else {
+        const uint32_t b2 = (sc2 >> sh) & 0xFFu;
+        s = static_cast<float>((b2 & 0x0Fu) | (((sc0 >> (sh + 6u)) & 0x03u) << 4));
+        m = static_cast<float>((b2 >> 4) | (((sc1 >> (sh + 6u)) & 0x03u) << 4));
+    }
+}
+
 __device__ __forceinline__ uint8_t ksigns_iq2xs(uint32_t k) {
     return static_cast<uint8_t>(k | ((static_cast<uint32_t>(__popc(k)) & 1u) << 7));
 }

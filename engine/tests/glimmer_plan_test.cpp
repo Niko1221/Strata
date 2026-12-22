@@ -18,6 +18,7 @@ using strata::glimmer::GlimmerTensorContract;
 using strata::glimmer::HipOptions;
 using strata::glimmer::KvMode;
 using strata::glimmer::PlanCheck;
+using strata::glimmer::VisionGpuMode;
 using strata::glimmer::image_placeholder_error;
 using strata::glimmer::kMuseGlimmerDescriptor;
 using strata::glimmer::parse_env_bool;
@@ -227,6 +228,7 @@ static void check_batch_policy() {
 static void check_launch_and_hip_options() {
     GlimmerLaunchConfig cfg;
     cfg.target_gguf = "Muse-Glimmer-1.5-30B.gguf";
+    assert(cfg.vision_gpu == false);
     assert(static_cast<bool>(validate_launch_config(cfg)));
 
 #if __cplusplus >= 202002L
@@ -388,6 +390,14 @@ static void check_env_flags() {
         assert(defaults.pf_q8_q8tile == true);
         assert(defaults.pf_kvq_q8tile == true);
         assert(defaults.pf_q8tile == true);
+        assert(defaults.vision_gpu == false);
+        assert(defaults.vision_gpu_resident == false);
+        assert(defaults.vision_gpu_mode() == VisionGpuMode::Off);
+        assert(defaults.swa_ring_tight == false);
+        assert(defaults.tc16_q4k_gm == false);
+        assert(defaults.kvq_fuse_s2_gate == false);
+        assert(defaults.kvq_tc_split == false);
+        assert(defaults.batch_sync_consolidate == false);
     }
     {
         const EnvEntry overrides[] = {
@@ -401,9 +411,16 @@ static void check_env_flags() {
             {"GLIMMER_PF_Q8_Q8TILE", "0"},
             {"GLIMMER_PF_KVQ_Q8TILE", "false"},
             {"GLIMMER_PF_Q8TILE", "off"},
+            {"GLIMMER_VISION_GPU", "1"},
+            {"GLIMMER_VISION_GPU_RESIDENT", "true"},
+            {"GLIMMER_SWA_RING_TIGHT", "1"},
+            {"GLIMMER_TC16_Q4K_GM", "true"},
+            {"GLIMMER_KVQ_FUSE_S2_GATE", "on"},
+            {"GLIMMER_KVQ_TC_SPLIT", "1"},
+            {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "1"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 10));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 17));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == true);
         assert(flags.fuse_q8_epi == false);
@@ -414,6 +431,14 @@ static void check_env_flags() {
         assert(flags.pf_q8_q8tile == false);
         assert(flags.pf_kvq_q8tile == false);
         assert(flags.pf_q8tile == false);
+        assert(flags.vision_gpu == true);
+        assert(flags.vision_gpu_resident == true);
+        assert(flags.vision_gpu_mode() == VisionGpuMode::Resident);
+        assert(flags.swa_ring_tight == true);
+        assert(flags.tc16_q4k_gm == true);
+        assert(flags.kvq_fuse_s2_gate == true);
+        assert(flags.kvq_tc_split == true);
+        assert(flags.batch_sync_consolidate == true);
     }
     {
         const EnvEntry mixed[] = {
@@ -424,9 +449,10 @@ static void check_env_flags() {
             {"GLIMMER_PROFILE", "on"},
             {"GLIMMER_LOW_VRAM", "0"},
             {"GLIMMER_TC16_BM", "64"},
+            {"GLIMMER_KVQ_TC_SPLIT", "0"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 7));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 8));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == false);
         assert(flags.fuse_q8_epi == false);
@@ -437,6 +463,26 @@ static void check_env_flags() {
         assert(flags.pf_q8_q8tile == true);
         assert(flags.pf_kvq_q8tile == true);
         assert(flags.pf_q8tile == true);
+        assert(flags.vision_gpu == false);
+        assert(flags.vision_gpu_resident == false);
+        assert(flags.vision_gpu_mode() == VisionGpuMode::Off);
+        assert(flags.swa_ring_tight == false);
+        assert(flags.tc16_q4k_gm == false);
+        assert(flags.kvq_fuse_s2_gate == false);
+        assert(flags.kvq_tc_split == false);
+        assert(flags.batch_sync_consolidate == false);
+    }
+    // Verify VisionGpuMode matrix (vision_gpu=false always stays Off even if resident=true).
+    {
+        GlimmerRuntimeFlags f;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Off);
+        f.vision_gpu_resident = true;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Off);
+        f.vision_gpu = true;
+        f.vision_gpu_resident = false;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Stream2Slot);
+        f.vision_gpu_resident = true;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Resident);
     }
 }
 

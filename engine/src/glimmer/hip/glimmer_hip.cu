@@ -21,24 +21,64 @@ static cudaError_t query_mem_info(size_t* free_b, size_t* total_b) {
 #endif
 }
 
+static VerifiedPrefix verify_prefix_greedy(const std::vector<int>& ids, const GreedyRow* rows,
+                                           int n_rows, int eos, int eot = -1) {
+    VerifiedPrefix result;
+    for (size_t i = 1; i < ids.size(); ++i) {
+        if (static_cast<int>(i - 1) >= n_rows) break;
+        const GreedyRow& r = rows[i - 1];
+        if (r.nonfinite || r.id < 0) break;
+        if (r.id != ids[i]) {
+            result.pending = r.id;
+            break;
+        }
+        ++result.keep;
+        if ((eos >= 0 && r.id == eos) || (eot >= 0 && r.id == eot)) break;
+    }
+    return result;
+}
+
 // Commit the anchor and only the longest draft prefix matching the target.
 // forward_batch leaves the residuals for all rows in xb. Rejecting a suffix
 // rewinds both rings logically. Their extra rows protect the accepted window.
 struct Verify {
     int limit = 0, proposed = 0, accepted = 0, written = 0, pending = -1;
     DevBuf rows_buf;
+    DevBuf greedy_parts;
+    DevBuf greedy_out;
     std::vector<float> scores;
+    std::vector<GreedyRow> greedy_host;
 
     Verify() = default;
     Verify(const Verify&) = delete;
     Verify& operator=(const Verify&) = delete;
     ~Verify() = default;
 
+    void init_greedy(int max_rows) {
+        const int cap = std::max(1, max_rows);
+        greedy_parts = dev_alloc_bytes(static_cast<size_t>(cap) * kGreedyChunks * sizeof(GreedyRow), false);
+        greedy_out = dev_alloc_bytes(static_cast<size_t>(cap) * sizeof(GreedyRow), false);
+        greedy_host.resize(static_cast<size_t>(cap));
+    }
+
     void init(const Model& m, int n) {
         rows_buf.reset();
         limit = n;
         scores.resize((size_t)(limit + 1) * m.n_vocab);
         rows_buf = dalloc_buf(scores.size());
+        init_greedy(limit + 1);
+    }
+
+    GreedyRow argmax_rows(const float* rows, int n, int vocab) {
+        if (static_cast<size_t>(n) > greedy_host.size()) init_greedy(n);
+        k_greedy_argmax<true><<<dim3(kGreedyChunks, n), 256>>>(
+            rows, nullptr, greedy_parts.as<GreedyRow>(), vocab);
+        k_greedy_argmax<false><<<dim3(1, n), 256>>>(
+            nullptr, greedy_parts.as<GreedyRow>(), greedy_out.as<GreedyRow>(), kGreedyChunks);
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(greedy_host.data(), greedy_out.as<GreedyRow>(),
+                      static_cast<size_t>(n) * sizeof(GreedyRow), cudaMemcpyDeviceToHost));
+        return greedy_host[0];
     }
 
     std::vector<int> step(const Model& m, State& s, DFlash& draft, int anchor, int remaining,
@@ -55,8 +95,15 @@ struct Verify {
         gemm_rows(s, m.W("output.weight"), s.hb, rows, n);
         k_scale<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.softcap);
-        CK(cudaMemcpy(scores.data(), rows, (size_t)n*vocab*sizeof(float), cudaMemcpyDeviceToHost));
-        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos, eot);
+        VerifiedPrefix result;
+        if (!sampling.needs_logits()) {
+            // Exact lossless greedy path: 12 B/row D2H (192 B at n=16) vs 4*n*vocab B.
+            argmax_rows(rows, n, vocab);
+            result = verify_prefix_greedy(ids, greedy_host.data(), n, eos, eot);
+        } else {
+            CK(cudaMemcpy(scores.data(), rows, (size_t)n*vocab*sizeof(float), cudaMemcpyDeviceToHost));
+            result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos, eot);
+        }
         const int keep = result.keep;
         pending = result.pending;
         written = pos + n;
@@ -371,13 +418,22 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     while (int(result.size()) < limit) {
         int id = pending;
         if (id < 0) {
-            CK(cudaMemcpy(logits.data(), s.logits, logits.size()*sizeof(float), cudaMemcpyDeviceToHost));
-            for (float value : logits)
-                if (!std::isfinite(value)) {
+            if (!sampling.needs_logits()) {
+                const GreedyRow gr = p.verify.argmax_rows(s.logits, 1, (int)m.n_vocab);
+                if (gr.nonfinite || gr.id < 0) {
                     invalidate_cache();
                     throw std::runtime_error("nonfinite target logits");
                 }
-            id = sample(logits, sampling, history, rng);
+                id = gr.id;
+            } else {
+                CK(cudaMemcpy(logits.data(), s.logits, logits.size()*sizeof(float), cudaMemcpyDeviceToHost));
+                for (float value : logits)
+                    if (!std::isfinite(value)) {
+                        invalidate_cache();
+                        throw std::runtime_error("nonfinite target logits");
+                    }
+                id = sample(logits, sampling, history, rng);
+            }
         }
         ++stats.rounds;
         const bool anchor_stop = !opts.ignore_eos && (id == p.cfg.eos_id || id == p.cfg.eot_id);

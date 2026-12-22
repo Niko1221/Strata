@@ -30,12 +30,13 @@ __device__ __forceinline__ float2 muse_q4_scale(const uint8_t* b, int j) {
 // the weight registers across short verification batches.
 template<int Tokens>
 __global__ void k_muse_q4_wave(const uint8_t* w, size_t stride, int ni, const int8_t* x,
-                               const float* dx, float* y, int no, int nt) {
+                               const float* dx, float* y, int no, int nt,
+                               const int16_t* xsum = nullptr) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= no) return;
     const int t0 = blockIdx.y * Tokens;
     const int lane = threadIdx.x & 31;
-    const int j = lane & 6, offset = 16 * (lane & 1);
+    const int j = lane & 6, half = lane & 1, offset = 16 * half;
     float acc[Tokens] = {};
     for (int k = lane / 8; k < ni / 256; k += 4) {
         const uint8_t* b = w + (size_t) row * stride + 144 * k;
@@ -51,9 +52,13 @@ __global__ void k_muse_q4_wave(const uint8_t* w, size_t stride, int ni, const in
                 if (t0 + t >= nt) break;
                 const size_t g = (size_t) (t0 + t) * (ni / 32) + k * 8 + j + h;
                 const int4 v = *reinterpret_cast<const int4*>(x + g * 32 + offset);
-                constexpr int ones = 0x01010101;
                 const int dot = __dp4a(a, v.x, __dp4a(c, v.y, 0)) + __dp4a(d, v.z, __dp4a(e, v.w, 0));
-                const int sum = __dp4a(ones, v.x, __dp4a(ones, v.y, 0)) + __dp4a(ones, v.z, __dp4a(ones, v.w, 0));
+                // Keep each 16-element signed int16 half-sum separate through FP32 affine correction.
+                // Null xsum fallback supports callers that pass only (x, dx) (e.g. unupdated graph capture).
+                const int sum = xsum
+                    ? static_cast<int>(xsum[g * 2 + half])
+                    : (__dp4a(0x01010101, v.x, __dp4a(0x01010101, v.y, 0)) +
+                       __dp4a(0x01010101, v.z, __dp4a(0x01010101, v.w, 0)));
                 acc[t] += dx[g] * (dm.x * dot - dm.y * sum);
             }
         }
@@ -69,7 +74,7 @@ __global__ void k_muse_q4_wave(const uint8_t* w, size_t stride, int ni, const in
 // token in LDS. Each thread computes a 2 x 4 tile. The column-major LDS
 // layout gives adjacent lanes adjacent weight rows and broadcasts X.
 __global__ void k_muse_q4_prompt(const uint8_t* w, size_t stride, int ni, const int8_t* x,
-                                 const float* dx, float* y, int no, int nt) {
+                                 const float* dx, const int16_t* xsum, float* y, int no, int nt) {
     __shared__ int qw[8][8][32], qx[8][8][32];
     __shared__ float2 dm[8][32], xs[8][32];
     const int id = threadIdx.x, r0 = blockIdx.x * 32, t0 = blockIdx.y * 32;
@@ -85,13 +90,13 @@ __global__ void k_muse_q4_prompt(const uint8_t* w, size_t stride, int ni, const 
             const int j = 2 * pair + h;
             const size_t g = (size_t) min(t0 + slot, nt - 1) * (ni / 32) + k * 8 + j;
             const int* v = reinterpret_cast<const int*>(x + g * 32);
-            int sum = 0;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 qw[j][i][slot] = (qs[i] >> (4 * h)) & 0x0f0f0f0f;
                 qx[j][i][slot] = v[i];
-                sum = __dp4a(0x01010101, v[i], sum);
             }
+            // Exact integer sum of the two signed int16 16-element halves (range [-4096, 4064]).
+            const int sum = static_cast<int>(xsum[g * 2]) + static_cast<int>(xsum[g * 2 + 1]);
             dm[j][slot] = muse_q4_scale(b, j);
             xs[j][slot] = make_float2(dx[g], dx[g] * sum);
         }
@@ -128,23 +133,24 @@ __global__ void k_muse_q4_prompt(const uint8_t* w, size_t stride, int ni, const 
 }
 #endif
 
-void muse_q4_hip(const Tensor& w, const int8_t* x, const float* dx, float* y, int nt) {
+void muse_q4_hip(const Tensor& w, const int8_t* x, const float* dx, const int16_t* xsum, float* y, int nt) {
 #ifdef __HIPCC__
+    if (!xsum) throw std::logic_error("muse_q4_hip requires precomputed 16-element activation half-sums");
     const int ni = (int) w.shape[0], no = (int) w.shape[1];
     if (nt <= 16) {
         const dim3 grid((no + 3) / 4, (nt + 3) / 4);
         if (nt == 1)
-            k_muse_q4_wave<1><<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, y, no, nt);
+            k_muse_q4_wave<1><<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, y, no, nt, xsum);
         else
-            k_muse_q4_wave<4><<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, y, no, nt);
+            k_muse_q4_wave<4><<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, y, no, nt, xsum);
     } else {
         const dim3 grid((no + 31) / 32, (nt + 31) / 32);
-        k_muse_q4_prompt<<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, y, no, nt);
+        k_muse_q4_prompt<<<grid, 128>>>(w.d, w.row_bytes, ni, x, dx, xsum, y, no, nt);
     }
     CK(cudaGetLastError());
 #else
     // Unreachable: muse_q4_hip_enabled() always returns false on CUDA.
-    (void) w; (void) x; (void) dx; (void) y; (void) nt;
+    (void) w; (void) x; (void) dx; (void) xsum; (void) y; (void) nt;
     std::abort();
 #endif
 }

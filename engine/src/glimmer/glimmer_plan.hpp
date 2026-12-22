@@ -8,6 +8,8 @@ namespace strata::glimmer {
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 
+enum class VisionGpuMode { Off, Stream2Slot, Resident };
+
 struct HipOptions {
     int hot_layers = -1;
     int slots = 4;
@@ -32,6 +34,7 @@ struct GlimmerLaunchConfig {
     int split_layer = 0;
     int max_batch = 1;
     HipOptions hip{};
+    bool vision_gpu = false;
 };
 
 struct GlimmerTensorContract {
@@ -269,6 +272,18 @@ struct GlimmerRuntimeFlags {
     bool pf_q8_q8tile = true;
     bool pf_kvq_q8tile = true;
     bool pf_q8tile = true;
+    bool vision_gpu = false;          // opt-in CUDA BF16 ViT path (default off: CPU path unchanged; 2-slot ~141 MiB transient streaming)
+    bool vision_gpu_resident = false; // opt-in persistent ~3.5 GiB VRAM residency in GlimmerVision::Impl (only when vision_gpu is true)
+    bool swa_ring_tight = false;      // opt-in right-sized SWA KV ring (default off)
+    bool tc16_q4k_gm = false;         // opt-in exact group-major Q4_K TC16 metadata (default off)
+    bool kvq_fuse_s2_gate = false;    // opt-in exact fused Q4_0/Q5_0 S2+gate (default off)
+    bool kvq_tc_split = false;        // opt-in Tensor Core mma.sync.m16n8k16 Split-KV S1 for Q4_0/Q5_0 (default off)
+    bool batch_sync_consolidate = false; // opt-in sampled-batch host-sync consolidation (default off)
+
+    constexpr VisionGpuMode vision_gpu_mode() const noexcept {
+        if (!vision_gpu) return VisionGpuMode::Off;
+        return vision_gpu_resident ? VisionGpuMode::Resident : VisionGpuMode::Stream2Slot;
+    }
 
     template <typename Lookup>
     static GlimmerRuntimeFlags from_lookup(Lookup&& lookup) {
@@ -283,6 +298,13 @@ struct GlimmerRuntimeFlags {
         flags.pf_q8_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8_Q8TILE"), true);
         flags.pf_kvq_q8tile = parse_env_bool(lookup("GLIMMER_PF_KVQ_Q8TILE"), true);
         flags.pf_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8TILE"), true);
+        flags.vision_gpu = parse_env_bool(lookup("GLIMMER_VISION_GPU"), false);
+        flags.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
+        flags.swa_ring_tight = parse_env_bool(lookup("GLIMMER_SWA_RING_TIGHT"), false);
+        flags.tc16_q4k_gm = parse_env_bool(lookup("GLIMMER_TC16_Q4K_GM"), false);
+        flags.kvq_fuse_s2_gate = parse_env_bool(lookup("GLIMMER_KVQ_FUSE_S2_GATE"), false);
+        flags.kvq_tc_split = parse_env_bool(lookup("GLIMMER_KVQ_TC_SPLIT"), false);
+        flags.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         return flags;
     }
 };
