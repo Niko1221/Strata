@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "strata/kernels/research_opt_primitives.cuh"
 
 namespace strata::kernels {
 

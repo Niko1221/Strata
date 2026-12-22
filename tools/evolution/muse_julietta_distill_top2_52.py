@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shutil
 import struct
 import time
@@ -409,7 +410,12 @@ def main() -> None:
                     "val_rel_l2_before": round(val_b, 5),
                     "val_rel_l2_after": round(val_a, 5),
                 }
-                state_path.write_text(json.dumps({"top_k": args.top_k, "layers": done_layers}, indent=2), encoding="utf-8")
+                tmp_state = state_path.with_suffix(state_path.suffix + ".tmp")
+                with tmp_state.open("w", encoding="utf-8") as sf:
+                    sf.write(json.dumps({"top_k": args.top_k, "layers": done_layers}, indent=2))
+                    sf.flush()
+                    os.fsync(sf.fileno())
+                os.replace(tmp_state, state_path)
                 if l in (0, 12, 25, 26, 38, 51) or l % 10 == 0:
                     LOG.info("Layer %2d | Top-%d train rel_L2: %.4f -> %.4f | val rel_L2: %.4f -> %.4f",
                              l, args.top_k, rel_b, rel_a, val_b, val_a)

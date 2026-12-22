@@ -35,6 +35,8 @@
 #include "muse_split.hpp"
 #include "muse_history.hpp"
 #include "muse_draft.cuh"
+#include "muse_dflash2_mtp.cuh"
+#include "muse_logit_corr.cuh"
 #include "muse_qk.cuh"
 #include "muse_fused_ops.cuh"
 #include "muse_attention.cuh"
@@ -314,6 +316,16 @@ size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const Placemen
             cost[size_t(i)] += bytes;
         }
     }
+    // Preserve headroom for wide prefill scratch (64/128 rows) so GPU 0 never
+    // drops from 64-row TC32 prefill down to 8 rows just to pack 1 extra layer.
+    const int req_rows = requested_prefill_rows();
+    if (req_rows > int(Runner::kDefaultPrefillRows)) {
+        const uint64_t prefill_headroom = uint64_t(req_rows) * (1ull << 20);
+        if (left > prefill_headroom && right > prefill_headroom) {
+            left -= prefill_headroom;
+            right -= prefill_headroom;
+        }
+    }
     // Give a requested wide graph room for activation buffers, QSA scores
     // and the verification head. Prefer a nearby cut over a silent drop
     // to eight rows. Never cause a spill when no wide split fits.
@@ -483,9 +495,13 @@ public:
         if (const char* tk = std::getenv("STRATA_MUSE_TOP_K"); tk && *tk) {
             const int v = std::atoi(tk);
             if (v >= 1 && v < int(g.n_expert)) top_k_ = v;
+        } else if (g.n_expert == 4 && g.n_expert_used >= 1 && g.n_expert_used < g.n_expert) {
+            // Native baked sparse MoE-4 GGUF (e.g., Julietta Top-2 distilled GGUF):
+            // activate GPU Top-K fast path (batch prefill + DSV4.1-1214 n-gram verify + fast decode) automatically.
+            top_k_ = int(g.n_expert_used);
         }
         if (top_k_ > 0)
-            std::fprintf(stderr, "CUDA %d Muse opt-in sparse MoE Top-%d/%lld active\n",
+            std::fprintf(stderr, "CUDA %d Muse sparse MoE Top-%d/%lld active\n",
                          dev_, top_k_, (long long) g.n_expert);
         const char* router_file = (top_k_ > 0) ? std::getenv("STRATA_MUSE_ROUTER_FILE") : nullptr;
         std::vector<float> jt_router_all;
@@ -504,12 +520,21 @@ public:
             rf.read(reinterpret_cast<char*>(jt_router_all.data()), std::streamsize(elems * sizeof(float)));
             if (!rf) throw std::runtime_error("Truncated MGSR0001 weights in STRATA_MUSE_ROUTER_FILE");
             jt_router_loaded_ = true;
+            jt_router_apply_mix_ = true;
             cuda_check(cudaHostAlloc(&jt_route_idx_, 4 * sizeof(int), cudaHostAllocMapped), "jt_route_idx");
             cuda_check(cudaHostAlloc(&jt_route_w_, 4 * sizeof(float), cudaHostAllocMapped), "jt_route_w");
             cuda_check(cudaHostGetDevicePointer(&jt_route_idx_dev_, jt_route_idx_, 0), "jt_route_idx_dev");
             cuda_check(cudaHostGetDevicePointer(&jt_route_w_dev_, jt_route_w_, 0), "jt_route_w_dev");
             std::fprintf(stderr, "CUDA %d Muse Julietta 52L sparse router loaded: %s (Top-%d)\n",
                          dev_, router_file, top_k_);
+        } else if (top_k_ > 0 && g.n_expert == 4 && g.n_expert_used < g.n_expert) {
+            jt_router_loaded_ = true;
+            jt_router_apply_mix_ = false;  // baked GGUF router weights already incorporate routing mix
+            cuda_check(cudaHostAlloc(&jt_route_idx_, 4 * sizeof(int), cudaHostAllocMapped), "jt_route_idx");
+            cuda_check(cudaHostAlloc(&jt_route_w_, 4 * sizeof(float), cudaHostAllocMapped), "jt_route_w");
+            cuda_check(cudaHostGetDevicePointer(&jt_route_idx_dev_, jt_route_idx_, 0), "jt_route_idx_dev");
+            cuda_check(cudaHostGetDevicePointer(&jt_route_w_dev_, jt_route_w_, 0), "jt_route_w_dev");
+            std::fprintf(stderr, "CUDA %d Muse native baked Top-%d GGUF GPU router active\n", dev_, top_k_);
         }
         std::ifstream down_ov_f;
         uint32_t down_ov_layer_bytes = 0;
@@ -535,6 +560,29 @@ public:
         if (!first_) emb_ = make_tiered(w, "token_embd.weight", V, N);
         if (last_ == g.n_layers) out_ = make_tiered(w, "output.weight", V, N);
         if (last_ == g.n_layers) out_norm_ = upload_vec(w, "output_norm.weight", N);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (last_ == g.n_layers) {
+            if (const char* df_path = std::getenv("STRATA_MUSE_DFLASH2_FILE"); df_path && *df_path) {
+                std::string df_err;
+                if (!dflash2::load_mgdf(df_path, int(N), dflash2_, df_err))
+                    throw std::runtime_error("STRATA_MUSE_DFLASH2_FILE: " + df_err);
+                dflash2_h_last_ = alloc(N);
+                dflash2_h_draft_ = alloc(size_t(dflash2::kBlockLen) * N);
+                dflash2_ids_dev_ = static_cast<int32_t*>(alloc_bytes(size_t(dflash2::kBlockLen + 1) * sizeof(int32_t)));
+                dflash2_offered_dev_ = static_cast<int32_t*>(alloc_bytes(sizeof(int32_t)));
+                dflash2_margin_dev_ = alloc(1);
+                std::fprintf(stderr, "CUDA %d Muse DFlash2+MTP GPU token-decision NN loaded: %s (B=%d R=%d S=%d)\n",
+                             dev_, df_path, dflash2_.block_len, dflash2_.rank, dflash2_.n_steps);
+            }
+            if (const char* lc_path = std::getenv("STRATA_MUSE_LOGIT_CORR_FILE"); lc_path && *lc_path) {
+                std::string lc_err;
+                if (!logit_corr_.load(lc_path, int(N), lc_err))
+                    throw std::runtime_error("STRATA_MUSE_LOGIT_CORR_FILE: " + lc_err);
+                std::fprintf(stderr, "CUDA %d Muse Vanilla-MoE Logit Error Corrector (MGLC0001) loaded: %s (R=%d alpha=%.4f)\n",
+                             dev_, lc_path, logit_corr_.rank, logit_corr_.temp_scale);
+            }
+        }
+#endif
         layers_.resize((size_t) g.n_layers);
         for (int64_t l = first_; l < last_; ++l) {
             Layer& L = layers_[(size_t) l];
@@ -598,12 +646,15 @@ public:
                                           down_ov_layer_bytes, cudaMemcpyHostToDevice),
                                "upload distilled Q4_K down overlay");
                 }
-                if (jt_router_loaded_) {
+                if (jt_router_loaded_ && !jt_router_all.empty()) {
                     const size_t per_layer = size_t(g.n_expert) * size_t(N);
                     L.jt_router_52 = alloc(per_layer);
                     cuda_check(cudaMemcpy(L.jt_router_52, jt_router_all.data() + size_t(l) * per_layer,
                                           per_layer * sizeof(float), cudaMemcpyHostToDevice),
                                "upload Julietta 52L sparse router");
+                } else if (jt_router_loaded_ && L.router.tier == Tier::kVram &&
+                           L.router.type == 0 && L.router.resident.raw) {
+                    L.jt_router_52 = const_cast<float*>(static_cast<const float*>(L.router.resident.raw));
                 }
                 const bool q8_route = l == 0 && routed && FF == 4992;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
@@ -691,7 +742,7 @@ public:
                 const size_t moe_scratch = g.n_expert > 1 ?
                     size_t(g.n_expert) + size_t(g.n_expert_used) * FF + 2 * N : 0;
                 const size_t fixed = sizeof(float) * (
-                    kMaxVerifyRows * size_t(V) + index_.size() * (513 * 129 + kMaxVerifyRows * 128)
+                    (last_ == g.n_layers ? kMaxVerifyRows * size_t(V) : 0) + index_.size() * (513 * 129 + kMaxVerifyRows * 128)
                     + moe_scratch)
                     + sizeof(draft::Network) + draft::window * sizeof(int32_t) + sizeof(draft::Prediction);
                 const uint64_t floor_mib = std::max<uint64_t>(64, reserve_mib_);
@@ -866,8 +917,9 @@ public:
         }
         if (B > 1) {
             const auto* graph = std::getenv("STRATA_MUSE_GRAPH");
-            // A replay cannot own the two rotating RAM staging buffers or dynamic host-indexed routing.
-            if (!q8_prompt_ && !jt_router_loaded_ && (!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
+            // Zero-sync Top-K MoE (Q4_K aligned) has no host syncs, so CUDA Graph capture is safe.
+            const bool jt_graph_safe = !jt_router_loaded_ || (top_k_ > 0 && !audit_q4_ && (N % 256 == 0) && (FF % 256 == 0));
+            if (!q8_prompt_ && jt_graph_safe && (!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
                 cursor_ = static_cast<int*>(alloc_bytes(sizeof(int)));
 #ifdef STRATA_MUSE_WIN_RELAY
             const char* pipeline = std::getenv("STRATA_MUSE_VERIFY_PIPELINE");
@@ -936,7 +988,12 @@ public:
             stage_dummy_.order = std::numeric_limits<int64_t>::max();
             occupant_[0] = occupant_[1] = &stage_dummy_;
         }
-        if (xq_cols_ > 0) xq_ = alloc((size_t) (B * xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
+        if (xq_cols_ > 0) {
+            const int64_t xq_elems = std::max<int64_t>((int64_t) B * xq_cols_,
+                                                       top_k_ > 0 ? (int64_t) top_k_ * FF : 0);
+            xq_ = alloc((size_t) (xq_elems / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
+        }
+        if (top_k_ > 0 && N % 32 == 0) xq_h_ = alloc((size_t) (B * N / 32 * 9));
         if (g.n_expert > 1) {
             rl_ = alloc((size_t) g.n_expert);
             moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff) * (q8_prompt_ ? B : 1));
@@ -970,6 +1027,10 @@ public:
         if (copy_stream_ != nullptr) cudaStreamDestroy(copy_stream_);
         if (jt_route_idx_ != nullptr) cudaFreeHost(jt_route_idx_);
         if (jt_route_w_ != nullptr) cudaFreeHost(jt_route_w_);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        dflash2_.free_all();
+        logit_corr_.free_all();
+#endif
         for (cudaEvent_t& e : slot_done_)
             if (e != nullptr) cudaEventDestroy(e);
         for (cudaEvent_t& e : dma_done_)
@@ -1074,10 +1135,72 @@ public:
         return serial_draft_ || (q8_prompt_ && history_enabled_ && !index_.empty() &&
                                  pos_ + int64_t(kMaxVerifyRows) > 2051);
     }
-    bool has_neural_draft() const override { return proposal_net_ != nullptr; }
+    bool has_neural_draft() const override {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (dflash2_.valid() && last_ == cfg_.g.n_layers && history_enabled_) return true;
+#endif
+        return proposal_net_ != nullptr;
+    }
     bool propose(std::span<const int32_t> history, std::span<int64_t> ids,
                  bool& offered, std::string& err) override {
         offered = false;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (dflash2_.valid() && dflash2_h_last_ && dflash2_h_draft_ && last_ == cfg_.g.n_layers &&
+            history_enabled_ && !history.empty() && ids.size() == size_t(dflash2::kBlockLen + 1)) {
+            try {
+                cuda_check(cudaSetDevice(dev_), "DFlash2 device");
+                const int64_t N = cfg_.g.n_embd;
+                const int64_t V = cfg_.g.n_vocab;
+                const float floor = [] {
+                    const char* v = std::getenv("STRATA_MUSE_DFLASH2_FLOOR");
+                    if (!v || !*v) return 0.5f;
+                    char* end = nullptr;
+                    const float f = std::strtof(v, &end);
+                    return (end && *end == '\0' && std::isfinite(f)) ? f : 0.5f;
+                }();
+                // 1. DFlash2 parallel 7-token block diffusion + MTP hidden projection on GPU
+                cuda_check(dflash2::run_hidden(dflash2_, dflash2_h_last_, dflash2_h_draft_, nullptr), "DFlash2 hidden");
+                launch_rms_norm(dflash2_h_draft_, out_norm_, N, dflash2::kBlockLen, 0.0f, nullptr);
+                // 2. Shared target LM head projection for all 7 slots on GPU
+                const GpuMat& out_m = use(out_);
+                gemv_rows(out_m, dflash2_h_draft_, logits_, 0, V, nullptr, dflash2::kBlockLen, nullptr);
+                done(out_);
+                // 3. GPU-internal token decision (CIK exact posterior mass + QSA + Light-Cone MuseCone; zero host logit copy)
+                const float* df_qsa_keys = nullptr;
+                const MuseCone* df_cone = nullptr;
+                int df_qsa_pos = 0;
+                if (!index_.empty() && pos_ >= 8) {
+                    const auto& ix = index_.rbegin()->second;
+                    if (ix.keys && size_t((pos_ - 1) / 4) < ix.capacity) {
+                        df_qsa_keys = static_cast<const float*>(ix.keys.get());
+                        df_qsa_pos = int(pos_);
+                    }
+                    df_cone = ix.cone;
+                }
+                cuda_check(dflash2::run_token_decision(
+                               logits_, int(V), history.back(), floor, df_qsa_keys, df_qsa_pos, df_cone,
+                               dflash2_ids_dev_, dflash2_offered_dev_, dflash2_margin_dev_, nullptr),
+                           "DFlash2 token decision");
+                int32_t h_ids[dflash2::kBlockLen + 1]{};
+                int32_t h_off = 0;
+                cuda_check(cudaMemcpy(h_ids, dflash2_ids_dev_, sizeof(h_ids), cudaMemcpyDeviceToHost), "DFlash2 ids");
+                cuda_check(cudaMemcpy(&h_off, dflash2_offered_dev_, sizeof(h_off), cudaMemcpyDeviceToHost), "DFlash2 off");
+                if (h_off == 1) {
+                    for (size_t j = 0; j < ids.size(); ++j) {
+                        if (h_ids[j] < 0 || h_ids[j] >= V) throw std::runtime_error("DFlash2 token out of vocab");
+                        ids[j] = h_ids[j];
+                    }
+                    offered = true;
+                    return true;
+                }
+                // Cascade fallback: if DFlash2 confidence < floor, fall through to Julietta+QSA (if loaded) or DSE1
+                if (!proposal_net_) return true;
+            } catch (const std::exception& e) {
+                err = e.what();
+                return false;
+            }
+        }
+#endif
         if (!proposal_net_ || history.empty() || ids.size() != draft::rows ||
             (!serial_verification() && ids.size() != verify_width())) {
             err = "invalid Julietta proposal request";
@@ -1399,11 +1522,18 @@ private:
         auto mark = [&](int idx) {
             if (prof) cudaEventRecord(pe[idx], stream);
         };
+        static const bool dump_active = [] {
+            const char* d = std::getenv("STRATA_MUSE_GLIMMER_DUMP");
+            return d != nullptr && *d != '\0';
+        }();
+        bool pre_normed = false;
         for (int64_t l = first_; l < last_; ++l) {
             const bool p0 = prof && l == first_;
             if (p0) mark(0);
             Layer& L = layers_[(size_t) l];
-            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
+            if (!pre_normed)
+                k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
+            pre_normed = false;
             const auto it = index_.find(l);
             const bool final_kv = kv_only && l + 1 == g.n_layers;
             const bool indexed = it != index_.end();
@@ -1439,14 +1569,52 @@ private:
             // All four projections consume the same normalized hidden state.
             // Keep the activation local to this group so stale Q8 data cannot cross a layer.
             int64_t attn_cols = 0;
-            if (!final_kv) gemv_t(L.wq, h_, q_, &attn_cols);
             float* cache = kv_[(size_t) l];
             float* dst = cursor ? cache : cache + 2 * pos_ * KVW;
             float* key_row = rows == 1 && !cursor ? dst : key_batch_;
             float* value_row = rows == 1 && !cursor ? dst + KVW : value_batch_;
-            gemv_t(L.wk, h_, key_row, &attn_cols);
-            gemv_t(L.wv, h_, value_row, &attn_cols);
-            if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            const bool paired_attn_q4 = !final_kv && fused_ops_ && q4_tc32_ && !audit_q4_ &&
+                directly_addressable(L.wq.tier) && directly_addressable(L.wg.tier) &&
+                directly_addressable(L.wk.tier) && directly_addressable(L.wv.tier) &&
+                L.wq.type == 12 && L.wg.type == 12 && L.wk.type == 12 && L.wv.type == 12 &&
+                (N % 256 == 0) && (QW % 64 == 0) && (KVW % 64 == 0);
+            if (paired_attn_q4 && rows == 1) {
+                packed_current_ = false;
+                kernels::quantize_q8_1_rows(h_, 1, N, xq_, stream);
+                const auto* xq_u = reinterpret_cast<const unsigned*>(xq_);
+                const bool pdl_now = pdl_ && sm_ >= 90;
+                const dim3 blk(32u, 4u);
+                muse_launch(k_q4k_q8_1_moe_indexed_gemv, dim3(unsigned((QW + 3) / 4), 1u, 2u), blk, 0, stream, pdl_now,
+                            static_cast<const uint8_t*>(L.wq.resident.raw), xq_u, q_, int(N / 256), int(QW),
+                            static_cast<const uint8_t*>(L.wg.resident.raw), z_,
+                            static_cast<const int*>(nullptr), 0, size_t(0), static_cast<const float*>(nullptr), false);
+                muse_launch(k_q4k_q8_1_moe_indexed_gemv, dim3(unsigned((KVW + 3) / 4), 1u, 2u), blk, 0, stream, pdl_now,
+                            static_cast<const uint8_t*>(L.wk.resident.raw), xq_u, key_row, int(N / 256), int(KVW),
+                            static_cast<const uint8_t*>(L.wv.resident.raw), value_row,
+                            static_cast<const int*>(nullptr), 0, size_t(0), static_cast<const float*>(nullptr), false);
+            } else if (paired_attn_q4 && rows >= 8 && (rows % 8 == 0) && (sm_ == 86 || sm_ == 120)) {
+                packed_current_ = false;
+                kernels::quantize_q8_1_rows(h_, rows, N, xq_, stream);
+                const int tc_tiles = rows / 8;
+                const bool ok_qg = q4_tc32::launch(L.wq.resident.raw, xq_, q_, int(N), int(QW), sm_, stream,
+                                                   L.wg.resident.raw, z_, tc_tiles, pdl_);
+                const bool ok_kv = ok_qg && q4_tc32::launch(L.wk.resident.raw, xq_, key_row, int(N), int(KVW), sm_, stream,
+                                                            L.wv.resident.raw, value_row, tc_tiles, pdl_);
+                if (!ok_kv) {
+                    gemv_t(L.wq, h_, q_, &attn_cols);
+                    gemv_t(L.wk, h_, key_row, &attn_cols);
+                    gemv_t(L.wv, h_, value_row, &attn_cols);
+                    gemv_t(L.wg, h_, z_, &attn_cols);
+                }
+            } else
+#endif
+            {
+                if (!final_kv) gemv_t(L.wq, h_, q_, &attn_cols);
+                gemv_t(L.wk, h_, key_row, &attn_cols);
+                gemv_t(L.wv, h_, value_row, &attn_cols);
+                if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
+            }
             if (p0) mark(2);
             // Full-attention layers have no RoPE. The last prefill layer
             // still normalizes keys even when it can skip the query.
@@ -1579,62 +1747,175 @@ private:
                 done(L.down_exps);
                 prefetch_next();
 #endif
-            } else if (L.moe && top_k_ > 0 && !L.fixed_route.experts.empty()) {
-                // Opt-in Top-K sparse MoE execution (STRATA_MUSE_TOP_K=1|2|3):
-                // Uses trained Julietta 52L MGSR0001 router (STRATA_MUSE_ROUTER_FILE) when loaded,
+            } else if (L.moe && top_k_ > 0 && (!L.fixed_route.experts.empty() || L.jt_router_52 != nullptr)) {
+                // Sparse MoE Top-K execution (baked native Top-K GGUF or opt-in STRATA_MUSE_TOP_K):
+                // Uses GPU router (baked ffn_gate_inp.weight or MGSR0001) when loaded,
                 // otherwise falls back to static fixed_route[0..top_k_-1].
                 const GpuMat& G = use(L.gate_exps);
                 const GpuMat& U = use(L.up_exps);
                 const GpuMat& Dn = use(L.down_exps);
-                int sel_idx[4] = {0, 1, 2, 3};
-                float sel_w[4] = {1.0f / float(top_k_), 1.0f / float(top_k_),
-                                  1.0f / float(top_k_), 1.0f / float(top_k_)};
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                if (L.jt_router_52 && jt_route_idx_dev_ && jt_route_w_dev_) {
-                    k_jt_route_52<<<1, 128, 0, stream>>>(
-                        h_, L.jt_router_52, rows, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_);
-                    cuda_check(cudaStreamSynchronize(stream), "Julietta 52L sparse router sync");
-                    for (int i = 0; i < top_k_; ++i) {
-                        sel_idx[i] = jt_route_idx_[i];
-                        sel_w[i] = jt_route_w_[i];
-                    }
-                } else
-#endif
-                {
-                    for (int i = 0; i < top_k_; ++i)
-                        sel_idx[i] = int(L.fixed_route.experts[size_t(i)]);
-                }
                 const long long total_ff = (long long) rows * FF;
                 const long long total_n = (long long) rows * N;
-                for (int i = 0; i < top_k_; ++i) {
-                    int64_t shared_h = 0;
-                    const int64_t e = sel_idx[i];
-                    const float w_scale = sel_w[i];
-                    gemv_rows(G, h_, fg_, e * FF, FF, &shared_h, rows, stream);
-                    gemv_rows(U, h_, fu_, e * FF, FF, &shared_h, rows, stream);
+                bool handled_zero_sync = false;
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                    if (fused_ops_ && !audit_q4_ && Dn.type >= 0 && FF % 32 == 0) {
-                        k_swiglu_q8_1<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-                            fg_, fu_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_ff);
+                const bool q4k_aligned = !audit_q4_ && G.type == 12 && U.type == 12 && Dn.type == 12 &&
+                    G.raw && U.raw && Dn.raw && (N % 256 == 0) && (FF % 256 == 0) &&
+                    (((uintptr_t) G.raw & 15) == 0) && (((uintptr_t) U.raw & 15) == 0) &&
+                    (((uintptr_t) Dn.raw & 15) == 0);
+                if (L.jt_router_52 && jt_route_idx_dev_ && jt_route_w_dev_ && q4k_aligned) {
+                    const size_t gu_exp_bytes = size_t(FF) * kernels::iq_row_bytes(12, int(N));
+                    const size_t dn_exp_bytes = size_t(N) * kernels::iq_row_bytes(12, int(FF));
+                    const bool pdl_now = pdl_ && sm_ >= 90;
+                    if (rows == 1 && moe_fg_ && moe_up_) {
+                        // Zero-sync Decode fast path (3 launches total for all top_k experts):
+                        // GPU router -> 1x Q8_1 quant -> 1x fused Top-K Gate+Up -> 1x fused Top-K SwiGLU+Q8_1 -> 1x fused Top-K Down+weighted sum.
+                        k_jt_route_52<<<1, 128, 0, stream>>>(
+                            h_, L.jt_router_52, 1, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_, jt_router_apply_mix_);
                         packed_current_ = false;
-                        int64_t prequant = FF;
-                        gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, &prequant, rows, stream);
+                        kernels::quantize_q8_1_rows(h_, 1, N, xq_, stream);
+                        const auto* xq_u = reinterpret_cast<const unsigned*>(xq_);
+                        const dim3 gu_grid(unsigned((FF + 3) / 4), 1u, unsigned(2 * top_k_));
+                        const dim3 dn_grid(unsigned((N + 3) / 4), 1u, 1u);
+                        const dim3 blk(32u, 4u);
+                        muse_launch(k_q4k_q8_1_moe_gu_fused, gu_grid, blk, 0, stream, pdl_now,
+                                    static_cast<const uint8_t*>(G.raw), static_cast<const uint8_t*>(U.raw),
+                                    xq_u, moe_fg_, moe_up_, int(N / 256), int(FF),
+                                    jt_route_idx_dev_, gu_exp_bytes);
+                        const long long total_k_ff = (long long) top_k_ * FF;
+                        k_swiglu_q8_1<<<(unsigned)((total_k_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                            moe_fg_, moe_up_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_k_ff);
+                        muse_launch(k_q4k_q8_1_moe_down_fused, dn_grid, blk, 0, stream, pdl_now,
+                                    static_cast<const uint8_t*>(Dn.raw), xq_u, fd_,
+                                    int(FF / 256), int(N), top_k_,
+                                    jt_route_idx_dev_, jt_route_w_dev_, dn_exp_bytes);
+                        handled_zero_sync = true;
+                    } else if (q4_tc32_ && rows >= 8 && (rows % 8 == 0) && (sm_ == 86 || sm_ == 120)) {
+                        // Zero-sync Prefill / Verify fast path:
+                        // GPU router -> 1x Q8_1 quant of h (into xq_h_) -> paired Gate+Up q4_tc32 -> SwiGLU+Q8_1 -> fused-epilogue Down q4_tc32.
+                        k_jt_route_52<<<1, 128, 0, stream>>>(
+                            h_, L.jt_router_52, rows, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_, jt_router_apply_mix_);
+                        const int tc_tiles = rows / 8;
+                        void* xq_in = xq_h_ ? xq_h_ : xq_;
+                        packed_current_ = false;
+                        kernels::quantize_q8_1_rows(h_, rows, N, xq_in, stream);
+                        bool ok_tc = true;
+                        for (int i = 0; i < top_k_; ++i) {
+                            if (i > 0 && !xq_h_) kernels::quantize_q8_1_rows(h_, rows, N, xq_, stream);
+                            if (!q4_tc32::launch(G.raw, xq_in, fg_, int(N), int(FF), sm_, stream,
+                                                 U.raw, fu_, tc_tiles, pdl_,
+                                                 jt_route_idx_dev_, i, gu_exp_bytes)) {
+                                ok_tc = false;
+                                break;
+                            }
+                            k_swiglu_q8_1<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                fg_, fu_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_ff);
+                            if (!q4_tc32::launch(Dn.raw, xq_, fd_, int(FF), int(N), sm_, stream,
+                                                 nullptr, nullptr, tc_tiles, pdl_,
+                                                 jt_route_idx_dev_, i, dn_exp_bytes,
+                                                 jt_route_w_dev_, i > 0)) {
+                                ok_tc = false;
+                                break;
+                            }
+                        }
+                        if (ok_tc) {
+                            if (!logged_tc32_) {
+                                cuda_check(cudaGetLastError(), "Muse Top-K zero-sync Q4_K TC32 launch");
+                                std::fprintf(stderr, "CUDA %d Muse Top-K zero-sync Q4_K TC32 active, %d rows (pdl=%d)\n",
+                                             dev_, rows, int(pdl_));
+                                logged_tc32_ = true;
+                            }
+                            handled_zero_sync = true;
+                        }
+                    }
+                }
+#endif
+                if (!handled_zero_sync) {
+                    int sel_idx[4] = {0, 1, 2, 3};
+                    float sel_w[4] = {1.0f / float(top_k_), 1.0f / float(top_k_),
+                                      1.0f / float(top_k_), 1.0f / float(top_k_)};
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                    if (L.jt_router_52 && jt_route_idx_dev_ && jt_route_w_dev_) {
+                        k_jt_route_52<<<1, 128, 0, stream>>>(
+                            h_, L.jt_router_52, rows, int(N), top_k_, jt_route_idx_dev_, jt_route_w_dev_, jt_router_apply_mix_);
+                        cuda_check(cudaStreamSynchronize(stream), "Julietta 52L sparse router sync");
+                        for (int i = 0; i < top_k_; ++i) {
+                            sel_idx[i] = jt_route_idx_[i];
+                            sel_w[i] = jt_route_w_[i];
+                        }
                     } else
 #endif
                     {
-                        k_swiglu<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(fg_, fu_, (int) total_ff);
-                        gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, nullptr, rows, stream);
+                        for (int i = 0; i < top_k_; ++i)
+                            sel_idx[i] = int(L.fixed_route.experts[size_t(i)]);
                     }
+                    if (rows == 1 && moe_fg_ && moe_up_) {
+                        int64_t shared_h = 0;
+                        for (int i = 0; i < top_k_; ++i) {
+                            const int64_t e = sel_idx[i];
+                            gemv_rows(G, h_, moe_fg_ + i * FF, e * FF, FF, &shared_h, 1, stream);
+                            gemv_rows(U, h_, moe_up_ + i * FF, e * FF, FF, &shared_h, 1, stream);
+                        }
+                        for (int i = 0; i < top_k_; ++i) {
+                            const int64_t e = sel_idx[i];
+                            const float w_scale = sel_w[i];
+                            float* fgi = moe_fg_ + i * FF;
+                            float* fui = moe_up_ + i * FF;
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                    if (i == 0) {
-                        if (w_scale != 1.0f)
-                            k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-                                fd_, nullptr, w_scale, total_n);
-                    } else {
-                        k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-                            fd_, aout_, w_scale, total_n);
-                    }
+                            if (fused_ops_ && !audit_q4_ && Dn.type >= 0 && FF % 32 == 0) {
+                                k_swiglu_q8_1<<<(unsigned)((FF + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                    fgi, fui, reinterpret_cast<MuseBlockQ8_1*>(xq_), FF);
+                                packed_current_ = false;
+                                int64_t prequant = FF;
+                                gemv_rows(Dn, fgi, (i == 0 ? fd_ : aout_), e * N, N, &prequant, 1, stream);
+                            } else
 #endif
+                            {
+                                k_swiglu<<<(unsigned)((FF + kThreads - 1) / kThreads), kThreads, 0, stream>>>(fgi, fui, (int) FF);
+                                gemv_rows(Dn, fgi, (i == 0 ? fd_ : aout_), e * N, N, nullptr, 1, stream);
+                            }
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                            if (i == 0) {
+                                if (w_scale != 1.0f)
+                                    k_moe_scale_acc<<<(unsigned)((N + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                        fd_, nullptr, w_scale, N);
+                            } else {
+                                k_moe_scale_acc<<<(unsigned)((N + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                    fd_, aout_, w_scale, N);
+                            }
+#endif
+                        }
+                    } else {
+                        for (int i = 0; i < top_k_; ++i) {
+                            int64_t shared_h = 0;
+                            const int64_t e = sel_idx[i];
+                            const float w_scale = sel_w[i];
+                            gemv_rows(G, h_, fg_, e * FF, FF, &shared_h, rows, stream);
+                            gemv_rows(U, h_, fu_, e * FF, FF, &shared_h, rows, stream);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                            if (fused_ops_ && !audit_q4_ && Dn.type >= 0 && FF % 32 == 0) {
+                                k_swiglu_q8_1<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                    fg_, fu_, reinterpret_cast<MuseBlockQ8_1*>(xq_), total_ff);
+                                packed_current_ = false;
+                                int64_t prequant = FF;
+                                gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, &prequant, rows, stream);
+                            } else
+#endif
+                            {
+                                k_swiglu<<<(unsigned)((total_ff + kThreads - 1) / kThreads), kThreads, 0, stream>>>(fg_, fu_, (int) total_ff);
+                                gemv_rows(Dn, fg_, (i == 0 ? fd_ : aout_), e * N, N, nullptr, rows, stream);
+                            }
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                            if (i == 0) {
+                                if (w_scale != 1.0f)
+                                    k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                        fd_, nullptr, w_scale, total_n);
+                            } else {
+                                k_moe_scale_acc<<<(unsigned)((total_n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+                                    fd_, aout_, w_scale, total_n);
+                            }
+#endif
+                        }
+                    }
                 }
                 done(L.gate_exps);
                 done(L.up_exps);
@@ -1757,7 +2038,17 @@ private:
                     gemv_t(L.fd, fg_, fd_);
                 }
             }
-            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(fd_, L.pf, x_, (int) N, 1e-8f, true);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (fused_ops_ && !dump_active && l + 1 < last_) {
+                muse_launch(k_post_norm_add_rms_norm, dim3(unsigned(rows)), dim3(kThreads),
+                            size_t(kThreads) * sizeof(float), stream, pdl_,
+                            fd_, L.pf, x_, layers_[(size_t) (l + 1)].an, h_, (int) N, 1e-8f, cfg_.rms_eps);
+                pre_normed = true;
+            } else
+#endif
+            {
+                k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(fd_, L.pf, x_, (int) N, 1e-8f, true);
+            }
             if (p0) mark(10);
             dump_hidden(l, N);
         }
@@ -1781,9 +2072,25 @@ private:
             rows = 1;  // gemv_t captures this local by reference
         }
         launch_rms_norm(head, out_norm_, N, rows, 0.0f, stream);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (logit_corr_.valid()) {
+            logit_corr_.apply(head, rows, stream);
+        }
+        if (dflash2_.valid() && dflash2_h_last_) {
+            cuda_check(cudaMemcpyAsync(dflash2_h_last_, head + size_t(rows - 1) * size_t(N),
+                                       size_t(N) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                       "DFlash2 capture h_last");
+        }
+#endif
         gemv_t(out_, head, logits_);
+        const float eff_logit_scale =
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            logit_corr_.valid() ? (cfg_.logit_scale * logit_corr_.temp_scale) : cfg_.logit_scale;
+#else
+            cfg_.logit_scale;
+#endif
         k_head_finalize<<<blocks_of(rows*V), kThreads, 0, stream>>>(
-            logits_, (int)(rows*V), cfg_.logit_softcap, cfg_.logit_scale);
+            logits_, (int)(rows*V), cfg_.logit_softcap, eff_logit_scale);
         if (greedy) {
             // Each pass leaves its ID in scratch[0]. Advancing the base by
             // one int preserves all prior results on the same CUDA stream.
@@ -2574,6 +2881,7 @@ private:
     }
 
     float* moe_up_ = nullptr;
+    float* xq_h_ = nullptr;
     float* compact_fg_ = nullptr;
     float* key_batch_ = nullptr;
     float* value_batch_ = nullptr;
@@ -2585,6 +2893,15 @@ private:
     int32_t* queued_ids_ = nullptr;
     bool serial_draft_ = false;
     draft::Network* proposal_net_ = nullptr;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    dflash2::WeightsDev dflash2_;
+    logit_corr::LogitCorrector logit_corr_;
+    float* dflash2_h_last_ = nullptr;
+    float* dflash2_h_draft_ = nullptr;
+    int32_t* dflash2_ids_dev_ = nullptr;
+    int32_t* dflash2_offered_dev_ = nullptr;
+    float* dflash2_margin_dev_ = nullptr;
+#endif
     int32_t* proposal_in_ = nullptr;
     draft::Prediction* proposal_out_ = nullptr;
 #ifdef STRATA_MUSE_WIN_RELAY
@@ -2599,6 +2916,7 @@ private:
     bool fused_ops_ = false, gqa_attn_ = false;
     int top_k_ = 0;
     bool jt_router_loaded_ = false;
+    bool jt_router_apply_mix_ = true;
     int* jt_route_idx_ = nullptr;
     int* jt_route_idx_dev_ = nullptr;
     float* jt_route_w_ = nullptr;

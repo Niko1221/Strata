@@ -7,6 +7,7 @@
 
 #include "muse_pdl.cuh"
 #include "muse_qk.cuh"
+#include "muse_q4_kernel85.cuh"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -170,6 +171,226 @@ __global__ void k_moe_scale_acc(float* __restrict__ dst, const float* __restrict
     else dst[i] *= scale;
 }
 
+// Device-weight variant of k_moe_scale_acc: reads w_dev[slot] on GPU without host sync.
+__global__ void k_moe_scale_acc_dev(float* __restrict__ dst, const float* __restrict__ add,
+                                    const float* __restrict__ w_dev, int slot, long long total) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float scale = w_dev[slot];
+    if (add) dst[i] = fmaf(scale, add[i], dst[i]);
+    else dst[i] *= scale;
+}
+
+// Clean-room zero-sync Q4_K x Q8_1 decode GEMV (rows == 1) with GPU-side expert indexing.
+// Eliminates per-layer cudaStreamSynchronize in Top-K sparse MoE, supports paired Gate+Up
+// (blockIdx.z = 0/1) and fused Down weight-scaling/accumulation (w_scale_dev != nullptr).
+__global__ void __launch_bounds__(128) k_q4k_q8_1_moe_indexed_gemv(
+    const uint8_t* __restrict__ weights,
+    const unsigned* __restrict__ x_q8,
+    float* __restrict__ out,
+    int nb, int n_out,
+    const uint8_t* __restrict__ second,
+    float* __restrict__ out2,
+    const int* __restrict__ expert_idx_dev,
+    int expert_slot,
+    size_t expert_stride_bytes,
+    const float* __restrict__ w_scale_dev = nullptr,
+    bool accumulate = false) {
+    const int lane = int(threadIdx.x);
+    const int row = int(blockIdx.x) * 4 + int(threadIdx.y);
+    if (row >= n_out) return;
+
+    const size_t e_off = expert_idx_dev ? size_t(expert_idx_dev[expert_slot]) * expert_stride_bytes : 0;
+    const uint8_t* w_base = (blockIdx.z ? second : weights) + e_off;
+    float* y_base = blockIdx.z ? out2 : out;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_base) + size_t(row) * size_t(nb) * 9;
+    const int pair = lane & 3;
+    const int b0 = lane >> 2;
+
+    muse_pdl_wait();
+
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int b = b0; b < nb; b += 8) {
+        const uint4* blk = w_row + size_t(b) * 9;
+        const uint4 h = blk[0];
+        const float2 dm = q4_batch::detail85::halves(h.x);
+        int2 u, v;
+        q4_batch::detail85::unpack(h, pair, u, v);
+
+        const uint4 q0 = blk[1 + pair * 2];
+        const uint4 q1 = blk[2 + pair * 2];
+        const unsigned ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+
+        const unsigned* q_lo = x_q8 + size_t(b) * 72 + size_t(pair) * 18;
+        const unsigned* q_hi = q_lo + 9;
+        const float2 ds_lo = q4_batch::detail85::halves(q_lo[0]);
+        const float2 ds_hi = q4_batch::detail85::halves(q_hi[0]);
+
+        int dot_lo = 0;
+        int dot_hi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned wv = ws[j];
+            dot_lo = __dp4a(int(wv & 0x0f0f0f0fu), int(q_lo[1 + j]), dot_lo);
+            dot_hi = __dp4a(int((wv >> 4) & 0x0f0f0f0fu), int(q_hi[1 + j]), dot_hi);
+        }
+
+        const float d_lo = dm.x * float(u.x), m_lo = dm.y * float(u.y);
+        const float d_hi = dm.x * float(v.x), m_hi = dm.y * float(v.y);
+        acc = fmaf(d_lo * ds_lo.x, float(dot_lo), fmaf(-m_lo, ds_lo.y, acc));
+        acc = fmaf(d_hi * ds_hi.x, float(dot_hi), fmaf(-m_hi, ds_hi.y, acc));
+    }
+
+    acc = muse_warp_sum(acc);
+    muse_pdl_trigger();
+    if (lane == 0) {
+        if (w_scale_dev) {
+            const float sc = w_scale_dev[expert_slot];
+            if (accumulate) y_base[row] = fmaf(sc, acc, y_base[row]);
+            else y_base[row] = sc * acc;
+        } else {
+            y_base[row] = acc;
+        }
+    }
+}
+
+// Single-launch fused Top-K Gate+Up decode GEMV (rows == 1):
+// grid.z = 2 * top_k -> bit 0 selects Gate(0)/Up(1), (blockIdx.z >> 1) selects expert slot.
+// Reads x_q8 once through L2 across all 2*top_k projections in a single grid launch.
+__global__ void __launch_bounds__(128) k_q4k_q8_1_moe_gu_fused(
+    const uint8_t* __restrict__ gate_w,
+    const uint8_t* __restrict__ up_w,
+    const unsigned* __restrict__ x_q8,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int nb, int n_out,
+    const int* __restrict__ expert_idx_dev,
+    size_t expert_stride_bytes) {
+    const int lane = int(threadIdx.x);
+    const int row = int(blockIdx.x) * 4 + int(threadIdx.y);
+    if (row >= n_out) return;
+
+    const int slot = int(blockIdx.z >> 1);
+    const int is_up = int(blockIdx.z & 1);
+    const size_t e_off = size_t(expert_idx_dev[slot]) * expert_stride_bytes;
+    const uint8_t* w_base = (is_up ? up_w : gate_w) + e_off;
+    float* y_base = (is_up ? out_up : out_gate) + size_t(slot) * size_t(n_out);
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_base) + size_t(row) * size_t(nb) * 9;
+    const int pair = lane & 3;
+    const int b0 = lane >> 2;
+
+    muse_pdl_wait();
+
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int b = b0; b < nb; b += 8) {
+        const uint4* blk = w_row + size_t(b) * 9;
+        const uint4 h = __ldg(blk);
+        const float2 dm = q4_batch::detail85::halves(h.x);
+        int2 u, v;
+        q4_batch::detail85::unpack(h, pair, u, v);
+
+        const uint4 q0 = __ldg(blk + 1 + pair * 2);
+        const uint4 q1 = __ldg(blk + 2 + pair * 2);
+        const unsigned ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+
+        const unsigned* q_lo = x_q8 + size_t(b) * 72 + size_t(pair) * 18;
+        const unsigned* q_hi = q_lo + 9;
+        const float2 ds_lo = q4_batch::detail85::halves(__ldg(q_lo));
+        const float2 ds_hi = q4_batch::detail85::halves(__ldg(q_hi));
+
+        int dot_lo = 0;
+        int dot_hi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned wv = ws[j];
+            dot_lo = __dp4a(int(wv & 0x0f0f0f0fu), int(__ldg(q_lo + 1 + j)), dot_lo);
+            dot_hi = __dp4a(int((wv >> 4) & 0x0f0f0f0fu), int(__ldg(q_hi + 1 + j)), dot_hi);
+        }
+
+        const float d_lo = dm.x * float(u.x), m_lo = dm.y * float(u.y);
+        const float d_hi = dm.x * float(v.x), m_hi = dm.y * float(v.y);
+        acc = fmaf(d_lo * ds_lo.x, float(dot_lo), fmaf(-m_lo, ds_lo.y, acc));
+        acc = fmaf(d_hi * ds_hi.x, float(dot_hi), fmaf(-m_hi, ds_hi.y, acc));
+    }
+
+    acc = muse_warp_sum(acc);
+    muse_pdl_trigger();
+    if (lane == 0) y_base[row] = acc;
+}
+
+// Single-launch fused Top-K Down + weighted-sum decode GEMV (rows == 1):
+// Loops over all top_k active experts inside one kernel, accumulating w_scale_dev[slot] * acc_slot
+// in registers and writing out[row] ONCE (zero global read-modify-write, 1 launch per layer).
+__global__ void __launch_bounds__(128) k_q4k_q8_1_moe_down_fused(
+    const uint8_t* __restrict__ down_w,
+    const unsigned* __restrict__ x_q8_all,
+    float* __restrict__ out,
+    int nb, int n_out, int top_k,
+    const int* __restrict__ expert_idx_dev,
+    const float* __restrict__ w_scale_dev,
+    size_t expert_stride_bytes) {
+    const int lane = int(threadIdx.x);
+    const int row = int(blockIdx.x) * 4 + int(threadIdx.y);
+    if (row >= n_out) return;
+
+    const int pair = lane & 3;
+    const int b0 = lane >> 2;
+    const size_t x_slot_stride = size_t(nb) * 72;
+
+    muse_pdl_wait();
+
+    float total = 0.0f;
+#pragma unroll 1
+    for (int slot = 0; slot < top_k; ++slot) {
+        const size_t e_off = size_t(expert_idx_dev[slot]) * expert_stride_bytes;
+        const uint4* w_row = reinterpret_cast<const uint4*>(down_w + e_off) + size_t(row) * size_t(nb) * 9;
+        const unsigned* x_q8 = x_q8_all + size_t(slot) * x_slot_stride;
+        const float sc = w_scale_dev[slot];
+
+        float acc = 0.0f;
+#pragma unroll 1
+        for (int b = b0; b < nb; b += 8) {
+            const uint4* blk = w_row + size_t(b) * 9;
+            const uint4 h = __ldg(blk);
+            const float2 dm = q4_batch::detail85::halves(h.x);
+            int2 u, v;
+            q4_batch::detail85::unpack(h, pair, u, v);
+
+            const uint4 q0 = __ldg(blk + 1 + pair * 2);
+            const uint4 q1 = __ldg(blk + 2 + pair * 2);
+            const unsigned ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+
+            const unsigned* q_lo = x_q8 + size_t(b) * 72 + size_t(pair) * 18;
+            const unsigned* q_hi = q_lo + 9;
+            const float2 ds_lo = q4_batch::detail85::halves(__ldg(q_lo));
+            const float2 ds_hi = q4_batch::detail85::halves(__ldg(q_hi));
+
+            int dot_lo = 0;
+            int dot_hi = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned wv = ws[j];
+                dot_lo = __dp4a(int(wv & 0x0f0f0f0fu), int(__ldg(q_lo + 1 + j)), dot_lo);
+                dot_hi = __dp4a(int((wv >> 4) & 0x0f0f0f0fu), int(__ldg(q_hi + 1 + j)), dot_hi);
+            }
+
+            const float d_lo = dm.x * float(u.x), m_lo = dm.y * float(u.y);
+            const float d_hi = dm.x * float(v.x), m_hi = dm.y * float(v.y);
+            acc = fmaf(d_lo * ds_lo.x, float(dot_lo), fmaf(-m_lo, ds_lo.y, acc));
+            acc = fmaf(d_hi * ds_hi.x, float(dot_hi), fmaf(-m_hi, ds_hi.y, acc));
+        }
+        acc = muse_warp_sum(acc);
+        total = fmaf(sc, acc, total);
+    }
+
+    muse_pdl_trigger();
+    if (lane == 0) out[row] = total;
+}
+
 // 4-warp (128-thread) dynamic Top-K router kernel for Julietta 52-layer MGSR0001 sidecars.
 // Computes 4 expert logits against h (or batch-mean h when rows > 1), applies the Julietta
 // (255/256)*I + (1/1024)*1 mix, selects top_k experts descending, and writes normalized
@@ -178,7 +399,8 @@ __global__ void __launch_bounds__(128) k_jt_route_52(const float* __restrict__ h
                                                      const float* __restrict__ router,
                                                      int rows, int n, int top_k,
                                                      int* __restrict__ out_idx,
-                                                     float* __restrict__ out_w) {
+                                                     float* __restrict__ out_w,
+                                                     bool apply_mix = true) {
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;  // 0..3 -> expert index
     const int lane = tid & 31;
@@ -202,7 +424,8 @@ __global__ void __launch_bounds__(128) k_jt_route_52(const float* __restrict__ h
         const float mean4 = 0.25f * (sm_s[0] + sm_s[1] + sm_s[2] + sm_s[3]);
         float s[4];
         int idx[4] = {0, 1, 2, 3};
-        for (int e = 0; e < 4; ++e) s[e] = (255.0f / 256.0f) * sm_s[e] + (1.0f / 256.0f) * mean4;
+        for (int e = 0; e < 4; ++e)
+            s[e] = apply_mix ? ((255.0f / 256.0f) * sm_s[e] + (1.0f / 256.0f) * mean4) : sm_s[e];
         for (int i = 0; i < 4; ++i) {
             for (int j = i + 1; j < 4; ++j) {
                 if (s[j] > s[i]) {

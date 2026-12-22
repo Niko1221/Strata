@@ -42,7 +42,12 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32(const uint8_t* __restrict__ w
                                                    float* __restrict__ out,
                                                    int nb, int n_out,
                                                    const uint8_t* __restrict__ second,
-                                                   float* __restrict__ out2) {
+                                                   float* __restrict__ out2,
+                                                   const int* __restrict__ expert_idx_dev = nullptr,
+                                                   int expert_slot = 0,
+                                                   size_t expert_stride_bytes = 0,
+                                                   const float* __restrict__ w_scale_dev = nullptr,
+                                                   bool accumulate = false) {
     static_assert(Tiles == 1 || Tiles == 2 || Tiles == 4 || Tiles == 8);
     constexpr unsigned full = 0xffffffffu;
     const int warp = threadIdx.y;
@@ -55,7 +60,8 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32(const uint8_t* __restrict__ w
     const int token0 = int(blockIdx.x) * Tiles * 8;
     const size_t x_stride = size_t(nb) * 72;  // 8 Q8_1 blocks * 9 uint32 per 256-elem block
 
-    const uint8_t* w_base = (blockIdx.z ? second : weights);
+    const size_t e_off = expert_idx_dev ? size_t(expert_idx_dev[expert_slot]) * expert_stride_bytes : 0;
+    const uint8_t* w_base = (blockIdx.z ? second : weights) + e_off;
     float* y_base = (blockIdx.z ? out2 : out) + size_t(token0) * n_out + row0;
 
     // Precompute row pointers for row (row0 + group) and (row0 + group + 8).
@@ -160,10 +166,25 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32(const uint8_t* __restrict__ w
                              (red[m_half][1][lane][3] + red[m_half][3][lane][3]);
             const size_t tok0 = size_t(t * 8 + k4 * 2);
             const size_t tok1 = tok0 + 1;
-            y_base[tok0 * n_out + group]     = v0;
-            y_base[tok1 * n_out + group]     = v1;
-            y_base[tok0 * n_out + group + 8] = v2;
-            y_base[tok1 * n_out + group + 8] = v3;
+            if (w_scale_dev) {
+                const float sc = w_scale_dev[expert_slot];
+                if (accumulate) {
+                    y_base[tok0 * n_out + group]     = fmaf(sc, v0, y_base[tok0 * n_out + group]);
+                    y_base[tok1 * n_out + group]     = fmaf(sc, v1, y_base[tok1 * n_out + group]);
+                    y_base[tok0 * n_out + group + 8] = fmaf(sc, v2, y_base[tok0 * n_out + group + 8]);
+                    y_base[tok1 * n_out + group + 8] = fmaf(sc, v3, y_base[tok1 * n_out + group + 8]);
+                } else {
+                    y_base[tok0 * n_out + group]     = sc * v0;
+                    y_base[tok1 * n_out + group]     = sc * v1;
+                    y_base[tok0 * n_out + group + 8] = sc * v2;
+                    y_base[tok1 * n_out + group + 8] = sc * v3;
+                }
+            } else {
+                y_base[tok0 * n_out + group]     = v0;
+                y_base[tok1 * n_out + group]     = v1;
+                y_base[tok0 * n_out + group + 8] = v2;
+                y_base[tok1 * n_out + group + 8] = v3;
+            }
         }
     }
 }
@@ -176,7 +197,12 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_sk2(const uint8_t* __restrict
                                                        float* __restrict__ out,
                                                        int nb, int n_out,
                                                        const uint8_t* __restrict__ second,
-                                                       float* __restrict__ out2) {
+                                                       float* __restrict__ out2,
+                                                       const int* __restrict__ expert_idx_dev = nullptr,
+                                                       int expert_slot = 0,
+                                                       size_t expert_stride_bytes = 0,
+                                                       const float* __restrict__ w_scale_dev = nullptr,
+                                                       bool accumulate = false) {
     constexpr unsigned full = 0xffffffffu;
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -188,7 +214,8 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_sk2(const uint8_t* __restrict
     const int token0 = int(blockIdx.x) * 8;
     const size_t x_stride = size_t(nb) * 72;
 
-    const uint8_t* w_base = (blockIdx.z ? second : weights);
+    const size_t e_off = expert_idx_dev ? size_t(expert_idx_dev[expert_slot]) * expert_stride_bytes : 0;
+    const uint8_t* w_base = (blockIdx.z ? second : weights) + e_off;
     float* y_base = (blockIdx.z ? out2 : out) + size_t(token0) * n_out + row0;
 
     const uint4* w_r0 = reinterpret_cast<const uint4*>(w_base) + size_t(row0 + group) * nb * 9;
@@ -265,25 +292,44 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_sk2(const uint8_t* __restrict
         };
         const size_t tok0 = size_t(k4 * 2);
         const size_t tok1 = tok0 + 1;
-        y_base[tok0 * n_out + group]     = sum8(0);
-        y_base[tok1 * n_out + group]     = sum8(1);
-        y_base[tok0 * n_out + group + 8] = sum8(2);
-        y_base[tok1 * n_out + group + 8] = sum8(3);
+        const float v0 = sum8(0), v1 = sum8(1), v2 = sum8(2), v3 = sum8(3);
+        if (w_scale_dev) {
+            const float sc = w_scale_dev[expert_slot];
+            if (accumulate) {
+                y_base[tok0 * n_out + group]     = fmaf(sc, v0, y_base[tok0 * n_out + group]);
+                y_base[tok1 * n_out + group]     = fmaf(sc, v1, y_base[tok1 * n_out + group]);
+                y_base[tok0 * n_out + group + 8] = fmaf(sc, v2, y_base[tok0 * n_out + group + 8]);
+                y_base[tok1 * n_out + group + 8] = fmaf(sc, v3, y_base[tok1 * n_out + group + 8]);
+            } else {
+                y_base[tok0 * n_out + group]     = sc * v0;
+                y_base[tok1 * n_out + group]     = sc * v1;
+                y_base[tok0 * n_out + group + 8] = sc * v2;
+                y_base[tok1 * n_out + group + 8] = sc * v3;
+            }
+        } else {
+            y_base[tok0 * n_out + group]     = v0;
+            y_base[tok1 * n_out + group]     = v1;
+            y_base[tok0 * n_out + group + 8] = v2;
+            y_base[tok1 * n_out + group + 8] = v3;
+        }
     }
 }
 
-// High-throughput 64x64 SMEM-staged m16n8k32 kernel for prefill (B >= 64, n_out % 64 == 0).
+// High-throughput 64x64 double-buffered SMEM-staged m16n8k32 kernel for prefill (B >= 64, n_out % 64 == 0).
 // 8 warps = 4 M-warps (64 output rows) x 2 N-warps (64 tokens = 4 tiles of 8 per warp).
-// Cooperative SMEM staging loads each Q8_1 pair ONCE for all 64 output rows and pre-converts
-// half2 (d, sum) -> float2 in SMEM, eliminating inner-loop shuffles and half2float conversions
-// while halving accumulator register pressure (16 floats/thread -> high occupancy) and
-// writing outputs directly from registers with zero epilogue reduction.
+// Software-pipelined double buffering (11.2 KiB SMEM) overlaps next-pair Q8_1 loads with
+// current-pair m16n8k32 Tensor Core math and cuts barriers in half (1 __syncthreads per pair).
 __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restrict__ weights,
                                                           const unsigned* __restrict__ rows,
                                                           float* __restrict__ out,
                                                           int nb, int n_out,
                                                           const uint8_t* __restrict__ second,
-                                                          float* __restrict__ out2) {
+                                                          float* __restrict__ out2,
+                                                          const int* __restrict__ expert_idx_dev = nullptr,
+                                                          int expert_slot = 0,
+                                                          size_t expert_stride_bytes = 0,
+                                                          const float* __restrict__ w_scale_dev = nullptr,
+                                                          bool accumulate = false) {
     const int warp = threadIdx.y;      // 0..7
     const int lane = threadIdx.x;      // 0..31
     const int tid = warp * 32 + lane;  // 0..255
@@ -297,16 +343,16 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
     const int n_base = n_warp * 32;
     const size_t x_stride = size_t(nb) * 72;
 
-    const uint8_t* w_base = (blockIdx.z ? second : weights);
+    const size_t e_off = expert_idx_dev ? size_t(expert_idx_dev[expert_slot]) * expert_stride_bytes : 0;
+    const uint8_t* w_base = (blockIdx.z ? second : weights) + e_off;
     float* y_base = (blockIdx.z ? out2 : out) + size_t(token_cta + n_base) * n_out + row0;
 
     const uint4* w_r0 = reinterpret_cast<const uint4*>(w_base) + size_t(row0 + group) * nb * 9;
     const uint4* w_r8 = reinterpret_cast<const uint4*>(w_base) + size_t(row0 + group + 8) * nb * 9;
 
-    // Single-buffered SMEM for 1 pair (lo + hi sub-blocks) across 64 tokens, stride 9 (zero bank conflicts):
-    // 4608 + 1024 = 5.6 KiB total -> high SM occupancy on both SM86 and SM120.
-    __shared__ unsigned sx_q[2][64][9];
-    __shared__ float2 sx_ds[2][64];
+    // Double-buffered SMEM (2 stages x 5.6 KiB = 11.2 KiB total -> high occupancy on SM86 & SM120).
+    __shared__ unsigned sx_q[2][2][64][9];
+    __shared__ float2 sx_ds[2][2][64];
 
     muse_pdl_wait();
 
@@ -319,26 +365,44 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
     const int woff = ld_half * 4;
     const unsigned* x_ld_base = rows + size_t(token_cta + ld_tok) * x_stride;
 
+    auto load_stage = [&](int stage, int b_idx, int p_idx) {
+        const unsigned* qptr = x_ld_base + size_t(b_idx) * 72 + size_t(p_idx) * 18 + size_t(ld_lh) * 9;
+        if (ld_half == 0) {
+            sx_ds[stage][ld_lh][ld_tok] = q4_batch::detail85::halves(__ldg(qptr));
+        }
+        sx_q[stage][ld_lh][ld_tok][woff + 0] = __ldg(qptr + 1 + woff + 0);
+        sx_q[stage][ld_lh][ld_tok][woff + 1] = __ldg(qptr + 1 + woff + 1);
+        sx_q[stage][ld_lh][ld_tok][woff + 2] = __ldg(qptr + 1 + woff + 2);
+        sx_q[stage][ld_lh][ld_tok][woff + 3] = __ldg(qptr + 1 + woff + 3);
+    };
+
+    // Prologue: stage (b=0, pair=0) into buffer 0.
+    load_stage(0, 0, 0);
+    __syncthreads();
+
+    const int total_pairs = nb * 4;
 #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
         const size_t step = size_t(b) * 9;
         const uint4* blk0 = w_r0 + step;
         const uint4* blk8 = w_r8 + step;
-        const uint4 h0 = blk0[0];
-        const uint4 h8 = blk8[0];
+        const uint4 h0 = __ldg(blk0);
+        const uint4 h8 = __ldg(blk8);
         const float2 dm0 = q4_batch::detail85::halves(h0.x);
         const float2 dm8 = q4_batch::detail85::halves(h8.x);
 
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
-            const unsigned* qptr = x_ld_base + size_t(b) * 72 + size_t(pair) * 18 + size_t(ld_lh) * 9;
-            if (ld_half == 0) {
-                sx_ds[ld_lh][ld_tok] = q4_batch::detail85::halves(qptr[0]);
+            const int iter = b * 4 + pair;
+            const int cur = iter & 1;
+            const int nxt = cur ^ 1;
+
+            // Issue next pair's global->SMEM load into the idle stage BEFORE MMA math.
+            if (iter + 1 < total_pairs) {
+                const int b_n = (pair == 3) ? (b + 1) : b;
+                const int p_n = (pair + 1) & 3;
+                load_stage(nxt, b_n, p_n);
             }
-            sx_q[ld_lh][ld_tok][woff + 0] = qptr[1 + woff + 0];
-            sx_q[ld_lh][ld_tok][woff + 1] = qptr[1 + woff + 1];
-            sx_q[ld_lh][ld_tok][woff + 2] = qptr[1 + woff + 2];
-            sx_q[ld_lh][ld_tok][woff + 3] = qptr[1 + woff + 3];
 
             int2 u0, v0, u8, v8;
             q4_batch::detail85::unpack(h0, pair, u0, v0);
@@ -351,8 +415,8 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
 
             const unsigned* qs0 = reinterpret_cast<const unsigned*>(blk0 + 1 + pair * 2);
             const unsigned* qs8 = reinterpret_cast<const unsigned*>(blk8 + 1 + pair * 2);
-            const unsigned w0_a = qs0[k4],     w0_b = qs0[4 + k4];
-            const unsigned w8_a = qs8[k4],     w8_b = qs8[4 + k4];
+            const unsigned w0_a = __ldg(qs0 + k4),     w0_b = __ldg(qs0 + 4 + k4);
+            const unsigned w8_a = __ldg(qs8 + k4),     w8_b = __ldg(qs8 + 4 + k4);
 
             const unsigned a0_lo = w0_a & 0x0f0f0f0fu;
             const unsigned a1_lo = w8_a & 0x0f0f0f0fu;
@@ -364,23 +428,21 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
             const unsigned a2_hi = (w0_b >> 4) & 0x0f0f0f0fu;
             const unsigned a3_hi = (w8_b >> 4) & 0x0f0f0f0fu;
 
-            __syncthreads();
-
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 const int tok_g = n_base + t * 8 + group;
                 const int tok_0 = n_base + t * 8 + k4 * 2;
                 const int tok_1 = tok_0 + 1;
 
-                const float2 ds_lo0 = sx_ds[0][tok_0];
-                const float2 ds_lo1 = sx_ds[0][tok_1];
-                const float2 ds_hi0 = sx_ds[1][tok_0];
-                const float2 ds_hi1 = sx_ds[1][tok_1];
+                const float2 ds_lo0 = sx_ds[cur][0][tok_0];
+                const float2 ds_lo1 = sx_ds[cur][0][tok_1];
+                const float2 ds_hi0 = sx_ds[cur][1][tok_0];
+                const float2 ds_hi1 = sx_ds[cur][1][tok_1];
 
                 const int4 zlo = mma_s8_m16n8k32(a0_lo, a1_lo, a2_lo, a3_lo,
-                                                 sx_q[0][tok_g][k4], sx_q[0][tok_g][4 + k4]);
+                                                 sx_q[cur][0][tok_g][k4], sx_q[cur][0][tok_g][4 + k4]);
                 const int4 zhi = mma_s8_m16n8k32(a0_hi, a1_hi, a2_hi, a3_hi,
-                                                 sx_q[1][tok_g][k4], sx_q[1][tok_g][4 + k4]);
+                                                 sx_q[cur][1][tok_g][k4], sx_q[cur][1][tok_g][4 + k4]);
 
                 acc[t][0] = fmaf(d0_lo * ds_lo0.x, float(zlo.x), fmaf(nm0_lo, ds_lo0.y, acc[t][0]));
                 acc[t][1] = fmaf(d0_lo * ds_lo1.x, float(zlo.y), fmaf(nm0_lo, ds_lo1.y, acc[t][1]));
@@ -392,19 +454,41 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
                 acc[t][2] = fmaf(d8_hi * ds_hi0.x, float(zhi.z), fmaf(nm8_hi, ds_hi0.y, acc[t][2]));
                 acc[t][3] = fmaf(d8_hi * ds_hi1.x, float(zhi.w), fmaf(nm8_hi, ds_hi1.y, acc[t][3]));
             }
-            __syncthreads();
+
+            // Single barrier per pair: makes nxt stage visible and completes cur stage reads.
+            if (iter + 1 < total_pairs) __syncthreads();
         }
     }
 
     muse_pdl_trigger();
+    if (w_scale_dev) {
+        const float sc = w_scale_dev[expert_slot];
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const size_t tok0 = size_t(t * 8 + k4 * 2);
-        const size_t tok1 = tok0 + 1;
-        y_base[tok0 * n_out + group]     = acc[t][0];
-        y_base[tok1 * n_out + group]     = acc[t][1];
-        y_base[tok0 * n_out + group + 8] = acc[t][2];
-        y_base[tok1 * n_out + group + 8] = acc[t][3];
+        for (int t = 0; t < 4; ++t) {
+            const size_t tok0 = size_t(t * 8 + k4 * 2);
+            const size_t tok1 = tok0 + 1;
+            if (accumulate) {
+                y_base[tok0 * n_out + group]     = fmaf(sc, acc[t][0], y_base[tok0 * n_out + group]);
+                y_base[tok1 * n_out + group]     = fmaf(sc, acc[t][1], y_base[tok1 * n_out + group]);
+                y_base[tok0 * n_out + group + 8] = fmaf(sc, acc[t][2], y_base[tok0 * n_out + group + 8]);
+                y_base[tok1 * n_out + group + 8] = fmaf(sc, acc[t][3], y_base[tok1 * n_out + group + 8]);
+            } else {
+                y_base[tok0 * n_out + group]     = sc * acc[t][0];
+                y_base[tok1 * n_out + group]     = sc * acc[t][1];
+                y_base[tok0 * n_out + group + 8] = sc * acc[t][2];
+                y_base[tok1 * n_out + group + 8] = sc * acc[t][3];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const size_t tok0 = size_t(t * 8 + k4 * 2);
+            const size_t tok1 = tok0 + 1;
+            y_base[tok0 * n_out + group]     = acc[t][0];
+            y_base[tok1 * n_out + group]     = acc[t][1];
+            y_base[tok0 * n_out + group + 8] = acc[t][2];
+            y_base[tok1 * n_out + group + 8] = acc[t][3];
+        }
     }
 }
 
@@ -413,11 +497,15 @@ __global__ void __launch_bounds__(256) mm_q4k_tc32_smem64(const uint8_t* __restr
 
 inline bool launch(const void* weights, const void* rows, float* y, int n_in, int n_out,
                    int sm, cudaStream_t stream, const void* second = nullptr, float* out2 = nullptr,
-                   int tiles = 1, bool use_pdl = false) {
+                   int tiles = 1, bool use_pdl = false,
+                   const int* expert_idx_dev = nullptr, int expert_slot = 0,
+                   size_t expert_stride_bytes = 0,
+                   const float* w_scale_dev = nullptr, bool accumulate = false) {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (!weights || !rows || !y || (second && !out2) ||
         (sm != 86 && sm != 120) || n_in <= 0 || n_in % 256 || n_out <= 0 || n_out % 16 ||
         ((uintptr_t) weights & 15) || ((uintptr_t) rows & 3) || ((uintptr_t) second & 15) ||
+        (expert_idx_dev && (expert_stride_bytes & 15)) ||
         tiles < 1 || tiles > 32)
         return false;
     const auto* w = static_cast<const uint8_t*>(weights);
@@ -426,34 +514,41 @@ inline bool launch(const void* weights, const void* rows, float* y, int n_in, in
     const int nb = n_in / 256;
     const bool pdl = use_pdl && sm >= 90;
 
-    if (tiles == 1 && n_in <= 8192 && n_out / 16 <= 65535) {
+    if (tiles == 1 && n_out / 16 <= 65535) {
         muse_launch(detail::mm_q4k_tc32_sk2, dim3(1, unsigned(n_out / 16), second ? 2u : 1u),
-                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2);
+                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2,
+                    expert_idx_dev, expert_slot, expert_stride_bytes, w_scale_dev, accumulate);
         return true;
     }
     if (tiles == 1) return false;
     if (tiles % 8 == 0 && n_out % 64 == 0 && n_out / 64 <= 65535) {
         muse_launch(detail::mm_q4k_tc32_smem64, dim3(unsigned(tiles / 8), unsigned(n_out / 64), second ? 2u : 1u),
-                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2);
+                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2,
+                    expert_idx_dev, expert_slot, expert_stride_bytes, w_scale_dev, accumulate);
         return true;
     }
     if (n_out % 32 != 0 || n_out / 32 > 65535) return false;
     if (tiles % 4 == 0) {
         muse_launch(detail::mm_q4k_tc32<4>, dim3(unsigned(tiles / 4), unsigned(n_out / 32), second ? 2u : 1u),
-                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2);
+                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2,
+                    expert_idx_dev, expert_slot, expert_stride_bytes, w_scale_dev, accumulate);
         return true;
     }
     if (tiles % 2 == 0) {
         muse_launch(detail::mm_q4k_tc32<2>, dim3(unsigned(tiles / 2), unsigned(n_out / 32), second ? 2u : 1u),
-                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2);
+                    dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2,
+                    expert_idx_dev, expert_slot, expert_stride_bytes, w_scale_dev, accumulate);
         return true;
     }
     muse_launch(detail::mm_q4k_tc32<1>, dim3(unsigned(tiles), unsigned(n_out / 32), second ? 2u : 1u),
-                dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2);
+                dim3(32, 8), 0, stream, pdl, w, x, y, nb, n_out, w2, out2,
+                expert_idx_dev, expert_slot, expert_stride_bytes, w_scale_dev, accumulate);
     return true;
 #else
     (void) weights; (void) rows; (void) y; (void) n_in; (void) n_out;
     (void) sm; (void) stream; (void) second; (void) out2; (void) tiles; (void) use_pdl;
+    (void) expert_idx_dev; (void) expert_slot; (void) expert_stride_bytes;
+    (void) w_scale_dev; (void) accumulate;
     return false;
 #endif
 }

@@ -26,6 +26,7 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, h
 #else
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "strata/kernels/research_opt_primitives.cuh"
 
 namespace ncpdl {
 

@@ -22,6 +22,7 @@
 // SM86 programmatic PDL compatibility helpers for dual-stream overlap on Ampere (RTX 3080).
 #if defined(__CUDACC__) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/research_opt_primitives.cuh"
 #define INK_PDL_WAIT_COMPAT(sig, epoch) strata::kernels::pdl_wait_compat((sig), (epoch))
 #define INK_PDL_SIGNAL_COMPAT(sig, epoch) strata::kernels::pdl_signal_compat((sig), (epoch))
 #else

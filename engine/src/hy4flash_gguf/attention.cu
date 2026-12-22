@@ -13,6 +13,7 @@
 #include "own/host_alloc.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/research_opt_primitives.cuh"
 #include "strata/kernels/verify_kernels.hpp"
 
 
@@ -723,8 +724,10 @@ __global__ __launch_bounds__(kBlock) void mla_attend_k(
         __syncthreads();
         // ---- and the weighted sum, straight into registers.
         const float scale = scale_s;
+        if (scale != 1.0f) {
 #pragma unroll
-        for (int r = 0; r < kPerThread; ++r) o[r] *= scale;
+            for (int r = 0; r < kPerThread; ++r) o[r] *= scale;
+        }
         for (int jj = 0; jj < nt; ++jj) {
             const float p = sc[jj];
             if (p == 0.f) continue;
@@ -842,8 +845,10 @@ __global__ __launch_bounds__(kBlock) void mla_attend_split_k(
         __syncthreads();
         // ---- and the weighted sum, straight into registers.
         const float scale = scale_s;
+        if (scale != 1.0f) {
 #pragma unroll
-        for (int r = 0; r < kPerThread; ++r) o[r] *= scale;
+            for (int r = 0; r < kPerThread; ++r) o[r] *= scale;
+        }
         for (int jj = 0; jj < nt; ++jj) {
             const float p = sc[jj];
             if (p == 0.f) continue;
@@ -992,8 +997,10 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
 #pragma unroll
         for (int g = 0; g < kG; ++g) {
             const float sg = scale_s[g];
+            if (sg != 1.0f) {
 #pragma unroll
-            for (int r = 0; r < kPerThread; ++r) o[g][r] *= sg;
+                for (int r = 0; r < kPerThread; ++r) o[g][r] *= sg;
+            }
         }
         for (int jj = 0; jj < nt; ++jj) {
             const KvT* kc = kv_row(kv_cmpr, (long long) (t0 + jj), kv_lora);
