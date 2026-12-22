@@ -70,10 +70,65 @@ constant int QSA_NTOK [[function_constant(3)]];
 // the pooled indexer keys too (position pos_base + 4 b of a block).  Off: exactly the plain RoPE.
 constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
+constant bool QSA_NVFP4 [[function_constant(29)]];
+constant bool qsa_nvfp4 = is_function_constant_defined(QSA_NVFP4) && QSA_NVFP4;
 constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
 constant uint QSA_RING_MASK [[function_constant(31)]];
 constant uint qsa_ring_mask = is_function_constant_defined(QSA_RING_MASK) ? QSA_RING_MASK : 0u;
+
+// Native NVFP4-G16 KV helpers (Qwen4-35B-A3B QAT format):
+// 144 bytes/head for QD=256: [0..127] packed E2M1 nibbles (low=2*i, high=2*i+1), [128..143] 16 UE4M3FN scales.
+#define QNV4_ROW 144u
+
+constant float kNvfp4E2M1[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+static inline float nvfp4_e2m1_to_f32(uint nib) {
+    return kNvfp4E2M1[nib & 15u];
+}
+
+static inline uint nvfp4_f32_to_e2m1(float x) {
+    const uint sign = x < 0.0f ? 8u : 0u;
+    const float a = fabs(x);
+    uint mag;
+    if (a <= 0.25f)      mag = 0u;
+    else if (a < 0.75f)  mag = 1u;
+    else if (a <= 1.25f) mag = 2u;
+    else if (a < 1.75f)  mag = 3u;
+    else if (a <= 2.50f) mag = 4u;
+    else if (a < 3.50f)  mag = 5u;
+    else if (a <= 5.00f) mag = 6u;
+    else                 mag = 7u;
+    return sign | mag;
+}
+
+static inline float nvfp4_ue4m3_to_f32(uint c) {
+    if (c == 0u || c >= 0x7Fu) return 0.0f;
+    if (c < 8u) return float(c) * (1.0f / 512.0f);
+    return as_type<float>((((c >> 3) + 120u) << 23) | ((c & 7u) << 20));
+}
+
+static inline uint nvfp4_f32_to_ue4m3(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x >= 448.0f) return 0x7Eu;
+    if (x < 0.015625f) {
+        const float v = x * 512.0f;
+        int n = int(v);
+        const float f = v - float(n);
+        if (f > 0.5f || (f == 0.5f && (n & 1) != 0)) ++n;
+        return uint(n);
+    }
+    const uint bits = as_type<uint>(x);
+    const uint lsb = (bits >> 20) & 1u;
+    const uint rounded = bits + (0x7FFFFu + lsb);
+    const uint exp = ((rounded >> 23) & 0xFFu) - 120u;
+    const uint mant = (rounded >> 20) & 7u;
+    const uint code = (exp << 3) | mant;
+    return code > 0x7Eu ? 0x7Eu : code;
+}
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -196,21 +251,37 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
-        // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
-        float m = simd_max(fabs(x));
-        if (lane == 0) amax[sg] = m;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int g = tid >> 6;
-        m = max(amax[2 * g], amax[2 * g + 1]);
-        const half sh = half(m / 127.0f);
-        const float sf = float(sh);
-        int q = 0;
-        if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
         const uint wcell = qsa_ring_mask ? (cell & qsa_ring_mask)
                          : ((qsa_rows && a.max_cells > 0u && a.max_cells <= 1024u) ? (cell % a.max_cells) : cell);
         const uint rowi = wcell * QKV + uint(h);
-        (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
-        if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
+        if (qsa_nvfp4) {
+            // 16-element sub-block max within each 32-lane simdgroup (no TG barrier needed)
+            float am = fabs(x);
+            am = max(am, simd_shuffle_xor(am, 8));
+            am = max(am, simd_shuffle_xor(am, 4));
+            am = max(am, simd_shuffle_xor(am, 2));
+            am = max(am, simd_shuffle_xor(am, 1));
+            const uint sc = nvfp4_f32_to_ue4m3(am * (1.0f / 6.0f));
+            const float sf = nvfp4_ue4m3_to_f32(sc);
+            const uint q = nvfp4_f32_to_e2m1(sf > 0.0f ? (x / sf) : 0.0f);
+            const uint q_hi = simd_shuffle_xor(q, 1);
+            device uchar* dst = (device uchar*)(isv ? vqr : kqr) + ulong(rowi) * QNV4_ROW;
+            if ((tid & 1) == 0) dst[tid >> 1] = uchar(q | (q_hi << 4));
+            if ((tid & 15) == 0) dst[(QD / 2) + (tid >> 4)] = uchar(sc);
+        } else {
+            // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
+            float m = simd_max(fabs(x));
+            if (lane == 0) amax[sg] = m;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int g = tid >> 6;
+            m = max(amax[2 * g], amax[2 * g + 1]);
+            const half sh = half(m / 127.0f);
+            const float sf = float(sh);
+            int q = 0;
+            if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
+            (isv ? vqr : kqr)[ulong(rowi) * QD + tid] = char(q);
+            if ((tid & 63) == 0) (isv ? vscr : kscr)[ulong(rowi) * 4 + g] = sh;
+        }
     } else {
         const int h = r - QH - 2 * QKV;
         const float x = tid < ID ? iqraw[(t * IH + h) * ID + tid] : 0.0f;
@@ -410,22 +481,39 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     const int q_slot = ((tid >> 7) << 2) | (tid & 3);
     const int q_lane = (tid & 127) >> 2;
     for (int h = 0; h < HPG; ++h) qs[h][q_slot][q_lane] = qcur[(t * QH + g * HPG + h) * QD + tid];
-    for (int i = tid; i < QCH * 4; i += 256) {
-        const int c = i >> 2, sb = i & 3;
-        const int id = c < nc ? ids[t * QBUDGET + c0 + c] : 0;
-        if (sb == 0) cid[c] = id;
-        const uint rowi = uint(id) * QKV + uint(g);
-        ks[c][sb] = float(ksc[rowi * 4 + sb]);
-        vs[c][sb] = float(vsc[rowi * 4 + sb]);
+    if (qsa_nvfp4) {
+        if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
+    } else {
+        for (int i = tid; i < QCH * 4; i += 256) {
+            const int c = i >> 2, sb = i & 3;
+            const int id = c < nc ? ids[t * QBUDGET + c0 + c] : 0;
+            if (sb == 0) cid[c] = id;
+            const uint rowi = uint(id) * QKV + uint(g);
+            ks[c][sb] = float(ksc[ulong(rowi) * 4 + sb]);
+            vs[c][sb] = float(vsc[ulong(rowi) * 4 + sb]);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane loads two coalesced char4 vectors (0..127 and 128..255)
+    // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane covers dims 4*lane..4*lane+3 and 128+4*lane..128+4*lane+3
     const int ksb0 = lane >> 4, ksb1 = 2 + (lane >> 4);
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        device const char* kr = kq + rowi * QD;
-        const float4 k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
-        const float4 k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
+        float4 k0, k1;
+        if (qsa_nvfp4) {
+            device const uchar* rowp = (device const uchar*)kq + ulong(rowi) * QNV4_ROW;
+            const uchar2 b0 = *(device const uchar2*)(rowp + lane * 2);
+            const uchar2 b1 = *(device const uchar2*)(rowp + 64 + lane * 2);
+            const float scl0 = nvfp4_ue4m3_to_f32(rowp[(QD / 2) + (lane >> 2)]);
+            const float scl1 = nvfp4_ue4m3_to_f32(rowp[(QD / 2) + 8 + (lane >> 2)]);
+            k0 = float4(nvfp4_e2m1_to_f32(b0.x & 15u), nvfp4_e2m1_to_f32(b0.x >> 4),
+                        nvfp4_e2m1_to_f32(b0.y & 15u), nvfp4_e2m1_to_f32(b0.y >> 4)) * scl0;
+            k1 = float4(nvfp4_e2m1_to_f32(b1.x & 15u), nvfp4_e2m1_to_f32(b1.x >> 4),
+                        nvfp4_e2m1_to_f32(b1.y & 15u), nvfp4_e2m1_to_f32(b1.y >> 4)) * scl1;
+        } else {
+            device const char* kr = kq + ulong(rowi) * QD;
+            k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
+            k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
+        }
         for (int h = 0; h < HPG; ++h) {
             float d = fma(qs[h][0][lane], k0.x, 0.0f);
             d = fma(qs[h][1][lane], k0.y, d);
@@ -461,27 +549,53 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     float acc[HPG];
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     int c = 0;
-    for (; c + 3 < nc; c += 4) {
-        const uint r0 = uint(cid[c]) * QKV + uint(g);
-        const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
-        const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
-        const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
-        const float v0 = float(vq[r0 * QD + tid]) * vs[c][vsb];
-        const float v1 = float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
-        const float v2 = float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
-        const float v3 = float(vq[r3 * QD + tid]) * vs[c + 3][vsb];
-        for (int h = 0; h < HPG; ++h) {
-            const float4 sv = *(threadgroup const float4*)(&s[h][c]);
-            acc[h] = fma(sv.x, v0, acc[h]);
-            acc[h] = fma(sv.y, v1, acc[h]);
-            acc[h] = fma(sv.z, v2, acc[h]);
-            acc[h] = fma(sv.w, v3, acc[h]);
+    if (qsa_nvfp4) {
+        const uint bidx = tid >> 1, sidx = (QD / 2) + (tid >> 4), hi = tid & 1;
+        for (; c + 3 < nc; c += 4) {
+            device const uchar* p0 = (device const uchar*)vq + ulong(uint(cid[c])     * QKV + uint(g)) * QNV4_ROW;
+            device const uchar* p1 = (device const uchar*)vq + ulong(uint(cid[c + 1]) * QKV + uint(g)) * QNV4_ROW;
+            device const uchar* p2 = (device const uchar*)vq + ulong(uint(cid[c + 2]) * QKV + uint(g)) * QNV4_ROW;
+            device const uchar* p3 = (device const uchar*)vq + ulong(uint(cid[c + 3]) * QKV + uint(g)) * QNV4_ROW;
+            const float v0 = nvfp4_e2m1_to_f32(hi ? (p0[bidx] >> 4) : (p0[bidx] & 15u)) * nvfp4_ue4m3_to_f32(p0[sidx]);
+            const float v1 = nvfp4_e2m1_to_f32(hi ? (p1[bidx] >> 4) : (p1[bidx] & 15u)) * nvfp4_ue4m3_to_f32(p1[sidx]);
+            const float v2 = nvfp4_e2m1_to_f32(hi ? (p2[bidx] >> 4) : (p2[bidx] & 15u)) * nvfp4_ue4m3_to_f32(p2[sidx]);
+            const float v3 = nvfp4_e2m1_to_f32(hi ? (p3[bidx] >> 4) : (p3[bidx] & 15u)) * nvfp4_ue4m3_to_f32(p3[sidx]);
+            for (int h = 0; h < HPG; ++h) {
+                const float4 sv = *(threadgroup const float4*)(&s[h][c]);
+                acc[h] = fma(sv.x, v0, acc[h]);
+                acc[h] = fma(sv.y, v1, acc[h]);
+                acc[h] = fma(sv.z, v2, acc[h]);
+                acc[h] = fma(sv.w, v3, acc[h]);
+            }
         }
-    }
-    for (; c < nc; ++c) {
-        const uint rowi = uint(cid[c]) * QKV + uint(g);
-        const float v = float(vq[rowi * QD + tid]) * vs[c][vsb];
-        for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
+        for (; c < nc; ++c) {
+            device const uchar* rp = (device const uchar*)vq + ulong(uint(cid[c]) * QKV + uint(g)) * QNV4_ROW;
+            const float v = nvfp4_e2m1_to_f32(hi ? (rp[bidx] >> 4) : (rp[bidx] & 15u)) * nvfp4_ue4m3_to_f32(rp[sidx]);
+            for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
+        }
+    } else {
+        for (; c + 3 < nc; c += 4) {
+            const uint r0 = uint(cid[c]) * QKV + uint(g);
+            const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
+            const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
+            const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
+            const float v0 = float(vq[ulong(r0) * QD + tid]) * vs[c][vsb];
+            const float v1 = float(vq[ulong(r1) * QD + tid]) * vs[c + 1][vsb];
+            const float v2 = float(vq[ulong(r2) * QD + tid]) * vs[c + 2][vsb];
+            const float v3 = float(vq[ulong(r3) * QD + tid]) * vs[c + 3][vsb];
+            for (int h = 0; h < HPG; ++h) {
+                const float4 sv = *(threadgroup const float4*)(&s[h][c]);
+                acc[h] = fma(sv.x, v0, acc[h]);
+                acc[h] = fma(sv.y, v1, acc[h]);
+                acc[h] = fma(sv.z, v2, acc[h]);
+                acc[h] = fma(sv.w, v3, acc[h]);
+            }
+        }
+        for (; c < nc; ++c) {
+            const uint rowi = uint(cid[c]) * QKV + uint(g);
+            const float v = float(vq[ulong(rowi) * QD + tid]) * vs[c][vsb];
+            for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
+        }
     }
     for (int h = 0; h < HPG; ++h) {
         device float* o = pp + (g * HPG + h) * (QD + 2);

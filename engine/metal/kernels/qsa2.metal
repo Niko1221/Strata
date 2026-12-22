@@ -67,7 +67,14 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
-                v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+                if (qsa_nvfp4) {
+                    device const uchar* rowp = (device const uchar*)vq + ulong(rowi) * QNV4_ROW;
+                    const uchar vb = rowp[tid >> 1];
+                    const uint vn = (tid & 1) ? (vb >> 4) : (vb & 15u);
+                    v[c] = nvfp4_e2m1_to_f32(vn) * nvfp4_ue4m3_to_f32(rowp[(QD / 2) + (tid >> 4)]);
+                } else {
+                    v[c] = float(vq[ulong(rowi) * QD + tid]) * float(vsc[ulong(rowi) * 4 + (tid >> 6)]);
+                }
             }
         }
         for (int c = 0; c < m; ++c)
@@ -268,21 +275,46 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         const int c = 32 * half_ + lane;
         if (c < nc) {
             const uint rowi = uint(cid[c]) * QKV + uint(g);
-            device const char4* kr = (device const char4*)(kq + rowi * QD);
             float dd[HG];
             for (int j = 0; j < HG; ++j) dd[j] = 0.0f;
-            for (int gq = 0; gq < 4; ++gq) {
-                const float scl = float(ksc[rowi * 4 + gq]);
-                float ee[HG];
-                for (int j = 0; j < HG; ++j) ee[j] = 0.0f;
-                for (int i = 0; i < 16; ++i) {
-                    const char4 k4 = kr[gq * 16 + i];
-                    const int base = gq * 64 + 4 * i;
-                    const float kv[4] = {float(k4.x), float(k4.y), float(k4.z), float(k4.w)};
-                    for (int e = 0; e < 4; ++e)
+            if (qsa_nvfp4) {
+                device const uchar* rowp = (device const uchar*)kq + ulong(rowi) * QNV4_ROW;
+                for (int gq = 0; gq < 16; ++gq) {
+                    const float scl = nvfp4_ue4m3_to_f32(rowp[(QD / 2) + gq]);
+                    float ee[HG];
+                    for (int j = 0; j < HG; ++j) ee[j] = 0.0f;
+                    device const uchar4* kr4 = (device const uchar4*)(rowp + gq * 8);
+                    const uchar4 b0 = kr4[0], b1 = kr4[1];
+                    const float kv[16] = {
+                        nvfp4_e2m1_to_f32(b0.x & 15u), nvfp4_e2m1_to_f32(b0.x >> 4),
+                        nvfp4_e2m1_to_f32(b0.y & 15u), nvfp4_e2m1_to_f32(b0.y >> 4),
+                        nvfp4_e2m1_to_f32(b0.z & 15u), nvfp4_e2m1_to_f32(b0.z >> 4),
+                        nvfp4_e2m1_to_f32(b0.w & 15u), nvfp4_e2m1_to_f32(b0.w >> 4),
+                        nvfp4_e2m1_to_f32(b1.x & 15u), nvfp4_e2m1_to_f32(b1.x >> 4),
+                        nvfp4_e2m1_to_f32(b1.y & 15u), nvfp4_e2m1_to_f32(b1.y >> 4),
+                        nvfp4_e2m1_to_f32(b1.z & 15u), nvfp4_e2m1_to_f32(b1.z >> 4),
+                        nvfp4_e2m1_to_f32(b1.w & 15u), nvfp4_e2m1_to_f32(b1.w >> 4)
+                    };
+                    const int base = gq * 16;
+                    for (int e = 0; e < 16; ++e)
                         for (int j = 0; j < HG; ++j) ee[j] = fma(qs[HG * hgrp + j][base + e], kv[e], ee[j]);
+                    for (int j = 0; j < HG; ++j) dd[j] = fma(ee[j], scl, dd[j]);
                 }
-                for (int j = 0; j < HG; ++j) dd[j] = fma(ee[j], scl, dd[j]);
+            } else {
+                device const char4* kr = (device const char4*)(kq + ulong(rowi) * QD);
+                for (int gq = 0; gq < 4; ++gq) {
+                    const float scl = float(ksc[ulong(rowi) * 4 + gq]);
+                    float ee[HG];
+                    for (int j = 0; j < HG; ++j) ee[j] = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        const char4 k4 = kr[gq * 16 + i];
+                        const int base = gq * 64 + 4 * i;
+                        const float kv[4] = {float(k4.x), float(k4.y), float(k4.z), float(k4.w)};
+                        for (int e = 0; e < 4; ++e)
+                            for (int j = 0; j < HG; ++j) ee[j] = fma(qs[HG * hgrp + j][base + e], kv[e], ee[j]);
+                    }
+                    for (int j = 0; j < HG; ++j) dd[j] = fma(ee[j], scl, dd[j]);
+                }
             }
             for (int j = 0; j < HG; ++j) s[HG * hgrp + j][c] = dd[j] * 0.0625f;
         }
@@ -311,7 +343,14 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
-                v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+                if (qsa_nvfp4) {
+                    device const uchar* rowp = (device const uchar*)vq + ulong(rowi) * QNV4_ROW;
+                    const uchar vb = rowp[tid >> 1];
+                    const uint vn = (tid & 1) ? (vb >> 4) : (vb & 15u);
+                    v[c] = nvfp4_e2m1_to_f32(vn) * nvfp4_ue4m3_to_f32(rowp[(QD / 2) + (tid >> 4)]);
+                } else {
+                    v[c] = float(vq[ulong(rowi) * QD + tid]) * float(vsc[ulong(rowi) * 4 + (tid >> 6)]);
+                }
             }
         }
         for (int c = 0; c < m; ++c)
