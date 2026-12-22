@@ -1478,6 +1478,10 @@ bool launch_dequant_tile_bf16_soa16(sycl::queue& q, int qtype, const void* W_soa
                                     int row0, int tile_n, int K, const SyclIqTables& tbl) {
     if (tile_n <= 0 || K <= 0) return true;
     if ((row0 & 15) != 0 || (tile_n & 15) != 0 || (K & 255) != 0) return false;
+    // Fast Xe2 ESIMD vectorized BF16 dequant path (covers all 8 standard hot + all 6 Fast-IQ formats!)
+    if (launch_esimd_dequant_tile_bf16_soa16(q, qtype, W_soa16, dst_bf16, row0, tile_n, K, tbl)) {
+        return true;
+    }
     switch (qtype) {
         case 8:  launch_deq_tile_soa16_typed<8>(q, W_soa16, dst_bf16, row0, tile_n, K, tbl); return true;
         case 10: launch_deq_tile_soa16_typed<10>(q, W_soa16, dst_bf16, row0, tile_n, K, tbl); return true;

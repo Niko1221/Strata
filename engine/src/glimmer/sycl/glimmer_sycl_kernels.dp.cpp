@@ -77,6 +77,36 @@ inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Q81Block
     }
 }
 
+// Quantize 4 consecutive floats per lane (8 lanes = 32 floats = 1 Q8_1 block) across a 32-lane subgroup (4 blocks = 128 dims!).
+inline void q81_quant_sg8_vec4_write(sycl::sub_group sg, sycl::float4 v, int lane, Q81BlockRaw* dst_head_blks) {
+    const int blk = lane >> 3;      // 0..3
+    const int sub_lane = lane & 7;  // 0..7
+    float amax = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                            sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
+    float sum = (v.x() + v.y()) + (v.z() + v.w());
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, static_cast<uint32_t>(off)));
+        sum += sycl::permute_group_by_xor(sg, sum, static_cast<uint32_t>(off));
+    }
+    const float d = q81_finite_clamp(amax / 127.0f);
+    const float inv_d = (amax != 0.0f && d != 0.0f) ? (1.0f / d) : 0.0f;
+    auto q1 = [&](float f) -> int8_t {
+        if (amax == 0.0f) return 0;
+        const float qf = sycl::round(f * inv_d);
+        return static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+    };
+    Q81BlockRaw* dst = dst_head_blks + blk;
+    dst->qs[4 * sub_lane + 0] = q1(v.x());
+    dst->qs[4 * sub_lane + 1] = q1(v.y());
+    dst->qs[4 * sub_lane + 2] = q1(v.z());
+    dst->qs[4 * sub_lane + 3] = q1(v.w());
+    if (sub_lane == 0) {
+        dst->d_bits = f32_to_fp16_bits_dev(d);
+        dst->s_bits = f32_to_fp16_bits_dev(q81_finite_clamp(sum));
+    }
+}
+
 static constexpr float kRopeInvFreq500k[64] = {
     0x1.0000000000000p+0f, 0x1.a115820000000p-1f, 0x1.53c38a0000000p-1f, 0x1.14c7080000000p-1f,
     0x1.c2ef760000000p-2f, 0x1.6f56fa0000000p-2f, 0x1.2b3dc60000000p-2f, 0x1.e788c20000000p-3f,
@@ -1217,16 +1247,17 @@ void launch_gqa16_split_s1(sycl::queue& q,
                     for (int tp = 0; tp < tn; ++tp) {
                         const sycl::float4 kf = *reinterpret_cast<const sycl::float4*>(sk + tp * 128 + 4 * lane);
                         const sycl::float4 vf = *reinterpret_cast<const sycl::float4*>(sv + tp * 128 + 4 * lane);
+                        constexpr float kLog2E = 1.4426950408889634f;
 
                         const float d0 = sycl::fma(q0v.x(), kf.x(), sycl::fma(q0v.y(), kf.y(), sycl::fma(q0v.z(), kf.z(), q0v.w() * kf.w())));
                         const float s0 = sg32_sum(sg, d0);
                         if (s0 > m0) {
-                            const float c = (m0 > -INFINITY) ? sycl::exp(m0 - s0) : 0.0f;
+                            const float c = (m0 > -INFINITY) ? sycl::native::exp2((m0 - s0) * kLog2E) : 0.0f;
                             l0 = l0 * c + 1.0f;
                             m0 = s0;
                             a0 = a0 * c + vf;
                         } else {
-                            const float e = sycl::exp(s0 - m0);
+                            const float e = sycl::native::exp2((s0 - m0) * kLog2E);
                             l0 += e;
                             a0 += vf * e;
                         }
@@ -1234,12 +1265,12 @@ void launch_gqa16_split_s1(sycl::queue& q,
                         const float d1 = sycl::fma(q1v.x(), kf.x(), sycl::fma(q1v.y(), kf.y(), sycl::fma(q1v.z(), kf.z(), q1v.w() * kf.w())));
                         const float s1 = sg32_sum(sg, d1);
                         if (s1 > m1) {
-                            const float c = (m1 > -INFINITY) ? sycl::exp(m1 - s1) : 0.0f;
+                            const float c = (m1 > -INFINITY) ? sycl::native::exp2((m1 - s1) * kLog2E) : 0.0f;
                             l1 = l1 * c + 1.0f;
                             m1 = s1;
                             a1 = a1 * c + vf;
                         } else {
-                            const float e = sycl::exp(s1 - m1);
+                            const float e = sycl::native::exp2((s1 - m1) * kLog2E);
                             l1 += e;
                             a1 += vf * e;
                         }
@@ -1384,7 +1415,8 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
                                    const int32_t* d_slot_ids, const int32_t* d_slot_pos,
                                    const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                    int B, int n_head, int n_kv, int head_dim,
-                                   int sw_win, int swa_cap, float scale) {
+                                   int sw_win, int swa_cap, float scale,
+                                   Q81BlockRaw* fused_out_q8_1) {
     constexpr int kWarps = 8;
     constexpr int kWg = kWarps * 32;
     constexpr int kTileP = 16;
@@ -1393,7 +1425,8 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
         sycl::local_accessor<float, 1> s_k(kTileP * 128, h);
         sycl::local_accessor<float, 1> s_v(kTileP * 128, h);
 #if GLIMMER_HAVE_GRF_PROP
-        auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+        constexpr int kPagedGrf = (FMT == KvCacheFmt::Q5_0 || FMT == KvCacheFmt::NvFp4) ? 256 : 128;
+        auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kPagedGrf>};
         h.parallel_for<KGqaPagedBatched<FMT>>(sycl::nd_range<1>(n_groups * kWg, kWg), props,
 #else
         h.parallel_for<KGqaPagedBatched<FMT>>(sycl::nd_range<1>(n_groups * kWg, kWg),
@@ -1412,8 +1445,15 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
                 const int h0 = kvh * 16 + warp * 2;
                 const int h1 = h0 + 1;
                 if (slot_id < 0 || q_pos < 0) {
-                    *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h0) * 128 + 4 * lane) = sycl::float4(0.0f);
-                    *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h1) * 128 + 4 * lane) = sycl::float4(0.0f);
+                    if (fused_out_q8_1 != nullptr) {
+                        q81_quant_sg8_vec4_write(sg, sycl::float4(0.0f), lane,
+                                                 fused_out_q8_1 + (static_cast<size_t>(row) * n_head + h0) * 4u);
+                        q81_quant_sg8_vec4_write(sg, sycl::float4(0.0f), lane,
+                                                 fused_out_q8_1 + (static_cast<size_t>(row) * n_head + h1) * 4u);
+                    } else {
+                        *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h0) * 128 + 4 * lane) = sycl::float4(0.0f);
+                        *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h1) * 128 + 4 * lane) = sycl::float4(0.0f);
+                    }
                     return;
                 }
 
@@ -1459,24 +1499,25 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
                     for (int tp = 0; tp < tn; ++tp) {
                         const sycl::float4 kf = *reinterpret_cast<const sycl::float4*>(sk + tp * 128 + 4 * lane);
                         const sycl::float4 vf = *reinterpret_cast<const sycl::float4*>(sv + tp * 128 + 4 * lane);
+                        constexpr float kLog2E = 1.4426950408889634f;
 
                         const float d0 = sycl::fma(q0v.x(), kf.x(), sycl::fma(q0v.y(), kf.y(), sycl::fma(q0v.z(), kf.z(), q0v.w() * kf.w())));
                         const float s0 = sg32_sum(sg, d0);
                         if (s0 > m0) {
-                            const float c = (m0 > -INFINITY) ? sycl::exp(m0 - s0) : 0.0f;
+                            const float c = (m0 > -INFINITY) ? sycl::native::exp2((m0 - s0) * kLog2E) : 0.0f;
                             l0 = l0 * c + 1.0f; m0 = s0; a0 = a0 * c + vf;
                         } else {
-                            const float e = sycl::exp(s0 - m0);
+                            const float e = sycl::native::exp2((s0 - m0) * kLog2E);
                             l0 += e; a0 += vf * e;
                         }
 
                         const float d1 = sycl::fma(q1v.x(), kf.x(), sycl::fma(q1v.y(), kf.y(), sycl::fma(q1v.z(), kf.z(), q1v.w() * kf.w())));
                         const float s1 = sg32_sum(sg, d1);
                         if (s1 > m1) {
-                            const float c = (m1 > -INFINITY) ? sycl::exp(m1 - s1) : 0.0f;
+                            const float c = (m1 > -INFINITY) ? sycl::native::exp2((m1 - s1) * kLog2E) : 0.0f;
                             l1 = l1 * c + 1.0f; m1 = s1; a1 = a1 * c + vf;
                         } else {
-                            const float e = sycl::exp(s1 - m1);
+                            const float e = sycl::native::exp2((s1 - m1) * kLog2E);
                             l1 += e; a1 += vf * e;
                         }
                     }
@@ -1495,8 +1536,15 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
                     y1 = sycl::float4(y1.x() / (1.0f + sycl::exp(-g1.x())), y1.y() / (1.0f + sycl::exp(-g1.y())),
                                       y1.z() / (1.0f + sycl::exp(-g1.z())), y1.w() / (1.0f + sycl::exp(-g1.w())));
                 }
-                *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h0) * 128 + 4 * lane) = y0;
-                *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h1) * 128 + 4 * lane) = y1;
+                if (fused_out_q8_1 != nullptr) {
+                    q81_quant_sg8_vec4_write(sg, y0, lane,
+                                             fused_out_q8_1 + (static_cast<size_t>(row) * n_head + h0) * 4u);
+                    q81_quant_sg8_vec4_write(sg, y1, lane,
+                                             fused_out_q8_1 + (static_cast<size_t>(row) * n_head + h1) * 4u);
+                } else {
+                    *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h0) * 128 + 4 * lane) = y0;
+                    *reinterpret_cast<sycl::float4*>(out + (static_cast<size_t>(row) * n_head + h1) * 128 + 4 * lane) = y1;
+                }
             });
     });
 }
@@ -1511,8 +1559,9 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            const float* fused_attn_gate,
                            Q81BlockRaw* fused_out_q8_1) {
     if (T <= 0) return;
-    if (T <= 16 && part_o != nullptr && num_splits >= 1) {
-        const int sp = std::clamp(num_splits, 1, 64);
+    // Support split-KV + fused attn_gate+Q8_1 all the way up to T=64 (Wide-32 & Wide-64 Suffix verify == bit-exact T=1!).
+    if (T <= 64 && part_o != nullptr && num_splits >= 1) {
+        const int sp = std::clamp(num_splits, 1, 16);
         switch (fmt) {
             case KvCacheFmt::Q8_0:  launch_gqa16_split_s1<KvCacheFmt::Q8_0>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
             case KvCacheFmt::Q5_0:  launch_gqa16_split_s1<KvCacheFmt::Q5_0>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
@@ -1523,6 +1572,11 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
         }
         launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp,
                                      fused_attn_gate, fused_out_q8_1);
+        return;
+    }
+    // Fast Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (T > 64, FP16 KV, GQA-16, head_dim=128)!
+    if (launch_esimd_flash_prefill_gqa16(q, fmt, q_buf, cache_k, cache_v, out, d_pos, T,
+                                         n_head, n_kv, head_dim, sw_win, kv_cap, scale)) {
         return;
     }
     switch (fmt) {
@@ -1654,15 +1708,16 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_slot_ids, const int32_t* d_slot_pos,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
-                                     int sw_win, int swa_cap, float scale) {
+                                     int sw_win, int swa_cap, float scale,
+                                     Q81BlockRaw* fused_out_q8_1) {
     if (B <= 0) return;
     switch (fmt) {
-        case KvCacheFmt::Q8_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q8_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
-        case KvCacheFmt::Q5_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q5_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
-        case KvCacheFmt::Q4_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q4_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
-        case KvCacheFmt::Q4_1:  launch_gqa_paged_batched_impl<KvCacheFmt::Q4_1>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
-        case KvCacheFmt::NvFp4: launch_gqa_paged_batched_impl<KvCacheFmt::NvFp4>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
-        default:                launch_gqa_paged_batched_impl<KvCacheFmt::Fp16>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale); break;
+        case KvCacheFmt::Q8_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q8_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
+        case KvCacheFmt::Q5_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q5_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
+        case KvCacheFmt::Q4_0:  launch_gqa_paged_batched_impl<KvCacheFmt::Q4_0>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
+        case KvCacheFmt::Q4_1:  launch_gqa_paged_batched_impl<KvCacheFmt::Q4_1>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
+        case KvCacheFmt::NvFp4: launch_gqa_paged_batched_impl<KvCacheFmt::NvFp4>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
+        default:                launch_gqa_paged_batched_impl<KvCacheFmt::Fp16>(q, q_buf, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos, d_page_tables, max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fused_out_q8_1); break;
     }
 }
 

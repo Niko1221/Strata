@@ -80,7 +80,15 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_slot_ids, const int32_t* d_slot_pos,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
-                                     int sw_win, int swa_cap, float scale);
+                                     int sw_win, int swa_cap, float scale,
+                                     Q81BlockRaw* fused_out_q8_1 = nullptr);
+
+// Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (GQA-16, head_dim=128, T > 64, 0 B spill).
+bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,
+                                      const float* q_buf, const void* cache_k, const void* cache_v,
+                                      float* out, const int* d_pos, int T,
+                                      int n_head, int n_kv, int head_dim,
+                                      int sw_win, int kv_cap, float scale);
 
 // ---- DFlash-2 Conv & Selector Chain15 ----
 
@@ -150,6 +158,22 @@ void launch_xmx_dense_gemm_f32(sycl::queue& q, const float* W, int lda,
 // Load-time in-place SOA-16 tile repacking (+0.0 MiB extra VRAM) & activation tile packer.
 bool is_soa16_qtype(int qtype) noexcept;
 bool launch_repack_soa16(sycl::queue& q, int qtype, void* W, void* scratch, size_t scratch_bytes, int K, int N);
+
+// Lossless VRAM-headroom IQ* -> Fast Native SOA-16 repacking (0 quality loss, 0 SLM grid at runtime!).
+int fast_iq_target_qtype(int src_qtype) noexcept;
+size_t fast_iq_bytes(int fast_qtype, int K, int N) noexcept;
+bool launch_repack_iq_to_fast_soa16(sycl::queue& q, int src_qtype, const void* W_raw, void* W_fast_soa16,
+                                    int K, int N, const sycl_rt::SyclIqTables& tbl);
+
+// Pure-ESIMD vectorized SOA-16 -> row-major or zero-transpose XMX-VNNI BF16 tile dequantizer (for fast T > 64 prefill).
+bool launch_esimd_dequant_tile_bf16_soa16(sycl::queue& q, int qtype, const void* W_soa16, uint16_t* dst_bf16,
+                                          int row0, int tile_n, int K, const sycl_rt::SyclIqTables& tbl);
+bool launch_esimd_dequant_tile_bf16_vnni(sycl::queue& q, int qtype, const void* W_soa16, uint16_t* dst_vnni,
+                                         int row0, int tile_n, int K, const sycl_rt::SyclIqTables& tbl);
+void launch_xmx_dense_gemm_bf16_vnni(sycl::queue& q, const uint16_t* W_vnni,
+                                     const uint16_t* X, int ldx, float* Y, int ldy,
+                                     int N, int T, int K, float alpha, float beta);
+
 void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
                             Q81Tile16* dst_tiles, Q81Tile16Split* dst_split, int T, int nb32);
 

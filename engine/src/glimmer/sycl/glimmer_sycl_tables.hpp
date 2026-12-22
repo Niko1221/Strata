@@ -8,6 +8,18 @@
 
 namespace strata::glimmer::sycl_kernels {
 
+// SYCL-internal lossless VRAM-headroom Fast-IQ SOA-16 synthetic qtype IDs (0 quality loss, 0 SLM grid).
+inline constexpr int kFastQtIq2Xxs = 50; // from IQ2_XXS (16): 102 B/sb (+36 B/sb), 3-bit, 1 scale/32
+inline constexpr int kFastQtIq2S16 = 51; // from IQ2_XS (17) & IQ2_S (22): 106 B/sb (+32/+24 B/sb), 3-bit, 2 scales/32
+inline constexpr int kFastQtIq3Xxs = 52; // from IQ3_XXS (18): 134 B/sb (+36 B/sb), 4-bit, 1 scale/32
+inline constexpr int kFastQtIq3S   = 53; // from IQ3_S (21):   134 B/sb (+24 B/sb), 4-bit, 1 scale/32
+inline constexpr int kFastQtIq1S   = 54; // from IQ1_S (19):    70 B/sb (+20 B/sb), 2-bit, 1 scale+min/32
+inline constexpr int kFastQtIq1M   = 55; // from IQ1_M (29):   104 B/sb (+48 B/sb), 3-bit exact (hm+ql), 2 scales/32
+
+inline constexpr bool is_fast_iq_qtype(int qtype) noexcept {
+    return qtype >= kFastQtIq2Xxs && qtype <= kFastQtIq1M;
+}
+
 enum class KvCacheFmt : int {
     Fp16  = 0,
     Q8_0  = 1,

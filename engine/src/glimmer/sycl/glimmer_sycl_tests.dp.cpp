@@ -19,6 +19,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -119,7 +120,7 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
     const int qtypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42};
     const int K = 512; // even # of 256-superblocks -> tests both even & odd blocks!
     const int N = 48;
-    const int T = 32;  // tests T=32 1-pass, T=16, and T=1 bit-exact parity!
+    const int T = 64;  // tests T=64 1-pass, T=32, T=16, and T=1 bit-exact parity!
 
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -128,8 +129,8 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
 
     float* d_x = sycl::aligned_alloc_device<float>(256, h_x.size(), q);
     Q81BlockRaw* d_q8 = sycl::aligned_alloc_device<Q81BlockRaw>(256, static_cast<size_t>(T) * (K / 32), q);
-    Q81Tile16* d_q8_tiles = sycl::aligned_alloc_device<Q81Tile16>(256, 2u * static_cast<size_t>(K / 32), q);
-    Q81Tile16Split* d_q8_split = sycl::aligned_alloc_device<Q81Tile16Split>(256, 2u * static_cast<size_t>(K / 32), q);
+    Q81Tile16* d_q8_tiles = sycl::aligned_alloc_device<Q81Tile16>(256, 4u * static_cast<size_t>(K / 32), q);
+    Q81Tile16Split* d_q8_split = sycl::aligned_alloc_device<Q81Tile16Split>(256, 4u * static_cast<size_t>(K / 32), q);
     uint16_t* d_deq = sycl::aligned_alloc_device<uint16_t>(256, static_cast<size_t>(N) * K, q);
     uint8_t* d_scratch = sycl::aligned_alloc_device<uint8_t>(256, 4u * 1024u * 1024u, q);
     float* d_y_gemv = sycl::aligned_alloc_device<float>(256, static_cast<size_t>(T) * N, q);
@@ -203,11 +204,49 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
             }
         }
 
-        // 3. SOA-16 In-Place Repack + Dequant + ESIMD XMX INT8 DPAS check (T=16 AND T=1==T=16 bit-exact!)
+        // 3. Fast-IQ lossless repack check (if IQ* source) + SOA-16 In-Place Repack + Dequant + ESIMD XMX INT8 DPAS check (T=64 & T=1==T=64!)
         bool ran_xmx = false;
         float max_xmx_err = 0.0f;
         float max_soa_deq_err = 0.0f;
         bool t1_exact = true;
+        bool fast_iq_ok = true;
+        float fast_iq_deq_err = 0.0f;
+        float fast_iq_xmx_diff = 0.0f;
+        const int fast_qt = fast_iq_target_qtype(qt);
+        std::vector<float> h_yx_fast;
+        if (fast_qt != 0) {
+            const size_t fbytes = fast_iq_bytes(fast_qt, K, N);
+            uint8_t* d_fast = sycl::aligned_alloc_device<uint8_t>(256, fbytes, q);
+            bool ok_frp = launch_repack_iq_to_fast_soa16(q, qt, d_w, d_fast, K, N, tbl);
+            bool ok_fdeq = ok_frp && launch_dequant_tile_bf16_soa16(q, fast_qt, d_fast, d_deq, 0, N, K, tbl);
+            q.wait();
+            if (ok_fdeq) {
+                std::vector<uint16_t> h_fdeq(static_cast<size_t>(N) * K);
+                q.memcpy(h_fdeq.data(), d_deq, h_fdeq.size() * sizeof(uint16_t)).wait();
+                for (size_t i = 0; i < h_fdeq.size(); ++i) {
+                    fast_iq_deq_err = std::max(fast_iq_deq_err,
+                                               std::fabs(bf16_bits_to_f32(h_deq[i]) - bf16_bits_to_f32(h_fdeq[i])));
+                }
+            } else {
+                fast_iq_ok = false;
+            }
+            bool ok_fxmx = ok_frp && launch_esimd_xmx_q8_1_soa16(q, fast_qt, d_fast, d_q8, d_q8_tiles, d_q8_split, d_y_xmx, K, N, T, tbl);
+            bool ok_fxmx1 = ok_fxmx && launch_esimd_xmx_q8_1_soa16(q, fast_qt, d_fast, d_q8, d_q8_tiles, d_q8_split, d_y_xmx1, K, N, 1, tbl);
+            q.wait();
+            if (ok_fxmx1) {
+                h_yx_fast.resize(static_cast<size_t>(T) * N);
+                std::vector<float> h_yx_fast1(static_cast<size_t>(N));
+                q.memcpy(h_yx_fast.data(), d_y_xmx, h_yx_fast.size() * sizeof(float));
+                q.memcpy(h_yx_fast1.data(), d_y_xmx1, h_yx_fast1.size() * sizeof(float)).wait();
+                for (int r = 0; r < N; ++r) {
+                    if (h_yx_fast[r] != h_yx_fast1[r]) fast_iq_ok = false;
+                }
+            } else {
+                fast_iq_ok = false;
+            }
+            sycl::free(d_fast, q);
+        }
+
         if (is_soa16_qtype(qt)) {
             bool ok_rp = launch_repack_soa16(q, qt, d_w, d_scratch, 4u * 1024u * 1024u, K, N);
             bool ok_sdeq = ok_rp && launch_dequant_tile_bf16_soa16(q, qt, d_w, d_deq, 0, N, K, tbl);
@@ -232,6 +271,9 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
                 q.memcpy(h_yx1.data(), d_y_xmx1, h_yx1.size() * sizeof(float)).wait();
                 for (size_t i = 0; i < h_yx.size(); ++i) {
                     max_xmx_err = std::max(max_xmx_err, std::fabs(h_yg[i] - h_yx[i]));
+                    if (!h_yx_fast.empty()) {
+                        fast_iq_xmx_diff = std::max(fast_iq_xmx_diff, std::fabs(h_yx[i] - h_yx_fast[i]));
+                    }
                 }
                 if (!ran_t1) t1_exact = false;
                 for (int r = 0; r < N; ++r) {
@@ -242,12 +284,19 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
 
         sycl::free(d_w, q);
 
-        char name[64], detail[200];
+        char name[64], detail[240];
         std::snprintf(name, sizeof(name), "quant_type_%02d", qt);
-        std::snprintf(detail, sizeof(detail), "deq=%.1e sdeq=%.1e gemv=%.2e xmx=%s(%.2e,t1eq=%d)",
-                      max_deq_err, max_soa_deq_err, max_gemv_rel, ran_xmx ? "ON" : "skip", max_xmx_err, t1_exact ? 1 : 0);
+        if (fast_qt != 0) {
+            std::snprintf(detail, sizeof(detail), "deq=%.1e sdeq=%.1e fdeq=%.1e fdiff=%.1e gemv=%.2e xmx=%s(%.2e,t1eq=%d)",
+                          max_deq_err, max_soa_deq_err, fast_iq_deq_err, fast_iq_xmx_diff,
+                          max_gemv_rel, ran_xmx ? "ON" : "skip", max_xmx_err, t1_exact ? 1 : 0);
+        } else {
+            std::snprintf(detail, sizeof(detail), "deq=%.1e sdeq=%.1e gemv=%.2e xmx=%s(%.2e,t1eq=%d)",
+                          max_deq_err, max_soa_deq_err, max_gemv_rel, ran_xmx ? "ON" : "skip", max_xmx_err, t1_exact ? 1 : 0);
+        }
         const bool pass = ok_deq && ok_gemv && (max_deq_err < 1e-2f) && (max_soa_deq_err == 0.0f) &&
-                          (max_gemv_rel < 5e-3f) && (!ran_xmx || (max_xmx_err < 2e-3f && t1_exact));
+                          (max_gemv_rel < 5e-3f) && (!ran_xmx || (max_xmx_err < 2e-3f && t1_exact)) &&
+                          (fast_qt == 0 || (fast_iq_ok && fast_iq_deq_err == 0.0f && fast_iq_xmx_diff < 1e-3f));
         report(name, pass, detail);
     }
 
@@ -295,9 +344,66 @@ void test_dense_xmx_gemm(sycl::queue& q) {
     sycl::free(d_w, q);
     sycl::free(d_x, q);
     sycl::free(d_y, q);
-    char det[64];
-    std::snprintf(det, sizeof(det), "max_err=%.2e", max_err);
-    report("esimd_dense_gemm_bf16_128x256x512", max_err < 1e-3f, det);
+
+    // Quick BF16 XMX throughput check (512 x 4096 x 4096): row-major vs zero-transpose VNNI!
+    const int BT = 512, BN = 4096, BK = 4096;
+    uint16_t* bw = sycl::aligned_alloc_device<uint16_t>(256, static_cast<size_t>(BN) * BK, q);
+    uint16_t* bx = sycl::aligned_alloc_device<uint16_t>(256, static_cast<size_t>(BT) * BK, q);
+    float* by = sycl::aligned_alloc_device<float>(256, static_cast<size_t>(BT) * BN, q);
+    q.memset(bw, 0, static_cast<size_t>(BN) * BK * sizeof(uint16_t));
+    q.memset(bx, 0, static_cast<size_t>(BT) * BK * sizeof(uint16_t)).wait();
+    launch_xmx_dense_gemm_bf16(q, bw, BK, bx, BK, by, BN, BN, BT, BK, 1.0f, 0.0f);
+    q.wait();
+    const auto tb0 = std::chrono::steady_clock::now();
+    constexpr int kIters = 10;
+    for (int it = 0; it < kIters; ++it) {
+        launch_xmx_dense_gemm_bf16(q, bw, BK, bx, BK, by, BN, BN, BT, BK, 1.0f, 0.0f);
+    }
+    q.wait();
+    const double sec_rm = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+    const double tflops_rm = (2.0 * BT * BN * BK * kIters) / (sec_rm * 1e12);
+
+    launch_xmx_dense_gemm_bf16_vnni(q, bw, bx, BK, by, BN, BN, BT, BK, 1.0f, 0.0f);
+    q.wait();
+    const auto tb1 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        launch_xmx_dense_gemm_bf16_vnni(q, bw, bx, BK, by, BN, BN, BT, BK, 1.0f, 0.0f);
+    }
+    q.wait();
+    const double sec_vn = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb1).count();
+    const double tflops_vn = (2.0 * BT * BN * BK * kIters) / (sec_vn * 1e12);
+
+    // Also verify VNNI numerical accuracy on 128 x 256 x 512!
+    std::vector<uint32_t> h_vnni(static_cast<size_t>(N / 16) * (K / 16) * 128u, 0u);
+    for (int nt = 0; nt < N / 16; ++nt) {
+        for (int kb = 0; kb < K / 16; ++kb) {
+            for (int p = 0; p < 8; ++p) {
+                for (int r = 0; r < 16; ++r) {
+                    const uint16_t lo = h_w[static_cast<size_t>(nt * 16 + r) * K + kb * 16 + 2 * p];
+                    const uint16_t hi = h_w[static_cast<size_t>(nt * 16 + r) * K + kb * 16 + 2 * p + 1];
+                    h_vnni[(static_cast<size_t>(nt) * (K / 16) + kb) * 128u + p * 16 + r] =
+                        static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                }
+            }
+        }
+    }
+    q.memcpy(bw, h_vnni.data(), h_vnni.size() * sizeof(uint32_t));
+    q.memcpy(bx, h_x.data(), h_x.size() * sizeof(uint16_t)).wait();
+    launch_xmx_dense_gemm_bf16_vnni(q, bw, bx, K, by, N, N, T, K, 1.0f, 0.0f);
+    q.wait();
+    std::vector<float> h_yv(static_cast<size_t>(T) * N);
+    q.memcpy(h_yv.data(), by, h_yv.size() * sizeof(float)).wait();
+    float max_err_v = 0.0f;
+    for (size_t i = 0; i < h_y.size(); ++i) {
+        max_err_v = std::max(max_err_v, std::fabs(h_y[i] - h_yv[i]));
+    }
+    sycl::free(bw, q);
+    sycl::free(bx, q);
+    sycl::free(by, q);
+
+    char det[128];
+    std::snprintf(det, sizeof(det), "max_err=%.2e vnni_diff=%.2e rm=%.1fT vnni=%.1fT", max_err, max_err_v, tflops_rm, tflops_vn);
+    report("esimd_dense_gemm_bf16_128x256x512", max_err < 1e-3f && max_err_v < 1e-4f, det);
 }
 
 void test_bitplane_head(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
@@ -417,6 +523,88 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
+void test_esimd_flash_prefill(sycl::queue& q) {
+    const int n_head = 32, n_kv = 2, head_dim = 128;
+    const int T = 96;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    struct Case { const char* name; int pos0; int sw_win; int kv_cap; int kv_len; };
+    const Case cases[2] = {
+        {"esimd_flash_prefill_global_causal", 0, 0, 256, T},
+        {"esimd_flash_prefill_swa_ring", 180, 128, 256, 256},
+    };
+    for (const auto& c : cases) {
+        std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
+        std::vector<uint16_t> h_k(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
+        std::vector<uint16_t> h_v(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
+        for (float& x : h_q) x = dist(rng);
+        for (auto& x : h_k) x = f32_to_fp16_bits_dev(dist(rng));
+        for (auto& x : h_v) x = f32_to_fp16_bits_dev(dist(rng));
+
+        float* d_q = sycl::aligned_alloc_device<float>(256, h_q.size(), q);
+        uint16_t* d_k = sycl::aligned_alloc_device<uint16_t>(256, h_k.size(), q);
+        uint16_t* d_v = sycl::aligned_alloc_device<uint16_t>(256, h_v.size(), q);
+        float* d_out = sycl::aligned_alloc_device<float>(256, h_q.size(), q);
+        int* d_pos = sycl::malloc_device<int>(1, q);
+        q.memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+        q.memcpy(d_k, h_k.data(), h_k.size() * sizeof(uint16_t));
+        q.memcpy(d_v, h_v.data(), h_v.size() * sizeof(uint16_t));
+        q.memcpy(d_pos, &c.pos0, sizeof(int)).wait();
+
+        bool ran = launch_esimd_flash_prefill_gqa16(
+            q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+        q.wait();
+        std::vector<float> h_out(h_q.size());
+        q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait();
+
+        float max_err = 0.0f;
+        for (int row : {0, 1, 15, 31, 63, T - 1}) {
+            const int end_p = c.pos0 + row + 1;
+            const int beg_p = (c.sw_win > 0 && end_p > c.sw_win) ? (end_p - c.sw_win) : 0;
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / 16;
+                std::vector<double> scores(static_cast<size_t>(end_p - beg_p));
+                double mx = -1e300;
+                for (int p = beg_p; p < end_p; ++p) {
+                    const int slot = p % c.kv_cap;
+                    double dot = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        const double qv = h_q[(static_cast<size_t>(row) * n_head + h) * head_dim + d];
+                        const double kv = fp16_bits_to_f32(h_k[(static_cast<size_t>(slot) * n_kv + kvh) * head_dim + d]);
+                        dot += qv * kv;
+                    }
+                    const double s = dot * scale;
+                    scores[static_cast<size_t>(p - beg_p)] = s;
+                    if (s > mx) mx = s;
+                }
+                double sum_e = 0.0;
+                for (double& s : scores) { s = std::exp(s - mx); sum_e += s; }
+                for (int d = 0; d < head_dim; ++d) {
+                    double acc = 0.0;
+                    for (int p = beg_p; p < end_p; ++p) {
+                        const int slot = p % c.kv_cap;
+                        const double vv = fp16_bits_to_f32(h_v[(static_cast<size_t>(slot) * n_kv + kvh) * head_dim + d]);
+                        acc += scores[static_cast<size_t>(p - beg_p)] * vv;
+                    }
+                    const float ref = static_cast<float>(acc / sum_e);
+                    const float got = h_out[(static_cast<size_t>(row) * n_head + h) * head_dim + d];
+                    max_err = std::max(max_err, std::fabs(ref - got));
+                }
+            }
+        }
+        sycl::free(d_q, q);
+        sycl::free(d_k, q);
+        sycl::free(d_v, q);
+        sycl::free(d_out, q);
+        sycl::free(d_pos, q);
+        char det[64];
+        std::snprintf(det, sizeof(det), "max_err=%.2e", max_err);
+        report(c.name, ran && max_err < 2e-3f, det);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -445,6 +633,7 @@ int main(int argc, char** argv) {
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
+    test_esimd_flash_prefill(q);
 
     if (do_spills) {
         const size_t total_spill = sycl_rt::audit_all_bundle_spills(0, true);

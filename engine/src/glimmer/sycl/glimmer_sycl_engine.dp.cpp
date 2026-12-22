@@ -167,7 +167,7 @@ enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax 
 
 struct SyclDeviceWorkspace {
     static constexpr size_t kTileDeqBytesDefault = 32ull * 1024ull * 1024ull;
-    static constexpr int kMaxKvSplits = 64;
+    static constexpr int kMaxKvSplits = 16;
 
     int dev = 0;
     sycl::queue* q = nullptr;
@@ -743,8 +743,16 @@ struct GlimmerEngine::Impl {
             kMaxChunk = std::clamp(opts.prefill_chunk, 64, 2048);
         } else {
             const auto& di0 = sycl_rt::device_info(0);
-            const int default_chunk = (di0.arch == sycl_rt::IntelArch::BmgG31 && parallel_slots == 1) ? 512 : 256;
-            kMaxChunk = std::clamp(std::min(plan.prefill_chunk, default_chunk), 64, 1024);
+            int plan_cpu_ffn_total = 0;
+            for (int l = 0; l < kGlimmerLayers; ++l) plan_cpu_ffn_total += plan.cpu_ffn_groups[static_cast<size_t>(l)];
+            if (di0.arch == sycl_rt::IntelArch::BmgG31 && parallel_slots == 1 &&
+                plan_cpu_ffn_total == 0 && preq.vram_bytes[0] >= (24ull << 30)) {
+                // 32 GB Arc Pro B70 solo: 1024-token prefill chunk halves W_bf16 dequant while staying L2-friendly!
+                kMaxChunk = 1024;
+            } else {
+                const int default_chunk = (di0.arch == sycl_rt::IntelArch::BmgG31 && parallel_slots == 1) ? 512 : 256;
+                kMaxChunk = std::clamp(std::min(plan.prefill_chunk, default_chunk), 64, 1024);
+            }
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -880,9 +888,10 @@ struct GlimmerEngine::Impl {
             w.iq_tbl = sycl_rt::iq_tables_of(d);
 
             const auto& di = sycl_rt::device_info(d);
-            // Allocate 24 MiB on Xe2+ (for wide df_fc K=33280); cap <= 12 MiB per tile for K<=20480 so tiles stay L2-hot!
-            w.tile_deq_bytes = di.is_xe2_plus ? (24ull * 1024ull * 1024ull)
-                                              : (32ull * 1024ull * 1024ull);
+            // Allocate 32 MiB on 32 GB B70 (saturates all 32 Xe-Cores on wide K=20480 ffn_down!), 24 MiB on B580.
+            w.tile_deq_bytes = (di.arch == sycl_rt::IntelArch::BmgG31)
+                ? (32ull * 1024ull * 1024ull)
+                : (di.is_xe2_plus ? (24ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull));
             w.tile_deq_buf = w.alloc<uint16_t>(w.tile_deq_bytes / sizeof(uint16_t));
             w.d_pos  = w.alloc<int>(1);
             w.res    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -925,9 +934,9 @@ struct GlimmerEngine::Impl {
                 w.cpu_ffn_act_mid.resize(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(max_cpu_ff_dev[d]));
             }
 
-            // Split-KV scratch
+            // Split-KV scratch (sized for kMaxSoloVerify=64 x kMaxKvSplits=16 -> 16 MiB, unlocks Wide-32 & Wide-64 split-KV!)
             {
-                const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
+                const size_t n_ml = static_cast<size_t>(kMaxSoloVerify) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(SyclDeviceWorkspace::kMaxKvSplits);
                 w.kv_part_o = w.alloc<float>(n_ml * static_cast<size_t>(cfg.head_dim));
                 w.kv_part_m = w.alloc<float>(n_ml);
@@ -1099,13 +1108,125 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // 8b. Load-time in-place SOA-16 tile prepack (+0.0 MiB extra VRAM) on Xe2+!
+        // 8b. Automatic Lossless VRAM-Headroom IQ* -> Fast Native SOA-16 Repacking (0 quality loss, 0 env vars!)
+        //     + Load-time in-place SOA-16 tile prepack (+0.0 MiB extra VRAM) on Xe2+!
         if (sycl_rt::device_info(0).is_xe2_plus) {
+            const char* fiq_env = std::getenv("GLIMMER_FAST_IQ_REPACK");
+            // Auto-enable Fast-IQ lossless repack for C=1..16 (eliminates IQ* SLM/LUT bottlenecks at T=1..16);
+            // at high-concurrency C>=32 (NT=32), compact SOA-16 IQ* is faster AND preserves +2.5 GiB for batch KV.
+            const bool fiq_allowed = (fiq_env != nullptr) ? (std::atoi(fiq_env) != 0) : (parallel_slots <= 16);
+            if (fiq_allowed && !has_cpu_ffn) {
+                const double t_fiq0 = now_sec();
+                size_t budget_dev[2] = {0, 0};
+                size_t used_delta_dev[2] = {0, 0};
+                for (int d = 0; d < model.num_gpus; ++d) {
+                    size_t free_b = 0, total_b = 0;
+                    if (sycl_rt::query_vram(d, free_b, total_b)) {
+                        const size_t reserve = std::max<size_t>(1024ull << 20, total_b / 10u);
+                        budget_dev[d] = (free_b > reserve) ? (free_b - reserve) : 0u;
+                    }
+                }
+                struct IqCand { int dev; GpuMatrix* mat; int prio; };
+                std::vector<IqCand> cands;
+                cands.reserve(512);
+                auto add_cand = [&](int dev_id, GpuMatrix& mat, int prio) {
+                    if (!mat.d_ptr || !mat.owns_mem) return;
+                    if (sycl_kernels::fast_iq_target_qtype(mat.qtype) == 0) return;
+                    if ((mat.n_in % 256) != 0 || (mat.n_out % 16) != 0) return;
+                    if (use_bitplane_head && mat.d_ptr == model.output_weight.d_ptr) return;
+                    cands.push_back({dev_id, &mat, prio});
+                };
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    auto& lw = model.layers[static_cast<size_t>(l)];
+                    add_cand(lw.device, lw.wffn_gate, 0);
+                    add_cand(lw.device, lw.wffn_up,   0);
+                    add_cand(lw.device, lw.wffn_down, 0);
+                    add_cand(lw.device, lw.wo,        1);
+                    add_cand(lw.device, lw.wq,        2);
+                    add_cand(lw.device, lw.wk,        2);
+                    add_cand(lw.device, lw.wv,        2);
+                    add_cand(lw.device, lw.wgate,     2);
+                }
+                add_cand(tail_dev, model.output_weight, 1);
+                if (model.df_cfg.enabled) {
+                    const int dd = model.draft_device;
+                    add_cand(dd, model.df_fc, 3);
+                    add_cand(dd, model.df_sel_hidden, 3);
+                    if (model.output_weight_draft.owns_mem &&
+                        model.output_weight_draft.d_ptr != model.output_weight.d_ptr) {
+                        add_cand(dd, model.output_weight_draft, 3);
+                    }
+                    for (int l = 0; l < model.df_cfg.n_layers; ++l) {
+                        auto& dl = model.df_layers[static_cast<size_t>(l)];
+                        add_cand(dd, dl.wffn_gate, 3);
+                        add_cand(dd, dl.wffn_up,   3);
+                        add_cand(dd, dl.wffn_down, 3);
+                        add_cand(dd, dl.wo,        3);
+                        add_cand(dd, dl.wq,        3);
+                        add_cand(dd, dl.wk,        3);
+                        add_cand(dd, dl.wv,        3);
+                    }
+                }
+                std::stable_sort(cands.begin(), cands.end(), [](const IqCand& a, const IqCand& b) {
+                    return a.prio < b.prio;
+                });
+
+                int n_upgraded = 0;
+                const int n_total_iq = static_cast<int>(cands.size());
+                size_t total_delta = 0;
+                for (const auto& c : cands) {
+                    GpuMatrix& mat = *c.mat;
+                    if (repacked_ptrs_.count(mat.d_ptr) > 0) continue;
+                    const int fast_qt = sycl_kernels::fast_iq_target_qtype(mat.qtype);
+                    const size_t new_bytes = sycl_kernels::fast_iq_bytes(fast_qt, mat.n_in, mat.n_out);
+                    if (new_bytes == 0u) continue;
+                    const size_t delta = (new_bytes > mat.bytes) ? (new_bytes - mat.bytes) : 0u;
+                    // Peak-safe check: ensure temporary new buffer fits cleanly before freeing old buffer.
+                    if (used_delta_dev[c.dev] + new_bytes > budget_dev[c.dev]) continue;
+
+                    sycl_rt::set_current_device(c.dev);
+                    void* new_ptr = nullptr;
+                    if (cudaMalloc(&new_ptr, new_bytes) != cudaSuccess || !new_ptr) continue;
+
+                    auto& wd = ws[c.dev];
+                    const bool ok = sycl_kernels::launch_repack_iq_to_fast_soa16(
+                        *wd.q, mat.qtype, mat.d_ptr, new_ptr, mat.n_in, mat.n_out, wd.iq_tbl);
+                    wd.q->wait();
+                    if (!ok) {
+                        cudaFree(new_ptr);
+                        continue;
+                    }
+                    void* old_ptr = mat.d_ptr;
+                    const size_t old_bytes = mat.bytes;
+                    model.replace_gpu_alloc(c.dev, old_ptr, new_ptr, old_bytes, new_bytes);
+                    mat.d_ptr = new_ptr;
+                    mat.qtype = fast_qt;
+                    mat.bytes = new_bytes;
+                    if (model.output_weight_draft.d_ptr == old_ptr) {
+                        model.output_weight_draft.d_ptr = new_ptr;
+                        model.output_weight_draft.qtype = fast_qt;
+                        model.output_weight_draft.bytes = new_bytes;
+                    }
+                    repacked_ptrs_.insert(new_ptr);
+                    used_delta_dev[c.dev] += delta;
+                    total_delta += delta;
+                    ++n_upgraded;
+                }
+                if (n_upgraded > 0) {
+                    const double fiq_ms = (now_sec() - t_fiq0) * 1000.0;
+                    std::fprintf(stderr,
+                                 "[glimmer-sycl] Fast-IQ lossless repack: %d/%d matrices (+%.2f GiB, 0 quality loss) in %.1f ms\n",
+                                 n_upgraded, n_total_iq,
+                                 static_cast<double>(total_delta) / (1024.0 * 1024.0 * 1024.0), fiq_ms);
+                }
+            }
+
             const double t_rp0 = now_sec();
             int n_repacked = 0;
             size_t bytes_repacked = 0;
             auto try_repack = [&](int dev_id, GpuMatrix& mat) {
                 if (!mat.d_ptr || !sycl_kernels::is_soa16_qtype(mat.qtype)) return;
+                if (sycl_kernels::is_fast_iq_qtype(mat.qtype)) return;
                 if ((mat.n_in % 256) != 0 || (mat.n_out % 16) != 0) return;
                 if (use_bitplane_head && mat.d_ptr == model.output_weight.d_ptr) return;
                 if (repacked_ptrs_.count(mat.d_ptr) > 0) return;
@@ -1276,22 +1397,33 @@ struct GlimmerEngine::Impl {
             }
             const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
             const size_t row_bytes_bf16 = static_cast<size_t>(K) * sizeof(uint16_t);
-            const size_t eff_tile_bytes = (K <= 20480) ? std::min<size_t>(w.tile_deq_bytes, 12ull * 1024ull * 1024ull)
-                                                       : w.tile_deq_bytes;
+            const size_t eff_tile_bytes = (K <= 8192) ? std::min<size_t>(w.tile_deq_bytes, 12ull * 1024ull * 1024ull)
+                                                      : w.tile_deq_bytes;
             int tile_n = static_cast<int>(eff_tile_bytes / row_bytes_bf16);
             tile_n = std::max(16, (tile_n >= 128) ? (tile_n & ~127) : (tile_n & ~15));
             for (int row0 = 0; row0 < N; row0 += tile_n) {
                 const int cn = std::min(tile_n, N - row0);
-                const bool ok_deq = is_soa
-                    ? sycl_kernels::launch_dequant_tile_bf16_soa16(
-                          *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)
-                    : sycl_kernels::launch_dequant_tile_bf16(
-                          *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl);
-                if (!ok_deq) {
-                    throw std::runtime_error("SYCL dequant_tile_bf16 unsupported qtype " + std::to_string(mat.qtype));
+                // Fast zero-SLM, zero-transpose VNNI prefill path on Xe2+ for SOA-16 weights!
+                const bool use_vnni = is_soa && (cn >= 128) && ((cn & 15) == 0) && ((K & 255) == 0) &&
+                                      ((reinterpret_cast<uintptr_t>(w.x_f16) & 63u) == 0u) &&
+                                      ((reinterpret_cast<uintptr_t>(y_f32 + row0) & 63u) == 0u) &&
+                                      ((N & 15) == 0);
+                if (use_vnni && sycl_kernels::launch_esimd_dequant_tile_bf16_vnni(
+                                    *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)) {
+                    sycl_kernels::launch_xmx_dense_gemm_bf16_vnni(
+                        *w.q, w.tile_deq_buf, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
+                } else {
+                    const bool ok_deq = is_soa
+                        ? sycl_kernels::launch_dequant_tile_bf16_soa16(
+                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)
+                        : sycl_kernels::launch_dequant_tile_bf16(
+                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl);
+                    if (!ok_deq) {
+                        throw std::runtime_error("SYCL dequant_tile_bf16 unsupported qtype " + std::to_string(mat.qtype));
+                    }
+                    sycl_kernels::launch_xmx_dense_gemm_bf16(
+                        *w.q, w.tile_deq_buf, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
                 }
-                sycl_kernels::launch_xmx_dense_gemm_bf16(
-                    *w.q, w.tile_deq_buf, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
             }
         }
 
@@ -1613,10 +1745,10 @@ struct GlimmerEngine::Impl {
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
 
-            // Keep splits identical for T=1 and T=2..16 so solo plain decode and speculative verify are 100% bit-exact!
+            // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
             const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, T);
-            const bool fuse_in_reduce = (T <= 16) && can_fuse_wo;
+            const bool fuse_in_reduce = (T <= 64) && can_fuse_wo;
             sycl_kernels::launch_solo_attention(
                 *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
                 w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
@@ -2197,12 +2329,22 @@ struct GlimmerEngine::Impl {
                 ck, cv, d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
                 B, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, is_local, swa_cap);
 
+            const int q_dim = cfg.n_head * cfg.head_dim;
+            const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, B);
             sycl_kernels::launch_gqa_paged_batched_decode(
                 *w.q, lfmt, w.q_buf, ck, cv, w.attn_gate, w.attn_out,
                 d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
-                B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale);
+                B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale,
+                can_fuse_wo ? w.q8_1 : nullptr);
+            if (can_fuse_wo) {
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else {
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
 
-            project(w, lw.wo, w.attn_out, w.branch, B, false);
+            project(w, lw.wo, w.attn_out, w.branch, B, can_fuse_wo);
 
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(lw.wffn_gate, B);
             if (ffn_in_q8) {
