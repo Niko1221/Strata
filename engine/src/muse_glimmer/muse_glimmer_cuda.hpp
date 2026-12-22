@@ -28,6 +28,8 @@ struct PlacementOptions {
     bool engram = false;  ///< enable batch verification for the optional Muse Engram reader
     std::vector<int64_t> overlay_layers;  ///< selected expert stacks with a separate verified backing file
     bool host_map_embedding = false;  ///< Windows CUDA, Q4_K only, under VRAM pressure and within the pinned quota
+    std::string engram_corr;  ///< optional DSV4.1 DSE1 N-gram + mHC-Q8 GGUF/MGEC0001 corrector
+    std::string dsv41_shard3;  ///< optional DSV4.1-Flash-1214 shard3 GGUF path for engram_corr
 };
 
 }  // namespace strata::muse_glimmer

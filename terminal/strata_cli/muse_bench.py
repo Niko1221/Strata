@@ -88,6 +88,10 @@ def configure_julietta(parser):
                         help="compiled MGENGR01 reader for verified greedy Muse proposals")
     parser.add_argument("--julietta-draft", type=Path, metavar="FILE",
                         help="same-vocabulary MGDRAFT1 file, can combine with the Q8_0 router only")
+    parser.add_argument("--engram-corr", type=Path, metavar="FILE",
+                        help="DSV4.1 DSE1 N-gram + mHC-Q8 GGUF/MGEC0001 error corrector")
+    parser.add_argument("--dsv41-shard3", type=Path, metavar="FILE",
+                        help="DSV4.1-Flash-1214 Q8_0 Engram shard3 GGUF for --engram-corr")
 
 
 def prepare_target(args, *, chat=False):
@@ -132,6 +136,14 @@ def prepare_target(args, *, chat=False):
             if not sidecar or not Path(sidecar).is_absolute():
                 raise ValueError(f"{preset} needs an absolute path in {key}")
             setattr(args, field, Path(sidecar))
+    if getattr(args, "engram_corr", None) is None and os.getenv("STRATA_MUSE_ENGRAM_CORR_FILE"):
+        args.engram_corr = Path(os.environ["STRATA_MUSE_ENGRAM_CORR_FILE"])
+    if getattr(args, "engram_corr", None) is not None:
+        args.engram_corr = Path(args.engram_corr).expanduser().resolve(strict=True)
+    if getattr(args, "dsv41_shard3", None) is None and os.getenv("STRATA_MUSE_DSV41_SHARD3"):
+        args.dsv41_shard3 = Path(os.environ["STRATA_MUSE_DSV41_SHARD3"])
+    if getattr(args, "dsv41_shard3", None) is not None:
+        args.dsv41_shard3 = Path(args.dsv41_shard3).expanduser().resolve(strict=True)
     if getattr(args, "julietta_engram", None) is not None:
         path = Path(args.julietta_engram).expanduser().resolve(strict=True)
         if args.julietta_layer0 and not q8:
@@ -364,7 +376,7 @@ def _run(args):
         index = qsa_value(args, model)
         if index is not None:
             cmd.extend(["--qsa-index", index])
-        for key in ("julietta_layer0", "julietta_draft", "julietta_engram", "expert_overlay", "vram_budget_mib"):
+        for key in ("julietta_layer0", "julietta_draft", "julietta_engram", "engram_corr", "dsv41_shard3", "expert_overlay", "vram_budget_mib"):
             value = getattr(args, key, None)
             if value is not None:
                 cmd.extend(["--" + key.replace("_", "-"), str(value)])

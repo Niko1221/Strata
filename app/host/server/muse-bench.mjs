@@ -79,6 +79,10 @@ export function modelArgs(key, env, useQsa = true) {
   else if (key.endsWith('-draft')) args.push('--julietta-draft', env.STRATA_MUSE_JULIETTA_DRAFT);
   const engram = q8Key(key) ? env.STRATA_MUSE_JULIETTA_Q8_ENGRAM : env.STRATA_MUSE_JULIETTA_ENGRAM;
   if (key.endsWith('-draft') && configured(engram)) args.push('--julietta-engram', engram);
+  if (configured(env.STRATA_MUSE_ENGRAM_CORR_FILE)) {
+    args.push('--engram-corr', env.STRATA_MUSE_ENGRAM_CORR_FILE);
+    if (configured(env.STRATA_MUSE_DSV41_SHARD3)) args.push('--dsv41-shard3', env.STRATA_MUSE_DSV41_SHARD3);
+  }
   const index = env.STRATA_MUSE_QSA_INDEX;
   if (useQsa === false) args.push('--qsa-index', 'off');
   else if (index || q8Key(key)) args.push('--qsa-index', index || 'auto');
@@ -90,7 +94,7 @@ export function modelArgs(key, env, useQsa = true) {
 export function workerEnv(key, env) {
   if (key !== dsv41) return env;
   return Object.fromEntries(Object.entries(env).filter(([name]) =>
-    !/^STRATA_MUSE_(?:QSA_|JULIETTA_|VRAM_|RAM_|NVME_|EXPERT_OVERLAY|DRAFT|LOOKUP|VERIFY_PIPELINE)/i.test(name)));
+    !/^STRATA_MUSE_(?:QSA_|JULIETTA_|VRAM_|RAM_|NVME_|EXPERT_OVERLAY|DRAFT|LOOKUP|VERIFY_PIPELINE|ENGRAM_CORR|Q4D4_MAP)/i.test(name)));
 }
 
 export async function deepSeekPackInfo(env = process.env, launch = execute) {

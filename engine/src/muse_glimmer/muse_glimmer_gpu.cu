@@ -37,6 +37,7 @@
 #include "muse_draft.cuh"
 #include "muse_dflash2_mtp.cuh"
 #include "muse_logit_corr.cuh"
+#include "muse_dsv41_mhc_q8.cuh"
 #include "muse_qk.cuh"
 #include "muse_fused_ops.cuh"
 #include "muse_attention.cuh"
@@ -581,6 +582,24 @@ public:
                 std::fprintf(stderr, "CUDA %d Muse Vanilla-MoE Logit Error Corrector (MGLC0001) loaded: %s (R=%d alpha=%.4f)\n",
                              dev_, lc_path, logit_corr_.rank, logit_corr_.temp_scale);
             }
+            const char* ec_env = std::getenv("STRATA_MUSE_ENGRAM_CORR_FILE");
+            const std::string ec_path_str = (placement && !placement->engram_corr.empty())
+                ? placement->engram_corr
+                : (ec_env ? std::string(ec_env) : std::string());
+            if (!ec_path_str.empty()) {
+                const char* shard3_env = std::getenv("STRATA_MUSE_DSV41_SHARD3");
+                const std::string shard3_str = (placement && !placement->dsv41_shard3.empty())
+                    ? placement->dsv41_shard3
+                    : ((shard3_env && *shard3_env)
+                        ? std::string(shard3_env)
+                        : std::string("C:\\Strata\\models\\deepseek-v4.1-flash-1214-iq2_xxs\\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf"));
+                const char* q4d4_map = std::getenv("STRATA_MUSE_Q4D4_MAP");
+                std::string ec_err;
+                if (!engram_corr_.load(ec_path_str.c_str(), shard3_str.c_str(), int(N), ec_err, q4d4_map))
+                    throw std::runtime_error("--engram-corr / STRATA_MUSE_ENGRAM_CORR_FILE: " + ec_err);
+                std::fprintf(stderr, "CUDA %d Muse DSV4.1 DSE1 N-gram + mHC-Q8 Corrector loaded: %s (R=%d alpha=%.4f q4d4=%d)\n",
+                             dev_, ec_path_str.c_str(), engram_corr_.rank, engram_corr_.temp_scale, engram_corr_.q4d4_loaded_ ? 1 : 0);
+            }
         }
 #endif
         layers_.resize((size_t) g.n_layers);
@@ -1030,6 +1049,7 @@ public:
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
         dflash2_.free_all();
         logit_corr_.free_all();
+        engram_corr_.free_all();
 #endif
         for (cudaEvent_t& e : slot_done_)
             if (e != nullptr) cudaEventDestroy(e);
@@ -1062,6 +1082,9 @@ public:
 
     void reset() override {
         pos_ = 0;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        engram_corr_.reset();
+#endif
         cudaSetDevice(dev_);
         for (const DevPtr& p : kv_own_)
             if (p) cudaMemset(p.get(), 0, kv_bytes());
@@ -1323,6 +1346,9 @@ public:
             }
             pos_ = end;
             step_no_ -= discarded;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            engram_corr_.truncate(end);
+#endif
             return true;
         } catch (const std::exception& e) {
             err = e.what();
@@ -1379,6 +1405,16 @@ public:
                 ids[i] = (int32_t) batch[i];
             }
             reserve(pos_ + rows);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (engram_corr_.valid()) {
+                engram_corr_.record_tokens(pos_, ids, rows);
+                if (!kv_only) {
+                    const int out_start = last_only ? (rows - 1) : 0;
+                    const int out_rows = last_only ? 1 : rows;
+                    engram_corr_.upload_features(pos_ + out_start, out_rows, nullptr);
+                }
+            }
+#endif
             const int64_t N = g.n_embd, V = g.n_vocab;
             use_seen_ = -1;
             prefetch_cursor_ = 0;
@@ -2076,6 +2112,9 @@ private:
         if (logit_corr_.valid()) {
             logit_corr_.apply(head, rows, stream);
         }
+        if (engram_corr_.valid()) {
+            engram_corr_.apply(head, rows, stream);
+        }
         if (dflash2_.valid() && dflash2_h_last_) {
             cuda_check(cudaMemcpyAsync(dflash2_h_last_, head + size_t(rows - 1) * size_t(N),
                                        size_t(N) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
@@ -2083,11 +2122,10 @@ private:
         }
 #endif
         gemv_t(out_, head, logits_);
-        const float eff_logit_scale =
+        float eff_logit_scale = cfg_.logit_scale;
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-            logit_corr_.valid() ? (cfg_.logit_scale * logit_corr_.temp_scale) : cfg_.logit_scale;
-#else
-            cfg_.logit_scale;
+        if (logit_corr_.valid()) eff_logit_scale *= logit_corr_.temp_scale;
+        if (engram_corr_.valid()) eff_logit_scale *= engram_corr_.temp_scale;
 #endif
         k_head_finalize<<<blocks_of(rows*V), kThreads, 0, stream>>>(
             logits_, (int)(rows*V), cfg_.logit_softcap, eff_logit_scale);
@@ -2896,6 +2934,7 @@ private:
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     dflash2::WeightsDev dflash2_;
     logit_corr::LogitCorrector logit_corr_;
+    mhc_engram::MhcEngramCorrector engram_corr_;
     float* dflash2_h_last_ = nullptr;
     float* dflash2_h_draft_ = nullptr;
     int32_t* dflash2_ids_dev_ = nullptr;

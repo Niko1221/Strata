@@ -182,7 +182,7 @@ static inline int64_t d4q4_fast_mod_i64(int64_t a, uint64_t p, uint64_t recip) {
     const uint64_t mag = neg ? (0ULL - (uint64_t)a) : (uint64_t)a;
     const uint64_t q = d4q4_mulhi_u64(mag, recip);
     uint64_t r = mag - q * p;
-    if (r >= p) r -= p;
+    while (r >= p) r -= p;
     return neg ? (int64_t)(0ULL - r) : (int64_t)r;
 }
 
@@ -211,6 +211,7 @@ static inline void d4q4_map_init_tables(d4q4_map_t* m) {
 }
 
 static inline int d4q4_map_load(const char* path, d4q4_map_t* m) {
+    if (!path || !m) return -1;
     memset(m, 0, sizeof(*m));
     FILE* fp = fopen(path, "rb");
     if (!fp) return -1;
@@ -346,6 +347,97 @@ static inline int d4q4_map_load(const char* path, d4q4_map_t* m) {
     return 0;
 }
 
+static inline int d4q4_map_load_mem(const uint8_t* buf, size_t len, d4q4_map_t* m) {
+    if (!buf || !m || len < 36u) return -1;
+    memset(m, 0, sizeof(*m));
+    size_t pos = 0;
+    #define D4Q4_MREAD(dst, nbytes) do { \
+        if (pos + (nbytes) > len) { d4q4_map_free(m); return -2; } \
+        if ((nbytes) > 0) memcpy((dst), buf + pos, (nbytes)); \
+        pos += (nbytes); \
+    } while (0)
+
+    uint8_t magic[4];
+    uint32_t ver = 0;
+    D4Q4_MREAD(magic, 4u);
+    D4Q4_MREAD(&ver, 4u);
+    if (magic[0] != D4Q4_MAGIC_0 || magic[1] != D4Q4_MAGIC_1 ||
+        magic[2] != D4Q4_MAGIC_2 || magic[3] != D4Q4_MAGIC_3 || ver != D4Q4_VERSION) {
+        return -2;
+    }
+    D4Q4_MREAD(&m->qwen4_vocab_size, 4u);
+    D4Q4_MREAD(&m->ds4_vocab_size, 4u);
+    D4Q4_MREAD(&m->nl, 4u);
+    D4Q4_MREAD(&m->ngram, 4u);
+    D4Q4_MREAD(&m->heads, 4u);
+    D4Q4_MREAD(&m->hd, 4u);
+    D4Q4_MREAD(&m->pad, 4u);
+
+    if (m->nl == 0 || m->nl > D4Q4_MAX_LAYERS || m->ngram < 2 || m->ngram > D4Q4_MAX_NGRAM || m->heads == 0) {
+        return -4;
+    }
+    m->cols = (m->ngram - 1u) * m->heads;
+    if (m->cols == 0 || m->cols > D4Q4_MAX_COLS) return -4;
+
+    const size_t n_mult = (size_t)m->nl * m->ngram;
+    const size_t n_cols = (size_t)m->nl * m->cols;
+    m->multipliers  = (int64_t*)malloc(n_mult * sizeof(int64_t));
+    m->primes       = (int64_t*)malloc(n_cols * sizeof(int64_t));
+    m->prime_recips = (uint64_t*)malloc(n_cols * sizeof(uint64_t));
+    m->offsets      = (int64_t*)malloc(n_cols * sizeof(int64_t));
+    m->qwen4_entries = (d4q4_qwen4_entry_t*)malloc((size_t)(m->qwen4_vocab_size ? m->qwen4_vocab_size : 1u) * sizeof(d4q4_qwen4_entry_t));
+    if (!m->multipliers || !m->primes || !m->prime_recips || !m->offsets || !m->qwen4_entries) {
+        d4q4_map_free(m);
+        return -5;
+    }
+    D4Q4_MREAD(m->multipliers, n_mult * sizeof(int64_t));
+    D4Q4_MREAD(m->primes, n_cols * sizeof(int64_t));
+    D4Q4_MREAD(m->offsets, n_cols * sizeof(int64_t));
+    for (size_t i = 0; i < n_cols; ++i) {
+        if (m->primes[i] <= 0) { d4q4_map_free(m); return -7; }
+        m->prime_recips[i] = d4q4_barrett_recip_u64((uint64_t)m->primes[i]);
+    }
+    if (m->qwen4_vocab_size > 0) {
+        D4Q4_MREAD(m->qwen4_entries, (size_t)m->qwen4_vocab_size * sizeof(d4q4_qwen4_entry_t));
+    }
+    D4Q4_MREAD(&m->utf8_blob_len, 4u);
+    m->utf8_blob = (uint8_t*)malloc(m->utf8_blob_len ? m->utf8_blob_len : 1u);
+    if (!m->utf8_blob) { d4q4_map_free(m); return -10; }
+    if (m->utf8_blob_len > 0) D4Q4_MREAD(m->utf8_blob, m->utf8_blob_len);
+
+    D4Q4_MREAD(&m->trie_node_count, 4u);
+    m->trie_nodes = (d4q4_trie_node_t*)malloc((size_t)(m->trie_node_count ? m->trie_node_count : 1u) * sizeof(d4q4_trie_node_t));
+    if (!m->trie_nodes) { d4q4_map_free(m); return -12; }
+    if (m->trie_node_count > 0) D4Q4_MREAD(m->trie_nodes, (size_t)m->trie_node_count * sizeof(d4q4_trie_node_t));
+
+    D4Q4_MREAD(&m->trie_edge_count, 4u);
+    m->trie_edges = (d4q4_trie_edge_t*)malloc((size_t)(m->trie_edge_count ? m->trie_edge_count : 1u) * sizeof(d4q4_trie_edge_t));
+    if (!m->trie_edges) { d4q4_map_free(m); return -14; }
+    if (m->trie_edge_count > 0) D4Q4_MREAD(m->trie_edges, (size_t)m->trie_edge_count * sizeof(d4q4_trie_edge_t));
+    #undef D4Q4_MREAD
+
+    for (uint32_t i = 0; i < m->qwen4_vocab_size; ++i) {
+        if ((uint64_t)m->qwen4_entries[i].utf8_offset + (uint64_t)m->qwen4_entries[i].utf8_len > m->utf8_blob_len) {
+            d4q4_map_free(m);
+            return -15;
+        }
+    }
+    for (uint32_t i = 0; i < m->trie_node_count; ++i) {
+        if ((uint64_t)m->trie_nodes[i].edge_start + (uint64_t)m->trie_nodes[i].edge_count > m->trie_edge_count) {
+            d4q4_map_free(m);
+            return -16;
+        }
+    }
+    for (uint32_t i = 0; i < m->trie_edge_count; ++i) {
+        if (m->trie_edges[i].next_node >= m->trie_node_count) {
+            d4q4_map_free(m);
+            return -17;
+        }
+    }
+    d4q4_map_init_tables(m);
+    return 0;
+}
+
 static inline int32_t d4q4_trie_longest_match(
     const d4q4_map_t* D4Q4_RESTRICT m,
     const uint8_t* D4Q4_RESTRICT data,
@@ -404,18 +496,24 @@ static inline void d4q4_hash_dse1_at(
     size_t pos,
     d4q4_dse1_lookup_t* D4Q4_RESTRICT out
 ) {
-    out->nl = m->nl;
-    out->cols = m->cols;
-    if (pos >= count) {
+    if (!out) return;
+    if (!m || m->nl == 0 || m->nl > D4Q4_MAX_LAYERS || m->cols == 0 || m->cols > D4Q4_MAX_COLS ||
+        m->ngram < 2u || m->ngram > D4Q4_MAX_NGRAM || !m->multipliers || !m->primes ||
+        !m->prime_recips || !m->offsets) {
         out->ctok = -1;
+        out->nl = 0;
+        out->cols = 0;
         return;
     }
-    out->ctok = ctoks[pos];
-    if (ctoks[pos] < 0) {
+    out->nl = m->nl;
+    out->cols = m->cols;
+    if (!ctoks || pos >= count || ctoks[pos] < 0) {
+        out->ctok = (!ctoks || pos >= count) ? -1 : ctoks[pos];
         for (uint32_t l = 0; l < m->nl; ++l)
             for (uint32_t c = 0; c < m->cols; ++c) out->row_ids[l][c] = -1;
         return;
     }
+    out->ctok = ctoks[pos];
 
     const uint32_t ngram = m->ngram;
     const uint32_t heads = m->heads;
@@ -501,9 +599,11 @@ static inline void d4q4_stream_append_ctok(d4q4_stream_t* D4Q4_RESTRICT s, int32
 }
 
 static inline void d4q4_stream_push(d4q4_stream_t* D4Q4_RESTRICT s, int32_t qwen4_tid, d4q4_step_out_t* D4Q4_RESTRICT out) {
+    if (!out) return;
     out->emitted_count = 0;
     out->lookup_count = 0;
     out->used_fast_path = false;
+    if (!s || !s->map) return;
 
     const d4q4_map_t* m = s->map;
     if (qwen4_tid < 0 || (uint32_t)qwen4_tid >= m->qwen4_vocab_size) {

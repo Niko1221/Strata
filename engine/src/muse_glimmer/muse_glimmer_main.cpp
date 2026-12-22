@@ -652,6 +652,8 @@ void usage() {
                 "  --trace-logits writes every teacher-forced row with --tokens, --n 0 and --dump-logits FILE\n"
                 "  --julietta-draft FILE proposes greedy tokens in CUDA --serve and verifies them on the target\n"
                 "  --julietta-engram FILE adds MGENGR01 proposals to batched greedy CUDA --serve\n"
+                "  --engram-corr FILE applies a DSV4.1 DSE1 N-gram + mHC-Q8 GGUF/MGEC0001 corrector before LM head\n"
+                "  --dsv41-shard3 FILE overrides the DSV4.1-Flash-1214 Q8_0 Engram shard3 GGUF for --engram-corr\n"
                 "  --julietta-layer0 FILE uses a Q4_K top-3 projection or a Q8_0 4/4 ranking in layer 0\n"
                 "  --host-map-embedding permits a direct Q4_K token table in pinned Windows RAM when VRAM is short\n"
                 "     requires CUDA, direct loading and room in the pinned part of --ram-budget-mib\n"
@@ -751,6 +753,14 @@ int run(int argc, char** argv) {
             engram_path = next("--julietta-engram");
             if (engram_path.empty()) return 2;
             placement.engram = true;
+            placement_flags = true;
+        } else if (a == "--engram-corr") {
+            placement.engram_corr = next("--engram-corr");
+            if (placement.engram_corr.empty()) return 2;
+            placement_flags = true;
+        } else if (a == "--dsv41-shard3") {
+            placement.dsv41_shard3 = next("--dsv41-shard3");
+            if (placement.dsv41_shard3.empty()) return 2;
             placement_flags = true;
         } else if (a == "--julietta-draft") {
             placement.julietta_draft = next("--julietta-draft");
