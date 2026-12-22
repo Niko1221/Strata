@@ -2120,6 +2120,15 @@ bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* 
     return true;
 }
 
+bool use_wmma_dense_gemm() { return false; }
+bool use_fp32_dense_gemm() { return false; }
+void f16_to_f32(const uint16_t*, int, float*, int, int, int, cudaStream_t) {}
+int default_fat_rows() { return 0; }
+bool device_is_gb10() { return false; }
+bool gemm_f16_f32_wmma(const uint16_t*, int, const uint16_t*, int, float*, int, int, int, int, float, cudaStream_t) {
+    return false;
+}
+
 namespace tq {
 bool gate_up(const Args&, int, int, cudaStream_t) { return false; }
 bool down(const Args&, int, int, cudaStream_t) { return false; }
