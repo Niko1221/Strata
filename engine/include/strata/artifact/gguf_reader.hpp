@@ -486,7 +486,10 @@ private:
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
+            CloseHandle(h);
+            throw std::runtime_error("cannot stat " + path_);
+        }
         size_ = (uint64_t)li.QuadPart;
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
@@ -506,7 +509,7 @@ private:
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
         struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
@@ -1138,21 +1141,39 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 
 /// Require the metadata keys Muse Glimmer's geometry is read from (dense 52-layer hybrid sliding/full attention).
 inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
-    static const char* const scalar_keys[] = {
-        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
-        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
-        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
-        "muse-glimmer.attention.layer_norm_rms_epsilon",
-        "muse-glimmer.attention.sliding_window", "muse-glimmer.logit_scale",
+    const MetaValue* arch = g.get("general.architecture");
+    const std::string p = (arch && arch->s == "muse_glimmer") ? "muse_glimmer." : "muse-glimmer.";
+    static const char* const int_keys[] = {
+        "block_count", "embedding_length", "feed_forward_length",
+        "attention.head_count", "attention.head_count_kv",
+        "attention.key_length", "attention.value_length",
+        "attention.sliding_window",
     };
-    for (const char* k : scalar_keys) {
-        const MetaValue* v = g.get(k);
-        if (!v) return std::string("missing ") + k;
-        if (!v->is_num()) return std::string(k) + " is not a number";
+    for (const char* k : int_keys) {
+        const std::string key = p + k;
+        const MetaValue* v = g.get(key);
+        if (!v) return "missing " + key;
+        if (!meta_is_int_type(v->type)) return key + " is not an integer";
+        if ((int64_t) v->u <= 0) return key + " must be positive";
     }
-    if ((int64_t) g.get("muse-glimmer.block_count")->u <= 0) return "muse-glimmer.block_count must be positive";
-    if ((int64_t) g.get("muse-glimmer.attention.sliding_window")->u <= 0)
-        return "muse-glimmer.attention.sliding_window must be positive";
+    const auto read_num_signed = [](const MetaValue* v) -> double {
+        if (v->type == MetaType::F32 || v->type == MetaType::F64) return v->f;
+        if (v->type == MetaType::I8 || v->type == MetaType::I16 ||
+            v->type == MetaType::I32 || v->type == MetaType::I64)
+            return (double) (int64_t) v->u;
+        return (double) v->u;
+    };
+    const std::string eps_key = p + "attention.layer_norm_rms_epsilon";
+    const MetaValue* eps = g.get(eps_key);
+    if (!eps) return "missing " + eps_key;
+    if (!eps->is_num() || eps->type == MetaType::BOOL) return eps_key + " is not a number";
+    const double eps_val = read_num_signed(eps);
+    if (!std::isfinite(eps_val) || !(eps_val > 0.0)) return eps_key + " must be finite and positive";
+    const std::string ls_key = p + "logit_scale";
+    const MetaValue* ls = g.get(ls_key);
+    if (!ls) return "missing " + ls_key;
+    if (!ls->is_num() || ls->type == MetaType::BOOL) return ls_key + " is not a number";
+    if (!std::isfinite(read_num_signed(ls))) return ls_key + " must be finite";
     return {};
 }
 

@@ -1478,7 +1478,10 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = strata::check_architecture_muse_glimmer(f0);
         return false;
     }
-    const std::string p = "muse-glimmer.";
+    const strata::MetaValue* arch = f0.get("general.architecture");
+    const std::string p = ((arch && arch->type == strata::MetaType::STRING && !arch->s.empty())
+                               ? arch->s
+                               : std::string("muse-glimmer")) + ".";
     if (!meta_req_int(f0, p + "block_count", 1, 1024, m.n_layers, err) ||
         !meta_req_int(f0, p + "embedding_length", 32, 1 << 20, m.n_embd, err) ||
         !meta_req_int(f0, p + "feed_forward_length", 32, 1 << 22, m.n_ff, err) ||
@@ -1497,11 +1500,33 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         m.swa_layer.clear();
         for (size_t i = 0; i < pat->items.size(); ++i) m.swa_layer.push_back(pat->items[i].num() != 0 ? 1 : 0);
     }
-    if (const strata::MetaValue* v = f0.get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "rope.freq_base")) m.rope_base = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "rope.freq_base_swa")) m.rope_base = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "logit_scale")) m.logit_scale = (float) v->num();
-    if (const strata::MetaValue* v = f0.get(p + "final_logit_softcapping")) m.softcap = (float) v->num();
+    auto read_opt_f32 = [&](const std::string& key, float& out, bool positive) -> bool {
+        const strata::MetaValue* v = f0.get(key);
+        if (!v) return true;
+        if (!v->is_num() || v->type == strata::MetaType::BOOL) {
+            err = "GGUF metadata key '" + key + "' must be numeric";
+            return false;
+        }
+        const double dv = v->num();
+        if (!std::isfinite(dv)) {
+            err = "GGUF metadata key '" + key + "' must be finite";
+            return false;
+        }
+        const float fv = static_cast<float>(dv);
+        if (!std::isfinite(fv) || (positive && fv <= 0.0f)) {
+            err = "GGUF metadata key '" + key + "' out of valid float range";
+            return false;
+        }
+        out = fv;
+        return true;
+    };
+    if (!read_opt_f32(p + "attention.layer_norm_rms_epsilon", m.eps, true) ||
+        !read_opt_f32(p + "rope.freq_base", m.rope_base, true) ||
+        !read_opt_f32(p + "rope.freq_base_swa", m.rope_base, true) ||
+        !read_opt_f32(p + "logit_scale", m.logit_scale, false) ||
+        !read_opt_f32(p + "final_logit_softcapping", m.softcap, false)) {
+        return false;
+    }
     if (m.n_embd % 32 != 0 || m.n_ff % 32 != 0) {
         err = "muse-glimmer metadata dimensions invalid or unaligned";
         return false;
@@ -1548,6 +1573,8 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = msg;
         return false;
     };
+    const char* host_embed_env = std::getenv("MUSE_HOST_EMBED");
+    const bool host_embed = host_embed_env && std::strcmp(host_embed_env, "1") == 0;
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
         for (const strata::TensorInfo& ti : f.tensors()) {
@@ -1668,8 +1695,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                     cold = true;
             }
             // Only the selected row is fetched over PCIe. Keep output.weight on the GPU.
-            if (ti.name == "token_embd.weight" && std::getenv("MUSE_HOST_EMBED") &&
-                std::strcmp(std::getenv("MUSE_HOST_EMBED"), "1") == 0) {
+            if (ti.name == "token_embd.weight" && host_embed) {
                 HostBuf hb = host_alloc_bytes(nb, cudaHostAllocMapped);
                 std::memcpy(hb.get(), src, nb);
                 void* device = nullptr;
@@ -1981,7 +2007,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     auto off_of = [&](const std::string& n) { return m.off.find(n) != m.off.end() ? m.off.find(n)->second : 0; };
     auto prefetch = [&](size_t li) {
         if (cpu || li >= tl.size()) return;
-        const int sl = (int) (li % (size_t) m.kSlots);
+        const int sl = MuseTier::prefetch_slot(li, m.kSlots);
         CK(cudaStreamWaitEvent(m.cstream, m.sfree[sl], 0));
         for (const char* s : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
             const std::string n = L(tl[li], s);
@@ -1990,7 +2016,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         }
         CK(cudaEventRecord(m.sready[sl], m.cstream));
     };
-    for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
+    for (size_t i = 0; i < MuseTier::initial_prefetch_count(tl.size(), m.kSlots); ++i) prefetch(i);
     struct DTime {
         cudaEvent_t ev[5] = {};
         bool on = false;
@@ -2118,10 +2144,11 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
 #endif
         {
             const bool tiered = m.tier.cold(l);
-            const int sl = tiered ? (int) ((size_t) m.tier.ordinal[l] % (size_t) m.kSlots) : 0;
+            const int sl = tiered ? MuseTier::prefetch_slot((size_t) m.tier.ordinal[l], m.kSlots) : 0;
             if (tiered) {
                 CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
-                prefetch((size_t) m.tier.ordinal[l] + m.kSlots - 1);
+                if (MuseTier::has_next_prefetch((size_t) m.tier.ordinal[l], tl.size(), m.kSlots))
+                    prefetch(MuseTier::next_prefetch_ord((size_t) m.tier.ordinal[l], m.kSlots));
             }
             auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
                 if (!tiered) {
@@ -2228,7 +2255,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
     auto off_of = [&](const std::string& nm) { return m.off.find(nm) != m.off.end() ? m.off.find(nm)->second : 0; };
     auto prefetch = [&](size_t li) {
         if (li >= tl.size()) return;
-        const int sl = (int) (li % (size_t) m.kSlots);
+        const int sl = MuseTier::prefetch_slot(li, m.kSlots);
         CK(cudaStreamWaitEvent(m.cstream, m.sfree[sl], 0));
         for (const char* nm : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
             const std::string fn = L(tl[li], nm);
@@ -2237,7 +2264,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         }
         CK(cudaEventRecord(m.sready[sl], m.cstream));
     };
-    for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
+    for (size_t i = 0; i < MuseTier::initial_prefetch_count(tl.size(), m.kSlots); ++i) prefetch(i);
     BTime bt(s.btime);
     bt.mark(0);
     // Match CUDA's projector contract: normalize token embeddings, but leave
@@ -2326,10 +2353,11 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         if (l + 1 == m.n_layers) bt.mark(1);
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "ffn_norm.weight")), s.hb, N, m.eps);
         const bool tiered = m.tier.cold(l);
-        const int sl = tiered ? (int) ((size_t) m.tier.ordinal[l] % (size_t) m.kSlots) : 0;
+        const int sl = tiered ? MuseTier::prefetch_slot((size_t) m.tier.ordinal[l], m.kSlots) : 0;
         if (tiered) {
             CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
-            prefetch((size_t) m.tier.ordinal[l] + m.kSlots - 1);
+            if (MuseTier::has_next_prefetch((size_t) m.tier.ordinal[l], tl.size(), m.kSlots))
+                prefetch(MuseTier::next_prefetch_ord((size_t) m.tier.ordinal[l], m.kSlots));
         }
         auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
             if (!tiered) {

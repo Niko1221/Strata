@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_engine.hpp - Inference engine interface for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_config.hpp"
+#include "glimmer_plan.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -16,11 +17,11 @@ struct SampleOptions {
     int top_k = 0;
     float top_p = 1.0f;
     float min_p = 0.0f;
-    uint64_t seed = 0;
+    uint64_t seed = 0; // 0 is a sentinel selecting the engine's deterministic default seed (42).
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
-    int penalty_last_n = 0;
+    int penalty_last_n = 0; // 0 disables penalties; < 0 applies over the entire history window.
     int pen_from = -1;
     bool ignore_eos = false;
     bool penalties_active() const {
@@ -43,8 +44,6 @@ struct RunStats {
     double tok_s = 0.0;
 };
 
-enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
-
 struct BatchReq {
     int slot = 0;
     std::vector<int32_t> prompt_ids;
@@ -59,17 +58,10 @@ struct BatchResult {
     RunStats stats;
 };
 
-#ifdef STRATA_GLIMMER_HIP
-struct HipOptions {
-    int hot_layers = -1;
-    int slots = 4;
-    int chunk = 128;
-    int draft_tokens = 4;
-};
-#endif
-
 class GlimmerEngine {
 public:
+    explicit GlimmerEngine(const GlimmerLaunchConfig& cfg);
+
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                   int gpus, int max_context, KvMode kv_mode = KvMode::Fp16,
                   bool elastic = false, int kv_init_tokens = 4096,
@@ -79,11 +71,8 @@ public:
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
                   int split_layer = 0,
-                  int max_batch = 1
-#ifdef STRATA_GLIMMER_HIP
-                  , HipOptions hip = {}
-#endif
-                  );
+                  int max_batch = 1,
+                  HipOptions hip = {});
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
@@ -104,8 +93,8 @@ public:
 
     // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
     // directly into the target KV cache starting at pos0.
-    // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.
-    void ingest_embeddings(const float* emb_f32, int T, int pos0,
+    // Returns false if cancelled by on_chunk (after invalidating cache), true otherwise.
+    bool ingest_embeddings(const float* emb_f32, int T, int pos0,
                            const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
     // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.

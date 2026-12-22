@@ -30,9 +30,9 @@ cmake -S engine -B engine/build-hip -G Ninja \
   -DSTRATA_BUILD_GLIMMER=ON \
   -DSTRATA_BUILD_TESTS=ON
 cmake --build engine/build-hip --target strata-glimmer \
-  glimmer_sampling_test glimmer_prefix_test glimmer_tier_test glimmer_protocol_test
+  glimmer_plan_test muse_sampling_test muse_prefix_test muse_tier_test muse_protocol_test
 # When -DSTRATA_MUSE_CPU_FFN=ON is set, also build glimmer_cpu_ffn_test.
-ctest --test-dir engine/build-hip -R '^glimmer_' --output-on-failure
+ctest --test-dir engine/build-hip -R '^(glimmer_plan_test|muse_.*_test|glimmer_cpu_ffn_test)$' --output-on-failure
 ```
 
 Add `-DSTRATA_MUSE_CPU_FFN=ON` on Linux x86-64 (requires AVX2/FMA/F16C, OpenMP, and no
@@ -145,8 +145,9 @@ Continuous-batching requests use `BGEN <slot> ...`, `BADM <slot> <active>`, `BT 
 
 Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimmer` (no external
 `llama.cpp` or `mtmd` executable is required). In `--serve` mode, `strata-glimmer` advertises
-`INFO images=1 vision_reader=cpu` and accepts base64-encoded still PNG, JPEG, or WebP images via
-`terminal/serve/`.
+`INFO images=1 vision_reader=cpu` and accepts base64-encoded still PNG or JPEG images via
+`terminal/serve/` (`glimmer_vision.cpp` builds `stb_image` with `STBI_ONLY_PNG` and
+`STBI_ONLY_JPEG`; WebP is not decoded).
 
 ## Tests
 
@@ -162,9 +163,13 @@ Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimme
     python3 engine/tests/muse_tools.py
   ```
 - RDNA2 streaming client probe: `engine/tests/muse_rdna2/client.py`.
-- HIP host C++ tests (registered with CTest when `STRATA_ENABLE_HIP=ON` and `STRATA_BUILD_TESTS=ON`):
-  `engine/tests/muse_sampling.cpp`, `engine/tests/muse_prefix.cpp`, `engine/tests/muse_tier.cpp`,
-  `engine/tests/muse_protocol.cpp`, and (with `STRATA_MUSE_CPU_FFN=ON`) `engine/tests/muse_cpu_ffn.cpp`.
+- Host C++ tests (registered with CTest when `-DSTRATA_BUILD_TESTS=ON`):
+  `glimmer_plan_test` (`engine/tests/glimmer_plan_test.cpp`),
+  `muse_sampling_test` (`engine/tests/muse_sampling.cpp`),
+  `muse_prefix_test` (`engine/tests/muse_prefix.cpp`),
+  `muse_tier_test` (`engine/tests/muse_tier.cpp`),
+  `muse_protocol_test` (`engine/tests/muse_protocol.cpp`), and (on Linux x86-64 with
+  `STRATA_MUSE_CPU_FFN=ON`) `glimmer_cpu_ffn_test` (`engine/tests/muse_cpu_ffn.cpp`).
 - HIP serve greedy/speculative harness: `engine/tests/muse_hip_greedy.py` (tests draft lengths
   `1`, `4`, and `15` with `ignore_eos=1` and bounded deadlines).
 - `gfx1030` fixed greedy reference regression: `engine/tests/muse_rdna2/greedy.py` and
@@ -183,15 +188,16 @@ The single-GPU AMD HIP backend lives under `engine/src/glimmer/hip/`:
 
 - `glimmer_hip.cu`, `muse_impl.cuh`, `muse_dflash.cuh`, `muse_graph.cuh`
 - `muse_sampling.hpp`, `muse_prefix.hpp`, `muse_tier.hpp`
-- `muse_q4_hip.cuh`, `muse_cpu.cpp`, `muse_cpu_q8.hpp`, `nc_elastic_hip.hpp`
+- `muse_q4_hip.cuh`, `muse_cpu.cpp`, `muse_cpu_q8.hpp`
 - [`LICENSE.gufo`](../engine/src/glimmer/hip/LICENSE.gufo) (MIT notice for Gufo DFlash reference)
 
 HIP shares `glimmer_config.hpp`, `glimmer_protocol.hpp` (`emit_done16`), `glimmer_main.cpp`,
 `glimmer_vision.cpp`, and `nc_iq_tables.hpp` (MIT-attributed IQ4_NL table from
-`strata-quant-common.h`). Current HIP limitations: single GPU only (`--gpus 1`), `--batch 1`,
-fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block RMS norm /
-image-embedding ingest aligned with CUDA. Re-compilation and real-GPU validation on `gfx1030`
-(including Golden-36 KLD/top-1) remain pending after this hardening pass.
+`strata-quant-common.h`). The HIP RDNA2/3/4 path requires wave32 (`warpSize == 32`) and fails
+cleanly at startup on wave64 GPUs. Current HIP limitations: single GPU only (`--gpus 1`),
+`--batch 1`, fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block
+RMS norm / image-embedding ingest aligned with CUDA. Re-compilation and real-GPU validation on
+`gfx1030` (including Golden-36 KLD/top-1) remain pending after this hardening pass.
 
 Reference works credited in earlier drafts include LeoStehlik/skeptikal-strata and Francesco Moca's
 Gufo extension. No model weights or external worker binaries are bundled.

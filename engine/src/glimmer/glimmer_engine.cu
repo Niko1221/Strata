@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_model.hpp"
+#include "glimmer_plan.hpp"
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
@@ -422,18 +423,15 @@ struct GlimmerEngine::Impl {
     KvMode kv_mode = KvMode::Fp16;
     bool elastic = false;
     bool use_kv_split = true;
+    GlimmerRuntimeFlags runtime_flags;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
-    static bool init_low_vram() {
-        const char* e = std::getenv("GLIMMER_LOW_VRAM");
-        if (e && *e) {
-            if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) return true;
-            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return false;
-        }
+    static bool init_low_vram(int low_vram_override) {
+        if (low_vram_override >= 0) return low_vram_override != 0;
         size_t free_b = 0, total_b = 0;
         if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             constexpr size_t k17GiB = 17ull * 1024ull * 1024ull * 1024ull;
@@ -441,14 +439,10 @@ struct GlimmerEngine::Impl {
         }
         return false;
     }
-    static int init_max_chunk() {
+    static int init_max_chunk(int low_vram_override) {
         const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
         if (e && *e) return std::max(256, std::min(8192, std::atoi(e)));
-        const char* lv = std::getenv("GLIMMER_LOW_VRAM");
-        if (lv && *lv) {
-            if (std::strcmp(lv, "1") == 0 || std::strcmp(lv, "on") == 0 || std::strcmp(lv, "true") == 0) return 256;
-            if (std::strcmp(lv, "0") == 0 || std::strcmp(lv, "off") == 0 || std::strcmp(lv, "false") == 0) return 1024;
-        }
+        if (low_vram_override >= 0) return (low_vram_override != 0) ? 256 : 1024;
         size_t free_b = 0, total_b = 0;
         if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             constexpr size_t k13GiB = 13ull * 1024ull * 1024ull * 1024ull;
@@ -458,8 +452,8 @@ struct GlimmerEngine::Impl {
         }
         return 1024;
     }
-    const bool low_vram = init_low_vram();
-    const bool use_int8_pf = (std::getenv("GLIMMER_INT8_PREFILL") != nullptr);
+    const bool low_vram = init_low_vram(runtime_flags.low_vram_override);
+    const bool use_int8_pf = runtime_flags.int8_prefill;
     const bool taps_bf16 = [this]() {
         const char* e = std::getenv("GLIMMER_TAPS_BF16");
         if (e && *e) return std::atoi(e) != 0;
@@ -467,7 +461,7 @@ struct GlimmerEngine::Impl {
     }();
     const bool vram_report = (std::getenv("GLIMMER_VRAM_REPORT") != nullptr &&
                               std::atoi(std::getenv("GLIMMER_VRAM_REPORT")) != 0);
-    const int kMaxChunk = init_max_chunk();
+    const int kMaxChunk = init_max_chunk(runtime_flags.low_vram_override);
     const int kv_splits_t1 = []() {
         const char* e = std::getenv("GLIMMER_KV_SPLITS_T1");
         return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 64;
@@ -718,6 +712,7 @@ struct GlimmerEngine::Impl {
     template <typename Fn>
     bool run_or_capture_graph(int dev, cudaStream_t stream,
                               cudaGraphExec_t& exec, bool& tried, Fn&& body) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         if (!tried) {
             tried = true;
             cudaGraph_t g = nullptr;
@@ -794,11 +789,16 @@ struct GlimmerEngine::Impl {
          int image_cache_disk_mib, int image_cache_disk_days, int split_override, int batch_n = 1)
         : max_batch(std::max(1, std::min(64, batch_n))),
           max_ctx(std::max(64, max_context)), kv_mode(kv),
-          elastic(use_elastic && std::max(1, std::min(64, batch_n)) == 1),
+          elastic(use_elastic),
           use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
                        std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
+          runtime_flags(GlimmerRuntimeFlags::from_lookup([](const char* k) { return std::getenv(k); })),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
+        const PlanCheck batch_chk = validate_batch_policy(batch_n, kv, use_elastic);
+        if (!batch_chk) {
+            throw std::invalid_argument(batch_chk.reason);
+        }
         if (image_cache_mib > 0) {
             image_cache.budget = static_cast<size_t>(image_cache_mib) * 1024ULL * 1024ULL;
         }
@@ -1484,12 +1484,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaGetLastError());
         };
 
-        static const int tc16_bm_mode = []() {
-            const char* e = std::getenv("GLIMMER_TC16_BM");
-            if (!e || !*e) return 0; // auto shape-aware wide BM=32/64
-            const int v = std::atoi(e);
-            return (v == 16 || v == 32 || v == 64) ? v : 0;
-        }();
+        const int tc16_bm_mode = runtime_flags.tc16_bm_mode;
         if (allow_tc16(w) && T >= 4 && T <= 16 && is_tc16_type(mat.ggml_type)) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
@@ -1588,7 +1583,7 @@ struct GlimmerEngine::Impl {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool use_bf16_pf = runtime_flags.bf16_prefill;
                 const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
                                          mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
                                          mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
@@ -1618,7 +1613,7 @@ struct GlimmerEngine::Impl {
                                                    static_cast<size_t>(n0) * w_row_bytes;
                             strata::nemochonk::nc_dequant_to_fp8(
                                 nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
-                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8,
+                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, w.bytes_lt_ws, w_fp8, a_fp8,
                                                    y_f32 + n0, T, nt, K, w.stream, N)) {
                                 fp8_ok = false;
                                 break;
@@ -1927,9 +1922,7 @@ struct GlimmerEngine::Impl {
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
-            static const bool fuse_q8_epi =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool wo_q8 = will_consume_q8_1(w, lw.wo, T);
             const bool can_fuse_wo = fuse_q8_epi && wo_q8 && T <= 16 && ((q_dim & 31) == 0);
             bool did_fuse_s2_gate = false;
@@ -1943,9 +1936,7 @@ struct GlimmerEngine::Impl {
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
 
                 if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    static const bool pf_q8_q8tile =
-                        (std::getenv("GLIMMER_PF_Q8_Q8TILE") == nullptr ||
-                         std::atoi(std::getenv("GLIMMER_PF_Q8_Q8TILE")) != 0);
+                    const bool pf_q8_q8tile = runtime_flags.pf_q8_q8tile;
                     if (pf_q8_q8tile) {
                         kernels::k_gqa_flash_tc_prefill_q8_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
@@ -2056,9 +2047,7 @@ struct GlimmerEngine::Impl {
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
                 if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    static const bool pf_kvq_q8tile =
-                        (std::getenv("GLIMMER_PF_KVQ_Q8TILE") == nullptr ||
-                         std::atoi(std::getenv("GLIMMER_PF_KVQ_Q8TILE")) != 0);
+                    const bool pf_kvq_q8tile = runtime_flags.pf_kvq_q8tile;
                     if (pf_kvq_q8tile) {
                         kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<false><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
                             w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
@@ -2101,9 +2090,7 @@ struct GlimmerEngine::Impl {
 
                 if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     if (w.sm_major >= 8) {
-                        static const bool pf_q8tile =
-                            (std::getenv("GLIMMER_PF_Q8TILE") == nullptr ||
-                             std::atoi(std::getenv("GLIMMER_PF_Q8TILE")) != 0);
+                        const bool pf_q8tile = runtime_flags.pf_q8tile;
                         if (pf_q8tile) {
                             kernels::k_gqa_flash_tc_prefill_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
                                 w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
@@ -2201,9 +2188,7 @@ struct GlimmerEngine::Impl {
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
             // FFN: gate, up, SwiGLU (in-place into ffn_g == ffn_act), down
-            static const bool fuse_q8_epi_ffn =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi_ffn = runtime_flags.fuse_q8_epi;
             const bool dn_q8 = will_consume_q8_1(w, lw.wffn_down, T);
             const bool can_fuse_dn = fuse_q8_epi_ffn && dn_q8 && T <= 16 && ((I & 31) == 0);
             bool did_fuse_ffn_gu = false;
@@ -2645,9 +2630,7 @@ struct GlimmerEngine::Impl {
                 }
             }
 
-            static const bool fuse_q8_epi =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool can_fuse_wo = fuse_q8_epi && will_consume_q8_1(w, lw.wo, B) && ((q_dim & 31) == 0);
             if (can_fuse_wo) {
                 kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
@@ -2973,7 +2956,7 @@ struct GlimmerEngine::Impl {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool use_bf16_pf = runtime_flags.bf16_prefill;
                 const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
                                          mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
                                          mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
@@ -3001,7 +2984,7 @@ struct GlimmerEngine::Impl {
                                                    static_cast<size_t>(n0) * w_row_bytes;
                             strata::nemochonk::nc_dequant_to_fp8(
                                 nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
-                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, 8 * 1024 * 1024, w_fp8, a_fp8,
+                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, w.bytes_lt_ws, w_fp8, a_fp8,
                                                    y_f32 + n0, T, nt, K, w.stream, N)) {
                                 fp8_ok = false;
                                 break;
@@ -3282,18 +3265,29 @@ struct GlimmerEngine::Impl {
     }
 };
 
+GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg) {
+    const PlanCheck chk = validate_launch_config(cfg);
+    if (!chk) {
+        throw std::invalid_argument(chk.reason);
+    }
+    impl_ = std::make_unique<Impl>(cfg.target_gguf, cfg.draft_gguf, cfg.gpus, cfg.max_context, cfg.kv_mode,
+                                   cfg.elastic, cfg.kv_init_tokens, cfg.mmproj_path, cfg.mmproj_keep_ram,
+                                   cfg.image_cache_mib, cfg.image_cache_dir,
+                                   cfg.image_cache_disk_mib, cfg.image_cache_disk_days, cfg.split_layer,
+                                   cfg.max_batch);
+}
+
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                              int gpus, int max_context, KvMode kv_mode,
                              bool elastic, int kv_init_tokens,
                              const std::string& mmproj_path, bool mmproj_keep_ram,
                              int image_cache_mib, const std::string& image_cache_dir,
                              int image_cache_disk_mib, int image_cache_disk_days, int split_layer,
-                             int max_batch)
-    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
-                                   elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram,
-                                   image_cache_mib, image_cache_dir,
-                                   image_cache_disk_mib, image_cache_disk_days, split_layer,
-                                   max_batch)) {}
+                             int max_batch, HipOptions hip)
+    : GlimmerEngine(GlimmerLaunchConfig{
+          target_gguf, draft_gguf, gpus, max_context, kv_mode, elastic, kv_init_tokens,
+          mmproj_path, mmproj_keep_ram, image_cache_mib, image_cache_dir,
+          image_cache_disk_mib, image_cache_disk_days, split_layer, max_batch, hip}) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
@@ -3341,7 +3335,11 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
                 std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
                              from_disk ? "disk" : "ram",
                              static_cast<unsigned long long>(hash), hit->tokens);
-                ingest_embeddings(emb.data(), hit->tokens, pos0, on_chunk);
+                if (!ingest_embeddings(emb.data(), hit->tokens, pos0, on_chunk)) {
+                    out_tokens = 0;
+                    err = "cancelled";
+                    return false;
+                }
                 out_tokens = hit->tokens;
                 return true;
             }
@@ -3368,7 +3366,11 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
             impl_->image_cache.put(hash, bf16, res.n_tokens, true);
         }
     }
-    ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk);
+    if (!ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk)) {
+        out_tokens = 0;
+        err = "cancelled";
+        return false;
+    }
     out_tokens = res.n_tokens;
     return true;
 }
@@ -3378,14 +3380,11 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (T <= 0 || !token_ids) return;
     if (pos0 < 0) throw std::invalid_argument("prefill_tokens pos0 must be >= 0");
     if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("prefill_tokens pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3441,19 +3440,16 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     inv_guard.disarm();
 }
 
-void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
+bool GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
-    if (T <= 0 || !emb_f32) return;
+    if (T <= 0 || !emb_f32) return true;
     if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
     if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("ingest_embeddings pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3502,13 +3498,14 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
             if (!on_chunk(off + chunk, T)) {
-                return; // inv_guard invalidates cache and sets kv_corrupted = true
+                return false; // inv_guard invalidates cache and sets kv_corrupted = true
             }
         }
     }
     impl_->kv_valid_end = static_cast<int>(end_pos);
     impl_->kv_corrupted = false;
     inv_guard.disarm();
+    return true;
 }
 
 std::vector<int32_t> GlimmerEngine::generate(
@@ -3549,14 +3546,11 @@ std::vector<int32_t> GlimmerEngine::generate(
         Impl::validate_penalties(opts);
     }
     if (pos0_override > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0_override > impl_->kv_valid_end) {
-            throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0_override < impl_->target_swa_oldest) {
-            throw std::runtime_error("Explicit pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0_override, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     impl_->ensure_kv_mapped(static_cast<int>(std::min<int64_t>(impl_->max_ctx, inv_end_pos)));
@@ -3598,7 +3592,7 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (computing logits only on the last token).
     // Skip DFlash-2 tap capture/ingestion for chunks strictly outside a bounded drafter sliding window.
-    const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
+    const bool prof = impl_->runtime_flags.profile;
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
     int last_T = 0;
@@ -3661,8 +3655,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             pen_hist.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+            const bool counts_prompt = impl_->runtime_flags.penalty_prompt;
             if (counts_prompt) {
                 if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
                     pen_hist = *penalty_prompt_override;
@@ -4188,8 +4181,7 @@ bool GlimmerEngine::prefill_slot(
             }
             pen_hist.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+            const bool counts_prompt = impl_->runtime_flags.penalty_prompt;
             if (counts_prompt) {
                 if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
                     pen_hist = *penalty_prompt_override;

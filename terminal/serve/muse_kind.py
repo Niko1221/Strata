@@ -1,4 +1,5 @@
-"""Muse Glimmer 30B as serve sees it: another engine program (`strata-muse`) behind the same `--serve` line protocol, with its own short list of arguments.
+"""Muse Glimmer 30B as serve sees it: `strata-glimmer` (or unified `strata --glimmer`) behind the `--serve` line protocol, with its own short list of arguments.
+Legacy `strata-muse` / `component:strata-muse` detection is retained only for older configs and tests.
 
 The program takes token ids and gives token ids (the chat template, the tokenizer and the thinking switch are on this side), and takes none of the Flash-Next flags serve adds to a
 Qwen start (the drafter's flags, the card-fit rules, `--vram-reserve-mib`, `--resident-budget-gib`, `--batch`, the expert profile, the saved tuning).  An unknown flag is skipped
@@ -7,9 +8,9 @@ with one line on the engine's stderr in serve mode, never a failed start; `engin
 
 The protocol is the Qwen one:
     READY <ctx> stop
-    per request:  PP <done> <total> <ms> <tok/s>   T <id> ...   DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> 0 0 0
+    per request:  PP <done> <total> <ms> <tok/s>   T <id> ...   DONE <16 fields: made prompt_tokens prompt_ms decode_ms stop|length|cancel 0 0 0 ...>
     GEN keys the engine takes: temperature top_p top_k min_p penalty_repeat/repeat_penalty penalty_freq/frequency_penalty penalty_present/presence_penalty penalty_last_n
-    ignore_eos cache_prompt seed; anything else is ignored.
+    ignore_eos cache_prompt seed image; anything else is ignored.
 
 The sliding-window KV ring keeps 39 of the 52 layers at their window (2048), and `--tier-hot N` streams the FFNs of the layers past N from pinned host memory (docs/MUSE_GLIMMER.md).
 """
@@ -42,14 +43,85 @@ def _named(base: str) -> bool:
     return any(stem.startswith(p) for p in EXE_PREFIXES) and not stem.endswith("-ref")
 
 
+_TWO_VALUE_FLAGS = frozenset({
+    "--export-tokenizer",
+    "--control-vector-layer-range",
+    "--loop-cd-think-ids",
+})
+
+# Kept aligned with engine/src/program/generate.cpp:strata_cli_value_arity().
+_ONE_VALUE_FLAGS = frozenset({
+    "--adapt-async", "--adapt-decay", "--adapt-every", "--adapt-min-gain", "--adapt-swaps",
+    "--aux-cpus", "--batch", "--batch-groups", "--capacity", "--chunk",
+    "--control-vector", "--control-vector-scaled",
+    "--conversation-cache-mib", "--conversation-cache-min-free-mib", "--conversation-cache-min-tokens",
+    "--conversation-cache-park-gain", "--conversation-cache-rewind-keep", "--conversation-cache-slots",
+    "--conversation-cache-swap-block-mib", "--conversation-spill-dir", "--conversation-spill-idle-s",
+    "--conversation-spill-mib", "--cpu-experts", "--cvec-dir", "--cvec-mode",
+    "--draft", "--draft-cap", "--draft-conf", "--draft-costs", "--draft-costs-key",
+    "--draft-fallback", "--draft-model", "--draft-mtp-min-p", "--draft-mtp-spec",
+    "--draft-rule", "--draft-tap", "--draft-tokens",
+    "--dump-final-r", "--dump-halves", "--dump-layers", "--dump-logits", "--dump-mixed",
+    "--dump-residual", "--dump-routing", "--elastic", "--embd-gguf", "--eos-ids",
+    "--expert-cache", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+    "--expert-cache-remote-placement", "--expert-profile", "--expert-profile-save",
+    "--expert-profile-save-every", "--expert-support", "--gpu", "--gpus", "--host-core", "--ids",
+    "--image-cache-dir", "--image-cache-disk-days", "--image-cache-disk-mib", "--image-cache-mib",
+    "--kv", "--kv-init", "--kv-resident", "--layer-split", "--logits-stride",
+    "--lookup-chain", "--lookup-chain-min", "--lookup-max-t", "--lookup-sizes",
+    "--loop-adapter", "--loop-cd-omega", "--loop-coda", "--loop-passes", "--loop-pullback",
+    "--max-context", "--max-new", "--max-tokens", "--memory-limit-mib", "--mmproj", "--mmproj-ram",
+    "--model", "--mtp", "--mtp-draft-vocab", "--mtp-hnorm", "--mtp-max-t", "--mtp-q4", "--mtp-window",
+    "--native", "--native-dense-gguf", "--native-head-gguf", "--pack",
+    "--pcie-frac", "--pcie-mode", "--peer-adapt-swaps", "--peer-device", "--peer-prefill-rows",
+    "--peer-reserve-mib", "--peer-slots", "--pipeline-windows",
+    "--ple-delay-us", "--ple-gguf", "--ple-inflight", "--ple-io", "--ple-row-cache",
+    "--pool-affinity", "--pool-cores", "--pool-tasks", "--pool-workers",
+    "--prefill", "--prefill-pipe", "--prefill-until", "--prefill-yield-tokens", "--prompt",
+    "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root", "--ram-keep-gib",
+    "--rope-freq-base", "--rope-freq-scale", "--rope-scale", "--rope-scaling",
+    "--seed", "--session-min-free-mib", "--shared-expert-arena", "--short-read", "--slots",
+    "--spec", "--spec-corrupt", "--spec-follow", "--spec-long-ctx", "--spec-min-p", "--spec-oracle",
+    "--split-device", "--split-layer", "--suffix-draft", "--tail-role-token",
+    "--temp", "--temperature", "--tier-hot", "--tier-slots", "--tokens", "--tokens-file",
+    "--top-k", "--top-p", "--turn-token",
+    "--vram-reserve-later-mib", "--vram-reserve-mib", "--vram-segment-mib", "--window-hashes",
+    "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow", "--yarn-ext-factor", "--yarn-orig-ctx",
+})
+
+
+def _has_flag(args, flag: str) -> bool:
+    """True when `flag` appears as a standalone flag in `args`, matching generate.cpp:strata_cli_value_arity()."""
+    if not isinstance(args, (list, tuple)):
+        return False
+    skip = 0
+    for tok in args:
+        if skip > 0:
+            skip -= 1
+            continue
+        s = str(tok)
+        if s == "--":
+            break
+        if s == flag:
+            return True
+        if s in _TWO_VALUE_FLAGS:
+            skip = 2
+        elif s in _ONE_VALUE_FLAGS:
+            skip = 1
+    return False
+
+
 def is_muse(cfg: dict | None) -> bool:
-    """A run config for the Muse Glimmer engine: its arch, or its program."""
+    """A run config for the Muse Glimmer engine: its arch, its program, or unified `strata --glimmer`."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == ARCH:
+    if cfg.get("arch") in (ARCH, "muse_glimmer"):
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _named(_base(exe))
+    if exe == REFERENCE or _named(_base(exe)):
+        return True
+    stem = _base(exe).split("component:", 1)[-1].removesuffix(".exe")
+    return stem in ("strata", "strata-engine") and _has_flag(cfg.get("args"), "--glimmer")
 
 
 def is_muse_exe(exe) -> bool:
@@ -85,11 +157,38 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def model_path(cfg: dict) -> Path | None:
-    args = cfg.get("args") or []
-    for key in ("--model", "--native"):
-        if key in args and args.index(key) + 1 < len(args):
-            return Path(args[args.index(key) + 1])
-    return None
+    """Extract the model path with last-wins semantics across --model/--native (and = forms), matching generate.cpp."""
+    args = (cfg or {}).get("args")
+    if not isinstance(args, (list, tuple)):
+        return None
+    found: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        s = str(args[i])
+        if s == "--":
+            break
+        if s in ("--model", "--native"):
+            if i + 1 < n:
+                found = str(args[i + 1])
+                i += 2
+                continue
+            break
+        if s.startswith("--model=") and len(s) > 8:
+            found = s[8:]
+            i += 1
+            continue
+        if s.startswith("--native=") and len(s) > 9:
+            found = s[9:]
+            i += 1
+            continue
+        if s in _TWO_VALUE_FLAGS:
+            i += 3
+        elif s in _ONE_VALUE_FLAGS:
+            i += 2
+        else:
+            i += 1
+    return Path(found) if found else None
 
 
 def refuse(engine, req: dict) -> None:
@@ -114,6 +213,7 @@ def end_ids(tokenizer) -> set[int]:
 
 NO_IMAGES_REPLY = "this Muse Glimmer server was started without --mmproj, so it cannot read images"
 
+# stbi_load in glimmer_vision.cpp decodes only PNG/JPEG/BMP; WebP is opened via Pillow and always converted to PNG.
 _NATIVE_FORMATS = ("PNG", "JPEG", "BMP", "WEBP")
 DEFAULT_IMAGE_SIZE = 896
 DEFAULT_PATCH_SIZE = 14
@@ -216,7 +316,7 @@ def _check_dims_limit(dims: tuple[int, int] | None) -> None:
 
 
 def normalize_image(data: bytes) -> bytes:
-    """Validate and decode an image for Glimmer's native stbi_load decoder (PNG/JPEG/BMP only, no GIF/animated)."""
+    """Validate and decode an image for Glimmer's native stbi_load decoder (PNG/JPEG/BMP native; WebP converted to PNG via Pillow; no GIF/animated)."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise ValueError("empty or invalid image")
     raw = bytes(data)
@@ -331,12 +431,19 @@ def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None
 
 
 def encode_path(path: str) -> str:
-    return str(path)
+    """A file path as the protocol's `image=` value: escapes %, spaces, CR, LF, and TAB."""
+    return (str(path)
+            .replace("%", "%25")
+            .replace(" ", "%20")
+            .replace("\r", "%0D")
+            .replace("\n", "%0A")
+            .replace("\t", "%09"))
 
 
 def write_images(sources, load, normalize, cancel=None) -> list[str]:
     import os
     import tempfile
+    from serve.server_parts.engines import ClientGone
     out: list[str] = []
 
     def _cleanup() -> None:
@@ -350,14 +457,13 @@ def write_images(sources, load, normalize, cancel=None) -> list[str]:
     try:
         for src in sources:
             if cancel is not None and cancel.is_set():
-                _cleanup()
-                return []
+                raise ClientGone()
             raw = load(src)
             data = normalize(raw) if normalize is not None else raw
             if cancel is not None and cancel.is_set():
-                _cleanup()
-                return []
-            fd, path = tempfile.mkstemp(prefix="strata_muse_img_", suffix=".png")
+                raise ClientGone()
+            suffix = ".bmp" if data[:2] == b"BM" else ".jpg" if data[:3] == b"\xff\xd8\xff" else ".png"
+            fd, path = tempfile.mkstemp(prefix="strata_muse_img_", suffix=suffix)
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
@@ -369,8 +475,7 @@ def write_images(sources, load, normalize, cancel=None) -> list[str]:
                 raise
             out.append(path)
         if cancel is not None and cancel.is_set():
-            _cleanup()
-            return []
+            raise ClientGone()
         return out
     except BaseException:
         _cleanup()

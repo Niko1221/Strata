@@ -1,6 +1,8 @@
 // Single-device wave32 implementation of the common Glimmer engine.
 #include "../glimmer_engine.hpp"
+#include "../glimmer_plan.hpp"
 #include "../glimmer_vision.hpp"
+#include <cerrno>
 #include <thread>
 #include "muse_sampling.hpp"
 #include "muse_prefix.hpp"
@@ -43,7 +45,7 @@ struct Verify {
                           std::mt19937_64& rng, const Sampling& sampling = {},
                           const std::vector<int32_t>& history = {}, int eos = -1, int eot = -1) {
         const int pos = s.pos;
-        auto ids = draft.propose(anchor, pos, std::min(limit, remaining - 1));
+        auto ids = draft.propose(anchor, pos, draft_tokens_budget(limit, remaining, s.ctx - pos));
         proposed += (int)ids.size();
         ids.insert(ids.begin(), anchor);
         const int n = (int)ids.size(), vocab = (int)m.n_vocab, width = (int)m.n_embd;
@@ -80,6 +82,7 @@ struct GlimmerEngine::Impl {
     std::vector<int32_t> cached;
     int oldest = 0;
     int duty = 100;
+    bool penalty_prompt = false;
 
     ~Impl() {
         s.dflash = nullptr;
@@ -95,6 +98,15 @@ struct GlimmerEngine::Impl {
         s.pos = pos;
     }
 
+    int max_ring() const {
+        return s.ring.empty() ? 0 : *std::max_element(s.ring.begin(), s.ring.end());
+    }
+
+    void note_written(int exclusive_end) {
+        const int ring = max_ring();
+        if (ring > 0 && exclusive_end > ring) oldest = std::max(oldest, exclusive_end - ring);
+    }
+
     bool feed(const int32_t* ids, int count, const float* pixels = nullptr,
               const std::function<bool(int, int)>& progress = nullptr) {
         const int total = count;
@@ -105,6 +117,7 @@ struct GlimmerEngine::Impl {
             int n = std::min(count, s.batch);
             const auto start = Clock::now();
             forward_batch(m, s, ids, n, count == n, pixels ? &pixels : nullptr);
+            note_written(s.pos);
             ids += n;
             count -= n;
             if (progress && !progress(total - count, total)) return false;
@@ -115,22 +128,41 @@ struct GlimmerEngine::Impl {
     }
 };
 
-GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assistant,
-        int gpus, int ctx, KvMode kv, bool elastic, int, const std::string& projector,
-        bool, int, const std::string&, int, int, int split, int max_batch, HipOptions hip)
+GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     : impl_(std::make_unique<Impl>()) {
-    if (max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
-    if (gpus != 1 || split || elastic || kv == KvMode::Q5_0)
+    const auto launch_chk = strata::glimmer::validate_launch_config(cfg);
+    if (!launch_chk) throw std::invalid_argument(launch_chk.reason);
+    const auto hip_chk = strata::glimmer::validate_hip_options(cfg.hip, cfg.max_context, Model::kSlotsMax);
+    if (!hip_chk) throw std::invalid_argument(hip_chk.reason);
+    if (cfg.max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
+    if (cfg.gpus != 1 || cfg.split_layer || cfg.elastic || cfg.kv_mode == KvMode::Q5_0)
         throw std::invalid_argument("HIP requires one GPU, fixed KV and fp16, q8_0 or q4_0");
-    if (ctx < 256 || hip.chunk < 16 || hip.chunk > 65535 || hip.draft_tokens < 1 ||
-        hip.draft_tokens > 15 || hip.slots < 2 || hip.slots > Model::kSlotsMax)
-        throw std::invalid_argument("invalid context, chunk, draft length or tier slots");
+    if (!cfg.mmproj_keep_ram || cfg.image_cache_mib != 512 || !cfg.image_cache_dir.empty() ||
+        cfg.image_cache_disk_mib != 2048 || cfg.image_cache_disk_days != 30) {
+        std::fprintf(stderr, "strata-muse: HIP ignores mmproj_keep_ram and image cache options\n");
+    }
+    const std::string& path = cfg.target_gguf;
+    const std::string& assistant = cfg.draft_gguf;
+    const int ctx = cfg.max_context;
+    const KvMode kv = cfg.kv_mode;
+    const std::string& projector = cfg.mmproj_path;
+    const HipOptions& hip = cfg.hip;
     auto& p = *impl_;
     auto& m = p.m;
     if (const char* duty = std::getenv("MUSE_PREFILL_DUTY")) {
-        p.duty = std::atoi(duty);
-        if (p.duty < 1 || p.duty > 100) throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        if (*duty == '\0') throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(duty, &end, 10);
+        if (errno != 0 || end == duty || *end != '\0' || v < 1 || v > 100)
+            throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        p.duty = static_cast<int>(v);
     }
+    p.penalty_prompt = strata::glimmer::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    const auto dev_chk = strata::glimmer::validate_hip_device(prop.warpSize);
+    if (!dev_chk) throw std::runtime_error(dev_chk.reason);
     std::string err;
     size_t before, after, total;
     CK(query_mem_info(&before, &total));
@@ -166,12 +198,21 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
         p.draft = std::make_unique<DFlash>(m, p.s, assistant);
         p.verify.init(m, hip.draft_tokens);
         p.dc.enabled = true;
-        p.dc.target_layers = {2, 14, 26, 38, 50};
+        p.dc.target_layers = p.draft->target_layers;
         p.s.dflash = p.draft.get();
     }
     CK(query_mem_info(&after, &total));
     p.bytes = before > after ? before - after : 0;
 }
+
+GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assistant,
+        int gpus, int ctx, KvMode kv, bool elastic, int kv_init_tokens, const std::string& projector,
+        bool mmproj_keep_ram, int image_cache_mib, const std::string& image_cache_dir,
+        int image_cache_disk_mib, int image_cache_disk_days, int split, int max_batch, HipOptions hip)
+    : GlimmerEngine(GlimmerLaunchConfig{
+          path, assistant, gpus, ctx, kv, elastic, kv_init_tokens, projector,
+          mmproj_keep_ram, image_cache_mib, image_cache_dir,
+          image_cache_disk_mib, image_cache_disk_days, split, max_batch, hip}) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->cfg; }
@@ -220,12 +261,16 @@ void GlimmerEngine::prefill_tokens(const int32_t* ids, int n, int pos,
     if (!impl_->feed(ids, n, nullptr, on_chunk)) invalidate_cache();
 }
 
-void GlimmerEngine::ingest_embeddings(const float* rows, int n, int pos,
+bool GlimmerEngine::ingest_embeddings(const float* rows, int n, int pos,
         const std::function<bool(int, int)>& on_chunk) {
     impl_->position(pos, n);
     impl_->cached.clear();
     std::vector<int32_t> ids(n, -1);
-    if (!impl_->feed(ids.data(), n, rows, on_chunk)) invalidate_cache();
+    if (!impl_->feed(ids.data(), n, rows, on_chunk)) {
+        invalidate_cache();
+        return false;
+    }
+    return true;
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& path, int pos, int& n, std::string& err,
@@ -238,9 +283,15 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& path, int pos, in
         err = "invalid image projection";
         return false;
     }
-    try { ingest_embeddings(image.emb.data(), image.n_tokens, pos, on_chunk); }
+    bool ok = false;
+    try { ok = ingest_embeddings(image.emb.data(), image.n_tokens, pos, on_chunk); }
     catch (const CudaError&) { throw; }
     catch (const std::exception& e) { invalidate_cache(); err = e.what(); return false; }
+    if (!ok) {
+        n = 0;
+        err = "cancelled";
+        return false;
+    }
     n = image.n_tokens;
     return true;
 }
@@ -302,9 +353,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
             }
             history.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
-            if (counts_prompt) {
+            if (p.penalty_prompt) {
                 history = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                     ? *penalty_prompt_override
                     : ids;
@@ -316,7 +365,6 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     std::vector<float> logits(m.n_vocab);
     std::vector<int32_t> result;
-    const int ring = *std::max_element(s.ring.begin(), s.ring.end());
     p.verify.accepted = p.verify.proposed = 0;
     int pending = -1;
     int written = s.pos;
@@ -325,7 +373,10 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
         if (id < 0) {
             CK(cudaMemcpy(logits.data(), s.logits, logits.size()*sizeof(float), cudaMemcpyDeviceToHost));
             for (float value : logits)
-                if (!std::isfinite(value)) throw std::runtime_error("nonfinite target logits");
+                if (!std::isfinite(value)) {
+                    invalidate_cache();
+                    throw std::runtime_error("nonfinite target logits");
+                }
             id = sample(logits, sampling, history, rng);
         }
         ++stats.rounds;
@@ -354,7 +405,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
         if (opts.penalties_active()) history.insert(history.end(), block.begin(), block.end());
         if ((emit && !emit(block)) || done) break;
     }
-    if (ring) p.oldest = std::max(p.oldest, written - ring);
+    p.note_written(written);
     if (reuse && offset < 0) {
         p.cached = ids;
         p.cached.insert(p.cached.end(), result.begin(), result.end());

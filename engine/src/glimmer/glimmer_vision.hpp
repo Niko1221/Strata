@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_vision.hpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 // Supports F32, BF16, Q8_0, and Q4_1 tensor layouts directly (0 bytes GPU VRAM overhead).
 
+#include "glimmer_plan.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,7 +30,7 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
-    // Encode a PNG/JPEG/BMP/WebP image file into [n_tokens, proj_dim] float32 embeddings.
+    // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
 
 private:
@@ -37,9 +38,9 @@ private:
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;
     int proj_dim_ = 0;
-    int image_size_ = 896;
-    int patch_size_ = 14;
-    int merge_size_ = 2;
+    int image_size_ = kMuseGlimmerDescriptor.default_image_size;
+    int patch_size_ = kMuseGlimmerDescriptor.default_patch_size;
+    int merge_size_ = kMuseGlimmerDescriptor.default_merge_size;
 };
 
 } // namespace strata::glimmer

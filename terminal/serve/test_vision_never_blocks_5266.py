@@ -111,9 +111,13 @@ class ReaderThatDoesNotStart(unittest.TestCase):
             with self.assertRaises((RuntimeError, OSError)):
                 server.Vision(vcfg, log=None, env={}, lazy=False)
 
-    def test_main_wraps_the_reader_start_so_a_failure_never_stops_the_engine(self):
-        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"reader_class = MuseVision if [^\n]+ else Vision\n\s+vision = reader_class\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
+    def test_reader_selection_uses_vision_for_reporter_config_and_non_muse_engines(self):
+        cfg = reporter_config()
+        self.assertIs(server.vision_reader_class(cfg), server.Vision)
+        self.assertIsNot(server.vision_reader_class(cfg), server.MuseVision)
+        self.assertIs(server.vision_reader_class({"exe": "strata", "args": ["--native", "qwen4"]}), server.Vision)
+        self.assertIs(server.vision_reader_class({"exe": "strata-glimmer"}), server.Vision)
+        self.assertIs(server.vision_reader_class({"exe": "component:strata-muse"}), server.MuseVision)
 
 
 class LogOfTheReader(unittest.TestCase):

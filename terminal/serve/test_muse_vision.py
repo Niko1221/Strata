@@ -69,6 +69,32 @@ class MuseGlimmerServingVision(unittest.TestCase):
         Image.new("RGB", (w, h), "blue").save(buf, "PNG")
         return buf.getvalue()
 
+    @staticmethod
+    def _minimal_png_bytes(w=16, h=16):
+        import zlib
+        def chunk(ctype: bytes, data: bytes) -> bytes:
+            body = ctype + data
+            return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        raw = (b"\x00" + b"\x00\x00\xff" * w) * h
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    @staticmethod
+    def _minimal_jpeg_header(w, h):
+        sof0 = b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", h, w) + b"\x01\x01\x11\x00"
+        return b"\xff\xd8" + sof0 + b"\xff\xd9"
+
+    @staticmethod
+    def _minimal_bmp_bytes(w, h, *, compression=0, bpp=24):
+        row = ((w * bpp + 31) // 32) * 4
+        pixels = b"\x00" * (row * h)
+        bf_off = 14 + 40
+        return (
+            struct.pack("<2sIHHI", b"BM", bf_off + len(pixels), 0, 0, bf_off)
+            + struct.pack("<IIIHHIIIIII", 40, w, h, 1, bpp, compression, len(pixels), 2835, 2835, 0, 0)
+            + pixels
+        )
+
     def test_normalize_image_rejects_gif_and_truncated_png(self):
         from serve import muse_kind
         gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -288,8 +314,47 @@ class MuseGlimmerServingVision(unittest.TestCase):
         self.assertFalse(observed["may_go_solo_while_draining"])
         self.assertEqual(getattr(eng, "_image_draining", 0), 0)
 
-    def test_normalize_image_rejects_truncated_iend_converts_rle_bmp_and_checks_no_pillow_limits(self):
+    def test_normalize_image_checks_no_pillow_limits_without_pillow(self):
         import builtins
+        from serve import muse_kind
+        good_png = self._minimal_png_bytes(16, 16)
+        oversized = [
+            ("PNG", self._minimal_png_bytes(8193, 1)),
+            ("JPEG", self._minimal_jpeg_header(8193, 1)),
+            ("BMP", self._minimal_bmp_bytes(8193, 1)),
+        ]
+        real_import = builtins.__import__
+        def no_pil(name, *args, **kwargs):
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("no pillow")
+            return real_import(name, *args, **kwargs)
+        builtins.__import__ = no_pil
+        try:
+            for fmt, blob in oversized:
+                with self.subTest(fmt=fmt), self.assertRaises(ValueError):
+                    muse_kind.normalize_image(blob)
+            with self.assertRaises(ValueError):
+                muse_kind.normalize_image(good_png[:-12])
+            # WebP is not decoded by stbi_load, so without Pillow it must be rejected cleanly.
+            fake_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            with self.assertRaises(ValueError):
+                muse_kind.normalize_image(fake_webp)
+            self.assertEqual(muse_kind.normalize_image(good_png), good_png)
+        finally:
+            builtins.__import__ = real_import
+
+    def test_normalize_image_converts_webp_to_png_with_pillow(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from serve import muse_kind
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "green").save(buf, format="WEBP")
+        out = muse_kind.normalize_image(buf.getvalue())
+        self.assertTrue(out.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_normalize_image_rejects_truncated_iend_and_converts_rle_bmp(self):
         import struct
         from serve import muse_kind
         # 1. PNG missing its 12-byte IEND chunk must be rejected even with Pillow present.
@@ -308,25 +373,3 @@ class MuseGlimmerServingVision(unittest.TestCase):
         )
         converted = muse_kind.normalize_image(bmp)
         self.assertTrue(converted.startswith(b"\x89PNG\r\n\x1a\n"))
-        # 3. With Pillow import disabled, 8193x1 PNG/JPEG/BMP are all rejected.
-        oversized = []
-        for fmt in ("PNG", "JPEG", "BMP"):
-            from PIL import Image
-            buf = io.BytesIO()
-            Image.new("RGB", (8193, 1), "red").save(buf, fmt)
-            oversized.append((fmt, buf.getvalue()))
-        real_import = builtins.__import__
-        def no_pil(name, *args, **kwargs):
-            if name == "PIL" or name.startswith("PIL."):
-                raise ImportError("no pillow")
-            return real_import(name, *args, **kwargs)
-        builtins.__import__ = no_pil
-        try:
-            for fmt, blob in oversized:
-                with self.subTest(fmt=fmt), self.assertRaises(ValueError):
-                    muse_kind.normalize_image(blob)
-            with self.assertRaises(ValueError):
-                muse_kind.normalize_image(good_png[:-12])
-            self.assertEqual(muse_kind.normalize_image(good_png), good_png)
-        finally:
-            builtins.__import__ = real_import

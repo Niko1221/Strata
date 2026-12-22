@@ -27,7 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace {
+namespace strata::glimmer {
 
 // Process id for temp-file names: getpid() is POSIX, MSVC has _getpid().
 inline long long nc_own_pid() {
@@ -382,4 +382,4 @@ private:
     }
 };
 
-}  // namespace
+}  // namespace strata::glimmer

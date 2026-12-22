@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_model.hpp - GGUF model & metadata loader for Muse-Glimmer 1.5 (+ DFlash-2)
 
 #include "glimmer_config.hpp"
+#include "glimmer_plan.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
@@ -302,6 +303,10 @@ public:
         const int n_in = static_cast<int>(ti->shape[0]);
         const int n_out = static_cast<int>(ti->shape[1]);
         const int gt = static_cast<int>(ti->type);
+        if (gt == 9) {
+            throw std::runtime_error("Unsupported GGML tensor type 9 (Q8_1) for " + name +
+                                     ": Q8_1 is the activation layout, not a weight type this engine reads");
+        }
         const bool supported_type = (gt == 0 || gt == 1 || gt == 2 || gt == 3 || gt == 6 || gt == 7 ||
                                      gt == 8 || gt == 10 || gt == 11 || gt == 12 || gt == 13 ||
                                      gt == 14 || gt == 16 || gt == 17 || gt == 18 || gt == 19 || gt == 20 ||
@@ -411,9 +416,12 @@ public:
         auto gm = strata::GgufModel::open(target_gguf);
         const auto& meta = gm.meta();
         const auto* arch = meta.get("general.architecture");
-        if (!arch || arch->s != "muse-glimmer") {
-            throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer'");
+        const std::string arch_key = arch ? arch->s : "";
+        if (arch_key != kMuseGlimmerDescriptor.arch_key &&
+            arch_key != kMuseGlimmerDescriptor.arch_alias) {
+            throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer' or 'muse_glimmer'");
         }
+        const std::string key_prefix = arch_key + ".";
 
         auto read_meta_int = [&](const strata::MetaValue& mv, const std::string& key,
                                  int64_t lo, int64_t hi) -> int64_t {
@@ -449,27 +457,54 @@ public:
         };
         auto get_num = [&](const std::string& key, double def) -> double {
             if (const auto* v = meta.get(key)) {
-                if (v->type == strata::MetaType::ARRAY && !v->items.empty()) return v->items[0].num();
-                if (v->is_num()) return v->num();
+                const strata::MetaValue* scalar = v;
+                if (v->type == strata::MetaType::ARRAY) {
+                    if (v->items.empty()) {
+                        throw std::runtime_error("GGUF metadata array key '" + key + "' is empty");
+                    }
+                    scalar = &v->items[0];
+                }
+                if (!scalar->is_num() || scalar->type == strata::MetaType::BOOL) {
+                    throw std::runtime_error("GGUF metadata key '" + key + "' must be numeric (not BOOL)");
+                }
+                const double dv = scalar->num();
+                if (!std::isfinite(dv) || !std::isfinite(static_cast<float>(dv))) {
+                    throw std::runtime_error("GGUF metadata key '" + key + "' must be finite float32");
+                }
+                return dv;
             }
             return def;
         };
 
-        cfg.n_layers       = get_int("muse-glimmer.block_count", 52, 1, 1024);
-        cfg.n_embd         = get_int("muse-glimmer.embedding_length", 6656, 32, 1 << 20);
-        cfg.n_ff           = get_int("muse-glimmer.feed_forward_length", 19968, 32, 1 << 22);
-        cfg.n_head         = get_int("muse-glimmer.attention.head_count", 32, 1, 1024);
-        cfg.n_kv           = get_int("muse-glimmer.attention.head_count_kv", 2, 1, 1024);
-        cfg.head_dim       = get_int("muse-glimmer.attention.key_length", 128, 1, 1024);
-        cfg.sliding_window = get_int("muse-glimmer.attention.sliding_window", 2048, INT32_MIN, INT32_MAX);
+        cfg.n_layers       = get_int(key_prefix + "block_count", 52, 1, 1024);
+        cfg.n_embd         = get_int(key_prefix + "embedding_length", 6656, 32, 1 << 20);
+        cfg.n_ff           = get_int(key_prefix + "feed_forward_length", 19968, 32, 1 << 22);
+        cfg.n_head         = get_int(key_prefix + "attention.head_count", 32, 1, 1024);
+        cfg.n_kv           = get_int(key_prefix + "attention.head_count_kv", 2, 1, 1024);
+        cfg.head_dim       = get_int(key_prefix + "attention.key_length", 128, 1, 1024);
+        if (meta.get(key_prefix + "attention.value_length")) {
+            const int vlen = get_int(key_prefix + "attention.value_length", cfg.head_dim, 1, 1024);
+            if (vlen != cfg.head_dim) {
+                throw std::runtime_error("GGUF " + key_prefix + "attention.value_length (" +
+                                         std::to_string(vlen) + ") must equal key_length (" +
+                                         std::to_string(cfg.head_dim) + ")");
+            }
+        }
+        cfg.sliding_window = get_int(key_prefix + "attention.sliding_window", 2048, INT32_MIN, INT32_MAX);
         if (cfg.sliding_window < 0) {
             throw std::runtime_error("strata-glimmer requires non-negative target sliding_window (got " +
                                      std::to_string(cfg.sliding_window) + ")");
         }
-        cfg.rms_eps        = static_cast<float>(get_num("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5));
-        cfg.rope_base      = static_cast<float>(get_num("muse-glimmer.rope.freq_base", 500000.0));
-        cfg.logit_softcap  = static_cast<float>(get_num("muse-glimmer.final_logit_softcapping", 20.0));
-        cfg.logit_scale    = static_cast<float>(get_num("muse-glimmer.logit_scale", 1.0));
+        cfg.rms_eps        = static_cast<float>(get_num(key_prefix + "attention.layer_norm_rms_epsilon", 1e-5));
+        if (!std::isfinite(cfg.rms_eps) || cfg.rms_eps <= 0.0f) {
+            throw std::runtime_error("GGUF " + key_prefix + "attention.layer_norm_rms_epsilon must be finite and > 0");
+        }
+        cfg.rope_base      = static_cast<float>(get_num(key_prefix + "rope.freq_base", 500000.0));
+        cfg.logit_softcap  = static_cast<float>(get_num(key_prefix + "final_logit_softcapping", 20.0));
+        cfg.logit_scale    = static_cast<float>(get_num(key_prefix + "logit_scale", 1.0));
+        if (!std::isfinite(cfg.rope_base) || !std::isfinite(cfg.logit_softcap) || !std::isfinite(cfg.logit_scale)) {
+            throw std::runtime_error("GGUF rope_base, logit_softcap, and logit_scale must be finite");
+        }
         cfg.bos_id         = get_int("tokenizer.ggml.bos_token_id", 200000, 0, INT32_MAX);
         cfg.eos_id         = get_int("tokenizer.ggml.eos_token_id", 200001, 0, INT32_MAX);
         cfg.eot_id         = get_int("tokenizer.ggml.eot_token_id", 200008, 0, INT32_MAX);
@@ -485,17 +520,17 @@ public:
         }
 
         cfg.sw_pattern.assign(static_cast<size_t>(cfg.n_layers), 1);
-        if (const auto* pat = meta.get("muse-glimmer.attention.sliding_window_pattern")) {
+        if (const auto* pat = meta.get(key_prefix + "attention.sliding_window_pattern")) {
             const bool elem_ok = (pat->elem == strata::MetaType::BOOL || strata::meta_is_int_type(pat->elem));
             if (pat->type != strata::MetaType::ARRAY || !elem_ok ||
                 pat->count != static_cast<uint64_t>(cfg.n_layers) ||
                 static_cast<int>(pat->items.size()) != cfg.n_layers) {
-                throw std::runtime_error("Malformed muse-glimmer.attention.sliding_window_pattern");
+                throw std::runtime_error("Malformed " + key_prefix + "attention.sliding_window_pattern");
             }
             for (int i = 0; i < cfg.n_layers; ++i) {
                 const uint64_t raw_v = pat->items[i].u;
                 if (raw_v != 0 && raw_v != 1) {
-                    throw std::runtime_error("muse-glimmer.attention.sliding_window_pattern entry " +
+                    throw std::runtime_error(key_prefix + "attention.sliding_window_pattern entry " +
                                              std::to_string(i) + " must be 0 or 1");
                 }
                 cfg.sw_pattern[i] = static_cast<uint8_t>(raw_v);

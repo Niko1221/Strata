@@ -10,7 +10,7 @@
 #include <cstring>
 
 #ifndef MUSE_CPU_Q8_AVX2
-#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+#if defined(__AVX2__) && ((defined(__F16C__) && defined(__FMA__)) || defined(_MSC_VER))
 #include <immintrin.h>
 #define MUSE_CPU_Q8_AVX2 1
 #else

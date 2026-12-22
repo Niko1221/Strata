@@ -10,18 +10,20 @@ else()
   set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu)
 endif()
 
-add_executable(strata-glimmer
+# Single static library compiled once and linked by both `strata-glimmer` (via glimmer_exe_main.cpp)
+# and the unified `strata` binary. glimmer_vision.cpp stays host C++ (never LANGUAGE CUDA) so the
+# AVX2 zero-VRAM vision encoder remains intact.
+add_library(strata_glimmer STATIC
   glimmer_main.cpp
   glimmer_vision.cpp
   ${_glimmer_sources}
 )
-strata_utf8_manifest(strata-glimmer)
-target_include_directories(strata-glimmer PRIVATE
+target_include_directories(strata_glimmer PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/include
 )
 if(STRATA_ENABLE_CUDA)
-  target_compile_options(strata-glimmer PRIVATE
+  target_compile_options(strata_glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
   )
 endif()
@@ -32,27 +34,30 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64|X64)$"
   set(_strata_glimmer_avx2_default ON)
 endif()
 option(STRATA_GLIMMER_AVX2 "Enable AVX2/FMA for glimmer_vision.cpp on x86-64" ${_strata_glimmer_avx2_default})
+get_source_file_property(_glimmer_vision_lang glimmer_vision.cpp LANGUAGE)
 if(STRATA_GLIMMER_AVX2)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64|X64)$"
      OR CMAKE_VS_PLATFORM_NAME MATCHES "^(ARM|ARM64|arm64|Win32)$")
     message(STATUS "STRATA_GLIMMER_AVX2 ignored on non-x86-64 target (${CMAKE_SYSTEM_PROCESSOR})")
   elseif(STRATA_ISA_FLOOR)
     message(STATUS "STRATA_GLIMMER_AVX2 ignored for STRATA_ISA_FLOOR=${STRATA_ISA_FLOOR}")
+  elseif(_glimmer_vision_lang STREQUAL "CUDA")
+    message(STATUS "STRATA_GLIMMER_AVX2 ignored: glimmer_vision.cpp is compiled with CUDA")
   elseif(MSVC)
-    set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>")
   else()
-    set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-mavx2>;$<$<COMPILE_LANGUAGE:CXX>:-mfma>")
   endif()
 endif()
-target_link_libraries(strata-glimmer PRIVATE
+target_link_libraries(strata_glimmer PUBLIC
   strata_quant
   strata_artifact
   Threads::Threads
 )
 set(_strata_muse_cpu_ffn_active OFF)
 if(STRATA_ENABLE_HIP)
-  target_link_libraries(strata-glimmer PRIVATE strata_hip_runtime)
-  target_compile_definitions(strata-glimmer PRIVATE STRATA_GLIMMER_HIP STRATA_USE_HIP)
+  target_link_libraries(strata_glimmer PUBLIC strata_hip_runtime)
+  target_compile_definitions(strata_glimmer PUBLIC STRATA_USE_HIP=1)
   option(STRATA_MUSE_CPU_FFN "Enable AVX2/FMA/F16C/OpenMP Muse decode on Linux x86-64" OFF)
   if(STRATA_MUSE_CPU_FFN)
     include(CheckCXXCompilerFlag)
@@ -73,12 +78,12 @@ if(STRATA_ENABLE_HIP)
     add_library(glimmer_cpu_ffn STATIC hip/muse_cpu.cpp)
     target_compile_options(glimmer_cpu_ffn PRIVATE -mavx2 -mfma -mf16c)
     target_link_libraries(glimmer_cpu_ffn PRIVATE OpenMP::OpenMP_CXX)
-    target_link_libraries(strata-glimmer PRIVATE glimmer_cpu_ffn)
-    target_compile_definitions(strata-glimmer PRIVATE STRATA_MUSE_CPU_FFN)
+    target_link_libraries(strata_glimmer PUBLIC glimmer_cpu_ffn)
+    target_compile_definitions(strata_glimmer PUBLIC STRATA_MUSE_CPU_FFN)
     set(_strata_muse_cpu_ffn_active ON)
   endif()
 else()
-  target_link_libraries(strata-glimmer PRIVATE
+  target_link_libraries(strata_glimmer PUBLIC
     strata_kernels
     CUDA::cudart
     CUDA::cuda_driver
@@ -86,8 +91,12 @@ else()
     CUDA::cublasLt
   )
 endif()
+
+add_executable(strata-glimmer glimmer_exe_main.cpp)
+strata_utf8_manifest(strata-glimmer)
+target_link_libraries(strata-glimmer PRIVATE strata_glimmer)
 if(MSVC)
-  target_link_options(strata-glimmer PRIVATE /STACK:33554432)
+  target_link_options(strata-glimmer PRIVATE "LINKER:/STACK:33554432")
 endif()
 set_target_properties(strata-glimmer PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -118,7 +127,7 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
     Threads::Threads
   )
   if(MSVC)
-    target_link_options(glimmer_unit_tests PRIVATE /STACK:33554432)
+    target_link_options(glimmer_unit_tests PRIVATE "LINKER:/STACK:33554432")
   endif()
   set_target_properties(glimmer_unit_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -139,7 +148,9 @@ if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}
       ${CMAKE_SOURCE_DIR}/include
     )
-    if(NOT MSVC)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /UNDEBUG)
+    else()
       target_compile_options(${target} PRIVATE -UNDEBUG)
     endif()
     if(test STREQUAL "cpu_ffn")

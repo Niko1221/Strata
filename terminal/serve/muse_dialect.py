@@ -18,6 +18,7 @@ A literal ` to=...<|message|>` that is not at a channel boundary is text: the di
 from __future__ import annotations
 
 import json
+import math
 import re
 
 MSG = "<|message|>"
@@ -27,11 +28,6 @@ _START = "<|start|>assistant"
 CALLS_OPEN, CALLS_CLOSE = "<atem:function_calls>", "</atem:function_calls>"
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
 MAX_HEADER = 256             # a "recipient" longer than this is not one: the header was prose
-_INVOKE = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:invoke>', re.S)
-_PARAM = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:parameter>', re.S)
-_OPEN = re.compile(r'<function(?:=([^>\s]+)|\s+name="?([^"\s>]+)"?)\s*>', re.S)
-_ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
-_XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 
 
 def flat_tool_template(source: str) -> str | None:
@@ -57,9 +53,12 @@ def flat_tool_template(source: str) -> str | None:
 
 def flat_tools(tools: list[dict]) -> bool:
     for tool in tools:
-        if tool.get("type") == "namespace":
+        if not isinstance(tool, dict) or tool.get("type") == "namespace":
             return False
-        name = tool.get("function", tool).get("name")
+        fn = tool.get("function", tool)
+        if not isinstance(fn, dict):
+            return False
+        name = fn.get("name")
         if not isinstance(name, str) or not name or "." in name:
             return False
     return bool(tools)
@@ -101,6 +100,17 @@ def force_text(force):
     return f'{LEAD}{name}{MSG}{CALLS_OPEN}\n<atem:invoke name="{name}">\n'
 
 
+def _reject_nonfinite(tok: str):
+    raise ValueError(f"non-finite JSON constant: {tok}")
+
+
+def _parse_finite_float(tok: str) -> float:
+    val = float(tok)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {tok}")
+    return val
+
+
 def _typed(value: str):
     """A parameter's text as the value it means: true / false / null literal, JSON for a list or object, else the text itself."""
     s = value.strip()
@@ -112,7 +122,7 @@ def _typed(value: str):
         return None
     if s[:1] in ("[", "{"):
         try:
-            return json.loads(s)
+            return json.loads(s, parse_float=_parse_finite_float, parse_constant=_reject_nonfinite)
         except ValueError:
             pass
     return value
@@ -267,7 +277,7 @@ def calls_in(block: str, is_string=None) -> list[str]:
         tok = m.group(0)
         if tok in ("</atem:invoke>", "</function>"):
             if name is not None and tok in closes:
-                out.append(call_text(name, json.dumps(args, ensure_ascii=False)))
+                out.append(call_text(name, json.dumps(args, ensure_ascii=False, allow_nan=False)))
                 name = None
                 closes = ()
                 args = {}
@@ -282,7 +292,7 @@ def calls_in(block: str, is_string=None) -> list[str]:
                 return out
             raw_args = block[m.end():end]
             try:
-                params = json.loads(raw_args)
+                params = json.loads(raw_args, parse_float=_parse_finite_float, parse_constant=_reject_nonfinite)
             except ValueError:
                 params = raw_args.strip()
             args = params if isinstance(params, dict) else {"input": params}
@@ -372,7 +382,7 @@ class MuseDialect:
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
-        self._in_fence = False
+        self._in_fence = 0
         self._in_inline_ticks = 0
         self._in_quote = ""
         self._in_blockquote = False
@@ -382,7 +392,7 @@ class MuseDialect:
         self._pending_ws = ""
 
     def _reset_content_state(self) -> None:
-        self._in_fence = False
+        self._in_fence = 0
         self._in_inline_ticks = 0
         self._in_quote = ""
         self._in_blockquote = False
@@ -633,6 +643,7 @@ class MuseDialect:
         fence = "```"
         # Channel boundary ends any open example region.
         if self._in_fence:
+            fence = "`" * self._in_fence
             tags = (EOM, EOT, fence)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
@@ -646,14 +657,25 @@ class MuseDialect:
                     self.buf = self.buf[cut:]
                     return True
                 return False
-            self._emit_content(out, self.buf[:i] + (fence if tag == fence else ""), kind="literal")
-            self.buf = self.buf[i + len(tag):]
             if tag == fence:
-                self._in_fence = False
-            else:
-                self._reset_content_state()
-                self.state = "lead" if tag == EOM else "end"
-                out.append(("boundary", ""))
+                run_end = i
+                while run_end < len(self.buf) and self.buf[run_end] == "`":
+                    run_end += 1
+                if run_end == len(self.buf) and not final:
+                    if i:
+                        self._emit_content(out, self.buf[:i], kind="literal")
+                        self.buf = self.buf[i:]
+                        return True
+                    return False
+                self._emit_content(out, self.buf[:run_end], kind="literal")
+                self.buf = self.buf[run_end:]
+                self._in_fence = 0
+                return True
+            self._emit_content(out, self.buf[:i], kind="literal")
+            self.buf = self.buf[i + len(tag):]
+            self._reset_content_state()
+            self.state = "lead" if tag == EOM else "end"
+            out.append(("boundary", ""))
             return True
 
         if self._in_inline_ticks:
@@ -685,7 +707,7 @@ class MuseDialect:
 
         if self._in_quote:
             q = self._in_quote
-            tags = (EOM, EOT, q)
+            tags = (EOM, EOT, q, "\n")
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -698,10 +720,12 @@ class MuseDialect:
                     self.buf = self.buf[cut:]
                     return True
                 return False
-            if tag == q:
+            if tag == q or tag == "\n":
                 self._emit_content(out, self.buf[:i + 1], kind="literal")
                 self.buf = self.buf[i + 1:]
                 self._in_quote = ""
+                if tag == "\n":
+                    self._at_line_start = True
                 return True
             self._emit_content(out, self.buf[:i], kind="literal")
             self.buf = self.buf[i + len(tag):]
@@ -778,7 +802,8 @@ class MuseDialect:
         if bt_idx >= 0 and (best_pos < 0 or bt_idx < best_pos):
             best_pos, best_kind = bt_idx, "tick"
 
-        # Find an opening quote `'<` or `"<` not preceded by a word character (avoids apostrophes like I'm),
+        # Find an opening quote `'<` or `"<` not preceded by a word character or closing punctuation
+        # (avoids apostrophes like I'm and closing quotes like `He said "done."<tool_call>`),
         # never scanning into an incomplete bare invocation opener such as `<atem:invoke name="...`.
         for idx, ch in enumerate(self.buf):
             if best_pos >= 0 and idx >= best_pos:
@@ -787,7 +812,7 @@ class MuseDialect:
                 break
             if ch in ("'", '"'):
                 prev = self._prev_char if idx == 0 else self.buf[idx - 1]
-                if not (prev.isalnum() or prev == "_"):
+                if not (prev.isalnum() or prev in "_.,;!?)]}'\""):
                     if idx + 1 >= len(self.buf):
                         if not final:
                             if idx > 0:
@@ -835,13 +860,13 @@ class MuseDialect:
             run = 0
             while run < len(self.buf) and self.buf[run] == "`":
                 run += 1
-            if run == len(self.buf) and not final and run < 3:
+            if run == len(self.buf) and not final:
                 return False
             ticks = self.buf[:run]
             self.buf = self.buf[run:]
             self._emit_content(out, ticks, kind="literal")
             if run >= 3:
-                self._in_fence = True
+                self._in_fence = run
             else:
                 self._in_inline_ticks = run
             return True

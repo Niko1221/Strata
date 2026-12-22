@@ -4576,6 +4576,262 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
     std::printf("[PASS] test_bugsquash_regressions\n");
 }
 
+static void test_swa_resume_ring_window(const TempDir& tmp) {
+    EnvRestore r_ch("GLIMMER_PREFILL_CHUNK");
+    set_env_var("GLIMMER_PREFILL_CHUNK", "256");
+
+    const auto tgt_path = tmp.path / "swa_resume_tgt.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 4;
+    ts.n_embd = 64;
+    ts.n_ff = 128;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 64;
+    ts.mat_type = 1;
+    ts.seed = 0x51A00151ULL;
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    GlimmerEngine eng(tgt_path.string(), "", 1, /*max_context=*/1024, KvMode::Fp16);
+    CHECK_EQ(eng.impl_->kMaxChunk, 256, "swa_resume expects kMaxChunk=256");
+    CHECK_EQ(eng.impl_->target_sw_win, 64, "swa_resume expects target_sw_win=64");
+    CHECK_TRUE(eng.impl_->target_swa_ring_cap > 0, "swa_resume expects active SWA ring");
+    CHECK_EQ(eng.impl_->target_swa_ring_cap, 512, "swa_resume expects ring cap 512 for win=64 chunk=256 ctx=1024");
+
+    std::vector<int32_t> p600(600);
+    for (size_t i = 0; i < p600.size(); ++i) {
+        p600[i] = static_cast<int32_t>(1 + (i * 7) % 60);
+    }
+    std::vector<float> emb(static_cast<size_t>(4) * ts.n_embd, 0.0f);
+    for (size_t i = 0; i < emb.size(); ++i) {
+        emb[i] = 0.05f * std::sin(static_cast<float>(i) * 0.13f);
+    }
+
+    SampleOptions g;
+    g.temperature = 0.0f;
+    RunStats st{};
+
+    // Pre-eviction (target_swa_oldest == 0): pos0 inside 1..sw_win-2 must NOT falsely throw.
+    eng.prefill_tokens(p600.data(), 20, 0);
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction oldest must be 0");
+    eng.prefill_tokens(p600.data() + 20, 10, 20);
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction prefill pos0=20 keeps oldest=0");
+    eng.ingest_embeddings(emb.data(), 4, 30);
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction ingest pos0=30 keeps oldest=0");
+    (void)eng.generate({p600[34], p600[35]}, 2, g, false, st, nullptr, /*pos0_override=*/34);
+    eng.prefill_tokens(p600.data(), 62, 0);
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction pos0=62 keeps oldest=0");
+    (void)eng.generate({p600[62]}, 1, g, false, st, nullptr, /*pos0_override=*/62);
+
+    auto download_last_logits = [&]() -> std::vector<float> {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(eng.impl_->ws[0].stream));
+        std::vector<float> logits(static_cast<size_t>(ts.vocab));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), eng.impl_->ws[0].logits,
+                                      logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        return logits;
+    };
+
+    // Cold baseline logits for full 600-token prompt.
+    RunStats st_cold{};
+    const auto cold_tok = eng.generate(p600, 1, g, false, st_cold);
+    CHECK_EQ(cold_tok.size(), size_t(1), "cold generate returned wrong length");
+    const auto cold_logits = download_last_logits();
+    check_all_finite(cold_logits, "swa_resume cold logits");
+
+    // Post-eviction: 600 tokens over a 512-cell ring leaves target_swa_oldest = 88.
+    eng.prefill_tokens(p600.data(), static_cast<int>(p600.size()), 0);
+    CHECK_EQ(eng.impl_->target_swa_ring_cap, 512, "post-eviction ring cap");
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(88), "post-eviction oldest must be 88");
+    CHECK_EQ(eng.impl_->kv_valid_end, 600, "post-eviction kv_valid_end must be 600");
+
+    // Out-of-window resume (pos0 = 150 -> earliest = 150 + 1 - 64 = 87 < 88) must throw.
+    {
+        bool threw = false;
+        try { eng.prefill_tokens(p600.data() + 150, 1, 150); } catch (const std::exception&) { threw = true; }
+        CHECK_TRUE(threw, "post-eviction out-of-window prefill_tokens(pos0=150) must throw");
+    }
+    {
+        bool threw = false;
+        try { eng.ingest_embeddings(emb.data(), 1, 150); } catch (const std::exception&) { threw = true; }
+        CHECK_TRUE(threw, "post-eviction out-of-window ingest_embeddings(pos0=150) must throw");
+    }
+    {
+        bool threw = false;
+        try {
+            RunStats st_bad{};
+            (void)eng.generate({p600[150]}, 1, g, false, st_bad, nullptr, /*pos0_override=*/150);
+        } catch (const std::exception&) { threw = true; }
+        CHECK_TRUE(threw, "post-eviction out-of-window generate(pos0=150) must throw");
+    }
+
+    // In-window resume at pos0=580 must match cold prefill logits.
+    const std::vector<int32_t> tail_20(p600.begin() + 580, p600.end());
+    RunStats st_res{};
+    const auto res_tok = eng.generate(tail_20, 1, g, false, st_res, nullptr, /*pos0_override=*/580);
+    CHECK_EQ(res_tok.size(), size_t(1), "in-window generate returned wrong length");
+    const auto res_logits = download_last_logits();
+    check_all_finite(res_logits, "swa_resume in-window logits");
+
+    float max_diff = 0.0f;
+    float top1 = -std::numeric_limits<float>::infinity();
+    float top2 = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < ts.vocab; ++i) {
+        const float d = std::fabs(res_logits[i] - cold_logits[i]);
+        if (d > max_diff) max_diff = d;
+        const float v = cold_logits[i];
+        if (v >= top1) { top2 = top1; top1 = v; }
+        else if (v > top2) { top2 = v; }
+    }
+    CHECK_TRUE(max_diff <= 1e-2f,
+               "in-window SWA resume logits drifted from cold prefill (max_diff=" + std::to_string(max_diff) + ")");
+    if (top1 - top2 > 2e-2f) {
+        CHECK_EQ(res_tok[0], cold_tok[0], "in-window SWA resume greedy token mismatch");
+    }
+
+    // Exact boundary pos0=151 (earliest = 151 + 1 - 64 = 88 >= 88) must succeed for all three entry points.
+    eng.prefill_tokens(p600.data(), static_cast<int>(p600.size()), 0);
+    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(88), "re-prefill oldest must be 88");
+    eng.prefill_tokens(p600.data() + 151, 1, 151);
+    eng.ingest_embeddings(emb.data(), 1, 151);
+    RunStats st_edge{};
+    (void)eng.generate({p600[151]}, 1, g, false, st_edge, nullptr, /*pos0_override=*/151);
+
+    std::printf("[PASS] test_swa_resume_ring_window (max_diff=%.6g)\n", static_cast<double>(max_diff));
+}
+
+static void check_zero_ulp_bits(const std::vector<float>& a, const std::vector<float>& b,
+                                const std::string& label) {
+    CHECK_EQ(a.size(), b.size(), label + " size mismatch");
+    check_all_finite(a, (label + " lhs").c_str());
+    check_all_finite(b, (label + " rhs").c_str());
+    for (size_t i = 0; i < a.size(); ++i) {
+        uint32_t ua = 0, ub = 0;
+        std::memcpy(&ua, &a[i], sizeof(ua));
+        std::memcpy(&ub, &b[i], sizeof(ub));
+        if (ua != ub) {
+            std::ostringstream oss;
+            oss << label << " 0-ULP mismatch at idx=" << i
+                << " a=" << a[i] << " (0x" << std::hex << ua << ")"
+                << " b=" << b[i] << " (0x" << ub << std::dec << ")";
+            throw TestFailure(oss.str());
+        }
+    }
+}
+
+static int argmax_logit(const std::vector<float>& logits) {
+    CHECK_TRUE(!logits.empty(), "argmax_logit requires non-empty logits");
+    int best = 0;
+    for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > logits[best]) best = static_cast<int>(i);
+    }
+    return best;
+}
+
+static std::vector<float> download_engine_logits(GlimmerEngine& eng, int vocab_size) {
+    auto& w = eng.impl_->ws[0];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    std::vector<float> logits(static_cast<size_t>(vocab_size));
+    GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), w.logits,
+                                  logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return logits;
+}
+
+static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 2;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 256;
+    spec.sw_win = 16;
+    spec.mat_type = 8; // Q8_0
+    spec.seed = 0x20260000ULL;
+    const auto p = tmp.path / "target_zero_ulp.gguf";
+    write_synthetic_target_gguf(p, spec);
+
+    const std::vector<int32_t> prefix = {2, 11, 23, 37, 53, 71, 89, 107, 131, 149, 173, 199};
+    const int32_t tok_next = 42;
+    const int pos_next = static_cast<int>(prefix.size());
+
+    auto run_eager_once = [&](GlimmerEngine& eng) -> std::vector<float> {
+        eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        return download_engine_logits(eng, spec.vocab);
+    };
+
+    // Subcheck A: Run-to-run 0-ULP determinism across two fresh engines (Fp16).
+    std::vector<float> ref_static_fp16;
+    {
+        GlimmerLaunchConfig cfg;
+        cfg.target_gguf = p.string();
+        cfg.gpus = 1;
+        cfg.max_context = 256;
+        cfg.kv_mode = KvMode::Fp16;
+        GlimmerEngine eng_a(cfg);
+        GlimmerEngine eng_b(cfg);
+        const auto logits_a = run_eager_once(eng_a);
+        const auto logits_b = run_eager_once(eng_b);
+        check_zero_ulp_bits(logits_a, logits_b, "run-to-run determinism (Fp16)");
+        ref_static_fp16 = logits_a;
+
+        // Subcheck D: GlimmerLaunchConfig ctor vs legacy positional ctor (0-ULP).
+        GlimmerEngine eng_legacy(p.string(), "", 1, 256, KvMode::Fp16);
+        const auto logits_legacy = run_eager_once(eng_legacy);
+        check_zero_ulp_bits(logits_a, logits_legacy, "GlimmerLaunchConfig vs legacy ctor (Fp16)");
+        CHECK_EQ(argmax_logit(logits_a), argmax_logit(logits_legacy),
+                 "GlimmerLaunchConfig vs legacy ctor argmax mismatch");
+    }
+
+    // Subcheck B: Eager vs CUDA Graph graph_t1 capture & replay 0-ULP parity (Fp16 + Q8_0).
+    for (KvMode kvm : {KvMode::Fp16, KvMode::Q8_0}) {
+        const std::string tag = (kvm == KvMode::Fp16) ? "Fp16" : "Q8_0";
+        GlimmerLaunchConfig cfg;
+        cfg.target_gguf = p.string();
+        cfg.gpus = 1;
+        cfg.max_context = 256;
+        cfg.kv_mode = kvm;
+        GlimmerEngine eng(cfg);
+        eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        const auto logits_eager = download_engine_logits(eng, spec.vocab);
+
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        CHECK_TRUE(eng.impl_->graph_t1 != nullptr,
+                   "graph_t1 must be captured for 0-ULP parity (" + tag + ")");
+        const auto logits_cap = download_engine_logits(eng, spec.vocab);
+
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        const auto logits_rep = download_engine_logits(eng, spec.vocab);
+
+        check_zero_ulp_bits(logits_eager, logits_cap, "eager vs graph_t1 capture (" + tag + ")");
+        check_zero_ulp_bits(logits_eager, logits_rep, "eager vs graph_t1 replay (" + tag + ")");
+    }
+
+    // Subcheck C: Static KV vs Elastic VMM 0-ULP parity (Fp16).
+    {
+        GlimmerLaunchConfig cfg_el;
+        cfg_el.target_gguf = p.string();
+        cfg_el.gpus = 1;
+        cfg_el.max_context = 256;
+        cfg_el.kv_mode = KvMode::Fp16;
+        cfg_el.elastic = true;
+        cfg_el.kv_init_tokens = 64;
+        GlimmerEngine eng_el(cfg_el);
+        const auto logits_el = run_eager_once(eng_el);
+        check_zero_ulp_bits(ref_static_fp16, logits_el, "static KV vs elastic VMM (Fp16)");
+        CHECK_EQ(argmax_logit(ref_static_fp16), argmax_logit(logits_el),
+                 "static KV vs elastic VMM argmax mismatch");
+    }
+
+    std::printf("[PASS] test_zero_ulp_determinism_and_graph_parity (0-ULP bit-exact)\n");
+}
+
 } // namespace
 
 int main() {
@@ -4614,6 +4870,8 @@ int main() {
         test_batch_split_kv_attention_parity();
         test_batch_multislot_sampling_and_isolation(tmp);
         test_bugsquash_regressions(tmp, prop);
+        test_swa_resume_ring_window(tmp);
+        test_zero_ulp_determinism_and_graph_parity(tmp);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;

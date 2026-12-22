@@ -1,5 +1,6 @@
 #pragma once
 
+#include "glimmer_config.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -96,9 +97,8 @@ inline bool nc_use_fp32_prefill(int dev_id) {
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
     if (st != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[nc] FATAL cuBLAS error %d in %s\n", (int)st, where);
-        std::fflush(stderr);
-        std::abort();
+        throw strata::glimmer::CudaError(
+            std::string("cuBLAS error ") + std::to_string(static_cast<int>(st)) + " in " + where);
     }
 }
 

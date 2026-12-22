@@ -1,4 +1,5 @@
 #pragma once
+#include "glimmer_plan.hpp"
 #include <cstdint>
 #include <vector>
 #include <stdexcept>
@@ -9,14 +10,14 @@ struct CudaError : std::runtime_error {
 };
 
 struct GlimmerConfig {
-    int n_layers = 52;
+    int n_layers = kMuseGlimmerDescriptor.num_layers;
     int n_embd = 6656;
     int n_ff = 19968;
     int n_head = 32;
     int n_kv = 2;
     int head_dim = 128;
-    int vocab_size = 202048;
-    int sliding_window = 2048;
+    int vocab_size = kMuseGlimmerDescriptor.default_vocab_size;
+    int sliding_window = kMuseGlimmerDescriptor.swa_window;
     float rms_eps = 1e-5f;
     float rope_base = 500000.0f;
     float logit_softcap = 20.0f;

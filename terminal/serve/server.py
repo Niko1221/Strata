@@ -1662,8 +1662,11 @@ class StrataEngine:
                 keys += f" min_p={float(mp)!r}"
             keys += StrataEngine._penalty_keys(sampling)
             seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
-                keys += f" seed={seed}"
+            if isinstance(seed, int) and not isinstance(seed, bool):
+                if seed == -1:        # standard convention: -1 asks for a fresh seed
+                    seed = time.time_ns() & 0x7fffffffffffffff or 1
+                if seed > 0:
+                    keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
             return keys
@@ -4207,6 +4210,11 @@ class MuseVision(Vision):
     normalize = staticmethod(muse_vision.rgb)
 
 
+def vision_reader_class(cfg: dict | None):
+    """Select the vision reader class for a run config: MuseVision only for strata-muse, Vision for everything else."""
+    return MuseVision if muse_kind.uses_muse_reader((cfg or {}).get("exe")) else Vision
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -5662,6 +5670,9 @@ class Service:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
+            info = getattr(self.engine, "info", None) or {}
+            if info.get("images") in (0, "0"):
+                return False
             # A Strata engine started without --vision refuses every picture ("this engine was started without
             # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
             # section (Qwen4's: an engine or build that reads no pictures).  /health, /v1/models and the ready line
@@ -6883,6 +6894,9 @@ class Service:
                 return data
             written = kind_mod.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
+            if cancel is not None and cancel.is_set():
+                self._drop_hy4_images(written)
+                raise ClientGone()
             if self.inkling:
                 self.embeddings.inkling = written
                 # #7043: where the reader is the CPU, the engine says nothing while it reads a picture: this request may stay silent for as long as the
@@ -6895,9 +6909,16 @@ class Service:
             else:
                 self.embeddings.hy4 = written
                 if getattr(self, "muse", False):
+                    patch_count = ids.count(muse_vision.PATCH)
+                    if patch_count == 0 and len(written) > 1:
+                        self.embeddings.hy4 = self._drop_hy4_images(written)
+                        raise ValueError("multiple images need matching placeholders")
+                    if patch_count > 0 and patch_count != len(written):
+                        self.embeddings.hy4 = self._drop_hy4_images(written)
+                        raise ValueError("image placeholder count does not match images")
                     extra_img_tokens = muse_kind.extra_prompt_tokens(
                         written,
-                        patch_count=ids.count(muse_vision.PATCH),
+                        patch_count=patch_count,
                         info=getattr(self.engine, "info", None),
                     )
                 if getattr(self, "nemochonk", False) and nemochonk_images.expands_in_serve(getattr(self.engine, "info", None)):
@@ -7150,10 +7171,12 @@ class Service:
         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        self.embeddings.keys = None
         if path is not None:
             Path(path).unlink(missing_ok=True)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
+        self.embeddings.inkling_allow = 0.0
 
     @staticmethod
     def _drop_hy4_images(paths):
@@ -10908,17 +10931,14 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     args = cfg.get("args")
     if not isinstance(args, list):
         return
-    model_val = None
-    for i, tok in enumerate(args):
-        if tok in ("--native", "--model") and i + 1 < len(args):
-            model_val = str(args[i + 1])
-            break
-    if not model_val:
+    model_p = muse_kind.model_path({"args": args})
+    if model_p is None:
         return
+    model_val = str(model_p)
     base = model_val.replace("\\", "/").rsplit("/", 1)[-1].lower()
     exe = str(cfg.get("exe") or "")
-    exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    generic_exe = (not exe) or exe == "component:strata-engine" or exe_base in ("strata", "strata.exe")
+    exe_stem = muse_kind._base(exe).split("component:", 1)[-1].removesuffix(".exe")
+    generic_exe = (not exe) or exe_stem in ("strata", "strata-engine")
     if hy4_kind.is_hy4_model_path(model_val) or "--engram" in args:
         if cfg.get("arch") != hy4_kind.ARCH:
             cfg["arch"] = hy4_kind.ARCH
@@ -10937,7 +10957,7 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     elif muse_kind.is_muse_model_path(model_val):
         if cfg.get("arch") != muse_kind.ARCH:
             cfg["arch"] = muse_kind.ARCH
-        if generic_exe:
+        if not exe:
             cfg["exe"] = muse_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
@@ -10999,6 +11019,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 if done.returncode == 0 and (tpath / "vocab.json").is_file():
                     print(f"[strata] exported missing tokenizer via {exe.name} -> {tpath}", flush=True)
                     return True
+                if done.returncode != 0:
+                    print(f"[strata] --export-tokenizer failed (rc={done.returncode}): {(done.stderr or '').strip()[:300]}", flush=True)
         except Exception:                               # noqa: BLE001
             pass
         return False
@@ -11417,7 +11439,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
-                reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
+                reader_class = vision_reader_class(cfg)
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line

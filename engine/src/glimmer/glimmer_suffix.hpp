@@ -30,6 +30,10 @@ inline double exp_race_u(uint64_t seed, uint64_t abs_pos, uint32_t token_id) noe
 // Preserves target marginal distribution exactly: Pr[argmax_i ln(U_i)/p_i == j] == p_j.
 inline int32_t exp_race_draw(const std::vector<std::pair<int32_t, float>>& dist,
                              uint64_t seed, uint64_t abs_pos, float* out_p = nullptr) noexcept {
+    if (dist.empty()) {
+        if (out_p) *out_p = 0.0f;
+        return 0;
+    }
     int32_t best_id = dist[0].first;
     float best_p = dist[0].second;
     double best_sc = -1e300;
@@ -62,6 +66,7 @@ public:
         push_one(first_tok);
     }
 
+    // Caller invariant: pass n == accepted_n + 1 when from_suffix_hit is true (accepted_n drafts + 1 bonus token).
     void append_tokens(const int32_t* toks, int n, bool from_suffix_hit, int accepted_n) {
         if (from_suffix_hit && accepted_n >= 4 && cursor_pos_ >= 0) {
             cursor_pos_ += accepted_n + 1;
@@ -75,6 +80,10 @@ public:
     // Propose block_size tokens: out[0] = anchor_tok, out[1..block_size-1] = suffix copy.
     // Returns true if high-confidence suffix match found (caller skips DFlash-2 draft!).
     bool try_draft(int32_t anchor_tok, int block_size, std::vector<int32_t>& out) {
+        if (block_size <= 0) {
+            out.clear();
+            return false;
+        }
         const int need_cont = block_size - 1;
         const int n = static_cast<int>(hist_.size());
         if (n < kMinMatch + 1) return false;

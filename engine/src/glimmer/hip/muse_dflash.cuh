@@ -8,6 +8,7 @@ namespace df {
 constexpr int N = 6656, F = 19968, H = 32, HK = 8, D = 128, Q = H * D, KV = HK * D;
 constexpr int Layers = 5, Vocab = 202048, Block = 16, Window = 2048, Ring = Window + Block;
 constexpr int Groups = N / 16, Rank = 256, Top = 16;
+constexpr int32_t MaskToken = 201818;
 constexpr float Eps = 1e-5f;
 
 __global__ void repeat_mask(float* x) {
@@ -25,13 +26,13 @@ __global__ void neox(float* a, int pos) {
     p[D / 2] = s * x + c * y;
 }
 
-// All 16 queries see the SAME interval [anchor + 1 - window, anchor + 16).
+// Query row sees [pos + row + 1 - window, pos + 16).
 // A wave computes one score at a time, then the block reduces over the interval.
 __global__ void attend(const float* query, const __half* kc, const __half* vc, float* y, int pos) {
     __shared__ float scores[Ring], scratch[kThreads];
     const int row = blockIdx.y, h = blockIdx.x, head = h / (H / HK);
     const int tid = threadIdx.x, lane = tid & 31;
-    const int begin = pos >= Window ? pos + 1 - Window : 0, len = pos + Block - begin;
+    const int begin = pos + row >= Window ? pos + row + 1 - Window : 0, len = pos + Block - begin;
     const int qoff = (row * H + h) * D;
     float values[4];
     for (int j = 0; j < 4; ++j) values[j] = query[qoff + lane + 32 * j];
@@ -139,6 +140,7 @@ struct DFlash {
     __half *kc[df::Layers] = {}, *vc[df::Layers] = {};
     df::Candidate *parts = nullptr, *top = nullptr;
     int capacity = 0;
+    std::vector<int> target_layers;
     strata::museglimmer::DraftSpan span;
     size_t bytes = 0;
 
@@ -220,13 +222,36 @@ struct DFlash {
         expect("dflash.conv_group_size", 16);
         expect("dflash.selector_rank", Rank);
         expect("dflash.selector_top_k", Top);
-        expect("tokenizer.ggml.mask_token_id", 201818);
-        const auto* taps = file.get("dflash.target_layers");
+        expect("tokenizer.ggml.mask_token_id", MaskToken);
         const auto* swa = file.get("dflash.attention.sliding_window_pattern");
-        if (!taps || taps->items.size() != Layers || !swa || swa->items.size() != Layers)
-            fail("incompatible target layer or SWA pattern");
+        if (!swa || swa->type != strata::MetaType::ARRAY || swa->items.size() != Layers ||
+            swa->count != swa->items.size())
+            fail("incompatible SWA pattern");
         for (int l = 0; l < Layers; ++l)
-            if (taps->items[l].num() != 2 + 12 * l || !swa->items[l].num()) fail("unexpected taps or SWA");
+            if (!swa->items[l].num()) fail("unexpected SWA");
+        const auto* taps = file.get("dflash.target_layers");
+        if (!taps) {
+            target_layers = {2, 14, 26, 38, 50};
+        } else {
+            if (taps->type != strata::MetaType::ARRAY || taps->items.size() != Layers ||
+                taps->count != taps->items.size())
+                fail("incompatible dflash.target_layers array");
+            target_layers.reserve(Layers);
+            for (int l = 0; l < Layers; ++l) {
+                int64_t val = 0;
+                std::string err;
+                if (!read_meta_int(taps->items[l], "dflash.target_layers", 1, m.n_layers, val, err))
+                    fail(err);
+                target_layers.push_back((int) val);
+            }
+        }
+        if (target_layers.size() != Layers)
+            fail("incompatible target layer count");
+        for (int l = 0; l < Layers; ++l) {
+            const int tl = target_layers[l];
+            if (tl < 1 || tl > m.n_layers || (l > 0 && tl <= target_layers[l - 1]))
+                fail("dflash.target_layers out of bounds or unsorted");
+        }
 
         // Split fc into five input slices. Each slice begins on a Q4_K block
         // boundary, so no dequantization or full-width activation scratch is needed.
@@ -294,9 +319,15 @@ struct DFlash {
 
     void tap(int layer, const float* residual, int pos, int n) {
         using namespace df;
-        // GGUF names the *input* of the next layer. We see the current layer's output.
-        if (layer < 1 || layer > 49 || (layer - 1) % 12) return;
-        const int part = (layer - 1) / 12;
+        // GGUF names the *input* of the next layer (1-based). We see the current 0-based layer's output.
+        int part = -1;
+        for (int i = 0; i < (int) target_layers.size(); ++i) {
+            if (layer + 1 == target_layers[i]) {
+                part = i;
+                break;
+            }
+        }
+        if (part < 0) return;
         if (n < 1 || n > capacity || pos < 0 || pos != span.end)
             fail("noncontiguous target positions or invalid batch");
         gemm_rows(state, fuse[part], residual, part ? partial : context, n);
@@ -331,7 +362,7 @@ struct DFlash {
         // Never shorten the mask block: attention inside the block is bidirectional.
         span.record(pos + Block);  // mask writes extend beyond the verified positions
         embed(target, anchor, x);
-        embed(target, 201818, x + N);
+        embed(target, MaskToken, x + N);
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
         auto enter = [&](const std::string& base) {
             k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), h, N, Eps);

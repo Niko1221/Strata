@@ -4245,15 +4245,25 @@ class MuseOutputParser(JsonOutputParser):
         stays "content", so `clean` alone never allows it there).  Never in the middle of a call."""
         return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
 
+    def _flush_base(self, out: list[Event]) -> None:
+        if self.state == "content" and (self.buf or self._held):
+            held = self.buf + self._held
+            self.buf, self._held = "", ""
+            self._track(held)
+            out.append(Event("content", held))
+
     def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
         out: list[Event] = []
         saw = False
         for kind, chunk in chunks:
             if kind == "reasoning":
+                self._flush_base(out)
                 out.append(Event("reasoning", chunk))
             elif kind == "literal":
+                self._flush_base(out)
                 out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
             elif kind == "boundary":
+                self._flush_base(out)
                 self._reset_track()                                  # clear markdown fence state at EOM/EOT
             else:
                 saw = True

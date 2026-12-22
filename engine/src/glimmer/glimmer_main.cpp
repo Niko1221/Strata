@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include "glimmer_plan.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -14,6 +15,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <deque>
 #include <filesystem>
 #include <iostream>
@@ -211,17 +221,34 @@ struct Cur {
     }
 };
 
+FILE* open_binary_utf8(const std::string& path) {
+#ifdef _WIN32
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return nullptr;
+    std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+    return _wfopen(wpath.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
 bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = open_binary_utf8(path);
     if (!f) { err = "cannot open " + path; return false; }
+    struct FileCloser { void operator()(FILE* p) const noexcept { if (p) std::fclose(p); } };
+    std::unique_ptr<FILE, FileCloser> f_owner(f);
     Cur c{f};
     char magic[4];
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
-        std::fclose(f);
         err = path + " is not a GGUF file";
         return false;
     }
-    (void) c.rd<uint32_t>();
+    const uint32_t ver = c.rd<uint32_t>();
+    if (c.bad || ver != 3u) {
+        err = path + " unsupported GGUF version " + std::to_string(ver) + " (expected 3)";
+        return false;
+    }
     (void) c.rd<uint64_t>();
     const uint64_t nkv = c.rd<uint64_t>();
     auto value_size = [](uint32_t ty) -> uint64_t {
@@ -243,17 +270,38 @@ bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) 
             const bool want_mrg = k == "tokenizer.ggml.merges";
             const bool want_ty  = k == "tokenizer.ggml.token_type";
             if (want_tok || want_mrg) {
+                if (et != 8) {
+                    err = "metadata array '" + k + "' must have STRING elements";
+                    return false;
+                }
                 for (uint64_t j = 0; j < n && !c.bad; ++j) {
                     std::string s = c.str();
                     if (want_tok) t.tokens.push_back(std::move(s));
                     else t.merges.push_back(std::move(s));
                 }
             } else if (want_ty) {
-                for (uint64_t j = 0; j < n && !c.bad; ++j) t.types.push_back(static_cast<int64_t>(c.rd<uint32_t>()));
+                if (et != 4 && et != 5) {
+                    err = "metadata array '" + k + "' must have U32/I32 elements";
+                    return false;
+                }
+                for (uint64_t j = 0; j < n && !c.bad; ++j) {
+                    const int64_t v = (et == 4) ? static_cast<int64_t>(c.rd<uint32_t>())
+                                                : static_cast<int64_t>(c.rd<int32_t>());
+                    t.types.push_back(v);
+                }
             } else if (et == 8) {
                 for (uint64_t j = 0; j < n && !c.bad; ++j) (void) c.str();
             } else {
-                c.skip(n * value_size(et));
+                const uint64_t elem_sz = value_size(et);
+                if (elem_sz == 0) {
+                    err = "unsupported metadata array element type for " + k;
+                    return false;
+                }
+                if (n > std::numeric_limits<uint64_t>::max() / elem_sz) {
+                    err = "metadata array byte size overflow for " + k;
+                    return false;
+                }
+                c.skip(n * elem_sz);
             }
         } else if (ty == 8) {
             std::string s = c.str();
@@ -270,11 +318,9 @@ bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) 
             c.skip(value_size(ty));
         } else {
             err = "unsupported metadata value type for " + k;
-            std::fclose(f);
             return false;
         }
     }
-    std::fclose(f);
     if (c.bad) { err = "truncated metadata in " + path; return false; }
     return true;
 }
@@ -418,6 +464,79 @@ bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std
     return true;
 }
 
+std::string decode_wire_path(const std::string& raw) {
+    // Single-pass decode matching muse_kind/hy4_kind encode_path: %25, %20, %0A, %0D, %09.
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            const char h1 = raw[i + 1];
+            const char h2 = raw[i + 2];
+            if (h1 == '2' && h2 == '5') { out.push_back('%'); i += 2; continue; }
+            if (h1 == '2' && h2 == '0') { out.push_back(' '); i += 2; continue; }
+            if (h1 == '0' && (h2 == 'A' || h2 == 'a')) { out.push_back('\n'); i += 2; continue; }
+            if (h1 == '0' && (h2 == 'D' || h2 == 'd')) { out.push_back('\r'); i += 2; continue; }
+            if (h1 == '0' && h2 == '9') { out.push_back('\t'); i += 2; continue; }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+bool parse_strict_bool(const std::string& s, bool& out) {
+    if (s == "1" || s == "on" || s == "true") { out = true; return true; }
+    if (s == "0" || s == "off" || s == "false") { out = false; return true; }
+    return false;
+}
+
+bool parse_gpu_list(const std::string& list, int& out_count, std::string& out_normalized) {
+    if (list.empty()) return false;
+    std::vector<int> seen;
+    std::string norm;
+    std::size_t i = 0;
+    for (;;) {
+        const std::size_t comma = list.find(',', i);
+        const std::string part = list.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+        int dev = -1;
+        if (part.empty() || !parse_strict_int(part, dev) || dev < 0) return false;
+        if (std::find(seen.begin(), seen.end(), dev) != seen.end()) return false;
+        seen.push_back(dev);
+        if (!norm.empty()) norm.push_back(',');
+        norm += std::to_string(dev);
+        if (comma == std::string::npos) break;
+        i = comma + 1;
+    }
+    if (seen.empty()) return false;
+    out_count = static_cast<int>(seen.size());
+    out_normalized = std::move(norm);
+    return true;
+}
+
+int cli_option_arity(const std::string& a) {
+    if (a == "--export-tokenizer") return 2;
+    if (a == "--model" || a == "--native" || a == "--draft" ||
+        a == "--tier-hot" || a == "--tier-slots" || a == "--chunk" || a == "--draft-tokens" ||
+        a == "--gpus" || a == "--gpu" || a == "--capacity" || a == "--max-context" ||
+        a == "--max-tokens" || a == "--kv" || a == "--elastic" || a == "--kv-init" ||
+        a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
+        a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
+        a == "--image-cache-disk-days" || a == "--split-layer" || a == "--batch" ||
+        a == "--temp" || a == "--ids") {
+        return 1;
+    }
+    return 0;
+}
+
+bool prescan_serve_flag(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--") break;
+        if (a == "--serve") return true;
+        i += cli_option_arity(a);
+    }
+    return false;
+}
+
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -485,7 +604,13 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
                 err = "invalid pos0";
                 return false;
             }
-        } else if (k == "image" && !v.empty()) r.images.push_back(v);
+        } else if (k == "image" && !v.empty()) {
+            if (v.find('\r') != std::string::npos || v.find('\n') != std::string::npos) {
+                err = "image path must not contain raw CR/LF";
+                return false;
+            }
+            r.images.push_back(decode_wire_path(v));
+        }
         else if (k == "seed") {
             if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
         }
@@ -668,6 +793,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             }
             if (bslots[slot].active) {
                 std::printf("ERR BGEN: no such free slot (--batch %d)\n", n_slots);
+                std::fflush(stdout);
+                if (n_active > 0) window();
+                continue;
+            }
+            constexpr int32_t kPatchId = kMuseGlimmerDescriptor.kPatchTokenId;
+            std::size_t b_placeholders = 0;
+            for (int32_t id : r.ids) {
+                if (id == kPatchId) ++b_placeholders;
+            }
+            if (const char* ph_err = image_placeholder_error(b_placeholders, r.images.size())) {
+                std::printf("ERR %s\n", ph_err);
                 std::fflush(stdout);
                 if (n_active > 0) window();
                 continue;
@@ -943,6 +1079,33 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             continue;
         }
 
+        // Validate image placeholders and framing tokens before any KV write for every request.
+        constexpr int32_t kPatchId = kMuseGlimmerDescriptor.kPatchTokenId;
+        constexpr int32_t kImgStartId = kMuseGlimmerDescriptor.kImageStartTokenId;
+        constexpr int32_t kImgEndId = kMuseGlimmerDescriptor.kImageEndTokenId;
+        std::size_t placeholders = 0;
+        for (int32_t id : r.ids) {
+            if (id == kPatchId) ++placeholders;
+        }
+        if (const char* ph_err = image_placeholder_error(placeholders, r.images.size())) {
+            std::printf("ERR %s\n", ph_err);
+            std::fflush(stdout);
+            continue;
+        }
+        if (!r.images.empty()) {
+            if (!engine.has_mmproj()) {
+                std::printf("ERR no_mmproj\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (kImgStartId < 0 || kImgStartId >= cfg.vocab_size ||
+                kImgEndId < 0 || kImgEndId >= cfg.vocab_size) {
+                std::printf("ERR image framing token outside vocabulary\n");
+                std::fflush(stdout);
+                continue;
+            }
+        }
+
         in->clear_stop_before(line_seq);
         bool cancelled = false;
         long long produced = 0;
@@ -993,16 +1156,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         } img_inv_guard{engine};
         try {
             if (!r.images.empty()) {
-                if (!engine.has_mmproj()) {
-                    std::printf("ERR no_mmproj\n");
-                    std::fflush(stdout);
-                    continue;
-                }
                 // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
                 // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
-                constexpr int32_t kPatchId = 200092;
-                constexpr int32_t kImgStartId = 200080;
-                constexpr int32_t kImgEndId = 200081;
                 text_hist.reserve(r.ids.size());
                 for (int32_t id : r.ids) {
                     if (id != kPatchId) text_hist.push_back(id);
@@ -1394,10 +1549,10 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 
 void print_usage() {
     std::cerr << "Usage:\n"
-              << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
+              << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--gpu LIST] [--capacity N]\n"
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N]\n"
               << "                 [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1]\n"
-#ifdef STRATA_GLIMMER_HIP
+#ifdef STRATA_USE_HIP
               << "                 [--tier-hot N] [--tier-slots N] [--chunk N] [--draft-tokens N]\n"
 #endif
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
@@ -1406,18 +1561,17 @@ void print_usage() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+namespace strata::glimmer {
+int run_cli(int argc, char** argv) {
     try {
         std::string model_path;
         std::string draft_path;
+        std::string gpu_list_arg;
         int gpus = 1;
         int capacity = 4096;
         int max_tokens = 128;
-        bool serve_line_proto = false;
+        bool serve_line_proto = prescan_serve_flag(argc, argv);
         bool serve_stdio = false;
-        for (int i = 1; i < argc; ++i) {
-            if (std::string(argv[i]) == "--serve") serve_line_proto = true;
-        }
         std::vector<std::string> unknown_args;
         std::string kv_arg = "fp16";
         bool elastic = false;
@@ -1428,50 +1582,155 @@ int main(int argc, char** argv) {
         std::string image_cache_dir;
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
-#ifdef STRATA_GLIMMER_HIP
         HipOptions hip;
-#endif
         int split_layer = 0;
         int max_batch = 1;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
-        for (int i = 1; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
-            else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
-            else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
-#ifdef STRATA_GLIMMER_HIP
-            else if (a == "--tier-hot" && i + 1 < argc) hip.hot_layers = std::stoi(argv[++i]);
-            else if (a == "--tier-slots" && i + 1 < argc) hip.slots = std::stoi(argv[++i]);
-            else if (a == "--chunk" && i + 1 < argc) hip.chunk = std::stoi(argv[++i]);
-            else if (a == "--draft-tokens" && i + 1 < argc) hip.draft_tokens = std::stoi(argv[++i]);
-#endif
-            else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
-            else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
-            else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-            else if (a == "--kv" && i + 1 < argc) kv_arg = argv[++i];
-            else if (a == "--elastic" && i + 1 < argc) {
-                std::string v = argv[++i];
-                elastic = (v == "1" || v == "on" || v == "true");
+        auto require_arg = [&](int& idx, const std::string& flag, std::string& out) -> bool {
+            if (idx + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << "\n";
+                return false;
             }
-            else if (a == "--kv-init" && i + 1 < argc) kv_init_tokens = std::max(256, std::stoi(argv[++i]));
-            else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
-            else if (a == "--mmproj-ram" && i + 1 < argc) mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
-            else if (a == "--image-cache-mib" && i + 1 < argc) image_cache_mib = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--image-cache-dir" && i + 1 < argc) image_cache_dir = argv[++i];
-            else if (a == "--image-cache-disk-mib" && i + 1 < argc) image_cache_disk_mib = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--image-cache-disk-days" && i + 1 < argc) image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--split-layer" && i + 1 < argc) split_layer = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--batch" && i + 1 < argc) max_batch = std::max(1, std::min(64, std::stoi(argv[++i])));
-            else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
+            out = argv[++idx];
+            return true;
+        };
+        auto require_int = [&](int& idx, const std::string& flag, int min_val, int& dst) -> bool {
+            std::string val;
+            if (!require_arg(idx, flag, val)) return false;
+            int iv = 0;
+            if (!parse_strict_int(val, iv) || iv < min_val) {
+                std::cerr << "Invalid " << flag << " value: " << val << "\n";
+                return false;
+            }
+            dst = iv;
+            return true;
+        };
+        auto require_bool = [&](int& idx, const std::string& flag, bool& dst) -> bool {
+            std::string val;
+            if (!require_arg(idx, flag, val)) return false;
+            if (!parse_strict_bool(val, dst)) {
+                std::cerr << "Invalid " << flag << " value: " << val << " (expected 1|on|true or 0|off|false)\n";
+                return false;
+            }
+            return true;
+        };
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--") {
+                break;
+            } else if (a == "--export-tokenizer") {
+                if (i + 2 >= argc) {
+                    std::cerr << "Missing arguments for --export-tokenizer MODEL.gguf DIR\n";
+                    return 2;
+                }
+                return export_tokenizer(argv[i + 1], argv[i + 2]);
+            }
+            else if (a == "--glimmer") {}
+            else if (a == "--model" || a == "--native") {
+                if (!require_arg(i, a, model_path)) return 2;
+            }
+            else if (a.rfind("--model=", 0) == 0) model_path = a.substr(8);
+            else if (a.rfind("--native=", 0) == 0) model_path = a.substr(9);
+            else if (a == "--draft") {
+                if (!require_arg(i, a, draft_path)) return 2;
+            }
+#ifdef STRATA_USE_HIP
+            else if (a == "--tier-hot") {
+                if (!require_int(i, a, -1, hip.hot_layers)) return 2;
+            }
+            else if (a == "--tier-slots") {
+                if (!require_int(i, a, 1, hip.slots)) return 2;
+            }
+            else if (a == "--chunk") {
+                if (!require_int(i, a, 1, hip.chunk)) return 2;
+            }
+            else if (a == "--draft-tokens") {
+                if (!require_int(i, a, 1, hip.draft_tokens)) return 2;
+            }
+#endif
+            else if (a == "--gpus") {
+                if (!require_int(i, a, 1, gpus)) return 2;
+            }
+            else if (a == "--gpu") {
+                std::string gl;
+                if (!require_arg(i, a, gl)) return 2;
+                if (!parse_gpu_list(gl, gpus, gpu_list_arg)) {
+                    std::cerr << "Invalid --gpu list: " << gl << " (expected unique comma-separated device indices)\n";
+                    return 2;
+                }
+            }
+            else if (a.rfind("--gpu=", 0) == 0) {
+                const std::string gl = a.substr(6);
+                if (!parse_gpu_list(gl, gpus, gpu_list_arg)) {
+                    std::cerr << "Invalid --gpu list: " << gl << " (expected unique comma-separated device indices)\n";
+                    return 2;
+                }
+            }
+            else if (a == "--capacity" || a == "--max-context") {
+                if (!require_int(i, a, 1, capacity)) return 2;
+            }
+            else if (a == "--max-tokens") {
+                if (!require_int(i, a, 0, max_tokens)) return 2;
+            }
+            else if (a == "--kv") {
+                if (!require_arg(i, a, kv_arg)) return 2;
+            }
+            else if (a.rfind("--kv=", 0) == 0) kv_arg = a.substr(5);
+            else if (a == "--elastic") {
+                if (!require_bool(i, a, elastic)) return 2;
+            }
+            else if (a == "--kv-init") {
+                if (!require_int(i, a, 1, kv_init_tokens)) return 2;
+            }
+            else if (a == "--mmproj") {
+                if (!require_arg(i, a, mmproj_path)) return 2;
+            }
+            else if (a == "--mmproj-ram") {
+                if (!require_bool(i, a, mmproj_keep_ram)) return 2;
+            }
+            else if (a == "--image-cache-mib") {
+                if (!require_int(i, a, 0, image_cache_mib)) return 2;
+            }
+            else if (a == "--image-cache-dir") {
+                if (!require_arg(i, a, image_cache_dir)) return 2;
+            }
+            else if (a == "--image-cache-disk-mib") {
+                if (!require_int(i, a, 0, image_cache_disk_mib)) return 2;
+            }
+            else if (a == "--image-cache-disk-days") {
+                if (!require_int(i, a, 0, image_cache_disk_days)) return 2;
+            }
+            else if (a == "--split-layer") {
+                if (!require_int(i, a, 0, split_layer)) return 2;
+            }
+            else if (a == "--batch") {
+                std::string val;
+                if (!require_arg(i, a, val)) return 2;
+                if (!parse_strict_int(val, max_batch)) {
+                    std::cerr << "Invalid --batch value: " << val << "\n";
+                    return 2;
+                }
+            }
+            else if (a == "--temp") {
+                std::string val;
+                if (!require_arg(i, a, val)) return 2;
+                if (!parse_strict_float(val, cli_opts.temperature)) {
+                    std::cerr << "Invalid --temp value: " << val << "\n";
+                    return 2;
+                }
+            }
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
-            else if (a == "--ids" && i + 1 < argc) {
-                std::stringstream ss(argv[++i]);
-                std::string tok;
-                while (std::getline(ss, tok, ',')) {
-                    if (!tok.empty()) cli_ids.push_back(std::stoi(tok));
+            else if (a == "--ids") {
+                std::string csv;
+                if (!require_arg(i, a, csv)) return 2;
+                std::string csv_err;
+                if (!parse_strict_csv_ids(csv, cli_ids, csv_err)) {
+                    std::cerr << "Invalid --ids value: " << csv_err << "\n";
+                    return 2;
                 }
             } else if (a == "--help" || a == "-h") {
                 print_usage();
@@ -1503,20 +1762,52 @@ int main(int argc, char** argv) {
             std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16, f16, q8_0, q8, q5_0, q5, q4_0, or q4)\n";
             return 2;
         }
-        if (max_batch > 1 && kv_mode != KvMode::Fp16 && kv_mode != KvMode::Q8_0) {
-            std::cerr << "--batch > 1 requires --kv fp16 or --kv q8_0 (got --kv " << kv_arg << ")\n";
+        GlimmerLaunchConfig launch_cfg;
+        launch_cfg.target_gguf = model_path;
+        launch_cfg.draft_gguf = draft_path;
+        launch_cfg.gpus = gpus;
+        launch_cfg.max_context = capacity;
+        launch_cfg.kv_mode = kv_mode;
+        launch_cfg.elastic = elastic;
+        launch_cfg.kv_init_tokens = kv_init_tokens;
+        launch_cfg.mmproj_path = mmproj_path;
+        launch_cfg.mmproj_keep_ram = mmproj_keep_ram;
+        launch_cfg.image_cache_mib = image_cache_mib;
+        launch_cfg.image_cache_dir = image_cache_dir;
+        launch_cfg.image_cache_disk_mib = image_cache_disk_mib;
+        launch_cfg.image_cache_disk_days = image_cache_disk_days;
+        launch_cfg.split_layer = split_layer;
+        launch_cfg.max_batch = max_batch;
+        launch_cfg.hip = hip;
+
+        const PlanCheck launch_chk = validate_launch_config(launch_cfg);
+        if (!launch_chk) {
+            std::cerr << launch_chk.reason << " (got --batch " << max_batch
+                      << ", --kv " << kv_arg << ", --elastic " << (elastic ? 1 : 0) << ")\n";
             return 2;
         }
 
-        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
-                             mmproj_path, mmproj_keep_ram,
-                             image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
-                             split_layer,
-                             max_batch
-#ifdef STRATA_GLIMMER_HIP
-                             , hip
+        if (!gpu_list_arg.empty()) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            constexpr const char* kVisVar = "HIP_VISIBLE_DEVICES";
+#else
+            constexpr const char* kVisVar = "CUDA_VISIBLE_DEVICES";
 #endif
-                             );
+            const char* prev = std::getenv(kVisVar);
+            if (prev && *prev && gpu_list_arg != prev) {
+                std::fprintf(stderr, "[glimmer] %s already set to '%s'; applying --gpu=%s\n",
+                             kVisVar, prev, gpu_list_arg.c_str());
+            }
+#ifdef _WIN32
+            _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+            _putenv_s(kVisVar, gpu_list_arg.c_str());
+#else
+            setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+            setenv(kVisVar, gpu_list_arg.c_str(), 1);
+#endif
+        }
+
+        GlimmerEngine engine(launch_cfg);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
@@ -1875,3 +2166,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+} // namespace strata::glimmer

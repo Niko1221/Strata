@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -15,6 +16,7 @@ namespace strata::museglimmer::prefix {
 // trust a file name, patch count, hash alone, or a partially matched picture.
 inline size_t common(const std::vector<int32_t>& cached, const std::vector<int32_t>& ids,
                      const std::vector<float>& previous, const std::vector<float>& rows, size_t width) {
+    if (width == 0 && (!previous.empty() || !rows.empty())) return 0;
     size_t pos = 0, offset = 0;
     while (pos < cached.size() && pos < ids.size() && cached[pos] == ids[pos]) {
         if (ids[pos] != -1) {
@@ -23,12 +25,19 @@ inline size_t common(const std::vector<int32_t>& cached, const std::vector<int32
         }
         const size_t first = pos;
         while (pos < ids.size() && ids[pos] == -1) ++pos;
-        const size_t count = (pos - first) * width;
-        if (pos >= cached.size() || cached[pos] == -1 ||
-            !std::equal(ids.begin() + first, ids.begin() + pos, cached.begin() + first) ||
-            offset + count > previous.size() || offset + count > rows.size() ||
-            std::memcmp(previous.data() + offset, rows.data() + offset, count * sizeof(float)))
+        size_t cached_end = first;
+        while (cached_end < cached.size() && cached[cached_end] == -1) ++cached_end;
+        const size_t run = pos - first;
+        if (cached_end != pos || width == 0 ||
+            run > std::numeric_limits<size_t>::max() / width)
             return first;
+        const size_t count = run * width;
+        if (count > previous.size() || offset > previous.size() - count ||
+            count > rows.size() || offset > rows.size() - count)
+            return first;
+        for (size_t i = 0; i < count; ++i) {
+            if (!(previous[offset + i] == rows[offset + i])) return first;
+        }
         offset += count;
     }
     return pos;
@@ -37,10 +46,12 @@ inline size_t common(const std::vector<int32_t>& cached, const std::vector<int32
 // Checkpoints can fall in the middle of a picture, even though common()
 // checks whole pictures. Advance the embedding cursor only after all rewinds.
 inline size_t skipped(const std::vector<int32_t>& ids, size_t reuse, size_t width) {
-    return std::count(ids.begin(), ids.begin() + reuse, -1) * width;
+    const size_t n = std::min(reuse, ids.size());
+    return static_cast<size_t>(std::count(ids.begin(), ids.begin() + n, -1)) * width;
 }
 
 inline bool available(size_t pos, int oldest, int64_t window) {
+    if (oldest < 0 || window < 0) return false;
     return oldest == 0 || (int64_t)pos + 1 - window >= oldest;
 }
 
