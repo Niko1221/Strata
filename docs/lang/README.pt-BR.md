@@ -28,6 +28,23 @@
 ## Modelos
 
 <details>
+<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| Provedor | Opções |
+| --- | --- |
+| **ISTA-DASLab · recomendado** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+
+Arquivos integrados: **rascunhador DFlash-2** (1.53 GiB) e **Vision** (1.91 GiB).
+
+Cabe em placas de vídeo de 11–32 GiB em NVIDIA, AMD, Intel Arc e Apple Silicon, e inicia em placas menores com transbordo para RAM.
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
 | Pacote | Tamanho | Feito para |
@@ -202,7 +219,7 @@ Siga as instruções para baixar e iniciar um modelo. [Guia do Terminal](../TERM
 | **AMD Radeon RX 9060 / 9070 e AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows e Linux | [Instalação para AMD](../AMD_HIP.md) |
 | **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows e Linux | [Instalação para RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
 | **AMD Ryzen AI Max · Strix Halo** · Windows e Linux | [Instalação para Strix Halo](../STRIX_HALO.md) |
-| **Intel Arc Pro B70 / Série B** · Windows e Linux | [Instalação para Intel](../INTEL_ARC.md) |
+| **Intel Arc Pro B70 / Série B** · [Maxsun](https://www.maxsun.com/) · Windows e Linux | [Instalação para Intel](../INTEL_ARC.md) |
 | **Apple Silicon · M1 ou mais novo** · macOS | [Instalação para Mac](../MAC.md) |
 | **NVIDIA DGX Spark** · Linux ARM64 | [Instalação para DGX Spark](../DGX_SPARK_LINUX.md) |
 
@@ -229,6 +246,8 @@ Execute **`strata connect`** para ver as instruções da sua ferramenta. [Guia d
 <!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
 <p align="center">
   <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/linger-logo-white.svg"><img src="../media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.maxsun.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/maxsun-logo-white.png"><img src="../media/sponsors/maxsun-logo-color.png" alt="Maxsun" title="Maxsun" width="140" align="middle"></picture></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/olares-logo-white.svg"><img src="../media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
 </p>
