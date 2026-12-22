@@ -355,6 +355,24 @@ void test_normalize_clamping() {
     assert(f.vram_gib_cap == 0.0);
 }
 
+void test_legacy_presence_flags() {
+    const EnvEntry env_zero[] = {
+        {"GLIMMER_PROFILE", "0"},
+        {"GLIMMER_BF16_PREFILL", "0"},
+    };
+    const GlimmerRuntimeFlags f0 = GlimmerRuntimeFlags::from_env(make_lookup(env_zero));
+    assert(f0.profile);
+    assert(f0.bf16_prefill);
+
+    const EnvEntry env_empty[] = {
+        {"GLIMMER_PROFILE", ""},
+        {"GLIMMER_BF16_PREFILL", ""},
+    };
+    const GlimmerRuntimeFlags fe = GlimmerRuntimeFlags::from_env(make_lookup(env_empty));
+    assert(fe.profile);
+    assert(fe.bf16_prefill);
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -371,6 +389,7 @@ int main() {
     test_all_env_vars_parsed();
     test_bad_bool_words_and_vision_modes();
     test_normalize_clamping();
+    test_legacy_presence_flags();
     test_from_process_env_smoke();
     std::puts("glimmer_runtime_flags_test passed");
     return 0;

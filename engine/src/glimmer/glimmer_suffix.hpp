@@ -526,10 +526,13 @@ public:
         const size_t take = std::min(n, max_tokens - base);
         const size_t final_n = base + take;
         if (states_.capacity() < final_n * 2 + 16) {
-            states_.reserve(std::min<size_t>(max_tokens * 2 + 16, final_n * 2 + 64));
+            const size_t max_cap = max_tokens * 2 + 16;
+            const size_t grow = std::max(states_.capacity() * 2, final_n * 2 + 64);
+            states_.reserve(std::min(max_cap, grow));
         }
         if (pos_to_state_.capacity() < final_n) {
-            pos_to_state_.reserve(final_n);
+            const size_t grow = std::max(pos_to_state_.capacity() * 2, final_n);
+            pos_to_state_.reserve(std::min(max_tokens, grow));
         }
         if (take >= 64) {
             size_t want_edges = 1u << 12;

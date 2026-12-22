@@ -368,7 +368,7 @@ struct GlimmerRuntimeFlags {
         f.fast_exp2 = parse_env_bool(lookup("GLIMMER_FAST_EXP2"), false);
         f.no_tc16 = parse_env_bool(lookup("GLIMMER_NO_TC16"), false);
         f.profile_ops = parse_env_bool(lookup("GLIMMER_PROFILE_OPS"), false);
-        f.profile = parse_env_bool(lookup("GLIMMER_PROFILE"), false);
+        f.profile = (lookup("GLIMMER_PROFILE") != nullptr);
 
         int splits = 0;
         if (parse_env_int_clamped_opt(lookup("GLIMMER_KV_SPLITS_T1"), 1, kMaxKvSplits, splits)) {
@@ -394,7 +394,7 @@ struct GlimmerRuntimeFlags {
         f.prefill_chunk = parse_env_int_clamped(lookup("GLIMMER_PREFILL_CHUNK"),
                                                 kMinPrefillChunk, kMaxPrefillChunk, 0);
         f.suffix = parse_env_bool(lookup("GLIMMER_SUFFIX"), true);
-        f.bf16_prefill = parse_env_bool(lookup("GLIMMER_BF16_PREFILL"), false);
+        f.bf16_prefill = (lookup("GLIMMER_BF16_PREFILL") != nullptr);
         f.prefill_mxfp8 = parse_env_bool(lookup("GLIMMER_PREFILL_MXFP8"), false);
         f.tap_pinned_override = parse_env_tristate(lookup("GLIMMER_TAP_PINNED"));
         f.disable_iq_repack = parse_env_bool(lookup("GLIMMER_DISABLE_IQ_REPACK"), false);

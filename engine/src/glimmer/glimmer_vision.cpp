@@ -1,5 +1,6 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
+#include "glimmer_runtime_flags.hpp"
 #include "glimmer_vision.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
@@ -509,8 +510,7 @@ void rms_norm_inplace_no_weight(float* x, int T, int H, float eps) noexcept {
 }
 
 inline bool env_flag_enabled(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v && *v && std::atoi(v) != 0;
+    return parse_env_bool(std::getenv(name), false);
 }
 
 } // namespace

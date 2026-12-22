@@ -1684,9 +1684,15 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
             const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy);
+            const bool vision_gpu_fast = vision_gpu && flags.vision_gpu_fast;
             vision->set_use_gpu(vision_gpu);
+            vision->set_gpu_options(vision_gpu_fast, flags.vision_gpu_resident);
+            const char* vision_label = !vision_gpu ? "CPU/RAM (0 VRAM)"
+                                     : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
+                                     : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
+                                     : "GPU (cuBLAS BF16, stream-2slot)";
             std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
-                         vision_gpu ? "GPU (zero-cuBLAS BF16, CPU fallback)" : "CPU/RAM (0 VRAM)",
+                         vision_label,
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
             if (!opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
                 const uint64_t ident = NcImageDiskCache::identity(
@@ -1914,6 +1920,20 @@ struct GlimmerEngine::Impl {
         }
 
         // 9. Allocate per-device workspaces, 32 MiB double-buffered tile unpack pool, and KV caches.
+        struct VoltaTableRollbackGuard {
+            DeviceWorkspace* ws_arr = nullptr;
+            int n_gpus = 0;
+            bool active = true;
+            ~VoltaTableRollbackGuard() {
+                if (!active || !ws_arr) return;
+                for (int d = 0; d < n_gpus; ++d) {
+                    if (ws_arr[d].volta_tables_init) {
+                        tiles70::release_device_tables(d);
+                        ws_arr[d].volta_tables_init = false;
+                    }
+                }
+            }
+        } volta_table_guard{ws, model.num_gpus, true};
         const int tail_dev = model.num_gpus - 1;
         const int solo_logit_cap = (plan.usable_vram_bytes[tail_dev] >= 10ull * kGiB) ? kMaxSoloVerify : kMaxDraft;
         max_logit_rows = std::max(solo_logit_cap, paged_batch_active ? batch_bucket(parallel_slots) : 0);
@@ -2547,6 +2567,7 @@ struct GlimmerEngine::Impl {
 
         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
         prewarm_solo_graphs_ada();
+        volta_table_guard.active = false;
     }
 
     ~Impl() {
