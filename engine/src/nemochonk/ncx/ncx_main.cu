@@ -62,6 +62,17 @@ using bf16 = __nv_bfloat16;
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(e_)); \
+            if (e_ == cudaErrorNoKernelImageForDevice) {                                                   \
+                int dev_ = 0, maj_ = 0, min_ = 0;                                                          \
+                if (cudaGetDevice(&dev_) == cudaSuccess) {                                                 \
+                    cudaDeviceGetAttribute(&maj_, cudaDevAttrComputeCapabilityMajor, dev_);                \
+                    cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, dev_);                \
+                }                                                                                          \
+                std::fprintf(stderr,                                                                       \
+                             "[ncx] GPU%d has compute capability sm_%d%d, which is not included in this binary's CUDA images. " \
+                             "Rebuild with -DCMAKE_CUDA_ARCHITECTURES=%d%d (e.g. CUDA 11.8/12.x for sm_60/sm_61).\n", \
+                             dev_, maj_, min_, maj_, min_);                                                \
+            }                                                                                              \
             std::exit(2);                                                                                  \
         }                                                                                                  \
     } while (0)
@@ -405,11 +416,17 @@ private:
     bool stopping = false;
 };
 
+static bool parse_kv_type_str(const char* v, NcKvType& out) {
+    if (!v || !*v) return false;
+    if (std::strcmp(v, "bf16") == 0 || std::strcmp(v, "BF16") == 0) { out = NcKvType::BF16; return true; }
+    if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0) { out = NcKvType::Q8_0; return true; }
+    if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) { out = NcKvType::Q4_0; return true; }
+    return false;
+}
 static NcKvType parse_kv_type() {
     const char* v = std::getenv("NCX_KV_TYPE");
-    if (!v || !*v) return NcKvType::BF16;
-    if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0) return NcKvType::Q8_0;
-    if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) return NcKvType::Q4_0;
+    NcKvType out = NcKvType::BF16;
+    if (parse_kv_type_str(v, out)) return out;
     return NcKvType::BF16;
 }
 static bool want_elastic_kv_budget(double budget_gib, int ctx) {
@@ -445,6 +462,8 @@ struct Engine {
     bool kv_elastic = false;
     bool pool_elastic = false;
     NcKvType kv_type = parse_kv_type();
+    bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
+    const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
@@ -601,7 +620,9 @@ struct Engine {
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool vision_loaded_gpu = false;  // true once vision weights + cuBLAS handle are already resident on GPU before e.load()
+    bool vision_loaded_cpu = false;  // true when CPU vision encoder is loaded; preserves extra host RAM headroom (#10739)
     bool pp_aliasing = false;        // true during pp_begin() arena sizing/carving (T > 8, shortcut_overlap & pp.early are always false)
+    bool keep_homeless = false;      // avoid evicting VRAM-only (HOME_PACK) experts while RAM-backed victims exist (#10665)
     bool want_golden = false;
     bool want_hist = false;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
@@ -632,6 +653,7 @@ struct Engine {
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
+    size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
     float* d_router = nullptr;
@@ -1352,9 +1374,11 @@ struct Engine {
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
     bool spec_allow_cpu_experts() const {
         if (const char* v = std::getenv("NCX_SPEC_CPU")) return std::atoi(v) != 0;
-        // Enable CPU miss compute during spec2/serve ONLY when PCIe H2D is actually slow
-        // (on fast-PCIe 12 GB cards like RTX 5070 ~28 GB/s, GPU-only verify is +30% faster and 100% bit-exact).
+        // Enable CPU miss compute during spec2/serve when PCIe H2D is slow OR the user explicitly requested CPU experts (#10586)
+        // (on fast-PCIe cards with auto policy, GPU-only verify is +30% faster and 100% bit-exact).
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
+        const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
+        if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
@@ -1457,16 +1481,17 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
         if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
-            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s)\n",
+            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
-                         kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type));
-        } else if (kv_type != NcKvType::BF16) {
-            std::fprintf(stderr, "[ncx] KV cache type: %s\n", nc_kv_type_name(kv_type));
+                         kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
+                         kv_pinned ? " " : "", kv_pinned ? kv_source : "");
+        } else if (kv_type != NcKvType::BF16 || kv_pinned) {
+            std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
         }
     }
 #else
-    if (kv_type != NcKvType::BF16) {
-        std::fprintf(stderr, "[ncx] KV cache type: %s\n", nc_kv_type_name(kv_type));
+    if (kv_type != NcKvType::BF16 || kv_pinned) {
+        std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
     }
 #endif
     if (!pack.open(path, err)) {
@@ -1524,13 +1549,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
         Plan p = plan(plan_base_gib, vram_cap_gib);
         // Safe bounded long-context adaptation (128K/256K/512K/1M on 12-32 GB cards): if plain KV + scratch would starve the expert pool,
-        // automatically step down KV precision (BF16 -> Q8_0 -> Q4_0 unless NCX_KV_TYPE is pinned) and/or clamp Tmax before allocating.
-        const bool kv_env_set = std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0';
+        // automatically step down KV precision (BF16 -> Q8_0 -> Q4_0 unless --kv or NCX_KV_TYPE is pinned) and/or clamp Tmax before allocating.
         auto plan_tight = [&](const Plan& q) {
             return !q.full && (q.nslots < MIN_POOL_SLOTS || q.experts < 0.35);
         };
         if (plan_tight(p)) {
-            if (!kv_env_set && kv_type == NcKvType::BF16) {
+            if (!kv_pinned && kv_type == NcKvType::BF16) {
                 kv_type = NcKvType::Q8_0;
                 std::fprintf(stderr, "[ncx] context %dK: auto-selected Q8_0 KV cache to preserve expert pool headroom\n", max_ctx / 1024);
                 p = plan(plan_base_gib, vram_cap_gib);
@@ -1540,7 +1564,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 Tmax = 512;
                 p = plan(plan_base_gib, vram_cap_gib);
             }
-            if (plan_tight(p) && !kv_env_set && kv_type == NcKvType::Q8_0) {
+            if (plan_tight(p) && !kv_pinned && kv_type == NcKvType::Q8_0) {
                 kv_type = NcKvType::Q4_0;
                 std::fprintf(stderr, "[ncx] context %dK: auto-selected Q4_0 KV cache to preserve expert pool headroom\n", max_ctx / 1024);
                 p = plan(plan_base_gib, vram_cap_gib);
@@ -1811,7 +1835,8 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16);
+    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
+    const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
@@ -1839,9 +1864,10 @@ void Engine::alloc_row_scratch(size_t T) {
         d_gdp_q = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
         d_gdp_k = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
         d_gdp_v = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
-        d_gdp_qc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
-        d_gdp_kc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
-        d_gdp_vc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
+        const size_t gdp_conv_rows = skip_gdp_split ? size_t{1} : T;  // keep 1-row fallback if prefill_super tail has Tc == 1 without gdp_fuse
+        d_gdp_qc = dalloc<bf16>(gdp_conv_rows * DQ);
+        d_gdp_kc = dalloc<bf16>(gdp_conv_rows * DK);
+        d_gdp_vc = dalloc<bf16>(gdp_conv_rows * DV);
         d_gdp_gate = skip_gdp_split ? nullptr : dalloc<bf16>(T * DG);
         d_gdp_decay = skip_gdp_split ? nullptr : dalloc<bf16>(T * DD);
         d_gdp_beta = skip_gdp_split ? nullptr : dalloc<bf16>(T * DB);
@@ -1859,8 +1885,9 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
         d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-        d_split_o = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
-        d_split_ml = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * 2);
+        d_split_o = dalloc<float>(mqa_split_slots * ATT_HEADS * ATT_HD);
+        d_split_ml = dalloc<float>(mqa_split_slots * ATT_HEADS * 2);
+        if (dmode != 1) split_slots_cap = mqa_split_slots;
         arena_used = std::max(gdp_end, arena_used);
         mix_ffn_end = arena_used;
     } else {
@@ -1890,6 +1917,7 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
         d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
         d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
+        split_slots_cap = split_slots;
     }
     d_router = dalloc<float>(T * NEXP);
     d_topk_ids = dalloc<int32_t>(T * TOPK);
@@ -1961,21 +1989,38 @@ void Engine::setup_experts() {
         history_reserve = gdp_history_bytes(ngdp);
     }
     double base_reserve_gib = acfg.reserve_gib;
+    if (g_vram_reserve_mib >= 0 && vram_cap_gib > 0) {
+        base_reserve_gib = std::min(base_reserve_gib, g_vram_reserve_mib / 1024.0);
+    }
 #if defined(_WIN32)
-    // Issues #10420: Windows WDDM reserves ~0.85-1.2 GiB for desktop compositor / non-paging process budget.
-    // Leaving only 0.375 GiB triggers 1.6 tok/s WDDM shared-memory paging on 8-16 GB cards unless the user passed an explicit reserve.
+    // Issues #10420 & #10739: Windows WDDM reserves ~0.85-1.2 GiB for desktop compositor / non-paging process budget.
+    // On Windows HIP, hip_compat / core/device.cu already deducts DXGI (total - local.Budget) from fb unless STRATA_WDDM_BUDGET=0;
+    // applying wddm_floor on top of DXGI-budgeted fb double-squeezed 8 GB cards to 0 pool slots (#10739).
     if (g_vram_reserve_mib < 0 && !arch.integrated) {
         if (const char* wr = std::getenv("NCX_WDDM_RESERVE_MIB")) {
             base_reserve_gib = std::max(base_reserve_gib, std::atof(wr) / 1024.0);
         } else {
             const double tb_gib = (double)tb / 1073741824.0;
+#if defined(STRATA_USE_HIP)
+            const char* wb = std::getenv("STRATA_WDDM_BUDGET");
+            const bool dxgi_budgeted = (!wb || wb[0] != '0');
+            if (dxgi_budgeted) {
+                if (tb_gib <= 9.0) base_reserve_gib = std::min(base_reserve_gib, 0.20);
+            } else {
+                const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+                base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
+            }
+#else
             const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
             base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
+#endif
         }
     }
 #endif
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
-    size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
+    const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
+    size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
+    size_t ekv_hold = 0;
 #if defined(STRATA_USE_HIP)
     // When HIP elastic KV is active, reserve room for KV growth so the expert pool never steals 100% of VRAM and OOMs kv_ensure().
     if (elastic_kv && !ekv.empty()) {
@@ -1983,11 +2028,14 @@ void Engine::setup_experts() {
         for (const auto& b : ekv) ekv_res += b.reserved_bytes();
         const size_t free_est = std::min(budget_total > used_now ? budget_total - used_now : 0, fb);
         const size_t max_ekv_hold = free_est > reserve + (512ull << 20) ? (free_est - reserve - (512ull << 20)) : 0;
-        reserve += std::min(ekv_res, max_ekv_hold);
+        ekv_hold = std::min(ekv_res, max_ekv_hold);
+        reserve += ekv_hold;
     }
 #endif
-    // Issues #10420 & #10435: clamp against BOTH budget_total - used_now - reserve AND live free fb - reserve so desktop compositors never OOM or trigger WDDM paging.
-    const size_t avail_budget = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
+    // Issues #10420, #10435, #10660: when --vram-gib was explicitly supplied, budget_total already reflects the user's
+    // --vram-reserve-mib (do not subtract base_reserve_gib a second time from budget_total); live fb still enforces reserve.
+    const size_t budget_reserve = (vram_cap_gib > 0) ? (post_alloc_reserve + ekv_hold) : reserve;
+    const size_t avail_budget = budget_total > used_now + budget_reserve ? budget_total - used_now - budget_reserve : 0;
     const size_t avail_free = fb > reserve ? fb - reserve : 0;
     const size_t avail = std::min(avail_budget, avail_free);
     uint32_t max_slab = 0;
@@ -2186,9 +2234,12 @@ void Engine::setup_experts() {
             thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : 0;
         }
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
+        const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
+        const bool cpu_explicit = (cpu_threads >= 0) || (cpu_env != nullptr);
+        const int probe_thr = cpu_env ? std::atoi(cpu_env) : thr;
 #if defined(STRATA_USE_HIP)
         // AMD / HIP: probe pinned H2D bandwidth with ASPM wake-up retries (PR #10436) so Gen1 idle sleep never misclassifies fast links.
-        if (thr > 0 && std::getenv("NCX_CPU_EXPERTS") == nullptr && cpu_threads < 0) {
+        if (probe_thr > 0) {
             void* hp = nullptr;
             void* dp = nullptr;
             const size_t pb = 32u << 20;
@@ -2206,9 +2257,13 @@ void Engine::setup_experts() {
                     if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 link_gbs = gbs;
-                std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
-                if (gbs >= 20.0) thr = 0;
-                else cpu_admit = 2;
+                if (!cpu_explicit) {
+                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
+                    if (gbs >= 20.0) thr = 0;
+                    else cpu_admit = 2;
+                } else {
+                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s (CPU experts explicit: %d threads)\n", gbs, probe_thr);
+                }
             }
             if (dp) cudaFree(dp);
             if (hp) cudaFreeHost(hp);
@@ -2216,8 +2271,8 @@ void Engine::setup_experts() {
         }
 #endif
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (cpu_threads < 0 && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
-        if (cpu_threads < 0 && thr > 0 && link_gbs <= 0.0 && !std::getenv("NCX_CPU_EXPERTS")) {
+        if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        if (probe_thr > 0 && link_gbs <= 0.0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
             void* dp = nullptr;
@@ -2235,18 +2290,22 @@ void Engine::setup_experts() {
                     if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 link_gbs = best_gbs;
-                const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
-                // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
-                if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
-                else if (fast_link) thr = 0;
-                else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
-                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                if (!cpu_explicit) {
+                    const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
+                    // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
+                    if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                    else if (fast_link) thr = 0;
+                    else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
+                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                } else {
+                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts explicit (%d threads)\n", link_gbs, probe_thr);
+                }
             }
             if (dp) cudaFree(dp);
             if (hp) cudaFreeHost(hp);
             (void)cudaGetLastError();
         }
-        if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
+        if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
@@ -2282,7 +2341,8 @@ void Engine::setup_experts() {
         for (size_t i = hot_n; i-- > 0;) ram_order.push_back(order[i]);
     }
     // pinned host copy of the hottest non-resident slabs (RAM tier); overflow fills ordinary pageable RAM before falling back to PACK/SSD
-    const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
+    // When CPU vision is loaded, reserve extra host RAM headroom (~3 GiB) for image decode/encoding buffers (#10739).
+    const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : (vision_loaded_cpu ? 5.0 : 2.0);
     {
         double ram_budget_gib = ram_gib;
         if (ram_budget_gib < 0) {
@@ -2401,7 +2461,7 @@ void Engine::setup_experts() {
 #endif
             if (!skip_uma) {
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
-                const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, 4.0);
+                const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, vision_loaded_cpu ? 6.0 : 4.0);
                 pageable_gib = std::max(0.0, avail_now_gib - pg_keep);
                 if (const char* tot = std::getenv("NCX_RAM_TOTAL_GIB")) {
                     const double cap_tot = std::atof(tot);
@@ -2520,8 +2580,10 @@ void Engine::setup_experts() {
                 promo_budget = 2;
             }
         } else if (slow_link) {
-            cpu_max_pinned = 8;
-            cpu_max_pageable = 8;
+            const double vram_cov = (double)tier.nhot / (double)std::max<size_t>(1, total_experts);
+            const int low_vram_cap = (vram_cov < 0.30) ? std::min(24, std::max(8, cpool->threads() * 2)) : 8;
+            cpu_max_pinned = low_vram_cap;
+            cpu_max_pageable = low_vram_cap;
             promo_budget = 3;
         }
         if (const char* v = std::getenv("NCX_CPU_MAX_PINNED")) cpu_max_pinned = std::max(0, std::atoi(v));
@@ -2535,6 +2597,11 @@ void Engine::setup_experts() {
         }
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
+    {
+        const char* kh = std::getenv("NCX_KEEP_HOMELESS");
+        keep_homeless = kh ? (std::atoi(kh) != 0)
+                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
+    }
     const int hot_slots = tier.nhot;
     for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) {
         fetch_expert(order[(size_t)s], s);
@@ -2604,6 +2671,8 @@ void Engine::setup_experts() {
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
     CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const int old_nhot = tier.nhot_active;
@@ -2664,10 +2733,8 @@ void Engine::restore_hot_pool_after_kv() {
 
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
-    const size_t target_kv = kv_arena.bytes_for((size_t)tokens);
-    const size_t cur_kv = kv_arena.mapped_bytes();
-    if (target_kv > cur_kv) {
-        const size_t need_kv = target_kv - cur_kv;
+    const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
+    if (need_kv > 0) {
         const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
@@ -2789,6 +2856,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     }
     tier.nslots += std::max(0, stage_n);
     tier.nscratch += std::max(0, stage_n);
+    pp_saved_split_slots_cap = split_slots_cap;
     d_arena = tier.d_pool + start + extra;
     arena_cap = hot_end - start - extra;
     arena_used = 0;
@@ -2900,6 +2968,7 @@ void Engine::pp_end() {
     const double pf_gib = (double)(tier.fetch_bytes - pp_fb0) / 1073741824.0;
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
+    split_slots_cap = pp_saved_split_slots_cap;
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
@@ -3167,6 +3236,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     }
     pos += M_tot;
     if (n_stg > 0) pp_super_had_prev = true;
+    CK(cudaGetLastError());
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
@@ -3276,48 +3346,65 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
     const int lo = hot_region ? 0 : tier.nhot;
     const int hi = hot_region ? tier.nhot_active : tier.nslots;
-    // slots are exact-size: take the highest weighted-age slot of the same size class first, else any slot that is large enough
-    int best = -1, best_any = -1;
-    double ba = -1.0, ba_any = -1.0;
-    for (int s = lo; s < hi; ++s) {
-        if (protect[(size_t)s]) continue;
-        if (hot_region && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = tier.slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const int g = tier.slot_g[(size_t)s];
-        double age = 1e30;  // free slot always wins
-        if (g >= 0) {
-            const uint64_t lu = tier.last[(size_t)s];
-            const double raw_age = (tier.clock > lu) ? (double)(tier.clock - lu) : 0.0;
-            const double inv_w = hot_region ? (double)layer_slot_inv_weight(g / NEXP) : 1.0;
-            age = raw_age * inv_w;
+    // slots are exact-size: take the highest weighted-age slot of the same size class first, else any slot that is large enough.
+    // When keep_homeless is active (#10665), prefer evicting RAM-backed slots before VRAM-only (HOME_PACK) slots, falling back if none exist.
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        double ba = -1.0, ba_any = -1.0;
+        for (int s = lo; s < hi; ++s) {
+            if (protect[(size_t)s]) continue;
+            if (hot_region && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = tier.slot_cap[(size_t)s];
+            if (cap < need) continue;
+            const int g = tier.slot_g[(size_t)s];
+            if (skip_homeless && g >= 0 && source_home(g) == HOME_PACK) continue;
+            double age = 1e30;  // free slot always wins
+            if (g >= 0) {
+                const uint64_t lu = tier.last[(size_t)s];
+                const double raw_age = (tier.clock > lu) ? (double)(tier.clock - lu) : 0.0;
+                const double inv_w = hot_region ? (double)layer_slot_inv_weight(g / NEXP) : 1.0;
+                age = raw_age * inv_w;
+            }
+            if (cap == need) { if (age > ba) { ba = age; best = s; } }
+            else if (age > ba_any) { ba_any = age; best_any = s; }
         }
-        if (cap == need) { if (age > ba) { ba = age; best = s; } }
-        else if (age > ba_any) { ba_any = age; best_any = s; }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless && hot_region) {
+        const int v = scan(true);
+        if (v >= 0) return v;
     }
-    return best >= 0 ? best : best_any;
+    return scan(false);
 }
 
 // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
-    int best = -1, best_any = -1;
-    double bs = 1e30, bs_any = 1e30;
-    uint64_t bl = ~0ull, bl_any = ~0ull;
-    for (int s = 0; s < tier.nhot_active; ++s) {
-        if (protect[(size_t)s]) continue;
-        if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = tier.slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const int gv = tier.slot_g[(size_t)s];
-        const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
-        const uint64_t lu = tier.last[(size_t)s];
-        if (cap == need) {
-            if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
-        } else {
-            if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        double bs = 1e30, bs_any = 1e30;
+        uint64_t bl = ~0ull, bl_any = ~0ull;
+        for (int s = 0; s < tier.nhot_active; ++s) {
+            if (protect[(size_t)s]) continue;
+            if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = tier.slot_cap[(size_t)s];
+            if (cap < need) continue;
+            const int gv = tier.slot_g[(size_t)s];
+            if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
+            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+            const uint64_t lu = tier.last[(size_t)s];
+            if (cap == need) {
+                if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
+            } else {
+                if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+            }
         }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless) {
+        const int v = scan(true);
+        if (v >= 0) return v;
     }
-    return best >= 0 ? best : best_any;
+    return scan(false);
 }
 
 // Async background VRAM promotion on stc (zero current-token stall): promotes CPU-computed misses whose
@@ -3376,7 +3463,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
     // A filtered pool may have just one slot large enough for a miss. Multi-row
     // decode can then issue more groups than the 16 entries of the pinned ring.
-    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1);
+    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16);
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -3462,8 +3549,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
             return;
         }
-        if (pp.early) CK(cudaEventSynchronize(ev_ids));
-        else CK(cudaStreamSynchronize(st));
+        CK(cudaEventSynchronize(ev_ids));
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }
@@ -3895,6 +3981,10 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         pd = pg + DG;
         pb = pd + DD;
     } else {
+        if (!d_gdp_q || !d_gdp_k || !d_gdp_v || !d_gdp_gate || !d_gdp_decay || !d_gdp_beta) {
+            std::fprintf(stderr, "[ncx] FATAL: GDP split scratch unavailable for T=%d (pp_on=%d)\n", T, pp_on ? 1 : 0);
+            std::exit(2);
+        }
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
     }
 #if !defined(STRATA_USE_HIP)
@@ -3908,6 +3998,10 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         return;
     }
 #endif
+    if (!d_gdp_qc || !d_gdp_kc || !d_gdp_vc) {
+        std::fprintf(stderr, "[ncx] FATAL: GDP conv scratch unavailable for T=%d (pp_on=%d)\n", T, pp_on ? 1 : 0);
+        std::exit(2);
+    }
     nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st, rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr,
                            rec ? g.v_hist : nullptr);
@@ -3971,6 +4065,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+        const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
+        if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
+            std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
+                         T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
+            std::exit(2);
+        }
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
@@ -4596,9 +4696,12 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
+    bool kv_arg_set = false;
+    NcKvType kv_arg = NcKvType::BF16;
+    int gpus_arg = -1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
@@ -4611,7 +4714,18 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
         if (a == "--model" || a == "--info") model = nx();
-        else if (a == "--kv") info_kv = true;
+        else if (a == "--kv") {
+            NcKvType parsed = NcKvType::BF16;
+            if (i + 1 < argc && parse_kv_type_str(argv[i + 1], parsed)) {
+                kv_arg = parsed;
+                kv_arg_set = true;
+                ++i;
+            } else {
+                info_kv = true;
+            }
+        }
+        else if (a == "--gpus") gpus_arg = std::atoi(nx().c_str());
+        else if (a == "--gpu-ids") gpu_ids_arg = nx();
         else if (a == "--ids") ids_s = nx();
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--prompts") prompts = nx();
@@ -4652,6 +4766,26 @@ int main(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
     }
+    if (!gpu_ids_arg.empty() || gpus_arg > 0) {
+        std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
+        const int req_n = std::max(gpus_arg, (int)req_ids.size());
+        if (req_n > 2) {
+            std::fprintf(stderr,
+                         "[ncx] error: --gpus %d / --gpu-ids '%s' requests %d GPUs, but the ncx runtime supports 1-2 GPUs "
+                         "(--peer-auto / --peer-device / --peer-pool). Select 1-2 GPUs via CUDA_VISIBLE_DEVICES and --peer-auto.\n",
+                         gpus_arg, gpu_ids_arg.c_str(), req_n);
+            return 2;
+        }
+        if (req_n == 2 && peer_dev_arg == -1) {
+            if (req_ids.size() == 2 && req_ids[0] == 0) peer_dev_arg = req_ids[1];
+            else {
+                peer_dev_arg = -2;
+                if (!req_ids.empty() && req_ids[0] != 0)
+                    std::fprintf(stderr, "[ncx] note: --gpu-ids '%s' mapped to --peer-auto (set CUDA_VISIBLE_DEVICES=%s to pin lead GPU order)\n",
+                                 gpu_ids_arg.c_str(), gpu_ids_arg.c_str());
+            }
+        }
+    }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
         cudaGetDeviceCount(&nd);
@@ -4683,6 +4817,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    if (kv_arg_set) {
+        e.kv_type = kv_arg;
+        e.kv_pinned = true;
+        e.kv_source = "from --kv";
+    }
     e.taps_dir = taps;
     e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
@@ -4733,6 +4872,8 @@ int main(int argc, char** argv) {
                 e.vision_loaded_gpu = true;
                 const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
                 e.vision_gib_plan = (double)vused / 1073741824.0;
+            } else {
+                e.vision_loaded_cpu = true;
             }
             if (cmd == "serve")
                 std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
@@ -4760,9 +4901,12 @@ int main(int argc, char** argv) {
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
-        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
+        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
+        // In --peer-pool mode GPU0's local hot pool determines synchronous verify misses, so gate auto spec on local pool coverage (#10765).
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
+        const size_t local_total = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
+        const double local_covered = e.tier.full ? 1.0 : (double)e.tier.nhot / (double)local_total;
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered >= 0.40 ? 1 : 0) : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,

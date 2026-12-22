@@ -130,10 +130,11 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 template <int NCX_W1R>
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
-                            float* __restrict__ h) {
+                            float* __restrict__ h, int p_off = 0) {
     constexpr int ROWS = 4096, COLS = 768;
     __shared__ __align__(16) float xs[COLS];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
@@ -186,9 +187,10 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
 
 // a = clamped relu^2 of h, then (when the w2 matrix wants it) FWHT128 over the 4096; block per pair, 128 threads
 __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                             const float* h, float clamp_scale, float* a, int skip_mx = 0) {
+                             const float* h, float clamp_scale, float* a, int skip_mx = 0, int p_off = 0) {
     __shared__ float s[128];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const int tid = threadIdx.x;
 
     const ExpDesc d = tab[ids[p]];
@@ -215,10 +217,11 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
 template <int NCX_W2P>
 __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                            const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                            const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y, int p_off = 0) {
     constexpr int ROWS = 768, COLS = 4096;
     extern __shared__ __align__(16) float xs[];  // 4096 floats
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -273,11 +276,12 @@ __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restri
 // ---- int8-activation variants (dp4a): the latent / the activation is quantised to int8 per 64-group in the prologue ----
 template <int W1R>
 __global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
+                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h, int p_off = 0) {
     constexpr int ROWS = 4096, COLS = 768;
     __shared__ __align__(16) int xq[COLS / 4];
     __shared__ float xsc[COLS / 64];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
@@ -330,11 +334,12 @@ __global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restr
 
 template <int W2P>
 __global__ void k_expert_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y, int p_off = 0) {
     constexpr int ROWS = 768, COLS = 4096;
     __shared__ __align__(16) int xq[COLS / 4];
     __shared__ float xsc[COLS / 64];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -500,32 +505,38 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         return;
     }
     if (g_expert_mode != 2) {
-        const dim3 g1(4096 / (8 * g_w1r), np);
-        if (g_expert_int8) {
-            switch (g_w1r) {
-                case 1: k_expert_w1q<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
-                case 2: k_expert_w1q<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
-                default: k_expert_w1q<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            const dim3 g1(4096 / (8 * g_w1r), chunk);
+            if (g_expert_int8) {
+                switch (g_w1r) {
+                    case 1: k_expert_w1q<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
+                    case 2: k_expert_w1q<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
+                    default: k_expert_w1q<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
+                }
+            } else switch (g_w1r) {
+                case 1: k_expert_w1<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
+                case 2: k_expert_w1<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
+                default: k_expert_w1<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h, p0); break;
             }
-        } else switch (g_w1r) {
-            case 1: k_expert_w1<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
-            case 2: k_expert_w1<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
-            default: k_expert_w1<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
         }
     }
     if (g_probe) g_probe("x_w1");
     if (g_expert_mode != 1) {
-        const dim3 g2(768 / (8 * g_w2p), np);
-        if (g_expert_int8) {
-            switch (g_w2p) {
-                case 1: k_expert_w2q<1><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
-                case 2: k_expert_w2q<2><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
-                default: k_expert_w2q<4><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            const dim3 g2(768 / (8 * g_w2p), chunk);
+            if (g_expert_int8) {
+                switch (g_w2p) {
+                    case 1: k_expert_w2q<1><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
+                    case 2: k_expert_w2q<2><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
+                    default: k_expert_w2q<4><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
+                }
+            } else switch (g_w2p) {
+                case 1: k_expert_w2<1><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
+                case 2: k_expert_w2<2><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
+                default: k_expert_w2<4><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y, p0); break;
             }
-        } else switch (g_w2p) {
-            case 1: k_expert_w2<1><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
-            case 2: k_expert_w2<2><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
-            default: k_expert_w2<4><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
         }
     }
     if (g_probe) g_probe("x_w2");
@@ -1693,6 +1704,76 @@ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
     return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+}
+
+__global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
+                                  uint32_t* __restrict__ d_hist) {
+    __shared__ uint32_t sh[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+    const float max_l = d_max_val[0];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (!isfinite(v)) continue;
+        const float d = max_l - v;
+        if (d < 32.0f) {
+            int b = 255 - (int)(d * 8.0f);
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
+            atomicAdd(&sh[b], 1u);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const uint32_t c = sh[i];
+        if (c) atomicAdd(&d_hist[i], c);
+    }
+}
+
+__global__ void k_hist_resolve_cut(const uint32_t* __restrict__ d_hist, int top_k, const float* __restrict__ d_max_val,
+                                   float min_off, float* __restrict__ d_cut_out) {
+    const float max_l = d_max_val[0];
+    uint32_t cum = 0u;
+    int chosen_b = 0;
+    for (int b = 255; b >= 0; --b) {
+        cum += d_hist[b];
+        if ((int)cum >= top_k) { chosen_b = b; break; }
+    }
+    const float topk_cut = (chosen_b > 0) ? (max_l - (float)(256 - chosen_b) * 0.125f - 1e-4f) : -1e30f;
+    const float minp_cut = (min_off > -1e29f) ? (max_l + min_off) : -1e30f;
+    *d_cut_out = fmaxf(topk_cut, minp_cut);
+}
+
+__global__ void k_filter_logits(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
+                                float offset, int32_t* __restrict__ d_cnt, LogitCand* __restrict__ d_out, int max_out) {
+    const float thr = d_max_val[0] + offset;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (isfinite(v) && v >= thr) {
+            const int pos = atomicAdd(d_cnt, 1);
+            if (pos < max_out) {
+                d_out[pos].id = i;
+                d_out[pos].val = v;
+            }
+        }
+    }
+}
+
+void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+                          LogitCand* d_out, int max_out, cudaStream_t st,
+                          int top_k, uint32_t* d_hist, float* d_cut) {
+    if (top_k > 0 && top_k <= max_out && d_hist && d_cut) {
+        cudaMemsetAsync(d_hist, 0, 256u * sizeof(uint32_t), st);
+        k_logit_hist_topk<<<64, 256, 0, st>>>(logits, vocab, d_max_val, d_hist);
+        k_hist_resolve_cut<<<1, 1, 0, st>>>(d_hist, top_k, d_max_val, offset, d_cut);
+        k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_cut, 0.0f, d_cnt, d_out, max_out);
+        return;
+    }
+    k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
 }
 
 }  // namespace ncx

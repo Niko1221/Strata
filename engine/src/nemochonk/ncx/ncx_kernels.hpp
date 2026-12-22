@@ -225,4 +225,9 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
                            MtpProxyResult* d_out, cudaStream_t st);
 
+struct LogitCand { int32_t id; float val; };
+void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+                          LogitCand* d_out, int max_out, cudaStream_t st,
+                          int top_k = 0, uint32_t* d_hist = nullptr, float* d_cut = nullptr);
+
 }  // namespace ncx

@@ -105,6 +105,30 @@ struct Engine {
     uint32_t TMAX = getenv("NC_TMAX") ? uint32_t(atoi(getenv("NC_TMAX"))) : 4096u;
     uint32_t maxctx = 32768;
     uint32_t scores_bq = 256u;
+    uint64_t est_base_bytes = 0;
+    bool tight_ws = false;
+
+    uint64_t effective_ws_bytes() const {
+        uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
+        if (const char* v = getenv("NC_MAX_WS_GIB")) {
+            const double g = atof(v);
+            if (g > 0.0) ws = uint64_t(g * double(1ull << 30));
+        }
+        return ws;
+    }
+    static uint64_t est_scratch_bytes(uint32_t T, uint32_t ctx) {
+        const uint64_t t = uint64_t(T);
+        // Dominant per-token scratch buffers in alloc_scratch + alloc_fast (~768 KiB/tok) + SCORES (<=256 MiB) + GDP state (~30 MiB)
+        const uint64_t per_tok = (3ull * 3072 * 2 + 3072 * 5 + 18528 + 16896 + 24 * 128 * 4 + 1536 * 3 + 4096 * 3 + 512 * 3 +
+                                  2048 + 10 * 4096 * 3 + 10 * 768 + 12288 * 2 + 4096 * 2 + 4736 + 1280) * 4ull +
+                                 (10ull * 4096 * 2) * 2ull;
+        const uint64_t max_q = (256ull << 20) / std::max<uint64_t>(1ull, uint64_t(ctx) * 4ull);
+        const uint64_t bq = std::max<uint64_t>(1ull, std::min<uint64_t>({t, 256ull, max_q}));
+        return t * per_tok + bq * uint64_t(ctx) * 4ull + (96ull << 20);
+    }
+    static uint64_t est_kv_bytes(uint32_t ctx) {
+        return uint64_t(ctx) * 8ull * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);  // 8 DSA layers * 1280 B/tok
+    }
     id<MTLBuffer> Sa, Sb, X, XH, XS, PROJ, CO, QN, KN, BETA, DECAY, OG, U, UH, UPD;
     id<MTLBuffer> QB, KB, VB, IKR, QIN, QI, WI, SEL, SCORES, ATT, ATTH;
     id<MTLBuffer> RL, IDX, WGT, ZIN, ZINH, HQ, AQ, AHQ, YQ, ZN, HD, HDH, SH, SHH, XSH, ZNH;
@@ -159,15 +183,57 @@ struct Engine {
         };
         if (!wrap(1, sec1)) return false;
         if (!wrap(2, sec2)) return false;
-        // residency (create early so build_chunked_sec4 and nb() register all allocations)
-        if (@available(macOS 15.0, *)) {
-            MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-            rd.initialCapacity = 256;
-            NSError* e2 = nil;
-            resset = [dev newResidencySetWithDescriptor:rd error:&e2];
-            if (resset) {
-                [resset addAllocation:sec1];
-                if (sec2) [resset addAllocation:sec2];
+        // Respect macOS recommendedMaxWorkingSetSize (#10564): on 48 GB Macs (~36 GiB working set),
+        // default TMAX=4096 scratch (~3.6 GiB) + large ctx KV + residency-set pinning exceeds the working set
+        // and triggers kIOGPUCommandBufferCallbackErrorOutOfMemory. Step down TMAX / maxctx gracefully first.
+        {
+            const uint64_t ws = effective_ws_bytes();
+            const uint64_t pack_bytes = uint64_t(h.sections[1].byte_length) + uint64_t(h.sections[2].byte_length) + uint64_t(h.sections[4].byte_length);
+            const bool tmax_env = getenv("NC_TMAX") != nullptr;
+            uint64_t need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+            if (ws > 0 && !tmax_env && need > (ws * 90ull) / 100ull) {
+                const uint32_t old_t = TMAX;
+                const uint32_t steps[] = {1024u, 512u, 256u};
+                for (uint32_t cand : steps) {
+                    if (cand >= TMAX) continue;
+                    TMAX = cand;
+                    need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+                    if (need <= (ws * 90ull) / 100ull) break;
+                }
+                if (TMAX < old_t) {
+                    fprintf(stderr, "[metal] working set %.2f GiB (model %.2f GiB): stepping down prefill chunk TMAX %u -> %u to fit memory\n",
+                            double(ws) / double(1ull << 30), double(pack_bytes) / double(1ull << 30), old_t, TMAX);
+                }
+            }
+            if (ws > 0 && need > (ws * 96ull) / 100ull && maxctx > 8192u) {
+                const uint32_t old_ctx = maxctx;
+                while (maxctx > 8192u && need > (ws * 96ull) / 100ull) {
+                    maxctx = std::max<uint32_t>(8192u, maxctx / 2u);
+                    need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+                }
+                if (maxctx < old_ctx) {
+                    fprintf(stderr, "[metal] working set %.2f GiB: stepping down context %u -> %u to avoid Metal OOM\n",
+                            double(ws) / double(1ull << 30), old_ctx, maxctx);
+                }
+            }
+            est_base_bytes = need;
+            tight_ws = (ws > 0 && need > (ws * 90ull) / 100ull);
+            if (tight_ws) {
+                fprintf(stderr, "[metal] tight working set (est %.2f GiB vs %.2f GiB recommended): skipping eager residency-set pinning\n",
+                        double(need) / double(1ull << 30), double(ws) / double(1ull << 30));
+            }
+        }
+        // residency (create early so build_chunked_sec4 and nb() register all allocations; skipped when tight_ws so macOS can page shared buffers cleanly)
+        if (!tight_ws) {
+            if (@available(macOS 15.0, *)) {
+                MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+                rd.initialCapacity = 256;
+                NSError* e2 = nil;
+                resset = [dev newResidencySetWithDescriptor:rd error:&e2];
+                if (resset) {
+                    [resset addAllocation:sec1];
+                    if (sec2) [resset addAllocation:sec2];
+                }
             }
         }
         if (!build_chunked_sec4(map, h, reader.experts(), sec3, sec4_chunks, "main", err)) return false;
@@ -349,6 +415,8 @@ struct Engine {
     }
 
     void reset() {
+        tok_slot = 0;
+        chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
     }
@@ -1622,6 +1690,22 @@ struct Engine {
         const double t0 = now_s();
         if (!mtp_reader.open(path, err, true)) return false;
         const auto& h = mtp_reader.header();
+        const uint64_t ws = effective_ws_bytes();
+        // Auto-drop DMTP-5 when adding drafter weights + history + scratch would exceed the Metal working set (#10564).
+        {
+            const uint64_t mtp_pack_bytes = uint64_t(h.sections[1].byte_length) + uint64_t(h.sections[4].byte_length);
+            const uint64_t mtp_scratch_bytes = uint64_t(TMAX) * (6144ull * 2ull + 3072ull * 4ull) * 4ull +
+                                               (size_t(8) * 32 * (196608 + 16896 * 3) * 4ull) + (32ull << 20);
+            const uint64_t mtp_total = mtp_pack_bytes + mtp_scratch_bytes;
+            if (ws > 0 && !getenv("NC_MTP_FORCE") && (tight_ws || est_base_bytes + mtp_total > (ws * 95ull) / 100ull)) {
+                fprintf(stderr,
+                        "[metal] working set %.2f GiB too tight for DMTP-5 (+%.2f GiB on top of %.2f GiB model); "
+                        "auto-disabling DMTP-5 and running plain decode (NC_MTP_FORCE=1 overrides)\n",
+                        double(ws) / double(1ull << 30), double(mtp_total) / double(1ull << 30), double(est_base_bytes) / double(1ull << 30));
+                mtp_ok = false;
+                return true;
+            }
+        }
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) { err = "cannot open drafter pack"; return false; }
         struct stat st {};
@@ -1645,7 +1729,6 @@ struct Engine {
         // Fast Partial-MTP configuration:
         // On unified-memory >= 36 GiB Macs, zero-copy mmap of all 512 MTP experts uses LESS RSS than copying 64 experts
         // and yields +65% higher draft acceptance; smaller Macs default to Hot-64 MXFP4-only + top-6 resident-masked routing.
-        const uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
         mtp_hot_experts = getenv("NC_MTP_HOT_EXPERTS") ? uint32_t(atoi(getenv("NC_MTP_HOT_EXPERTS")))
                                                        : ((ws >= (36ull << 30)) ? 512u : 64u);
         if (mtp_hot_experts == 0u || mtp_hot_experts >= 512u) mtp_hot_experts = 512u;
@@ -3068,7 +3151,7 @@ int main(int argc, char** argv) {
     if (!bench_name.empty()) { bench_matrix(eng, bench_name, bench_m, 20); return 0; }
     if (!golden_in.empty()) { run_golden(eng, golden_in, golden_out); return 0; }
     if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) { fprintf(stderr, "drafter load failed: %s\n", err.c_str()); return 1; }
-    if (serve) return run_serve_protocol(eng, ctx, eos_id, std::filesystem::path(model).filename().string(), !spec_pack.empty(), std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u));
+    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u));
     std::ifstream pf_file;
     if (!serve) pf_file.open(prompts);
     std::istream& pf = serve ? std::cin : static_cast<std::istream&>(pf_file);
@@ -3082,7 +3165,7 @@ int main(int argc, char** argv) {
         std::vector<int> ids;
         int v;
         while (ss >> v) ids.push_back(v);
-        if (!spec_pack.empty()) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
+        if (eng.mtp_ok) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
         eng.reset();
         const uint32_t n = uint32_t(ids.size());
         std::vector<PosOut> outs;

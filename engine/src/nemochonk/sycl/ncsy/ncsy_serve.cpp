@@ -342,9 +342,12 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (next == 2) finish = "stop";
                 std::vector<int32_t> em;
                 bool stop = (next == 2);
-                while (!stop && gen_cnt < max_new && e.past + MtpState::HIST_SLOTS < e.o.max_ctx) {
+                // The first token already counts toward the remaining context.
+                // Let mtp_spec_cycle shorten the last window to fit (#10605).
+                const int limit = std::min(max_new, e.o.max_ctx - n);
+                while (!stop && gen_cnt < limit) {
                     if (stop_req()) { finish = "stopped"; break; }
-                    const int budget = max_new - gen_cnt;
+                    const int budget = limit - gen_cnt;
                     mtp_spec_cycle(e, next, budget, em, stop);
                     for (int32_t tk : em) {
                         live.push_back(next);
