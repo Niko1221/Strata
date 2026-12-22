@@ -81,17 +81,32 @@ def gpus() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     smi = shutil.which("nvidia-smi")
     if smi:
-        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
-                     "--format=csv,noheader,nounits"])
-        for line in (text or "").splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 5:
-                try:
-                    out.append({"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
-                                "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
-                                "driver": parts[4]})
-                except ValueError:
-                    continue
+        def _parse_nvidia_csv(raw: str | None) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for line in (raw or "").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 5:
+                    try:
+                        gpu = {"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
+                               "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
+                               "driver": parts[4]}
+                        if len(parts) >= 6:
+                            cc = parts[5]
+                            try:
+                                float(cc)
+                                gpu["compute_cap"] = cc
+                            except ValueError:
+                                pass
+                        rows.append(gpu)
+                    except ValueError:
+                        continue
+            return rows
+
+        out.extend(_parse_nvidia_csv(_run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap",
+                                           "--format=csv,noheader,nounits"])))
+        if not out:
+            out.extend(_parse_nvidia_csv(_run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
+                                               "--format=csv,noheader,nounits"])))
     if not out and sys.platform.startswith("linux"):
         base = Path("/sys/class/drm")
         if base.is_dir():

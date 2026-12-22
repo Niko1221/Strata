@@ -282,7 +282,10 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
         want = _gpu_indices(cfg)[0]
         for g in tune_machine.gpus():
             if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
-                return {"vendor": g.get("vendor"), "name": g.get("name")}
+                card = {"vendor": g.get("vendor"), "name": g.get("name")}
+                if g.get("compute_cap"):
+                    card["compute_cap"] = g.get("compute_cap")
+                return card
     except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
         return None
     return None

@@ -355,6 +355,46 @@ class DraftingDefaultNote(unittest.TestCase):
         vram_gib = float(got[got.index("--vram-gib") + 1])
         self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
 
+    def test_v100_pg500_keeps_dmtp5_via_nvidia_smi_compute_cap(self):
+        """#10613: Tesla PG500-216 (V100 SXM2) has no 'v100' in its name; compute_cap 7.0 resolves to Volta."""
+        from unittest import mock
+        from strata_control import tune_machine as TM
+
+        calls = []
+        def fake_run(cmd, timeout=5.0):
+            calls.append(cmd)
+            if "compute_cap" in " ".join(cmd):
+                return "0, Tesla PG500-216, 32768, 256, 550.90.07, 7.0\n"
+            return "0, Tesla PG500-216, 32768, 256, 550.90.07\n"
+
+        with mock.patch.object(TM.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(TM, "_run", side_effect=fake_run):
+            cards = TM.gpus()
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0].get("compute_cap"), "7.0")
+            lead = K._lead_card({"gpu": [0]})
+            self.assertEqual(lead, {"vendor": "nvidia", "name": "Tesla PG500-216", "compute_cap": "7.0"})
+            cfg = {"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}
+            with mock.patch.object(K, "_card_gib", return_value=31.7):
+                got = K.engine_args(cfg, announce=False)
+            self.assertIn("--dmtp5", got)
+            self.assertEqual(got[got.index("--dmtp5") + 1], "C:/m/D.strata")
+
+        # Older nvidia-smi rejecting compute_cap (empty or non-empty error text on stdout) falls back to the 5-column query.
+        for bad_out in (None, 'Field "compute_cap" is not a valid field to query.\n'):
+            with self.subTest(bad_out=bad_out):
+                def fake_old_run(cmd, timeout=5.0, _bad=bad_out):
+                    if "compute_cap" in " ".join(cmd):
+                        return _bad
+                    return "0, Tesla V100-SXM2-16GB, 16384, 128, 470.103.01\n"
+
+                with mock.patch.object(TM.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                        mock.patch.object(TM, "_run", side_effect=fake_old_run):
+                    cards = TM.gpus()
+                    self.assertEqual(len(cards), 1)
+                    self.assertEqual(cards[0]["name"], "Tesla V100-SXM2-16GB")
+                    self.assertNotIn("compute_cap", cards[0])
+
 
 if __name__ == "__main__":
     unittest.main()
