@@ -56,7 +56,7 @@ HIP_VARIANTS = {
     "halo": "gfx1151",
     "gfx1151": "gfx1151",
 }
-SYCL_TARGETS = "spir64,intel_gpu_bmg_g21,intel_gpu_bmg_g31"
+SYCL_TARGETS = "spir64,bmg-g31,bmg-g21"
 
 BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}(-dirty)?\+[a-z0-9.]+-[a-z0-9_-]+$")
 ARCH_WORDS = {
@@ -235,14 +235,14 @@ def make_plan(
         cmake_archs = hip_archs or HIP_VARIANTS.get(variant, HIP_ARCHS)
         manifest_archs = manifest_hip_archs(cmake_archs)
         hip_src = src / "hip" if (src / "hip" / "CMakeLists.txt").is_file() else src
-        cfg = ["cmake", "-G", "Ninja", "-S", str(hip_src), "-B", str(build), *release_flags(platform), f"-DGLIMMER_VERSION={ver}", "-DGLIMMER_HIP=ON", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]
+        cfg = ["cmake", "-G", "Ninja", "-S", str(hip_src), "-B", str(build), *release_flags(platform), f"-DGLIMMER_VERSION={ver}", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_HIP=ON", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]
         toolkit = "rocm"
     elif backend == "sycl":
         cmake_archs = sycl_targets or SYCL_TARGETS
         manifest_archs = sycl_arch_words(cmake_archs)
         sycl_src = src / "sycl" if (src / "sycl" / "CMakeLists.txt").is_file() else src
         cxx = "icx" if platform.startswith("windows") else "icpx"
-        cfg = ["cmake", "-G", "Ninja", "-S", str(sycl_src), "-B", str(build), *release_flags(platform), f"-DGLIMMER_VERSION={ver}", "-DCMAKE_C_COMPILER=icx", f"-DCMAKE_CXX_COMPILER={cxx}", "-DGLIMMER_SYCL=ON", f"-DGLIMMER_SYCL_TARGETS={cmake_archs}"]
+        cfg = ["cmake", "-G", "Ninja", "-S", str(sycl_src), "-B", str(build), *release_flags(platform), f"-DGLIMMER_VERSION={ver}", "-DSTRATA_BUILD_TESTS=OFF", "-DCMAKE_C_COMPILER=icx", f"-DCMAKE_CXX_COMPILER={cxx}", "-DSTRATA_ENABLE_SYCL=ON", f"-DSTRATA_SYCL_AOT={cmake_archs}"]
         toolkit = "oneapi"
     else:  # metal
         manifest_archs = ["apple-gpu"]
@@ -250,7 +250,7 @@ def make_plan(
         if (src / "metal" / "build_mac.sh").is_file():
             cfg = ["bash", str(src / "metal" / "build_mac.sh")]
         else:
-            cfg = ["cmake", "-G", "Ninja", "-S", str(metal_src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", f"-DGLIMMER_VERSION={ver}", "-DGLIMMER_METAL=ON"]
+            cfg = ["cmake", "-G", "Ninja", "-S", str(metal_src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", f"-DGLIMMER_VERSION={ver}", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_METAL=ON"]
         toolkit = "xcode-clt"
 
     if cfg[0] == "cmake":
@@ -412,7 +412,7 @@ def execute(plan: Plan, args) -> int:
     try:
         stage_files(plan, stage, exe)
         if backend == "metal":
-            for k in sorted([*build.rglob("*.metallib"), *(REPO / "engine" / "src" / "glimmer" / "metal").glob("*.metal")]):
+            for k in sorted([*build.rglob("*.metallib"), *(REPO / "engine" / "src" / "glimmer" / "metal").rglob("*.metal")]):
                 shutil.copy2(k, stage / k.name)
             os.chmod(stage / plan["program"], 0o755)
         elif plat.startswith("linux"):
