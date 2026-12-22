@@ -1,6 +1,6 @@
 // include/strata/core/lm_stage_plan.hpp - Layer-major prefill expert staging-ring group cap helpers.
 //
-// In layer-major prefill, a grouped launch (Q4S, fused native, or MMQ group gather) holds
+// In layer-major prefill, a grouped launch (Q4S, fused native, or grouped quantized gather) holds
 // every staged expert slot in the open group until that group finishes executing.  Capping
 // the staged experts per group to floor(stage_n / 2) (and >= 1 when stage_n == 1) guarantees
 // that double-buffered streaming never saturates the device staging ring while building a
