@@ -184,7 +184,7 @@ __host__ __device__ constexpr int t75_slot(int t) {
 }
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
-                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
+                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true) | t75_bit(T_IQ4_XS, false);
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
@@ -2980,6 +2980,16 @@ const DevInfo& dev_info() {
             t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
             t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
             t75_setup<T_IQ4_NL, false>(d, occ);
+            // IQ4_XS down (Xing4.0-29B-A4B: every expert tensor is IQ4_XS).  Its row is 136 bytes a 256 values, a
+            // little narrower than IQ4_NL's 144, and K = 1,024 here, so the instance fits wherever the IQ4_NL one
+            // does.  Reported through iq4xs_d / occ_iq4xs_d so d_covered_on() and the launch grid read it without a
+            // separate Turing field.
+            int oi = 1 << 20;
+            t75_setup<T_IQ4_XS, false>(d, oi);
+            if ((d.t75_set & t75_bit(T_IQ4_XS, false)) != 0) {
+                d.iq4xs_d = true;
+                d.occ_iq4xs_d = oi;
+            }
         }
         // TUNE-0216: the K-quant pairs on Turing (UD-Q4_K_XL / UD-Q6_K_XL of Flash-Next, Qwen3.6's UD-Q4_K_XL through the Qwen3.6 copy), under the same switches as sm_80+ (a build
         // without MMQ sets them before main: own_only_switches.hpp; a build with MMQ keeps them off unless asked).  Without these instances a Turing card ran those layers on the plain
@@ -3699,7 +3709,9 @@ bool native_supported(int gu_type, int d_type) {
     }
     if (d_type == T_IQ4_XS) {
         const DevInfo& d = dev_info();
-        if (!d.ok || !d.iq4xs_d || d.t75 || d.occ_nt > 0 || d.ws) return false;
+        // (Turing: the IQ4_XS down instance of the t75 set, behind an i-quant gate/up of the same set: the
+        // t75_pair_ok check below answers for the pair, so d.t75 no longer rejects it here)
+        if (!d.ok || !d.iq4xs_d || d.occ_nt > 0 || d.ws) return false;
     }
     // CUDA: unset, on by default on a compute capability 12.0 card with 80+ SMs (sm120_series.hpp, STRATA_SM120_PERF=0 off) for the gate/up
     // formats measured there - the IQ3_S pack's IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS layers with IQ4_NL / Q2_0 down (RTX PRO 5000:

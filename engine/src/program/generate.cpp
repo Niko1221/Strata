@@ -198,6 +198,9 @@
 #if defined(STRATA_HAVE_HY4_FLASH)
 #include "strata/hy4flash_gguf/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_XING4_0)
+#include "strata/xing4_gguf/engine.hpp"
+#endif
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
@@ -4017,7 +4020,15 @@ int main(int argc, char** argv) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
-#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
+#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35) && defined(STRATA_HAVE_XING4_0)
+            std::printf("qwen4exp qwen35moe hy_v4_flash xing4_0\n");
+#elif defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_XING4_0)
+            std::printf("qwen4exp hy_v4_flash xing4_0\n");
+#elif defined(STRATA_HAVE_QWEN35) && defined(STRATA_HAVE_XING4_0)
+            std::printf("qwen4exp qwen35moe xing4_0\n");
+#elif defined(STRATA_HAVE_XING4_0)
+            std::printf("qwen4exp xing4_0\n");
+#elif defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
             std::printf("qwen4exp qwen35moe hy_v4_flash\n");
 #elif defined(STRATA_HY4_FLASH_RUNS)
             std::printf("qwen4exp hy_v4_flash\n");
@@ -4172,6 +4183,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
                                  "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
                                  "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
+            return 2;
+        }
+#endif
+#if defined(STRATA_HAVE_XING4_0)
+        if (family == strata::ModelFamily::Xing4_0) return strata::xing4_0::run(argc, argv);
+#else
+        // Xing4.0-29B-A4B: the family and its architecture guard are in place; this build has no forward path.
+        if (family == strata::ModelFamily::Xing4_0) {
+            std::fprintf(stderr, "strata: %s is recognised and its file passes the architecture guard, but this engine build has no "
+                                 "Xing4 forward path yet. `strata --families` lists what this build runs.\n",
+                         strata::model_family_title(family));
             return 2;
         }
 #endif

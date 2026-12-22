@@ -21,6 +21,7 @@
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -420,6 +421,9 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
+    /// The start of the file's mapping.  `STRATA_GGUF_PIN=1` maps it read/write (never written) so a caller can
+    /// hand the range to cudaHostRegister and turn pageable H2D into DMA.
+    const void* mapping_base() const { return base_; }
 
     const TensorInfo* find(const std::string& name) const {
         for (const auto& t : tensors_)
@@ -495,7 +499,9 @@ private:
         struct stat st{};
         if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+        const char* pin = std::getenv("STRATA_GGUF_PIN");
+        const bool writable = pin != nullptr && *pin != '\0' && *pin != '0';
+        void* p = mmap(nullptr, size_, writable ? (PROT_READ | PROT_WRITE) : PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
@@ -1049,15 +1055,156 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+/// Xing4.0-29B-A4B (`general.architecture = "xing4_0"`): the file carries one scalar head count for every block,
+/// a standard DeepSeek MLA (q_lora_rank 768 / kv_lora_rank 512, 128+64 query key, 128 value), 64 routed experts
+/// with top-4 sigmoid gating behind two dense blocks, and four hyper-connected residual streams mixed by 20
+/// Sinkhorn rounds. Every key below is one the Xing4 forward path reads; a file that omits one is refused here
+/// rather than at the first block. This is the family's own guard, not hy4-flash's: the per-block arrays hy4
+/// reads (sliding_window_pattern, indexer.types, ple.*) do not exist in this file.
+inline std::string check_architecture_xing4_0(const GgufFile& g) {
+    const std::string pre = "xing4_0.";
+    auto integer = [&](const char* suffix, uint64_t* out = nullptr) -> std::string {
+        const MetaValue* v = g.get(pre + suffix);
+        if (!v) return "missing " + pre + suffix;
+        if (!v->is_num()) return pre + suffix + " is not a number";
+        if (out) *out = v->u;
+        return {};
+    };
+    auto real = [&](const char* suffix, double* out = nullptr) -> std::string {
+        const MetaValue* v = g.get(pre + suffix);
+        if (!v) return "missing " + pre + suffix;
+        if (!v->is_num()) return pre + suffix + " is not a number";
+        if (out) *out = v->num();
+        return {};
+    };
+
+    uint64_t blocks = 0, mtp = 0, dense = 0, heads = 0, heads_kv = 0, q_lora = 0, kv_lora = 0;
+    uint64_t key_width = 0, value_width = 0, key_mla = 0, value_mla = 0, rope_dim = 0;
+    uint64_t experts = 0, used = 0, expert_ff = 0, shared = 0, gating = 0, hc = 0, sinkhorn = 0;
+    uint64_t vocab = 0, context = 0, embd = 0, dense_ff = 0;
+    const struct {
+        const char* key;
+        uint64_t* out;
+    } required[] = {
+        {"block_count", &blocks},
+        {"nextn_predict_layers", &mtp},
+        {"leading_dense_block_count", &dense},
+        {"embedding_length", &embd},
+        {"feed_forward_length", &dense_ff},
+        {"context_length", &context},
+        {"vocab_size", &vocab},
+        {"attention.head_count", &heads},
+        {"attention.head_count_kv", &heads_kv},
+        {"attention.q_lora_rank", &q_lora},
+        {"attention.kv_lora_rank", &kv_lora},
+        {"attention.key_length", &key_width},
+        {"attention.value_length", &value_width},
+        {"attention.key_length_mla", &key_mla},
+        {"attention.value_length_mla", &value_mla},
+        {"rope.dimension_count", &rope_dim},
+        {"expert_count", &experts},
+        {"expert_used_count", &used},
+        {"expert_feed_forward_length", &expert_ff},
+        {"expert_shared_count", &shared},
+        {"expert_gating_func", &gating},
+        {"hyper_connection.count", &hc},
+        {"hyper_connection.sinkhorn_iterations", &sinkhorn},
+    };
+    for (const auto& e : required) {
+        const std::string err = integer(e.key, e.out);
+        if (!err.empty()) return err;
+    }
+    double rms_eps = 0, expert_scale = 0, hc_eps = 0, freq_base = 0;
+    // A named array, not a braced-init-list: nvcc's front end cannot deduce the range of the latter.
+    const std::pair<const char*, double*> reals[] = {
+        {"attention.layer_norm_rms_epsilon", &rms_eps},
+        {"expert_weights_scale", &expert_scale},
+        {"hyper_connection.epsilon", &hc_eps},
+        {"rope.freq_base", &freq_base},
+    };
+    for (const auto& e : reals) {
+        const std::string err = real(e.first, e.second);
+        if (!err.empty()) return err;
+    }
+    const MetaValue* norm = g.get(pre + "expert_weights_norm");
+    if (!norm) return "missing " + pre + "expert_weights_norm";
+    if (!norm->is_num()) return pre + "expert_weights_norm is not a number";
+
+    if (blocks < 2) return pre + "block_count is smaller than 2";
+    if (mtp >= blocks) return pre + "nextn_predict_layers is not smaller than block_count";
+    if (dense > blocks - mtp)
+        return pre + "leading_dense_block_count = " + std::to_string(dense) + " is larger than the trunk's " +
+               std::to_string(blocks - mtp) + " blocks";
+    if (heads == 0) return pre + "attention.head_count is zero";
+    if (heads_kv != 1)
+        return pre + "attention.head_count_kv = " + std::to_string(heads_kv) +
+               "; this family stores one shared latent key per token";
+    if (q_lora == 0 || kv_lora == 0) return pre + "attention q_lora_rank or kv_lora_rank is zero";
+    if (value_width != kv_lora)
+        return pre + "attention.value_length = " + std::to_string(value_width) + " is not kv_lora_rank (" +
+               std::to_string(kv_lora) + ")";
+    if (key_width != kv_lora + rope_dim)
+        return pre + "attention.key_length = " + std::to_string(key_width) + " is not kv_lora_rank + " +
+               "rope.dimension_count (" + std::to_string(kv_lora + rope_dim) + ")";
+    if (rope_dim == 0 || rope_dim % 2 != 0 || key_mla <= rope_dim)
+        return pre + "rope.dimension_count / attention.key_length_mla do not describe a rotated tail";
+    if (key_mla != value_mla + rope_dim)
+        return pre + "attention.key_length_mla = " + std::to_string(key_mla) + " is not value_length_mla + " +
+               "rope.dimension_count (" + std::to_string(value_mla + rope_dim) + ")";
+    if (experts == 0 || used == 0 || used > experts)
+        return pre + "expert_used_count = " + std::to_string(used) + " is not in 1..expert_count (" +
+               std::to_string(experts) + ")";
+    if (expert_ff == 0) return pre + "expert_feed_forward_length is zero";
+    if (shared != 1) return pre + "expert_shared_count = " + std::to_string(shared) + "; this engine runs one shared expert";
+    if (gating != 2) return pre + "expert_gating_func = " + std::to_string(gating) + "; this engine implements sigmoid gating";
+    if (hc != 4) return pre + "hyper_connection.count = " + std::to_string(hc) + "; this engine implements four residual streams";
+    if (sinkhorn < 1 || sinkhorn > 64)
+        return pre + "hyper_connection.sinkhorn_iterations = " + std::to_string(sinkhorn) + " is not in 1..64";
+    if (context == 0 || vocab == 0 || embd == 0 || dense_ff == 0)
+        return pre + "context_length / vocab_size / embedding_length / feed_forward_length is zero";
+    if (!(rms_eps > 0) || !(expert_scale > 0) || !(hc_eps > 0) || !(freq_base > 1))
+        return pre + "a float key is out of range (layer_norm_rms_epsilon, expert_weights_scale, hyper_connection.epsilon, rope.freq_base)";
+    if (norm->u == 0) return pre + "expert_weights_norm is false; this family normalises the routed weights";
+
+    // YaRN is part of the geometry, not an optional run-time knob: the file states the window it was trained over.
+    const MetaValue* type = g.get(pre + "rope.scaling.type");
+    if (!type) return "missing " + pre + "rope.scaling.type (this family is YaRN-scaled)";
+    if (type->type != MetaType::STRING) return pre + "rope.scaling.type is not a string";
+    if (type->s != "yarn") return pre + "rope.scaling.type = " + type->s + "; this engine implements yarn";
+    double factor = 0, beta_fast = 0, beta_slow = 0, log_mul = 0;
+    uint64_t orig = 0;
+    const std::pair<const char*, double*> yarn_reals[] = {
+        {"rope.scaling.factor", &factor},
+        {"rope.scaling.yarn_beta_fast", &beta_fast},
+        {"rope.scaling.yarn_beta_slow", &beta_slow},
+        {"rope.scaling.yarn_log_multiplier", &log_mul},
+    };
+    for (const auto& e : yarn_reals) {
+        const std::string err = real(e.first, e.second);
+        if (!err.empty()) return err;
+    }
+    const std::string orig_err = integer("rope.scaling.original_context_length", &orig);
+    if (!orig_err.empty()) return orig_err;
+    if (!(factor > 1)) return pre + "rope.scaling.factor must be above 1";
+    if (orig == 0 || orig >= context)
+        return pre + "rope.scaling.original_context_length = " + std::to_string(orig) +
+               " is not below context_length (" + std::to_string(context) + ")";
+    if (!(beta_fast > beta_slow) || !(beta_slow > 0))
+        return pre + "rope.scaling yarn beta values must satisfy 0 < beta_slow < beta_fast";
+    if (!(log_mul > 0)) return pre + "rope.scaling.yarn_log_multiplier must be above zero";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
-/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
-/// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
+/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe),
+/// hy4-flash (hy_v4_flash) and Xing4.0 (xing4_0) must carry every key their own geometry is read from.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::Xing4_0) return check_architecture_xing4_0(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

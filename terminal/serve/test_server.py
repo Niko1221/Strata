@@ -6450,6 +6450,61 @@ class SilentEngine(unittest.TestCase):
         self.later(engine, 0.5, "T 5", "DONE 1 1 1 1 length")
         self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [5])
 
+    def test_decode_silence_ends_an_engine_after_the_first_token(self):
+        from serve.server import EngineSilent
+        engine = self.bare(2.0)
+        engine.decode_silence_s = 0.3
+        engine.lines.put("T 5")
+        gen = engine.generate([1], 10, {}, threading.Event())
+        self.assertEqual(next(gen), 5)
+        t0 = time.monotonic()
+        with self.assertRaises(EngineSilent) as cm:
+            next(gen)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertIn("decode_silence_s", str(cm.exception))
+        engine.proc.kill.assert_called_once()
+
+    def test_decode_silence_does_not_count_before_the_first_token(self):
+        engine = self.bare(0)
+        engine.decode_silence_s = 0.2
+        self.later(engine, 0.4, "T 7", "DONE 1 1 1 1 length")
+        self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
+        engine.proc.kill.assert_not_called()
+
+    def test_decode_silence_is_not_refreshed_by_pp_or_stat(self):
+        from serve.server import EngineSilent
+        engine = self.bare(2.0)
+        engine.decode_silence_s = 0.6
+        engine.lines.put("T 5")
+        gen = engine.generate([1], 10, {}, threading.Event())
+        self.assertEqual(next(gen), 5)
+        stat_at = []
+
+        def feed():
+            time.sleep(0.15)
+            engine.lines.put("PP 100 100 100 100.0")
+            time.sleep(0.2)
+            stat_at.append(time.monotonic())
+            engine.lines.put("STAT prefetch_hit=0.0")
+
+        threading.Thread(target=feed, daemon=True).start()
+        with self.assertRaises(EngineSilent):
+            for _ in range(10):
+                next(gen)
+        self.assertTrue(stat_at)
+        self.assertLess(time.monotonic() - stat_at[0], 0.45)
+        engine.proc.kill.assert_called_once()
+
+    def test_decode_silence_zero_keeps_the_old_wait(self):
+        engine = self.bare(0)
+        engine.decode_silence_s = 0
+        engine.lines.put("T 5")
+        gen = engine.generate([1], 10, {}, threading.Event())
+        self.assertEqual(next(gen), 5)
+        self.later(engine, 0.3, "T 6", "DONE 2 1 1 1 length")
+        self.assertEqual(list(gen), [6])
+        engine.proc.kill.assert_not_called()
+
     def test_config(self):
         from serve.server import ENGINE_SILENCE_S, engine_silence_s
         self.assertEqual(engine_silence_s({}), ENGINE_SILENCE_S)
@@ -6458,6 +6513,15 @@ class SilentEngine(unittest.TestCase):
         for bad in (-1, "300", True):
             with self.assertRaises(ValueError):
                 engine_silence_s({"engine_silence_s": bad})
+
+    def test_decode_config(self):
+        from serve.server import DECODE_SILENCE_S, decode_silence_s
+        self.assertEqual(decode_silence_s({}), DECODE_SILENCE_S)
+        self.assertEqual(decode_silence_s({"decode_silence_s": 0}), 0.0)
+        self.assertEqual(decode_silence_s({"decode_silence_s": 45}), 45.0)
+        for bad in (-1, "45", True):
+            with self.assertRaises(ValueError):
+                decode_silence_s({"decode_silence_s": bad})
 
 
 FAKE_LOST_STEP = '''import pathlib, sys, time

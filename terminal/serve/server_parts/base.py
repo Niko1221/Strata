@@ -162,6 +162,50 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+ANSWER_CHECK_EVERY = 32          # output tokens between looks at the answer for a short degenerate run
+
+
+ANSWER_TAIL_CHARS = 4096         # the answer's tail the line/marker counts look at
+
+
+ANSWER_REPEAT_LIMIT = 8          # the same short line, or tool-call markers, this many times is a loop
+
+
+ANSWER_TAIL_WINDOW = 512         # chars at the end checked for a short repeated period
+
+
+ANSWER_TAIL_PERIOD = 128         # a period at most this long in that window is a repeated phrase
+
+
+_ANSWER_TOOL_MARK = re.compile(r"<[|｜]\s*(?:DSML[|｜]?\s*)?tool_calls?", re.I)
+
+
+_ANSWER_DSML = re.compile(r"<[|｜]\s*DSML", re.I)
+
+
+def answer_loop_reason(text):
+    """Why the answer's tail is a degenerate loop, or None.  A model can leave its reasoning and then fill the
+    answer with a tool-call spelling this model does not use (`<｜tool_calls>` with a full-width bar), repeat one
+    short line, or repeat one short phrase.  The word-passage detector needs 2,000 words and hundreds of tokens;
+    these are short enough to catch in a few dozen tokens.  Only the tail is kept, so a long valid answer costs the
+    same as a short one."""
+    tail = (text or "")[-ANSWER_TAIL_CHARS:]
+    if len(_ANSWER_DSML.findall(tail)) >= 4:
+        return "DSML tool-call markers"
+    if len(_ANSWER_TOOL_MARK.findall(tail.lower())) >= ANSWER_REPEAT_LIMIT:
+        return "tool-call markers"
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    if lines:
+        line, count = collections.Counter(lines).most_common(1)[0]
+        if count >= ANSWER_REPEAT_LIMIT and len(line) >= 4:
+            return f"one line repeated {count} times"
+    window = tail[-ANSWER_TAIL_WINDOW:]
+    if len(window) == ANSWER_TAIL_WINDOW and any(
+            window[p:] == window[:-p] for p in range(1, ANSWER_TAIL_PERIOD + 1)):
+        return "a short phrase repeated"
+    return None
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 
@@ -250,6 +294,9 @@ RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean s
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
 # the next request starts it again.  The config's "engine_silence_s" sets it (0: wait forever, as before).
 ENGINE_SILENCE_S = 300.0
+# Opt-in decode watchdog: after the first token, this many seconds without a new token ends the engine.  The config's
+# "decode_silence_s" sets it; 0 (the default) keeps the old deadline and changes nothing.
+DECODE_SILENCE_S = 0.0
 
 
 # Disk sessions: the longest allowance an engine may announce (`SWAIT <phase> <s>`) for one step that blocks in a

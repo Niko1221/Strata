@@ -19,7 +19,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
 
-from serve.server_parts.base import ENGINE_SILENCE_S
+from serve.server_parts.base import DECODE_SILENCE_S, ENGINE_SILENCE_S
 
 
 class Engine(Protocol):
@@ -752,6 +752,17 @@ def engine_silence_s(cfg: dict) -> float:
         return ENGINE_SILENCE_S
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
+    return float(v)
+
+
+def decode_silence_s(cfg: dict) -> float:
+    """The config's "decode_silence_s": seconds without a new token after the first one before the engine is ended.
+    0 (the default) disables it and keeps the old engine_silence_s behaviour.  ValueError for anything but >= 0."""
+    v = cfg.get("decode_silence_s")
+    if v is None:
+        return DECODE_SILENCE_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"decode_silence_s" must be a number of seconds >= 0 (0 = off), not {v!r}')
     return float(v)
 
 

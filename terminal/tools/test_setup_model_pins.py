@@ -254,6 +254,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'return f"https://huggingface.co/{repo}/resolve/{revision}"',   # inkling_family.hf_base (0.2.23): the pinned-commit addresses of the Inkling downloads, only setup.py opens them (behind acquisition.require)
                     'DFLASH2_URL = f"https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/{DFLASH2_COMMIT}/model.safetensors"',   # inkling_family.py: the pinned DFlash 2 file, only setup.py opens it (behind acquisition.require)
                     'MTP_BASE = f"https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/{MTP_COMMIT}"',   # inkling_family.py: the pinned drafter source, only setup.py opens it (behind acquisition.require)  # inkling_family.py comment (nothing opens it)
+                    'LICENSE = "XingChen AGI\'s model licence: https://huggingface.co/XingChen-AGI/Xing4.0-29B-A4B"',   # xing4_family.py: the licence link setup shows (nothing opens it)
                     '"""True when `hostname` is Hugging Face (huggingface.co / hf.co) or the configured HF_ENDPOINT host."""',  # transfer.py _hf_host() host check for HF_TOKEN scoping (opens nothing)
                     'if h == "huggingface.co" or h.endswith(".huggingface.co") or h == "hf.co" or h.endswith(".hf.co"):',
                     'ep = (env.get("HF_ENDPOINT") or "").strip()',

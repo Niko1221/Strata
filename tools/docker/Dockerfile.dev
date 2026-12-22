@@ -1,0 +1,43 @@
+# Strata source-development image: CUDA 12.9 + the compilers and Python packages the engine tests need.
+#
+# This is NOT the runtime image and NOT the source-release image: it mounts the checkout from the host, so a rebuild
+# needs no image rebuild, and it leaves the `strata` runtime container untouched.  tools/docker/dev.sh wraps build/run.
+#
+#   tools/docker/dev.sh build
+#   tools/docker/dev.sh run
+#   tools/docker/dev.sh shell
+#
+# CUDA 12.9 is the last CUDA 12 line and the repo's documented source-build pairing for driver 575+:
+# tools/docker/Dockerfile.src shows nvidia/cuda:12.9.2-devel-ubuntu24.04 with the sm_75 arch list used below.
+ARG CUDA_IMAGE=nvidia/cuda:12.9.2-devel-ubuntu24.04
+FROM ${CUDA_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    CUDAARCHS=75 \
+    CUDA_CACHE_PATH=/tmp/cuda-cache \
+    PATH=/venv/bin:$PATH \
+    HOME=/tmp
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        build-essential git curl ca-certificates \
+        python3 python3-venv python3-dev \
+        libgomp1 libatomic1 pkg-config unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+# The Python side of tools/check: pytest plus the Terminal's runtime imports.  The engine tests themselves are C++.
+RUN python3 -m venv /venv \
+ && /venv/bin/pip install --no-cache-dir --upgrade pip \
+ && /venv/bin/pip install --no-cache-dir \
+        cmake==4.4.3 ninja==1.13.2 \
+        "numpy==2.5.3; python_version >= '3.12'" \
+        "numpy==2.4.6; python_version == '3.11'" \
+        "numpy==2.2.6; python_version < '3.11'" \
+        jinja2==3.1.6 regex==2026.9.10 pyyaml==6.0.3 tqdm==4.70.1 \
+        requests==2.34.2 psutil==7.2.2 pillow zstandard pytest textual==8.2.8 \
+ && find /venv -name __pycache__ -prune -exec rm -rf {} +
+
+WORKDIR /work/Strata
+CMD ["sleep", "infinity"]

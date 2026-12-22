@@ -48,6 +48,7 @@ struct RopeKernelArgs {
     float corr_high = 0.0f;
     float ext_factor = 0.0f;
     float attn_factor = 1.0f;
+    int magnitude = 1;   ///< 1 = the YaRN mscale rides on cos/sin, 0 = the model applies it elsewhere
 };
 
 /// The one rope configuration, as the CLI flag family and the (future) GGUF rope keys resolve to.
@@ -65,6 +66,12 @@ struct RopeScaling {
     double attn_factor = 1.0;  ///< `--yarn-attn-factor`: extra magnitude scale
     double beta_fast = 32.0;   ///< `--yarn-beta-fast`
     double beta_slow = 1.0;    ///< `--yarn-beta-slow`
+    /// Hugging Face's mscale_all_dim splits the magnitude: its yarn init returns
+    /// mscale(factor, mscale)/mscale(factor, mscale_all_dim) for cos/sin and the model multiplies the attention
+    /// score by mscale(factor, mscale_all_dim)^2. With both knobs set to 1 that means cos/sin carry NO magnitude
+    /// and the score carries factor^2. llama.cpp's default is the opposite split (magnitude in cos/sin). A
+    /// checkpoint converted from HF and compared against HF must take this false.
+    bool mscale_in_rope = true;
 
     /// The angle shrink: 1 means "the trained angles", 1/factor squeezes `factor` positions into the trained range.
     double freq_scale() const { return yarn::freq_scale(type, freq_scale_in, factor); }
@@ -91,6 +98,7 @@ struct RopeScaling {
         a.corr_high = (float) cd[1];
         a.ext_factor = (float) ext_factor;
         a.attn_factor = (float) attn_factor;
+        a.magnitude = mscale_in_rope ? 1 : 0;
         return a;
     }
 };
@@ -104,8 +112,10 @@ STRATA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pa
 /// Takes `theta_extrap` - the position times that pair's trained `inv_freq` - and returns cos and sin of the angle to rotate by, with the
 /// magnitude correction folded in.  `mscale_in` must be `attn_factor` (the log term is applied inside, where it is per-pair constant).
 STRATA_ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                                                     float mscale_in, int pair, float& cos_out, float& sin_out) {
-    yarn::scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale_in, pair, cos_out, sin_out);
+                                                     float mscale_in, int pair, float& cos_out, float& sin_out,
+                                                     bool apply_magnitude = true) {
+    yarn::scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale_in, pair, cos_out, sin_out,
+                       apply_magnitude);
 }
 
 /// The ONE validity rule for a resolved configuration, shared by the engine's startup check and every rotation

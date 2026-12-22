@@ -870,7 +870,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
+from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update, xing4_family  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -8494,7 +8494,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     tag = cfg_path.stem[len("strata-"):]
     if custom_models.is_custom_cfg(cfg):               # a custom build is read as the published size it is run as (base_family, base_model), whatever its own tag says
         tag = custom_models.FAMILY_TAGS.get(cfg["base_family"], "") + str(cfg.get("base_model") or "")
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}
     own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
@@ -8534,7 +8534,8 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(QWEN4_FAMILIES)
+    skip = (set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES)
+            | set(QWEN4_FAMILIES) | set(XING4_FAMILIES))
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -11171,6 +11172,192 @@ LING32_FAMILIES = {
         "models": {ling32_family.BUILD: {"about": ling32_family.BUILD_ABOUT[ling32_family.BUILD], "ram_gb": 16}},
     }
 }
+
+
+# XingChen Xing4.0-29B-A4B (29B-A4B): the official GGUF file, read by Strata's own Xing4 forward path (engine/src/xing4_gguf,
+# built into the NVIDIA CUDA engine with -DSTRATA_HAVE_XING4_0).  No separate engine program and no prepared pack: the engine
+# opens the GGUF itself; the tokenizer is written beside the run config by tools/strata_tokenizer.py.
+XING4_FAMILIES = {
+    xing4_family.FAMILY: {
+        "title": xing4_family.TITLE, "by": xing4_family.BY, "tag": xing4_family.TAG, "name": xing4_family.FAMILY,
+        "arch": xing4_family.ARCH, "xing4": True, "vision": False,
+        "about": "a 29B mixture of experts with 4B active (standard MLA attention, a top-4 sigmoid router behind two dense blocks and Sinkhorn mHC); "
+                 "the official GGUF files are read directly, the experts stream from the card, RAM or the SSD",
+        "license": xing4_family.LICENSE,
+        "models": {xing4_family.BUILD: {"about": "6-bit, the build this port was checked against", "ram_gb": 32}},
+        "engine": (0, 1, 81),
+    }
+}
+
+
+def xing4_folder(a) -> Path:
+    """Where the Xing4 files live: --gguf-dir (the person's own folder or file), else <models>/xing4-29b-a4b."""
+    if getattr(a, "gguf_dir", None):
+        p = Path(a.gguf_dir)
+        return p.parent if p.is_file() else p
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / xing4_family.FAMILY
+
+
+def xing4_offered(a=None) -> bool:
+    """Is Xing4.0-29B-A4B in the menu: the family is released (data/xing4-sources.json), a source is configured
+    (STRATA_XING4_SOURCE), or its file is already in the model folder.  Until the owner releases it, naming
+    --family xing4-29b-a4b still sets it up (a development build, or a person's own file)."""
+    try:
+        if xing4_family.released() or xing4_family.sources():
+            return True
+        return bool(a is not None and xing4_family.local_files(xing4_folder(a)))
+    except Exception:                                  # noqa: BLE001 - the menu never fails on this
+        return False
+
+
+def xing4_fetch(a, name: str, folder: Path, own: bool) -> Path:
+    """One file of the official Xing4 repository in `folder`, whole and checked (size and SHA-256 pinned in
+    xing4_family.FILES): there already, or downloaded.  A folder the person owns (--gguf-dir) is never written to."""
+    dst = folder / name
+    size, sha = xing4_family.FILES[name]
+    if own:
+        if not dst.is_file():
+            fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
+        have = dst.stat().st_size
+        if have != size:
+            warn(f"{name} is {have:,} bytes; the published file is {size:,}. It is used as it is; check a few answers before you rely on it")
+        else:
+            ok(f"{name} found")
+        return dst
+    if dst.is_file() and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists():
+        ok(f"{name} already downloaded")
+        return dst
+    url = xing4_family.url_of(name)
+    if not url:
+        fail(f"no download source for {name} is configured",
+             f"set STRATA_XING4_SOURCE to the repository URL, or put {name} in {folder} and pass --gguf-dir")
+    download(url, dst, name)
+    verify_sha256(dst, size, sha)
+    return dst
+
+
+def xing4_tokenizer_dir(model: Path, pack: Path) -> Path | None:
+    """The tokenizer directory serve reads (vocab.json, scores.json, token_type.json, tokenizer.json), written from
+    the model file's SentencePiece vocabulary (tools/strata_tokenizer.py).  None when it cannot be written yet."""
+    out = Path(pack) / "tokenizer"
+    if (out / "vocab.json").is_file() and (out / "scores.json").is_file():
+        return out
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import strata_tokenizer
+        strata_tokenizer.extract(model, Path(pack))
+        return out if (out / "vocab.json").is_file() else None
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return None
+
+
+def install_xing4_29b(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Xing4.0-29B-A4B (XING4_FAMILIES): the one official build, the context, the NVIDIA engine that
+    carries the Xing4 forward path, the model file (pinned size and SHA-256, or the person's own), the SentencePiece
+    tokenizer written from it, the config and the start script.  The engine places the experts itself."""
+    fam = XING4_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    model = a.model or xing4_family.BUILD
+    if model != xing4_family.BUILD:
+        fail(f"{fam['title']} has no {model} model file in this release", "choose: " + xing4_family.BUILD)
+    ok(f"size: {model}")
+    if sys.platform == "darwin" or hip or amd or getattr(a, "backend", None) == "sycl" or not gpu or not float(gpu.get("vram_gb") or 0):
+        fail("Xing4.0-29B-A4B runs in the NVIDIA (CUDA) engine only in this release", "use a PC with an NVIDIA card, or another model")
+    vision = False                                     # this port does not read pictures; there is no Vision shard
+    ctx = a.context or xing4_family.DEFAULT_CONTEXT
+    if not a.context:
+        ctxs = xing4_family.CONTEXTS
+        say()
+        say(f"  Context length = how much text the model can see at once ({xing4_family.DEFAULT_CONTEXT} tokens by default; the cache is small, about 26 KiB a token).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c} tokens" + ("   (recommended)" if c == xing4_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(xing4_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    if ctx > xing4_family.MAX_CONTEXT:
+        warn(f"{ctx} tokens is beyond the {xing4_family.MAX_CONTEXT} the model was trained for")
+    ok(f"context: {ctx} tokens")
+    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} does not use them")
+    folder = xing4_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    local = Path(a.gguf_dir) if own and Path(a.gguf_dir).is_file() else None
+    if local is not None and local.name not in xing4_family.FILES:
+        warn(f"{local.name} is used as it is: its name is not the published one, so its size is not checked against the pinned file")
+    files = xing4_family.files_of(model)
+    left = 0.0
+    if not own:
+        for n in files:
+            p = folder / n
+            if not (p.is_file() and p.stat().st_size == xing4_family.size_of(n) and not p.with_name(p.name + ".part").exists()):
+                part = p.with_name(p.name + ".part")
+                left += (xing4_family.size_of(n) - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    free = free_gb(folder)
+    if left and free is not None and free < left + 1:
+        warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+    if not own:
+        ok(f"download: {left:.0f} GB in {folder}")
+    else:
+        ok(f"files: {folder}")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Strata engine (it carries the Xing4 forward path)")
+    SHAPE_ENGINE.clear()
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    if meta.get("component") == "missing":
+        fail("no Strata engine is installed yet", "update the engine (the app: Settings, Engine; the Terminal: strata update), then set this model up again")
+    engine_program = Path(eng) / EXE
+    if not xing4_family.engine_has_xing4(engine_program):
+        fail(f"this engine build has no Xing4 forward path ({engine_program})",
+             "install an engine built with Xing4 (a CUDA engine of this release), or build one from the source checkout")
+    ok(f"engine: {engine_program}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    paths = {local.name: local} if local is not None else {n: xing4_fetch(a, n, folder, own) for n in files}
+    first = local if local is not None else paths[files[0]]
+    ok(f"model file: {first}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tag = run_tag(a, family, fam, model)
+    pack = data / "packs" / tag.lower()
+    tokdir = xing4_tokenizer_dir(first, pack)
+    if tokdir is None:
+        fail("the tokenizer could not be written from the model file", "check that the file is the official GGUF, then set this model up again")
+    ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    args = ["--native", str(first), "--context", str(ctx), "--chunk", str(xing4_family.DEFAULT_CHUNK)]
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
+           "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off"}
+    if hip:
+        cfg["backend"] = "hip"
+    elif int((gpu or {}).get("count") or 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = int(gpu.get("index") or 0)
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
 
 
 def ling32_folder(a) -> Path:
@@ -15746,26 +15933,29 @@ def main() -> int:
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
-    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
+    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask \
+            and _peek("--family") not in XING4_FAMILIES:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(QWEN4_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(QWEN4_FAMILIES) + list(XING4_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), ornith = Ornith-1.5-35B-A3B (the same engine path; Q4_K_M / Q5_K_M / Q6_K / Q8_0), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
-                         "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking)")
+                         "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
+                         "xing4-29b-a4b = XingChen Xing4.0-29B-A4B (Q6_K; the official GGUF, NVIDIA CUDA)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
+                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in XING4_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15995,8 +16185,8 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES and a.family not in XING4_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
         path = download_source.save(source_home(), a.set_source)
@@ -16023,6 +16213,8 @@ def main() -> int:
             return mac_ling32_setup(a)
         if a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS):
             return mac_qwen4_setup(a)
+        if a.family in XING4_FAMILIES:
+            fail("Xing4.0-29B-A4B has no Mac (Metal) engine: it runs in the NVIDIA (CUDA) engine only in this release", "use a PC with an NVIDIA card, or another model")
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
             return mac_control_setup(a)
     if a.family in LING32_FAMILIES and a.backend in (None, "sycl"):       # Ling on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
@@ -16034,6 +16226,8 @@ def main() -> int:
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             a.backend = "sycl"
             return intel_control_setup(a)
+    if a.family in XING4_FAMILIES and a.backend == "sycl":
+        fail("Xing4.0-29B-A4B has no Intel (SYCL) engine: it runs in the NVIDIA (CUDA) engine only in this release", "use a PC with an NVIDIA card, or another model")
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)
@@ -16072,7 +16266,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -16418,9 +16612,10 @@ def main() -> int:
                 *(f for f in HY4_FAMILIES if hy4_offered(a)),
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
                 *(f for f in LING32_FAMILIES if ling32_offered(a)),
-                *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
+                *(f for f in QWEN4_FAMILIES if qwen4_offered(a)),
+                *(f for f in XING4_FAMILIES if xing4_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **XING4_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -16440,6 +16635,8 @@ def main() -> int:
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
         return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in XING4_FAMILIES:                       # Xing4.0-29B-A4B: the official GGUF, read by the CUDA engine's own Xing4 forward path
+        return install_xing4_29b(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

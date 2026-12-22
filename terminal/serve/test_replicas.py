@@ -87,6 +87,12 @@ class FakeEngine:
 
 
 class RouteChoice(unittest.TestCase):
+    def test_watchdog_settings_reach_every_replica(self):
+        a, b = FakeEngine(), FakeEngine()
+        e = ReplicaEngine([a, b])
+        e.decode_silence_s = 12.0
+        self.assertEqual((a.decode_silence_s, b.decode_silence_s), (12.0, 12.0))
+
     def test_least_loaded_then_affinity(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
         picks = [e.route([i] * 100) for i in range(4)]             # nothing cached: spread

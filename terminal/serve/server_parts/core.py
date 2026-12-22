@@ -20,6 +20,10 @@ class Detokenizer:
     def __init__(self, tok):
         self.tok, self.ids, self.sent = tok, [], 0
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        # SentencePiece: the first `▁` of each ordinary stretch is the normalizer's dummy prefix, not a space.
+        # Only this tokenizer sets the flag; every other one keeps the byte-for-byte path below.
+        self.spm = bool(getattr(tok, "spm_dummy_prefix", False))
+        self.segment_start = self.spm
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
@@ -29,7 +33,12 @@ class Detokenizer:
 
     def push(self, t: int) -> str:
         if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
+            raw = self.tok.token_bytes(t)
+            if self.segment_start and raw.startswith(b" "):
+                raw = raw[1:]
+            if self.spm:
+                self.segment_start = bool(getattr(self.tok, "is_control_id", lambda _i: False)(t))
+            return self.inc.decode(raw)
         self.ids.append(t)
         text = self.tok.decode(self.ids)
         if text.endswith("�"):

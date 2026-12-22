@@ -279,15 +279,23 @@ class Tokenizer:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         from gguf_reader import GGUFFile
         md = GGUFFile(pathlib.Path(path)).metadata
-        need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
-        missing = [k for k in need if k not in md]
-        if missing:
-            raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
+        if "tokenizer.ggml.tokens" not in md:
+            raise ValueError("GGUF is missing tokenizer.ggml.tokens; it does not carry a tokenizer")
         model = md.get("tokenizer.ggml.model")
-        if model != "gpt2":
-            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        if model == "llama":
+            # SentencePiece: pieces + scores + types, no merges (see SentencePieceTokenizer).
+            if "tokenizer.ggml.scores" not in md:
+                raise ValueError("GGUF says model 'llama' but has no tokenizer.ggml.scores")
+            return SentencePieceTokenizer(list(md["tokenizer.ggml.tokens"]),
+                                           list(md["tokenizer.ggml.scores"]),
+                                           list(md.get("tokenizer.ggml.token_type") or []) or None,
+                                           special)
+        if "tokenizer.ggml.merges" not in md:
+            raise ValueError("GGUF is missing tokenizer.ggml.merges; it does not carry a byte-level tokenizer")
+        if model != "gpt2":
+            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
@@ -520,6 +528,230 @@ class Tokenizer:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
 
 
+class SentencePieceTokenizer(Tokenizer):
+    """The other kind of tokenizer in a GGUF: `tokenizer.ggml.model` = `llama`, i.e. SentencePiece BPE.
+
+    WHY A SECOND CLASS.  The byte-level tokenizer above maps every byte to a printable character and merges by
+    rank; SentencePiece keeps the text as UTF-8, marks word starts with `▁`, and merges by the PIECE SCORE that
+    was learned with the model.  Those are different algorithms, and running one vocabulary through the other
+    produces plausible ids that the model was never trained on.  Xing4.0-29B-A4B ships SentencePiece
+    (`tokenizer.model`, model_type = BPE) and the official GGUF carries its pieces, scores and types; the
+    prototype in `engine/tests/xing4_gguf/spm_proto.py` reproduces the reference `sentencepiece` encoder on
+    30 hand-written strings and 2000 random ones before this class was written.
+
+    USER_DEFINED PIECES ARE FROZEN, NOT SPLIT.  SentencePiece marks single digits, `_`, `\\n`, `\\t`, runs of
+    underscores and `<reserve*>` as type 4; they are kept as single symbols before merging (the official GGUF
+    downgrades them to type 1, which does not change ordinary text because no learned piece would merge across
+    them).  They are handled inside `_encode_plain`, NOT by the special-token regex: splitting text at every
+    digit would give each fragment its own `▁` dummy prefix.
+
+    CONTROL PIECES (`<_start>`, `<_user>`, ` think`, `<tool_call>`, ...) keep the same contract as the byte
+    tokenizer: matched only when `parse_special` is set.  The HF wrapper splits on them unconditionally, but
+    its `_tokenize` is the SentencePiece encoder, and `sp.encode(text)` by default does not parse them; the
+    serve path renders chat prompts and asks for `parse_special=True` explicitly.
+    """
+
+    #: The streaming detokenizer's hook: each ordinary stretch starts with a dummy `▁`, not a real space.
+    spm_dummy_prefix = True
+
+    def __init__(self, tokens: list[str], scores: list[float], token_types: list[int] | None = None,
+                 special_ids: dict[str, int] | None = None):
+        self.tokens = tokens
+        self.pre = "spm"
+        self.token_types = token_types
+        self.scores = [float(x) for x in scores]
+        if len(self.scores) != len(tokens):
+            raise ValueError("SentencePiece vocabulary has %d pieces but %d scores"
+                             % (len(tokens), len(self.scores)))
+        self.special_ids = dict(special_ids or {})
+        for name in ("bos", "eos", "unk", "padding"):
+            value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
+            if value is not None:
+                self.special_ids.setdefault(name, int(value))
+        self.ids = {t: i for i, t in enumerate(tokens)}
+        if len(self.ids) != len(tokens):
+            raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
+                             % (len(tokens), len(self.ids)))
+        types = list(token_types or [])
+        if types and len(types) != len(tokens):
+            raise ValueError("SentencePiece vocabulary has %d pieces but %d token types" % (len(tokens), len(types)))
+        if not types:
+            types = [1] * len(tokens)
+        self.token_types = types
+        self.unk_id = int(self.special_ids.get("tokenizer.ggml.unk_token_id", self.ids.get("<_unk>", 0)))
+        # HF/SentencePiece type 4: kept whole before any merge (see the class note).
+        self.user_defined = {tokens[i] for i, ty in enumerate(types) if ty == 4}
+        self.max_user_len = max((len(t) for t in self.user_defined), default=0)
+        # type 6: the `<0xXX>` byte-fallback pieces, used for characters the vocabulary does not cover.
+        self.byte_ids: dict[int, int] = {}
+        for i, t in enumerate(tokens):
+            if types[i] == 6 or (len(t) == 6 and t.startswith("<0x") and t.endswith(">")):
+                try:
+                    value = int(t[3:5], 16)
+                except ValueError:
+                    continue
+                self.byte_ids.setdefault(value, i)
+        # type 3 CONTROL: `<|...|>`-style literals, matched only when parse_special is set.
+        self.special_tokens = {tokens[i]: i for i, ty in enumerate(types) if ty == 3}
+        self.control_tokens = list(self.special_tokens)
+        # Unlike the byte tokenizer there is no always-matched (type 4) literal set: type 4 is frozen in
+        # _encode_plain, so it must not become a split boundary with its own dummy `▁`.
+        self._always_re = None
+        self._special_re = self._alt(list(self.special_tokens))
+        self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._piece_ids: dict[str, list[int]] = {}
+        self._piece_bytes: dict[int, bytes] = {}
+        self.nfc = False
+
+    # ------------------------------------------------------------------ encoding
+    @staticmethod
+    def _normalize(text: str) -> str:
+        """The reference model's normalizer: identity + add_dummy_prefix + escape_whitespaces, and
+        remove_extra_whitespaces = false.  Only U+0020 becomes `▁`; newlines and tabs stay themselves
+        (checked against the oracle on 2000 random strings)."""
+        if not text:
+            return ""
+        return "▁" + text.replace(" ", "▁")
+
+    def _symbols(self, text: str):
+        """One symbol per UTF-8 character, except a USER_DEFINED piece taken whole (the longest at each position)."""
+        out: list[list] = []
+        user, max_len = self.user_defined, self.max_user_len
+        i, n = 0, len(text)
+        while i < n:
+            best = None
+            if max_len:
+                for length in range(min(max_len, n - i), 0, -1):
+                    candidate = text[i:i + length]
+                    if candidate in user:
+                        best = candidate
+                        break
+            if best is not None:
+                out.append([best, True])
+                i += len(best)
+            else:
+                out.append([text[i], False])
+                i += 1
+        return out
+
+    def _bpe(self, text: str) -> list[str]:
+        """Merge by highest piece score, leftmost first on a tie; frozen and unknown pairs are not merged.
+
+        The heap stores the two piece STRINGS it was pushed with, because a neighbour's merge can replace one of
+        them while the entry is still in the heap; comparing against the current symbols skips those stale entries
+        (the same staleness rule as the byte tokenizer's `_bpe_heap`).
+        """
+        import heapq
+        syms = self._symbols(text)
+        n = len(syms)
+        if n == 0:
+            return []
+        nxt = list(range(1, n)) + [-1]
+        prv = list(range(-1, n - 1))
+        alive = [True] * n
+        heap: list[tuple] = []
+        ids_get, scores, unk = self.ids.get, self.scores, self.unk_id
+
+        def push(left: int, right: int) -> None:
+            if left < 0 or right < 0 or syms[left][1] or syms[right][1]:
+                return
+            piece = syms[left][0] + syms[right][0]
+            i = ids_get(piece)
+            if i is None or i == unk:
+                return
+            heapq.heappush(heap, (-scores[i], left, right, syms[left][0], syms[right][0]))
+
+        for i in range(n - 1):
+            push(i, i + 1)
+        while heap:
+            _, left, right, lp, rp = heapq.heappop(heap)
+            if (not alive[left] or not alive[right] or nxt[left] != right or prv[right] != left
+                    or syms[left][0] != lp or syms[right][0] != rp):
+                continue
+            piece = syms[left][0] + syms[right][0]
+            if piece not in self.ids:
+                continue
+            syms[left][0] = piece
+            alive[right] = False
+            nxt[left] = nxt[right]
+            if nxt[right] >= 0:
+                prv[nxt[right]] = left
+            push(prv[left], left)
+            push(left, nxt[left])
+        return [s[0] for s, live in zip(syms, alive) if live]
+
+    def _spm_ids(self, text: str) -> list[int]:
+        out: list[int] = []
+        ids_get, byte_ids = self.ids.get, self.byte_ids
+        for piece in self._bpe(text):
+            i = ids_get(piece)
+            if i is not None:
+                out.append(i)
+                continue
+            for b in piece.encode("utf-8"):
+                j = byte_ids.get(b)
+                if j is None:
+                    raise KeyError("SentencePiece byte fallback has no <0x%02X> piece" % b)
+                out.append(j)
+        return out
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        cache = self._piece_ids
+        got = cache.get(text)
+        if got is None:
+            got = self._spm_ids(self._normalize(text))
+            if len(text) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
+                cache[text] = got
+        return list(got)
+
+    # ------------------------------------------------------------------ decoding
+    def token_bytes(self, i: int) -> bytes:
+        """The bytes of one piece: `▁` is a space (the caller drops the dummy one), a byte piece is its byte."""
+        cache = self._piece_bytes
+        b = cache.get(i)
+        if b is not None:
+            return b
+        if i < 0 or i >= len(self.tokens):
+            raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
+        piece = self.tokens[i]
+        if self.token_types[i] == 6 and len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+            b = bytes([int(piece[3:5], 16)])
+        else:
+            b = piece.replace("▁", " ").encode("utf-8")
+        cache[i] = b
+        return b
+
+    def is_control_id(self, i: int) -> bool:
+        """A CONTROL piece starts a new ordinary stretch (the next one's first `▁` is a dummy)."""
+        return 0 <= i < len(self.token_types) and self.token_types[i] == 3
+
+    def _decode_run(self, ids: list[int], errors: str) -> str:
+        """A stretch between CONTROL pieces: the run's first `▁` is the dummy prefix, so drop its one space."""
+        dummy = bool(ids) and self.tokens[ids[0]].startswith("▁")
+        text = b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+        if dummy and text.startswith(" "):
+            text = text[1:]
+        return text
+
+    def decode(self, ids: list[int], errors: str = "replace") -> str:
+        """SentencePiece decode: strip one dummy `▁` at the start of every ordinary stretch, keep CONTROL
+        literals as themselves (the byte tokenizer's decode contract), and join byte pieces before UTF-8 decode."""
+        out: list[str] = []
+        run: list[int] = []
+        for i in ids:
+            if self.token_types[i] == 3:
+                if run:
+                    out.append(self._decode_run(run, errors))
+                    run = []
+                out.append(self.tokens[i])
+            else:
+                run.append(i)
+        if run:
+            out.append(self._decode_run(run, errors))
+        return "".join(out)
+
 # ------------------------------------------------------------------ incremental prompts (#567)
 def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
@@ -631,6 +863,30 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
+    if isinstance(tk, SentencePieceTokenizer):
+        # A SentencePiece pack carries pieces + scores + types; there is no merge list.  The reader picks
+        # SentencePieceTokenizer from `model` (see the serve loader), not by guessing from the files.
+        cfg = {
+            "model": "spm",
+            "pre": "spm",
+            "vocab_size": len(tk.tokens),
+            "n_merges": 0,
+            "special_ids": tk.special_ids,
+            # tokenizer_config.json: add_bos_token = false (the chat template starts with `<_system>`).
+            "add_bos_token": False,
+            "spm": {"add_dummy_prefix": True, "escape_whitespaces": True,
+                    "remove_extra_whitespaces": False, "normalizer": "identity"},
+        }
+        (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
+        (out / "scores.json").write_text(json.dumps(tk.scores), encoding="utf-8")
+        (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
+        (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        from gguf_reader import GGUFFile
+        tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
+        if tpl:
+            (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
+        return cfg
     is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
     cfg = {
         "model": "gpt2",
@@ -696,8 +952,12 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
     args = ap.parse_args()
     cfg = extract(args.gguf, args.out)
-    print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
-          % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
+    if cfg["model"] == "spm":
+        print("tokenizer/: SentencePiece, vocab %d, pre %s, specials %s"
+              % (cfg["vocab_size"], cfg["pre"], cfg["special_ids"]))
+    else:
+        print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
+              % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
     if args.check:
         tk = Tokenizer.from_gguf(args.gguf)
         corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",

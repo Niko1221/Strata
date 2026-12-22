@@ -1,8 +1,9 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
+from serve.frontend import Xing4OutputParser
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          reasoning_repeat_coverage, focused_recovery_prompt, answer_loop_reason)
 
 
 class Tokenizer(ByteTokenizer):
@@ -219,6 +220,61 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def test_answer_loop_guard_catches_fullwidth_tool_markers(self):
+        """The model may leave thinking and then write a tool-call spelling this model does not use."""
+        text = "Checking.\n" + "<｜tool_calls>\n" * 20
+        self.assertEqual(answer_loop_reason(text), "tool-call markers")
+        self.assertIsNone(answer_loop_reason("A normal answer with one <tool_call> example."))
+
+    def test_answer_loop_guard_catches_one_repeated_line(self):
+        self.assertEqual(answer_loop_reason("Intro\n" + "same line\n" * 10), "one line repeated 10 times")
+
+    def test_answer_loop_guard_catches_one_repeated_phrase(self):
+        self.assertEqual(answer_loop_reason("Intro. " + "let me verify that again " * 40), "a short phrase repeated")
+
+    def test_answer_loop_guard_catches_dsml_markers(self):
+        self.assertEqual(answer_loop_reason("x " + "<｜DSML｜tool_calls>" * 4), "DSML tool-call markers")
+
+    def test_answer_repeat_guard_ends_the_content_early(self):
+        engine = RecordingEngine(self.tok, ["Intro\n" + "<｜tool_calls>\n" * 20])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        events = list(service.run(self.ids, False, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 2000)
+        self.assertEqual(service.history[-1]['answer_loop_guard'], 'tool-call markers')
+
+    def test_xing4_recovery_without_qwen_high_hint_wraps_up(self):
+        """Xing4 has no Qwen high-effort sentence to splice; its own </think> can close the thinking."""
+        ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n thinking\n',
+                              parse_special=True)
+        engine = RecordingEngine(self.tok, [self.loop, 'Complete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = 'recover'
+        service.family = 'xing4'
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertIn('Complete solution.', content)
+        self.assertIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def test_xing4_parser_stops_before_dsml_marks_reach_client(self):
+        engine = RecordingEngine(self.tok, ["hi <｜DSML｜tool_calls> after"])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.family = 'xing4'
+        service.parser_cls = Xing4OutputParser
+        events = list(service.run(self.ids, False, [], 4000, {}, threading.Event()))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'hi ')
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 100)
+        self.assertEqual(service.history[-1]['answer_loop_guard'], 'invalid tool-call markers')
 
 
 if __name__ == '__main__':

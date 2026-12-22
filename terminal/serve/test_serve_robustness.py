@@ -236,6 +236,121 @@ class StalledClient(unittest.TestCase):
             httpd.server_close()
 
 
+class StreamWriterBackpressure(unittest.TestCase):
+    """The SSE writer is a bounded queue: a blocked socket write must not keep the handler or engine turn forever."""
+
+    def handler(self):
+        from serve import server
+        Handler = server.make_handler(None)
+        return server, Handler.__new__(Handler)
+
+    def test_a_blocked_write_is_bounded_even_after_the_sentinel_was_queued(self):
+        import time
+        server, h = self.handler()
+
+        class BlockingWriter:
+            def __init__(self):
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def write(self, data):
+                self.started.set()
+                self.release.wait(10.0)
+                raise OSError("broken pipe")
+
+            def flush(self):
+                pass
+
+        class Connection:
+            def __init__(self, writer):
+                self.writer = writer
+                self.shutdown_called = threading.Event()
+
+            def shutdown(self, how):
+                self.shutdown_called.set()
+                self.writer.release.set()
+
+        writer = BlockingWriter()
+        h.wfile, h.connection = writer, Connection(writer)
+        cancel, closed = threading.Event(), threading.Event()
+
+        def items():
+            try:
+                yield b"first"
+                yield b"second"
+            finally:
+                closed.set()
+
+        with mock.patch.object(server, "STREAM_WRITE_TIMEOUT_S", 0.2):
+            t0 = time.monotonic()
+            with self.assertRaises(OSError):
+                type(h)._stream_writes(h, items(), cancel, lambda b: b)
+            took = time.monotonic() - t0
+        self.assertTrue(writer.started.is_set())
+        self.assertTrue(closed.is_set(), "the generator is closed so the engine gets STOP")
+        self.assertTrue(h.connection.shutdown_called.is_set(), "a blocked write is unblocked, not joined forever")
+        self.assertLess(took, 4.0)
+
+    def test_internal_cancel_does_not_drop_stream_frames(self):
+        server, h = self.handler()
+        written = []
+
+        class Sink:
+            def write(self, data):
+                written.append(data)
+
+            def flush(self):
+                pass
+
+        h.wfile, h.connection = Sink(), None
+        cancel, closed = threading.Event(), threading.Event()
+
+        def items():
+            try:
+                yield b"x"
+                yield b"y"
+            finally:
+                closed.set()
+
+        def render(data):
+            cancel.set()                  # an engine-side cancel (thinking budget, drain) still emits its last frames
+            return data
+
+        type(h)._stream_writes(h, items(), cancel, render)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(b"".join(written), b"xy")
+
+    def test_writer_failure_stops_queueing(self):
+        server, h = self.handler()
+
+        class BrokenSink:
+            def __init__(self):
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                raise BrokenPipeError("client left")
+
+            def flush(self):
+                pass
+
+        sink = BrokenSink()
+        h.wfile, h.connection = sink, None
+        cancel, closed = threading.Event(), threading.Event()
+
+        def items():
+            try:
+                for _ in range(100):
+                    yield b"x"
+            finally:
+                closed.set()
+
+        with self.assertRaises(BrokenPipeError):
+            type(h)._stream_writes(h, items(), cancel, lambda b: b)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(sink.calls, 1, "a failed writer must stop the producer instead of draining the queue")
+
+
 class BlockedConsole(unittest.TestCase):
     """#4479 / #2481: a console that stops taking output must not hold the thread that prints."""
 

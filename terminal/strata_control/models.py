@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight, hy4_flash, hy4_gguf
+from strata_control import gguf_preflight, hy4_flash, hy4_gguf, xing4_family
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -388,6 +388,23 @@ def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
     if total_bytes >= 12_000_000_000:
         return "SQ-15"
     return "SQ-10"
+
+
+def _xing4_candidate(shards: list[Path], total_bytes: int, notes: list[str]) -> dict | None:
+    """The official Xing4.0-29B-A4B GGUF (architecture xing4_0): one file, Q6_K routed experts.  A different
+    file name or size is still used as the same model (the header says so), with one plain note; the expert
+    formats are judged by the caller, so an IQ quant of the same repository is refused for its quantization."""
+    if len(shards) != 1:
+        return None                                        # the official build is one file, not a split set
+    name = shards[0].name
+    pinned = xing4_family.FILES.get(name)
+    located = pinned is not None and total_bytes == pinned[0]
+    if pinned is not None and not located:
+        notes.append(f"{name} is {total_bytes:,} bytes; the published file is {pinned[0]:,}. It is used as it is; check a few answers before you rely on it.")
+    return {"family": xing4_family.FAMILY, "model": xing4_family.BUILD,
+            "basis": "published_file_name" if located else "xing4_0_layout",
+            "expected_expert_types": ["Q6_K"], "expected_tensor_count": None,
+            "setup_args_hint": ["--family", xing4_family.FAMILY, "--model", xing4_family.BUILD, "--gguf-dir", str(shards[0])]}
 
 
 def _inkling_candidate(shards: list[Path], total_bytes: int, observed_experts: set[str],
@@ -1098,10 +1115,11 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in                     ("qwen4exp", "qwen35moe", "hy_v4_flash", xing4_family.ARCH, *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
+    xing4_candidate = None
     total_bytes = sum(item["bytes"] for item in files)
     model_dir = shards[0].parent
     if metadata is not None:
@@ -1110,11 +1128,18 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
+        elif arch == xing4_family.ARCH and not issues:
+            xing4_candidate = _xing4_candidate(shards, total_bytes, notes)
         elif arch not in ("qwen4exp", "hy_v4_flash"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
                     metadata["tokenizer_model"] in ("gpt2", "bpe", "tiktoken") and not metadata["tokenizer_tokens_present"]):
+                issues.append("unsupported_or_incomplete_tokenizer_metadata")
+        elif arch == xing4_family.ARCH:
+            # The official Xing4 GGUF carries a SentencePiece tokenizer: `tokenizer.ggml.model = llama`
+            # with pieces and scores.  There is no merge list, so `merges_present` is false by design.
+            if metadata["tokenizer_model"] not in ("llama", "spm", None) or not metadata["tokenizer_tokens_present"]:
                 issues.append("unsupported_or_incomplete_tokenizer_metadata")
         elif metadata["tokenizer_model"] != "gpt2" or not metadata["tokenizer_tokens_present"] or \
                 not metadata["tokenizer_merges_present"]:
@@ -1143,7 +1168,8 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    candidate = q36_candidate or inkling_candidate or xing4_candidate or \
+        (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", xing4_family.ARCH, *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

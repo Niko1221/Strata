@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XING4_QWEN4_COMPARISON_2026-12-21</title>
+<style>
+  :root {
+    --bg: #f5f7fa; --card: #ffffff; --text: #1f2933; --muted: #5f6b7a;
+    --border: #dfe5ec; --accent: #1d4ed8; --code-bg: #f0f3f8; --th-bg: #eef2f7;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.72; font-size: 15.5px;
+  }
+  .page {
+    max-width: 1080px; margin: 32px auto; padding: 36px 44px 56px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; box-shadow: 0 6px 28px rgba(15, 23, 42, 0.06);
+  }
+  .meta {
+    display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--muted);
+    font-size: 13px; margin: -8px 0 22px; padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { font-size: 28px; line-height: 1.35; margin: 0 0 12px; letter-spacing: -0.3px; }
+  h2 { font-size: 21px; margin: 38px 0 12px; padding-bottom: 6px; border-bottom: 2px solid var(--border); }
+  h3 { font-size: 17px; margin: 26px 0 10px; color: #263445; }
+  p { margin: 10px 0; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  ul, ol { margin: 10px 0; padding-left: 24px; }
+  li { margin: 6px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    background: var(--code-bg); padding: 2px 6px; border-radius: 4px; font-size: 0.92em;
+  }
+  pre {
+    background: #0f172a; color: #e2e8f0; padding: 16px 18px; border-radius: 8px;
+    overflow-x: auto; line-height: 1.55; font-size: 13px;
+  }
+  pre code { background: transparent; color: inherit; padding: 0; font-size: inherit; }
+  .table-wrap { overflow-x: auto; margin: 14px 0 18px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; vertical-align: top; }
+  th { background: var(--th-bg); font-weight: 650; }
+  tbody tr:nth-child(even) { background: #fafbfd; }
+  .toc {
+    background: #f8fafc; border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px 20px 14px 36px; margin: 18px 0 26px;
+  }
+  .toc-title { font-weight: 650; margin: 0 0 6px -16px; }
+  .toc li { margin: 3px 0; }
+  @media print {
+    body { background: #fff; font-size: 12.5px; }
+    .page { max-width: none; margin: 0; padding: 0; border: 0; box-shadow: none; }
+    h2, h3 { break-after: avoid; }
+    table, pre { break-inside: avoid; }
+  }
+  @media (max-width: 720px) {
+    .page { margin: 0; padding: 22px 16px 36px; border-radius: 0; }
+    h1 { font-size: 23px; }
+    h2 { font-size: 19px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+<div class="meta">
+  <span>来源：XING4_QWEN4_COMPARISON_2026-12-21.md</span>
+  <span>生成时间：2026-12-21</span>
+  <span>可离线打开 / 打印</span>
+</div>
+<nav class="toc">
+  <div class="toc-title">目录</div>
+  <ul>
+<li><a href="#1-结论摘要">1. 结论摘要</a></li>
+<li><a href="#2-测试环境与口径">2. 测试环境与口径</a></li>
+<li><a href="#3-结果总表">3. 结果总表</a></li>
+<li><a href="#4-为什么短问-xing4-快长-prompt-qwen4-快">4. 为什么短问 Xing4 快、长 prompt Qwen4 快</a></li>
+<li><a href="#5-显存与热状态">5. 显存与热状态</a></li>
+<li><a href="#6-对-50-toks-目标的判断">6. 对 50 tok/s 目标的判断</a></li>
+<li><a href="#7-未测试项与限制">7. 未测试项与限制</a></li>
+<li><a href="#8-复现命令">8. 复现命令</a></li>
+<li><a href="#9-相关文档">9. 相关文档</a></li>
+  </ul>
+</nav>
+<h1 id="xing4-29b-a4b-与-qwen4-35b-a3b-同机对比报告2026-12-21">Xing4-29B-A4B 与 Qwen4-35B-A3B 同机对比报告（2026-12-21）</h1>
+<p>本报告记录在同一台 Tesla T4（sm_75，15 GiB，70 W 上限）上，Strata 8096 服务分别常驻 Xing4-29B-A4B IQ4_XS 与 Qwen4-35B-A3B IQ4_XS 时的短问、512-token 与 4.3K prompt 实测对比。两份模型都运行在 32K 上下文和各自的生产常驻 profile 下，测试脚本、端口、会话温度口径一致。</p>
+<p>配套背景：<a href="XING4_50TOKS_CEILING_2026-12-21.md">XING4_50TOKS_CEILING_2026-12-21.md</a> 记录了 Xing4 的 50 tok/s 上限核查；本报告把其中的 Qwen4 对照结论展开为独立文档。</p>
+<h2 id="1-结论摘要">1. 结论摘要</h2>
+<ol>
+<li><strong>短/中输出 Xing4 更快</strong>：128-token 热态 Xing4 <strong>45.7–46.8 tok/s</strong>，Qwen4 <strong>29.6–34.7 tok/s</strong>，Xing4 高约 25–30%；512-token 热态 Xing4 <strong>43.3–44.3 tok/s</strong>，Qwen4 <strong>32.1–38.0 tok/s</strong>。</li>
+<li><strong>4.3K 长 prompt 的 TTFT Qwen4 快约 30 倍</strong>：Qwen4 <strong>6.17–6.42 s</strong>，Xing4 <strong>186.02–186.27 s</strong>。差异来自模型结构，而不是 Strata 运行时偏心（见 §5）。</li>
+<li><strong>4.3K decode 两者同量级</strong>：Xing4 <strong>11.14–15.09 tok/s</strong>，Qwen4 <strong>12.17–22.56 tok/s</strong>。长 prompt 后 Xing4 的 57 槽专家池会换入更多专家，后续 decode 随命中率波动。</li>
+<li><strong>显存</strong>：Xing4 加载后占用 <strong>14,787–14,912 MiB</strong>（空闲 26–126 MiB）；Qwen4 占用 <strong>14,323 MiB</strong>（空闲 580–590 MiB）。Xing4 的余量更紧，58 槽专家池会启动即 OOM。</li>
+<li><strong>50 tok/s 目标</strong>：两者都没有稳定达到 50 tok/s。Xing4 峰值 46.8–47.1 tok/s（冷机短问），Qwen4 峰值约 38 tok/s。</li>
+</ol>
+<h2 id="2-测试环境与口径">2. 测试环境与口径</h2>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">项</th><th style="text-align:left">值</th></tr></thead><tbody>
+<tr><td style="text-align:left">硬件</td><td style="text-align:left">NVIDIA Tesla T4 15 GiB，sm_75，70 W 上限；64 核 Hygon；503 GiB RAM</td></tr>
+<tr><td style="text-align:left">容器 / 端口</td><td style="text-align:left"><code>strata-dev</code> 容器；<code>0.0.0.0:8096</code>（host 通过 <code>10.2.106.146:8096</code> 访问）</td></tr>
+<tr><td style="text-align:left">上下文</td><td style="text-align:left">32,768 tokens</td></tr>
+<tr><td style="text-align:left">客户端脚本</td><td style="text-align:left"><code>/tmp/bench_cmp.py</code>（SSE 流式；<code>temperature=0</code>；<code>ignore_eos=True</code>；<code>enable_thinking=False</code>）</td></tr>
+<tr><td style="text-align:left">短问 prompt</td><td style="text-align:left">约 19 tokens（文本相同，分词器不同导致 token 数略有差异）</td></tr>
+<tr><td style="text-align:left">长问 prompt</td><td style="text-align:left">约 4.3K tokens（同一段中文文本；Xing4 分词 4,348–4,349，Qwen4 分词 4,056–4,057）</td></tr>
+<tr><td style="text-align:left">统计口径</td><td style="text-align:left">decode tok/s = <code>(completion_tokens - 1) / (total - TTFT)</code>；ITL 由 SSE 首字后逐 chunk 时间戳计算</td></tr>
+</tbody></table></div>
+<h3 id="21-两个模型各自的常驻配置">2.1 两个模型各自的常驻配置</h3>
+<p>这是<strong>部署态对比</strong>：两者都使用当前生产常驻 profile，而不是强行统一所有引擎开关。</p>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">项</th><th style="text-align:left">Xing4-29B-A4B</th><th style="text-align:left">Qwen4-35B-A3B</th></tr></thead><tbody>
+<tr><td style="text-align:left">量化 / 文件</td><td style="text-align:left">IQ4_XS，<code>/data/xing4/iq4xs/xing4_0-29b-iq4_xs.gguf</code></td><td style="text-align:left">IQ4_XS，<code>/data/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf</code></td></tr>
+<tr><td style="text-align:left">二进制</td><td style="text-align:left"><code>/data/xing4/bin/strata-x874-fast57</code></td><td style="text-align:left"><code>component:strata-q4-lite</code>（<code>/data/components</code>）</td></tr>
+<tr><td style="text-align:left">主要参数</td><td style="text-align:left"><code>--context 32768 --chunk 64 --expert-cache-slots 57 --spec 0</code></td><td style="text-align:left"><code>--prefill 4096 --vram-reserve-mib 512 --kv int8 --spec 2 --max-context 32768 --vision</code></td></tr>
+<tr><td style="text-align:left">KV</td><td style="text-align:left"><code>STRATA_XING4_KV=q8_0</code></td><td style="text-align:left"><code>--kv int8</code></td></tr>
+<tr><td style="text-align:left">专家缓存</td><td style="text-align:left">57 槽全局池（2,166 槽位，12,082 MiB）</td><td style="text-align:left"><code>--expert-cache auto</code>（40×256 profile）</td></tr>
+<tr><td style="text-align:left">其他开关</td><td style="text-align:left"><code>TOKEN_EMBD_HOST=1</code>、<code>CACHE_POLICY=global</code>、<code>CACHE_PROFILE=1</code>、<code>OVERLAP=1</code>、<code>IQ4XS_DECODE=fast</code>、<code>ATTN_SPLIT_LIVE=1</code>、<code>REQ_POOL=1</code></td><td style="text-align:left">默认常驻配置；<code>STRATA_COMPONENTS_DIR=/data/components</code></td></tr>
+</tbody></table></div>
+<h2 id="3-结果总表">3. 结果总表</h2>
+<h3 id="31-128-token-输出热态4-次">3.1 128-token 输出（热态，4 次）</h3>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">指标</th><th style="text-align:right">Xing4-29B IQ4_XS（57 槽）</th><th style="text-align:right">Qwen4-35B-A3B IQ4_XS</th></tr></thead><tbody>
+<tr><td style="text-align:left">decode 4 次</td><td style="text-align:right">45.74 / 46.72 / 46.79 / 46.01 tok/s</td><td style="text-align:right">29.56 / 33.14 / 31.71 / 34.67 tok/s</td></tr>
+<tr><td style="text-align:left">p50 ITL</td><td style="text-align:right">21.1–21.8 ms</td><td style="text-align:right">28.8–30.0 ms</td></tr>
+<tr><td style="text-align:left">mean ITL</td><td style="text-align:right">23.2–24.2 ms</td><td style="text-align:right">29.8–34.1 ms</td></tr>
+<tr><td style="text-align:left">热态 TTFT</td><td style="text-align:right">0.164–0.180 s（首轮 1.303 s）</td><td style="text-align:right">0.587–0.765 s（首轮 0.961 s）</td></tr>
+<tr><td style="text-align:left">冷首请求</td><td style="text-align:right">26.52 tok/s（TTFT 2.373 s）</td><td style="text-align:right">18.76 tok/s（TTFT 3.430 s）</td></tr>
+</tbody></table></div>
+<h3 id="32-512-token-请求热态3-次">3.2 512-token 请求（热态，3 次）</h3>
+<p>请求 <code>max_tokens=512</code>，但服务端均以 <code>stop</code> 提前结束；下表按实际完成 token 数计算 decode。</p>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">指标</th><th style="text-align:right">Xing4-29B IQ4_XS（57 槽）</th><th style="text-align:right">Qwen4-35B-A3B IQ4_XS</th></tr></thead><tbody>
+<tr><td style="text-align:left">实际完成 tokens</td><td style="text-align:right">240 / 310 / 272</td><td style="text-align:right">206 / 137 / 219</td></tr>
+<tr><td style="text-align:left">decode</td><td style="text-align:right">44.33 / 43.30 / 43.59 tok/s</td><td style="text-align:right">32.13 / 37.96 / 37.66 tok/s</td></tr>
+<tr><td style="text-align:left">p50 ITL</td><td style="text-align:right">22.4 / 22.9 / 22.7 ms</td><td style="text-align:right">26.9 / 22.6 / 22.8 ms</td></tr>
+<tr><td style="text-align:left">mean ITL</td><td style="text-align:right">25.0 / 24.3 / 24.7 ms</td><td style="text-align:right">32.5 / 27.1 / 27.3 ms</td></tr>
+</tbody></table></div>
+<h3 id="33-43k-prompt完整-prefill两轮不同-nonce">3.3 4.3K prompt（完整 prefill，两轮不同 nonce）</h3>
+<p>两轮首 token 前的内容都不同，确保不命中前缀缓存，测到真实完整 prefill。</p>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">指标</th><th style="text-align:right">Xing4-29B IQ4_XS（57 槽）</th><th style="text-align:right">Qwen4-35B-A3B IQ4_XS</th></tr></thead><tbody>
+<tr><td style="text-align:left">prompt tokens</td><td style="text-align:right">4,348 / 4,349</td><td style="text-align:right">4,056 / 4,057</td></tr>
+<tr><td style="text-align:left">TTFT</td><td style="text-align:right">186.274 s / 186.024 s</td><td style="text-align:right">6.417 s / 6.173 s</td></tr>
+<tr><td style="text-align:left">总耗时（输出 64 token）</td><td style="text-align:right">191.928 s / 190.197 s</td><td style="text-align:right">11.593 s / 8.965 s</td></tr>
+<tr><td style="text-align:left">decode</td><td style="text-align:right">11.14 / 15.09 tok/s</td><td style="text-align:right">12.17 / 22.56 tok/s</td></tr>
+<tr><td style="text-align:left">p50 ITL</td><td style="text-align:right">76.8 / 65.3 ms</td><td style="text-align:right">86.6 / 40.1 ms</td></tr>
+</tbody></table></div>
+<h2 id="4-为什么短问-xing4-快长-prompt-qwen4-快">4. 为什么短问 Xing4 快、长 prompt Qwen4 快</h2>
+<h3 id="41-短问-decodexing4-的单-token-路径更轻">4.1 短问 decode：Xing4 的单 token 路径更轻</h3>
+<ul>
+<li>Xing4：40 层 MLA 全注意力，每层 64 专家 top-4；当前配置把 IQ4_XS 专家解码、decode 缓冲池、live split、请求缓冲池全部打开，57 槽全局专家池让短问的专家命中稳定。</li>
+<li>Qwen4：40 层中 30 层 GatedDeltaNet（线性注意力）+ 10 层 QSA 全注意力，GQA 为 16 query heads / 2 KV heads；常驻 profile 开 <code>--spec 2</code>，单次请求还需要承担验证窗口的成本。本次实测其 p50 ITL 为 28.8–30.0 ms，而 Xing4 为 21.1–21.8 ms。</li>
+<li>结论：<strong>在 T4 上，Xing4 的 IQ4_XS decode 路径比 Qwen4 当前常驻 profile 快约 25–30%</strong>；这得益于 Xing4 侧针对 sm_75 的专门优化。若要拆分 Qwen4 的逐层耗时，需要另做 stage profile，本报告未做。</li>
+</ul>
+<h3 id="42-长-prompt结构差异是主因">4.2 长 prompt：结构差异是主因</h3>
+<ul>
+<li>Qwen4：30 层线性注意力（GatedDeltaNet）+ 10 层 QSA 全注意力，4K prompt 有稀疏选择；其 prefill 用 <code>--prefill 4096</code> 一次性覆盖整个 prompt。</li>
+<li>Xing4：40/40 层 MLA 全注意力，32 heads，每个 query-key 对为 QK 576 + PV 512 MAC；按 4.3K 估算，注意力 MAC 约为 Qwen4 的 17 倍。T4（sm_75）上还要走标量 MLA，张量核 MLA 路径在 sm_75 没有实测收益。</li>
+<li>此外 Xing4 当前是 <code>chunk 64 + 57 槽</code>：<code>full_path = nt * top_k &gt; slots</code>，任何超过 14 token 的 chunk 都会把 64 个专家按 chunk 重传，4.3K prompt 要经历约 68 个 chunk；这与 Qwen4 的 4096 prefill 形成数量级差异。</li>
+<li>因此 186 s vs 6.2 s 是<strong>模型结构 + 显存约束下 chunk 选择的共同结果</strong>，不能直接归因于 Strata 对两个模型“偏心”。</li>
+</ul>
+<h3 id="43-43k-后的-decode">4.3 4.3K 后的 decode</h3>
+<ul>
+<li>Xing4：长 prompt 触达更多专家，57 槽池需要换入换出；后续 decode 在 11.14–15.09 tok/s 间波动。</li>
+<li>Qwen4：auto 专家缓存 + 线性注意力，decode 在 12.17–22.56 tok/s 间波动。</li>
+<li>两者都明显低于各自短问 decode，说明长上下文下 KV / 专家换入是共同瓶颈。</li>
+</ul>
+<h2 id="5-显存与热状态">5. 显存与热状态</h2>
+<div class="table-wrap"><table>
+<thead><tr><th style="text-align:left">指标</th><th style="text-align:right">Xing4-29B IQ4_XS（57 槽）</th><th style="text-align:right">Qwen4-35B-A3B IQ4_XS</th></tr></thead><tbody>
+<tr><td style="text-align:left">加载后显存 used / free</td><td style="text-align:right">14,787 / 126 MiB（空闲）；4.3K 后 14,887 / 26 MiB</td><td style="text-align:right">14,323 / 590 MiB（空闲）</td></tr>
+<tr><td style="text-align:left">128-token 后温度 / SM</td><td style="text-align:right">70 °C / 1560 MHz</td><td style="text-align:right">未单独采样（512-token 后 76 °C / 1575 MHz）</td></tr>
+<tr><td style="text-align:left">512-token 后温度 / SM / 功耗</td><td style="text-align:right">74 °C / 1545 MHz / 65.19 W</td><td style="text-align:right">76 °C / 1575 MHz / 44.86 W</td></tr>
+<tr><td style="text-align:left">4.3K 后温度 / SM / 功耗</td><td style="text-align:right">74 °C / 1545 MHz / 64.43 W</td><td style="text-align:right">74 °C / 1575 MHz / 57.47 W</td></tr>
+</tbody></table></div>
+<ul>
+<li>持续压测时 T4 会从约 67 °C 升到 75 °C，SM 时钟从 1305 MHz 降到 1170–1260 MHz；Xing4 短问会从冷机的 48–49 tok/s 回落到 43–45 tok/s，这是长测后读数回落的主因。</li>
+<li>Xing4 的显存占用比 Qwen4 多约 560–590 MiB；57 槽专家池占用 12,082 MiB，58 槽（12,294 MiB，剩余 793 MiB）启动即 OOM（exit 6）。</li>
+</ul>
+<h2 id="6-对-50-toks-目标的判断">6. 对 50 tok/s 目标的判断</h2>
+<ul>
+<li>Xing4 当前热态短问 45.7–46.8 tok/s、峰值 46.8–47.1 tok/s，距离 50 tok/s 约 7%。剩余瓶颈是 attention（约 11.3 ms/token）与 IQ4_XS 专家解码（约 13–15 ms/token）两侧；继续调参数的收益已经很小，需要 MLA decode 融合内核或更高显存/更新架构。</li>
+<li>Qwen4 当前常驻 profile 的短问峰值约 38 tok/s，不在 50 tok/s 目标附近。</li>
+<li>如果目标是“长 prompt 首 token 快”，Qwen4 的结构优势无法通过 Xing4 参数调优弥补；如果目标是“短问 decode 吞吐”，Xing4 明显更好，但两者都未达到稳定 50 tok/s。</li>
+</ul>
+<h2 id="7-未测试项与限制">7. 未测试项与限制</h2>
+<ol>
+<li>两个模型使用各自常驻 profile（Xing4 <code>spec 0</code>、Qwen4 <code>spec 2</code> + vision），不是逐项对齐的 纯内核 A/B；本报告比较的是“当前部署哪个更快”。</li>
+<li>同一段中文文本在两种 tokenizer 下 token 数为 4,348 vs 4,056，TTFT 与 decode 的 token 计数口径不同；正文已分别标明。</li>
+<li>512-token 请求均由服务端提前 <code>stop</code>，实际输出 137–310 token；decode 已按实际完成数计算。</li>
+<li>本报告只覆盖 T4、32K、单请求；并发、128K/256K 上下文、sm_80+ 与输出质量均未测试。</li>
+<li>Qwen4 的逐层 stage profile 未做，§4 中关于 Qwen4 内部耗时的解释属于基于结构的事实推断，不是逐层实测。</li>
+</ol>
+<h2 id="8-复现命令">8. 复现命令</h2>
+<pre><code class="language-bash"># 当前 Xing4 57 槽服务
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py xing4-29b-a4b-iq4xs xing4 128 4&#x27;
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py xing4-29b-a4b-iq4xs xing4 512 2&#x27;
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py xing4-29b-a4b-iq4xs xing4 64 1 long&#x27;
+
+# 切 Qwen4 对照
+docker exec strata-dev bash -lc &#x27;export STRATA_COMPONENTS_DIR=/data/components; \
+  /data/xing4/svc8096.sh stop; \
+  /data/xing4/svc8096.sh start /tmp/strata-qwen4-35b-a3b-ud-iq4_xs-dev8080.json /tmp/qwen4-cmp.log&#x27;
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py qwen4-35b-a3b-ud-iq4_xs qwen4 128 4&#x27;
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py qwen4-35b-a3b-ud-iq4_xs qwen4 512 2&#x27;
+docker exec strata-dev bash -lc &#x27;python3 /tmp/bench_cmp.py qwen4-35b-a3b-ud-iq4_xs qwen4 64 1 long&#x27;
+
+# 切回 Xing4 57 槽
+docker exec strata-dev bash -lc &#x27;/data/xing4/svc8096.sh stop; \
+  /data/xing4/svc8096.sh start /tmp/qprof-fast57.json /tmp/q-fast57-final-service.log&#x27;</code></pre>
+<h2 id="9-相关文档">9. 相关文档</h2>
+<ul>
+<li><a href="XING4_50TOKS_CEILING_2026-12-21.md">XING4_50TOKS_CEILING_2026-12-21.md</a>：57 槽上限、scratch 修复与 50 tok/s 核查</li>
+<li><a href="XING4_BUILD_DEPLOY_ADAPT_2026-12-19.md">XING4_BUILD_DEPLOY_ADAPT_2026-12-19.md</a>：编译、开发、部署与模型适配</li>
+<li><a href="XING4_IQ4XS_DECODE_BENCH_2026-12-20.md">XING4_IQ4XS_DECODE_BENCH_2026-12-20.md</a>：IQ4_XS decode 优化与最终基准</li>
+<li><a href="XING4_MTP_SCRATCH_REGRESSION_2026-12-21.md">XING4_MTP_SCRATCH_REGRESSION_2026-12-21.md</a>：乱码回归修复与 MTP 验证</li>
+</ul>
+</main>
+</body>
+</html>

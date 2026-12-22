@@ -68,14 +68,17 @@ STRATA_ROPE_SCALING_HD inline float ramp(float low, float high, int pair) {
 // cos / sin of the angle of one pair, already multiplied by the magnitude scale.  theta_extrap is the unscaled angle;
 // mscale_in is the raw attn_factor.  float32 throughout (cosf / sinf / logf of the device's libm).
 STRATA_ROPE_SCALING_HD inline void scaled_angle(float theta_extrap, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                                                float mscale_in, int pair, float& cos_out, float& sin_out) {
+                                                float mscale_in, int pair, float& cos_out, float& sin_out,
+                                                bool apply_magnitude = true) {
     const float theta_interp = freq_scale * theta_extrap;
     float theta = theta_interp;
-    float mag = mscale_in;
+    float mag = apply_magnitude ? mscale_in : 1.0f;
     if (ext_factor != 0.0f) {
         const float mix = ramp(corr_low, corr_high, pair) * ext_factor;
         theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
-        mag = mag * (1.0f + 0.1f * STRATA_YARN_LOGF(1.0f / freq_scale));
+        // Some checkpoints fold the YaRN magnitude into the attention scale instead (Hugging Face's mscale_all_dim);
+        // there the angles still ramp, only the magnitude stays 1.
+        if (apply_magnitude) mag = mag * (1.0f + 0.1f * STRATA_YARN_LOGF(1.0f / freq_scale));
     }
     cos_out = STRATA_YARN_COSF(theta) * mag;
     sin_out = STRATA_YARN_SINF(theta) * mag;

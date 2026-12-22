@@ -75,6 +75,7 @@ struct MlaLatentArgs {
     int n_kv_dev_stride = 1;
     const int* kv_pos = nullptr;          // [slot] absolute position of each slot (device)
     const int* q_pos = nullptr;           // [token] absolute position of each query (device)
+    bool kv_pos_dense = false;            // kv_pos is the identity mapping (slot == position): skip its per-tile load
     int window = 0;                       // sliding window (0 = off)
     bool n_kv_cap_by_qpos = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)   (verify windows that must equal one-token calls; needs q_pos)
     const uint32_t* sel_mask = nullptr;   // optional per-token bitmask over slots [token][mask_words] (bit set = selectable); combines with every other rule

@@ -138,7 +138,7 @@ macro(strata_cuda_pf_own)
     target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
     target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
     add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
-                src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
+                src/prefill/moe_fused_iq_q36.cu src/prefill/moe_fused_iq_xing4.cu src/prefill/mmq_absent.cpp)
     target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
     option(STRATA_CUDA_IQ_CUR_SLOT "Use the sm_120 IQ prefill ring on sm_80 through sm_119" OFF)

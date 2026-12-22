@@ -343,7 +343,7 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family == "inkling-2-mini":
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air"):
+    if family in ("hy4-flash", "ling-3.2-air", "xing4-29b-a4b"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -432,6 +432,11 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
         if int(s.parallel) > 1:
             out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        return out
+    if s.family == "xing4-29b-a4b":
+        if int(s.parallel) > 1:
+            out.append(Notice("warn", f"Xing4.0-29B-A4B answers one request at a time, so --parallel {s.parallel} is not used.",
+                              "Other requests wait their turn."))
         return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)

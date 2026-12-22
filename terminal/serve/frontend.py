@@ -66,6 +66,7 @@ class ChatTemplate:
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
+        self._is_xing4 = _toolformat.tool_format(self.source) == "xing4"          # Xing4.0 (serve/xing4_dialect.py)
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
@@ -90,6 +91,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_xing4:                                     # Xing4's template defaults to ON: the flag is always passed
+            from serve import xing4_dialect
+            kwargs = xing4_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -157,6 +161,19 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_xing4:                       # Xing4.0 (serve/xing4_dialect.py): `<tool_call>NAME<param_key>K</param_key><param_value>V</param_value></tool_call>`
+            def xing4_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"<tool_call>strata_caps_call_{i}<param_key>arg</param_key><param_value>strata_caps_arg_{i}</param_value></tool_call>" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<param_key>")),
+                    "supports_tool_calls": xing4_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": xing4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
@@ -232,6 +249,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "xing4":
+        EFFORT.update({"none": None, "off": None, "minimal": None, "false": None, "no_think": None,
+                       "low": "low", "medium": "high", "high": "high", "xhigh": "high", "max": "high"})
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -251,6 +272,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "xing4":
+        from serve import xing4_dialect
+        return {"enable_thinking": xing4_dialect.wants_thinking({"reasoning_effort": value})}
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -3174,6 +3198,30 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class Xing4OutputParser(OutputParser):
+    """The parser for Xing4.0: the model writes `<tool_call>NAME<param_key>K</param_key><param_value>V</param_value></tool_call>` and its reasoning as
+    `reasoning...`; serve/xing4_dialect.py turns the call into the form OutputParser reads as the text arrives."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import xing4_dialect
+        self._dialect = xing4_dialect.Xing4Dialect()
+
+    def feed(self, delta: str) -> list[Event]:
+        return super().feed(self._dialect.feed(delta))
+
+    @property
+    def bad_markup(self) -> int:
+        return getattr(self._dialect, "bad_markers", 0)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        tail = self._dialect.feed("", final=True)
+        out = super().feed(tail) if tail else []
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3232,6 +3280,8 @@ def parser_for_template(source: str | None):
         return Hy4OutputParser
     if kind == "ling32":
         return Ling32OutputParser
+    if kind == "xing4":
+        return Xing4OutputParser
     if kind == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

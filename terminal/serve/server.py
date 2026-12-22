@@ -71,6 +71,8 @@ from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, 
     anthropic_collect,
 )
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
+    ANSWER_CHECK_EVERY,
+    ANSWER_TAIL_CHARS,
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
     NO_ANSWER_LENGTH,
@@ -84,6 +86,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_WAIT_MS,
     CTX_SLACK,
     ContextOverflow,
+    DECODE_SILENCE_S,
     EFFORT_TEXT,
     EFFORT_TURN,
     ENGINE_SILENCE_S,
@@ -118,6 +121,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
+    answer_loop_reason,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
@@ -207,6 +211,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     conversation_cache_view,
     conversation_slots,
     cpu_isa_words,
+    decode_silence_s,
     died_note,
     draft_costs_default,
     draft_costs_dir,
@@ -347,6 +352,8 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
+from serve import xing4_kind  # noqa: E402
+from serve import xing4_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
@@ -446,6 +453,8 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
 STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
+STREAM_QUEUE_CHUNKS = 16    # bounded SSE backlog: a client that stops reading must not grow memory or hold the FIFO
+STREAM_POLL_S = 0.25        # cancellation/backpressure check interval while the queue is full
 # Reads that had no timeout (#1317).  A blocking read of the image encoder's pipe or of the engine's READY line that
 # never returned held the request turn for good: the engine then sat idle in its command loop, so no watchdog could
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
@@ -839,6 +848,7 @@ class StrataEngine:
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
+    decode_silence_s = DECODE_SILENCE_S  # after the first token: seconds without a new token before the engine is ended (0 = off)
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
@@ -2985,15 +2995,25 @@ class StrataEngine:
         beat = heard
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
+        decode_silence = float(getattr(self, "decode_silence_s", 0.0) or 0.0)
+        saw_token, last_token_at, decode_deadline = False, 0.0, 0.0
         try:
             while True:
+                now = time.monotonic()
                 wait = 10.0
                 if allow > 0:
-                    wait = min(wait, allow - (time.monotonic() - heard))
+                    wait = min(wait, allow - (now - heard))
                     if wait <= 0:
                         done = True                       # no STOP and no drain: nothing is listening
-                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                        raise self._silent(f"the engine said nothing for {now - heard:.0f} s during "
                                            "the request")
+                if saw_token and decode_silence > 0:
+                    left = decode_deadline - now
+                    if left <= 0:
+                        done = True
+                        raise self._silent(f"no new token for {now - last_token_at:.0f} s after the first token "
+                                           "(decode_silence_s)")
+                    wait = min(wait, left)
                 try:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
@@ -3002,16 +3022,21 @@ class StrataEngine:
                 except queue.Empty:
                     if cancel.is_set():
                         return
+                    now = time.monotonic()
+                    if saw_token and decode_silence > 0 and now >= decode_deadline:
+                        done = True
+                        raise self._silent(f"no new token for {now - last_token_at:.0f} s after the first token "
+                                           "(decode_silence_s)")
                     if stall_s > 0:
                         try:
                             self._stall_check(heard, stall_state, stall_s)
                         except EngineSilent:
                             done = True                   # as above: nothing is listening
                             raise
-                    if allow > 0 and time.monotonic() - heard >= allow:
+                    if allow > 0 and now - heard >= allow:
                         continue                          # enforce the expired deadline before another heartbeat
-                    if time.monotonic() - beat >= 10.0:
-                        beat = time.monotonic()
+                    if now - beat >= 10.0:
+                        beat = now
                         yield None                        # polling cancellation does not add HTTP heartbeats
                     continue
                 if line is None:
@@ -3025,6 +3050,10 @@ class StrataEngine:
                     allow = silence
                     if cancel.is_set():
                         return
+                    if decode_silence > 0:
+                        saw_token = True
+                        last_token_at = heard
+                        decode_deadline = heard + decode_silence
                     t = int(line[2:])
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
@@ -3970,6 +3999,8 @@ def apply_ready_timeout(cfg: dict) -> None:
     if v is None:
         if ling32_kind.is_ling32(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
             ENGINE_READY_S = max(ENGINE_READY_S, ling32_kind.READY_WINDOW_S)     # a tiered Ling start fills its expert store before READY (1-2 minutes in Mode A, longer in B and C)
+        if xing4_kind.is_xing4(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
+            ENGINE_READY_S = max(ENGINE_READY_S, xing4_kind.READY_WINDOW_S)      # a 27 GB GGUF is read and uploaded before READY
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
@@ -4015,7 +4046,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or xing4_kind.is_xing4(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4033,7 +4064,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or xing4_kind.is_xing4(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4063,6 +4094,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
+    if xing4_kind.is_xing4(cfg):                 # the Xing4 engine takes its own flags (serve/xing4_kind.py)
+        return xing4_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -4799,6 +4832,11 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        if family == "xing4":                                 # `<_end>` (id 2): the model's own eos, not Qwen's <|im_end|>
+            eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", None)
+            if eos is not None:
+                self.stop_ids = {int(eos)}
+            self._force_text = xing4_dialect.force_text
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5971,6 +6009,8 @@ class Service:
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "xing4":   # Xing4's template defaults to ON: the flag is always passed
+            return self.template.render(messages, tools=tools, **xing4_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
@@ -6098,6 +6138,8 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        if getattr(self, "family", None) == "xing4":   # same: the template's own default is ON
+            kwargs = {**kwargs, "enable_thinking": xing4_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
@@ -6603,6 +6645,9 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_recovered = False                                  # a Xing4 reasoning loop closed by wrapping up
+        answer_text, answer_looped = "", None                   # the answer's tail and why it went degenerate
+        next_answer_check = ANSWER_CHECK_EVERY
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6753,6 +6798,7 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        loop_recovered = False                  # this pass's Xing4 loop wrap (not the previous pass's)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -6802,11 +6848,17 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
+                                    if ev.kind == "content":
+                                        answer_text = (answer_text + (ev.text or ""))[-ANSWER_TAIL_CHARS:]
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
+                                if getattr(parser, "bad_markup", 0):
+                                    answer_looped = "invalid tool-call markers"
+                                    finish = "length"
+                                    break
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
@@ -6828,6 +6880,18 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                            if self.family == "xing4":
+                                                # Xing4's template has no Qwen high-effort sentence to splice, but its
+                                                # thinking closes with </think>: close it here and let the model answer.
+                                                wrap, loop_recovered = True, True
+                                                break
+                                if n >= next_answer_check:
+                                    next_answer_check = n + ANSWER_CHECK_EVERY
+                                    if answer_text and parser.clean and not detok.pending():
+                                        answer_looped = answer_loop_reason(answer_text)
+                                        if answer_looped is not None:
+                                            finish = "length"
+                                            break
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -6912,6 +6976,13 @@ class Service:
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
+                        if loop_recovered and not cancel.is_set() and n < max_new:
+                            recovery_count += 1
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            if trace is not None:
+                                trace["reasoning_recoveries"] = recovery_count
+                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
                         if (self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
                                 and not repeated and not looped and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and max_new - n > 8):
@@ -7050,7 +7121,11 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if wrap and loop_recovered:
+                            print(f"[strata] repeated reasoning detected at {n} tokens "
+                                  f"(coverage={repeat_coverage:.3f}): closing the thinking and asking for the answer "
+                                  "(reasoning_loop_recovery)", flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
@@ -7072,6 +7147,9 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif answer_looped is not None:
+                        print(f"[strata] the answer degenerated ({answer_looped}) at {n} tokens: ended as "
+                              "\"length\" (answer_loop_guard)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -7120,6 +7198,7 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                "answer_loop_guard": answer_looped,
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -8815,6 +8894,114 @@ def make_handler(svc: Service):
                 except OSError:
                     pass
 
+        def _stream_writes(self, items, cancel, render, tail=None):
+            """Write rendered SSE frames through a bounded queue.
+
+            Pulling `items` stays on this thread so a client that leaves or a blocked writer is noticed promptly and
+            `items.close()` reaches the engine (STOP), instead of waiting for a socket write to time out while the
+            engine runs to max_new.  A daemon writer thread performs only the socket writes."""
+            q = queue.Queue(maxsize=STREAM_QUEUE_CHUNKS)
+            end = object()
+            stop, failed = threading.Event(), []
+            write_timeout = float(STREAM_WRITE_TIMEOUT_S or 0)
+
+            def writer():
+                while not stop.is_set():
+                    try:
+                        data = q.get(timeout=STREAM_POLL_S)
+                    except queue.Empty:
+                        continue
+                    if data is end:
+                        return
+                    try:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    except BaseException as exc:  # noqa: BLE001 - delivered to the request thread below
+                        failed.append(exc)
+                        stop.set()
+                        return
+
+            th = threading.Thread(target=writer, daemon=True, name="strata-sse-writer")
+            th.start()
+            error = None
+            backpressure = False
+            full_since = None
+
+            def offer(data):
+                nonlocal full_since, backpressure
+                while not stop.is_set():
+                    try:
+                        q.put(data, timeout=STREAM_POLL_S)
+                        full_since = None
+                        return True
+                    except queue.Full:
+                        if stop.is_set():
+                            return False
+                        now = time.monotonic()
+                        if full_since is None:
+                            full_since = now
+                        elif write_timeout > 0 and now - full_since >= write_timeout:
+                            backpressure = True
+                            return False
+                return False
+
+            try:
+                try:
+                    for item in items:
+                        if stop.is_set():
+                            break
+                        if not offer(render(item)):
+                            break
+                    else:
+                        if tail is not None and not stop.is_set():
+                            offer(tail)
+                except BaseException as exc:  # noqa: BLE001 - re-raised after queued frames drain
+                    error = exc
+            finally:
+                if svc is not None and (failed or backpressure):
+                    svc.note_client_disconnect(cancel)    # count it while the request is still in the active table
+                try:
+                    close = getattr(items, "close", None)
+                    if close is not None:
+                        close()
+                finally:
+                    aborted = backpressure or stop.is_set()
+                    sentinel = False
+                    normal_wait = max(1.0, min(write_timeout, 5.0)) if write_timeout > 0 else 5.0
+                    if not aborted:
+                        deadline = time.monotonic() + normal_wait
+                        while th.is_alive() and not sentinel and not stop.is_set():
+                            if time.monotonic() >= deadline:
+                                break
+                            try:
+                                q.put(end, timeout=STREAM_POLL_S)
+                                sentinel = True
+                            except queue.Full:
+                                pass
+                    incomplete = not aborted and not sentinel
+                    if aborted or (not sentinel and th.is_alive()):
+                        stop.set()
+                    # Never join unbounded: a writer parked in wfile.write() can outlive the socket timeout on a
+                    # platform that does not interrupt it, and the handler must still release the request turn.
+                    th.join(timeout=1.0 if aborted else normal_wait)
+                    if th.is_alive():
+                        conn = getattr(self, "connection", None)
+                        if conn is not None:
+                            try:
+                                conn.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        th.join(timeout=1.0)
+                    writer_stalled = th.is_alive()
+            if failed:
+                raise failed[0]
+            if error is not None:
+                raise error
+            if backpressure:
+                raise OSError("the client stopped reading (stream write timeout)")
+            if writer_stalled or incomplete:
+                raise OSError("the stream writer did not stop")
+
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
             are when the monitor is off)."""
@@ -8976,20 +9163,19 @@ def make_handler(svc: Service):
             # headers are out, would end the stream with an empty 200.
             stream_options = req.get("stream_options")
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+
+            def render_openai(c):
+                if c is None:
+                    return b": keep-alive\n\n"       # an SSE comment: clients ignore it
+                if split_usage and c.get("usage") is not None:
+                    head = {k: v for k, v in c.items() if k != "usage"}
+                    usage_tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                  "choices": [], "usage": c["usage"]}
+                    return b"".join(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n"
+                                    for part in (head, usage_tail))
+                return b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n"
             try:
-                for c in chunks:
-                    if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                    elif split_usage and c.get("usage") is not None:
-                        head = {k: v for k, v in c.items() if k != "usage"}
-                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
-                                "choices": [], "usage": c["usage"]}
-                        for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
-                    else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                self._stream_writes(chunks, cancel, render_openai, tail=b"data: [DONE]\n\n")
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -9123,20 +9309,21 @@ def make_handler(svc: Service):
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                                  json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
-            try:
-                for e in items:
-                    if e is None:
-                        # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
-                        # prompt is read, a response.in_progress every 15 s tells it the server is still working
-                        if time.monotonic() - last >= 15:
-                            send(asm.in_progress())
-                            last = time.monotonic()
-                        else:
-                            self.wfile.write(b": keep-alive\n\n")
-                    else:
-                        send(e)
+            def render_response(e):
+                nonlocal last
+                if e is None:
+                    # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
+                    # prompt is read, a response.in_progress every 15 s tells it the server is still working
+                    if time.monotonic() - last >= 15:
+                        e = asm.in_progress()
                         last = time.monotonic()
-                    self.wfile.flush()
+                    else:
+                        return b": keep-alive\n\n"
+                else:
+                    last = time.monotonic()
+                return f"event: {e['type']}\n".encode() + b"data: " + json.dumps(e, ensure_ascii=False).encode() + b"\n\n"
+            try:
+                self._stream_writes(items, cancel, render_response)
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -9292,15 +9479,15 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
+
+            def render_event(item):
+                if item is None:
+                    return b": keep-alive\n\n"
+                name, e = item
+                return (f"event: {name}\n".encode() + b"data: " +
+                        json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
             try:
-                for item in events:
-                    if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
-                    else:
-                        name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                self._stream_writes(events, cancel, render_event)
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)
@@ -10130,16 +10317,24 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-        try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
-        except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
-            ap.error(f"the model's tokenizer ({tpath}): {e}")
+        if tcfg.get("model") == "spm":
+            # SentencePiece pack (Xing4): pieces + scores + types, no merges.
+            try:
+                scores = json.loads((tpath / "scores.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                ap.error(f"the model's tokenizer is missing {tpath / 'scores.json'}; run setup again")
+            tok = ST.SentencePieceTokenizer(tokens, scores, types, tcfg.get("special_ids") or None)
+        else:
+            merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+            try:
+                tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
+            except ST.UnknownPreTokenizer as e:         # a model with its own splitting rule: stop here, never split with another's
+                ap.error(f"the model's tokenizer ({tpath}): {e}")
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
@@ -10243,6 +10438,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 raise SystemExit(f"[strata] {blocked}")
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            decode_silence = decode_silence_s(cfg)      # opt-in: after the first token, no new token for this long ends the engine
             apply_ready_timeout(cfg)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
@@ -10266,6 +10462,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        engine.decode_silence_s = decode_silence
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
@@ -10292,6 +10489,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+                       else "xing4" if svc.model_arch == "xing4_0"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
@@ -10301,6 +10499,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins
             print(f"[strata] Ling-3.2-Air: thinking is {ling32_kind.thinking_default(cfg)} for requests that name none", flush=True)
+        elif svc.model_arch == "xing4_0":
+            xing4_dialect.set_default(xing4_kind.thinking_default(cfg))
+            print(f"[strata] Xing4.0: thinking is {xing4_kind.thinking_default(cfg)} for requests that name none", flush=True)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

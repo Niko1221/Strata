@@ -197,7 +197,7 @@ class SplitEngine:
     """Stands in for one engine (the interface Service uses), over a prefill engine and a decode engine."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    PROPAGATE = {"silence_s", "decode_silence_s", "gpu_busy"}
 
     def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
                  arena_file: str | None = None, say=print):

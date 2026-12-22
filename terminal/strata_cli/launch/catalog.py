@@ -30,7 +30,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES", "XING4_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -510,6 +510,9 @@ class Catalog:
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
+        if family == "xing4-29b-a4b":
+            from strata_control import xing4_family
+            return list(xing4_family.CONTEXTS)
         return self.contexts()
 
     def recommendation(self, hw: dict | None = None) -> dict:
@@ -750,6 +753,9 @@ class Catalog:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
         if family == "inkling-2-mini":
             return self.inkling_context(str(model or ""), hw)["context"]       # 128K, or the largest size that fits this computer (inkling_fit.default_context)
+        if family == "xing4-29b-a4b":
+            from strata_control import xing4_family
+            return xing4_family.DEFAULT_CONTEXT
         return default_context.pick(self.contexts_for(family, model))
 
     def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None) -> dict:

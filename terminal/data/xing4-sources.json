@@ -1,0 +1,5 @@
+{
+ "note": "Download sources for Xing4.0-29B-A4B (the official xing4_0-29b-q6_k.gguf). THE RELEASE SWITCH is the word `released`: true = the family appears in every model list and these sources are used in order; false = the model is not published, the sources below are ignored, and it is offered only for a file on the disk, a source set by hand (STRATA_XING4_SOURCE, the config key xing4_source) or STRATA_XING4_SHOW=1. The public model repository has to be public from the moment a build with true ships. Each entry is a URL template with {file} or a base URL, tried in order.",
+ "released": false,
+ "sources": []
+}

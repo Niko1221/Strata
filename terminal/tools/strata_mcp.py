@@ -660,6 +660,9 @@ class Strata:
         if self.qwen4_visible():                        # Qwen Qwen4-35B-A3B (setup.py QWEN4_FAMILIES): the engine of the shape q4_lite (strata-q4-lite); unreleased until data/qwen4-sources.json says so
             for f, d in (getattr(s, "QWEN4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "qwen4": True}
+        if self.xing4_visible():                        # XingChen Xing4.0-29B-A4B (setup.py XING4_FAMILIES): the official GGUF, read by the CUDA engine's own forward path
+            for f, d in (getattr(s, "XING4_FAMILIES", None) or {}).items():
+                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": False, "own_path": True, "xing4": True}
         return out
 
     def qwen4_visible(self) -> bool:
@@ -681,6 +684,17 @@ class Strata:
             if os.environ.get("STRATA_LING32_SHOW") == "1" or ling32_family.released() or ling32_family.sources():
                 return True
             return bool(ling32_family.local_files(self.data_dir() / "models" / ling32_family.FAMILY))
+        except Exception:                               # noqa: BLE001 - the list never fails on this
+            return False
+
+    def xing4_visible(self) -> bool:
+        """Is Xing4.0-29B-A4B in the model list: released (data/xing4-sources.json), a source configured (strata_control/xing4_family.py), its file already in the
+        models folder, or STRATA_XING4_SHOW=1 (tests / development)."""
+        try:
+            from strata_control import xing4_family
+            if os.environ.get(xing4_family.SHOW_ENV) == "1" or xing4_family.released() or xing4_family.sources():
+                return True
+            return any(xing4_family.local_files(base / xing4_family.FAMILY) for base in self._candidate_models_dirs())
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
@@ -723,7 +737,7 @@ class Strata:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4-Flash, Inkling-2-Mini): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES", "XING4_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 names.extend(n for n in fam.get("models", {}) if n not in names)
         return names
@@ -1111,6 +1125,8 @@ class Strata:
             return self.ling32_size(family, model)
         if not d and family in (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}):
             return self.qwen4_size(family, model)
+        if not d and family in (getattr(self.setup_module(), "XING4_FAMILIES", None) or {}):
+            return self.xing4_size(family, model)
         if not d or model not in d["models"]:
             return None
         size_gb = d["sha256"][d["file"].format(q=model)][0] / 1e9
@@ -1118,6 +1134,17 @@ class Strata:
                 # the routed experts are ~93% of the file (setup.own_path_parallel_fits_all); the dense part and buffers ~1 GB more
                 "arena_gb": round(size_gb * 0.93, 1), "vision": bool(d.get("vision", True)),
                 "engine": OWN_PATH_ENGINE, "families": (family,), "context_fit": self.own_context_fit(d, model)}
+
+    def xing4_size(self, family, model) -> dict | None:
+        """One size of Xing4.0-29B-A4B: the official GGUF file, no picture reader and no prepared pack."""
+        from strata_control import xing4_family
+        fam = (getattr(self.setup_module(), "XING4_FAMILIES", None) or {}).get(family)
+        if not fam or model not in fam["models"]:
+            return None
+        size_gb = (xing4_family.size_of(xing4_family.file_of(model)) or 0) / 1e9
+        return {"about": fam["models"][model]["about"], "download_gb": round(size_gb, 1),
+                "ram_gb": fam["models"][model]["ram_gb"], "arena_gb": round(size_gb * 0.92, 1),
+                "vision": False, "engine": fam.get("engine") or (0, 1, 81), "families": (family,), "xing4": True}
 
     @staticmethod
     def own_context_fit(fam: dict, model) -> dict | None:
@@ -1134,7 +1161,8 @@ class Strata:
                or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "INKLING_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "LING32_FAMILIES", None) or {}).get(family)
-               or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family))
+               or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family)
+               or (getattr(self.setup_module(), "XING4_FAMILIES", None) or {}).get(family))
         if own:
             out = list(own["models"])
             if own.get("legacy_models"):                # Inkling-2-Mini: a quant that is no longer offered stays in the list while it is installed (never deleted, never recommended)
@@ -3494,6 +3522,9 @@ class Tools:
             elif md.get("qwen4"):
                 from strata_control import qwen4_family
                 context = qwen4_family.DEFAULT_CONTEXT
+            elif md.get("xing4"):
+                from strata_control import xing4_family
+                context = xing4_family.DEFAULT_CONTEXT
             else:
                 context = 131072                          # 128K on every card (owner, 2026-11-01; strata_control/default_context.py)
             own = (getattr(s.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
@@ -3556,6 +3587,15 @@ class Tools:
                 md = {**md, "download_gb": s.qwen4_download_gb(model, hw.get("ram_gb"), s.engine_gpus(hw), md["download_gb"], vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple,
                                                                data_dir=target),
                       "qwen4_names": s.qwen4_tier_names(model, hw.get("ram_gb"), s.engine_gpus(hw), vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple)}
+        elif md.get("xing4"):                                   # Xing4.0-29B-A4B: the one file in <models>/xing4-29b-a4b; the disk need is what is not there yet
+            from strata_control import xing4_family
+            if gguf_dir:
+                md = {**md, "download_gb": 0.0}
+            else:
+                x4_dir = next((d / xing4_family.FAMILY for d in (target / "models", target / "Models") if (d / xing4_family.FAMILY).is_dir()),
+                              target / "models" / xing4_family.FAMILY)
+                have_files = xing4_family.local_files(x4_dir)
+                md = {**md, "download_gb": round(sum(xing4_family.size_of(n) / 1e9 for n in xing4_family.files_of(model) if n not in have_files), 1)}
         elif md.get("inkling"):
             from strata_control import inkling_family
             if gguf_dir:
@@ -3566,8 +3606,8 @@ class Tools:
                 md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
-        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
-        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
+        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4") or md.get("xing4")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
+        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4") or md.get("xing4")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
         need = (8 if partly else md["download_gb"] + 8) + vision_extra + repack_gb       # a Mac repacks Unsloth's shards into one file for the GPU (mac_fit.repacked_gb)
         free = s.disk_free(target)
         short = None
@@ -3619,9 +3659,9 @@ class Tools:
                 raise ToolError("custom_label is for Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini model files")
         if backend in ("cuda", "hip", "sycl"):
             args += ["--backend", backend]
-        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4"):
+        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4") and not md.get("xing4"):
             args += ["--drafter", drafter]
-        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air too: its --mtp on|off is the MTP sidecar (setup.py ling32_mtp_choice)
+        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("xing4"):      # Ling-3.2-Air too: its --mtp on|off is the MTP sidecar (setup.py ling32_mtp_choice)
             args += ["--mtp", mtp]
         if tier in ("A", "B", "C") and md.get("ling32"):
             args += ["--tier", tier]

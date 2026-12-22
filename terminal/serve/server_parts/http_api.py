@@ -667,6 +667,11 @@ MODEL_CARD_SAMPLING = {
     # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
+    # Xing4.0-29B-A4B (README "推荐参数"): complex reasoning temperature 1.0, coding/Agent 0.8, top_p 0.95,
+    # repetition_penalty 1.05.  Without this entry a request that names no sampling reaches the engine's
+    # default, which is greedy (temperature 0) and can repeat itself.
+    "xing4_0": {"thinking": {"temperature": 1.0, "top_p": 0.95, "repetition_penalty": 1.05},
+                "instruct": {"temperature": 0.8, "top_p": 0.95, "repetition_penalty": 1.05}},
 }
 # Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
 MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},

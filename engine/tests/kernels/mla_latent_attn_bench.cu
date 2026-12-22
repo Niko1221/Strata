@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
     __half* dc16;
     CK(cudaMalloc(&dc16, hc16.size() * 2));
     CK(cudaMemcpy(dc16, hc16.data(), hc16.size() * 2, cudaMemcpyHostToDevice));
-    const bool has_tc = prop.major >= 8;
+    const bool has_tc = prop.major >= 8 || (prop.major == 7 && prop.minor >= 5);
     const bool noold = argc > 1 && std::string(argv[1]) == "noold";   // noold [shape-substring]: skip the original kernel (for profilers)
     const char* only = argc > 2 ? argv[2] : nullptr;
     for (const Shape& s : shapes) {

@@ -490,3 +490,79 @@ class PreTokenizerType(unittest.TestCase):
         seq = [ST.regex.compile(x) for x in ST.DEEPSEEK3_PATTERNS]
         self.assertEqual(d._split(text), ST._sequence_findall(seq, text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "deepseek-v3")._split(text), d._split(text))
+
+
+class SentencePiece(unittest.TestCase):
+    """SentencePiece BPE (Xing4's `tokenizer.ggml.model = llama`): score-ordered merges, `▁` word starts,
+    byte fallback, and the dummy prefix dropped once per ordinary stretch on decode.  The real 131072-piece
+    vocabulary was checked against sentencepiece itself (3000 random strings, long runs, byte fallback); this
+    small one pins the rules in CI without the model files."""
+
+    # id  piece       score  type (1 NORMAL, 2 UNKNOWN, 3 CONTROL, 6 BYTE)
+    PIECES = [
+        ("<_unk>", 0.0, 2), ("▁a", 3.0, 1), ("▁ab", 5.0, 1), ("▁", 1.0, 1), ("a", 1.0, 1),
+        ("b", 1.0, 1), ("ab", 4.0, 1), ("<_start>", 0.0, 3), ("<0xE4>", 0.0, 6),
+        ("<0xBD>", 0.0, 6), ("<0xA0>", 0.0, 6), ("<0x3C>", 0.0, 6), ("<0x3E>", 0.0, 6),
+        ("<0x5F>", 0.0, 6), ("<0x73>", 0.0, 6), ("<0x74>", 0.0, 6), ("<0x61>", 0.0, 6),
+        ("<0x72>", 0.0, 6),
+    ]
+
+    def tokenizer(self):
+        return ST.SentencePieceTokenizer([p for p, _, _ in self.PIECES],
+                                         [s for _, s, _ in self.PIECES],
+                                         [t for _, _, t in self.PIECES],
+                                         {"tokenizer.ggml.bos_token_id": 7})
+
+    def test_bpe_by_score_and_dummy_prefix(self):
+        tk = self.tokenizer()
+        self.assertEqual(tk.encode("ab"), [2])                  # ▁ + a + b -> ▁ab by score, not by position
+        self.assertEqual(tk.encode("a b"), [1, 3, 5])           # no ▁b piece: ▁a, ▁, b
+
+    def test_byte_fallback_and_decode(self):
+        tk = self.tokenizer()
+        ids = tk.encode("你")                                    # no 你 piece: its three UTF-8 bytes
+        self.assertEqual(ids, [3, 8, 9, 10])                    # ▁ + its three UTF-8 bytes
+        self.assertEqual(tk.decode(ids), "你")
+        self.assertEqual(tk.decode(tk.encode("a b")), "a b")
+        self.assertEqual(tk.decode(tk.encode("<_start>ab")), "<_start>ab")
+
+    def test_control_is_matched_only_with_parse_special(self):
+        tk = self.tokenizer()
+        self.assertEqual(tk.encode("<_start>ab", parse_special=True), [7, 2])
+        self.assertNotIn(7, tk.encode("<_start>ab"))
+        # A control literal followed by text: the text's dummy ▁ is dropped, as sentencepiece's decode does.
+        self.assertEqual(tk.decode([7] + tk.encode("ab")), "<_start>ab")
+        self.assertEqual(tk.special_ids["bos"], 7)
+
+    def test_from_gguf_dispatch_and_extract(self):
+        import tempfile
+        from gguf_writer import GGUFWriter
+        w = GGUFWriter()
+        w.add("tokenizer.ggml.model", "llama")
+        w.add("tokenizer.ggml.pre", "default")
+        w.add("tokenizer.ggml.tokens", [p for p, _, _ in self.PIECES], "array:string")
+        w.add("tokenizer.ggml.scores", [s for _, s, _ in self.PIECES], "array:f32")
+        w.add("tokenizer.ggml.token_type", [t for _, _, t in self.PIECES], "array:i32")
+        w.add("tokenizer.ggml.bos_token_id", 7)
+        with tempfile.TemporaryDirectory() as d:
+            gp = w.write(Path(d) / "spm.gguf")
+            tk = ST.Tokenizer.from_gguf(gp)
+            self.assertIsInstance(tk, ST.SentencePieceTokenizer)
+            self.assertEqual(tk.encode("ab"), [2])
+            self.assertEqual(tk.special_ids["bos"], 7)
+
+            cfg = ST.extract(gp, Path(d) / "pack")
+            self.assertEqual(cfg["model"], "spm")
+            self.assertFalse(cfg["add_bos_token"])
+            pack = Path(d) / "pack" / "tokenizer"
+            self.assertTrue((pack / "scores.json").is_file())
+            self.assertFalse((pack / "merges.txt").exists())
+            vocab = json.loads((pack / "vocab.json").read_text(encoding="utf-8"))
+            tokens = [None] * len(vocab)
+            for s, i in vocab.items():
+                tokens[i] = s
+            tcfg = json.loads((pack / "tokenizer.json").read_text(encoding="utf-8"))
+            loaded = ST.SentencePieceTokenizer(
+                tokens, json.loads((pack / "scores.json").read_text(encoding="utf-8")),
+                json.loads((pack / "token_type.json").read_text(encoding="utf-8")), tcfg["special_ids"])
+            self.assertEqual(loaded.encode("ab"), [2])

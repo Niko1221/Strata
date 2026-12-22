@@ -260,6 +260,8 @@ class Handover(unittest.TestCase):
         self.assertTrue(self.e.info["split_serve"])
         self.e.silence_s = 5
         self.assertEqual((self.p.silence_s, self.d.silence_s), (5, 5))
+        self.e.decode_silence_s = 7
+        self.assertEqual((self.p.decode_silence_s, self.d.decode_silence_s), (7, 7))
 
     def test_close_removes_the_work_dir(self):
         self.e.close()

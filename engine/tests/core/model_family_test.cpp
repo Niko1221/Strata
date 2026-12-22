@@ -247,6 +247,22 @@ int main(int argc, char** argv) {
               "Flash-Next's engine path does not claim to run it");
     }
     {
+        // Xing4 has its own engine too.  model_family_runs stays false in every build (the Flash-Next native head /
+        // dense routes are Qwen4-only); STRATA_HAVE_XING4_0 only changes the refusal text.
+        check(strata::model_family_from_arch("xing4_0") == strata::ModelFamily::Xing4_0,
+              "model_family_from_arch: xing4_0 -> Xing4_0");
+        check(!strata::model_family_runs(strata::ModelFamily::Xing4_0),
+              "Flash-Next's engine path does not claim Xing4");
+        const std::string e = strata::model_family_not_supported(strata::ModelFamily::Xing4_0);
+#if defined(STRATA_HAVE_XING4_0)
+        check(e.find("own engine path") != std::string::npos,
+              "a build with Xing4's engine says the family runs through its own path");
+#else
+        check(e.find("no Xing4 forward path") != std::string::npos,
+              "a build without Xing4's engine says the forward path is absent");
+#endif
+    }
+    {
         // the geometry of the real models, from their metadata values
         const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});

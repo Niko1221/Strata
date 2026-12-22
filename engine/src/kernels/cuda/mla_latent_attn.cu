@@ -52,6 +52,7 @@ struct DevArgs {
     float* out; int64_t out_tok, out_head; const float* sinks;
     float* part; float* pmd;
     int H, T, R, P, nsplit, max_idx, direct, zero_empty, type;
+    int dense;  // kv_pos is the identity mapping: slot == position
     float scale;
 };
 
@@ -74,6 +75,10 @@ __device__ __forceinline__ int n_kv_of(const DevArgs& a, int t) {
 // physical cache row of dense slot / list entry `idx` for token t, or -1 when it is not visible
 __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int qpos, int idx, int end_idx) {
     if (idx >= end_idx) return -1;
+    if (a.dense && !a.page_table && !a.sel && !a.sel_mask) {
+        if (a.window > 0 && qpos - idx >= a.window) return -1;
+        return idx <= qpos ? idx : -1;
+    }
     int slot = idx;
     if (a.sel) {
         slot = __ldg(a.sel + static_cast<int64_t>(t) * a.sel_tok + idx);
@@ -233,11 +238,15 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
     __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
-            const int idx = tid + kThreads * u;
+            // Key-striped assignment: lanes of a warp take different cache rows, so the 64 B shared stores of neighbouring
+            // lanes land in different bank groups (a row stride of 584 halves shifts the banks by 4 words per key).  The
+            // previous lane->consecutive-c mapping made every warp write 16-way conflicted.
+            const int key = tid & 15, c = (u == 0 ? tid >> 4 : 16 + (tid >> 4));
+            const bool act = u == 0 || tid < 128;
             uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0;
             float s = 0.0f;
-            if (idx < kBN * 24) {
-                const int key = idx / 24, c = idx - key * 24, pr = prow[key];
+            if (act) {
+                const int pr = prow[key];
                 if (pr >= 0) {
                     if (c < 16) {
                         const int8_t* src = static_cast<const int8_t*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + c * 32;
@@ -255,16 +264,15 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
     __device__ __forceinline__ void commit_half(__half* Cs, int tid) {  // one fp16 plane: value = fp16(int8 * scale)
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
-            const int idx = tid + kThreads * u;
-            if (idx < kBN * 24) {
-                const int key = idx / 24, c = idx - key * 24;
+            const int key = tid & 15, c = (u == 0 ? tid >> 4 : 16 + (tid >> 4));
+            if (u == 0 || tid < 128) {
                 if (c < 16) {
                     uint4* dst = reinterpret_cast<uint4*>(Cs + key * CS + c * 32);
                     const float s = sc[u];
                     const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
                     const __half2 s2 = __half2half2(__float2half_rn(s)), bias = __float2half2_rn(1152.0f);
-                    auto dq2 = [&](uint32_t u, uint32_t sel) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
-                        const uint32_t hb = __byte_perm(u, 0x64646464u, sel);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
+                    auto dq2 = [&](uint32_t u, uint32_t sel) {
+                        const uint32_t hb = __byte_perm(u, 0x64646464u, sel);
                         const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&hb), bias);
                         const __half2 r = __hmul2(v, s2);
                         return *reinterpret_cast<const uint32_t*>(&r);
@@ -286,9 +294,8 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
     __device__ __forceinline__ void commit(float* Cs, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
-            const int idx = tid + kThreads * u;
-            if (idx < kBN * 24) {
-                const int key = idx / 24, c = idx - key * 24;
+            const int key = tid & 15, c = (u == 0 ? tid >> 4 : 16 + (tid >> 4));
+            if (u == 0 || tid < 128) {
                 if (c < 16) {
                     float4* dst = reinterpret_cast<float4*>(Cs + key * CS + c * 32);
                     const float s = sc[u];
@@ -799,7 +806,8 @@ Chosen choose(const MlaLatentArgs& a) {
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
             static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();   // 32-head tiles in the split mode (bit-identical to 16 heads; STRATA_MLA_SPLIT_MT=0 turns them off)
-            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
+            static const int fast_mt2 = [] { const char* e = std::getenv("STRATA_MLA_FAST_MT"); return e ? std::atoi(e) : 2; }();   // STRATA_MLA_FAST_MT=0 keeps prompt tiles at 16 heads (2 blocks per SM)
+            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && fast_mt2 == 2 && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
@@ -908,6 +916,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     d->H = a.n_head; d->T = a.n_tok; d->R = a.R; d->P = a.P;
     d->nsplit = c.n_split; d->max_idx = a.sel ? a.n_sel : a.max_kv; d->zero_empty = zero_empty ? 1 : 0; d->direct = direct ? 1 : 0; d->type = static_cast<int>(a.type);
     d->scale = a.scale;
+    d->dense = a.kv_pos_dense ? 1 : 0;
 }
 
 cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_empty, float* part, float* pmd, cudaStream_t st) {
@@ -1027,4 +1036,3 @@ cudaError_t mla_latent_attn(const MlaLatentArgs& a, cudaStream_t st) {
 }
 
 }  // namespace strata::kernels
-
