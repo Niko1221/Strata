@@ -17,6 +17,9 @@ bool available();
 /// True when enabled (default on for sm_120 / sm_121; STRATA_PF_DENSE_FP4=0 disables) and available().
 bool enabled();
 
+/// Override STRATA_PF_DENSE_FP4: -1 = read env, 0 = off, 1 = on (still gated by available()).
+void set_enabled_override(int mode);
+
 /// Dense GEMM: Y[T, N] = beta * Y + weight_scale_2 * (X[T, K] @ W[N, K]^T) where X is FP16 row-major and W is
 /// block_nvfp4 (type 40).  `weight_scale_2` must be finite and > 0.0f.
 /// Returns true if executed on hardware mxf4nvf4 tensor cores, false to fall back to FP16 dequant + cuBLAS.

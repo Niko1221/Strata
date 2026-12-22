@@ -121,6 +121,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
+#include "strata/prefill/dense_fp4_tc.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/prefill/routed_stream.hpp"
@@ -248,14 +249,14 @@ void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
-                    float*, void*) {}
+                    float*, void*, bool, bool*) {}
 bool native_wide() { return false; }
 #if !defined(STRATA_GPU_METAL)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp)
 void want_dm_f16(bool) {}   // STRATA_PF_DM16: prefill.cpp calls these; moe_fused_iq.cu is not built here
 #endif
 bool dm_f16_used() { return false; }
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
-                    float*, void*) {}
+                    float*, void*, bool, bool*) {}
 void set_down_rotation(bool, const float*) {}
 bool p1a_wanted() { return false; }
 void p1a_input(const void*, size_t) {}
@@ -269,10 +270,24 @@ namespace strata::prefill::fp4_tc {
 bool built() { return false; }
 bool available() { return false; }
 bool wanted() { return false; }
+#if !defined(STRATA_GPU_METAL)
+void set_model_has_input_scale(bool) {}
+bool model_has_input_scale() { return true; }
+void want_dm_f16(bool) {}
+bool dm_f16_used() { return false; }
+void set_row_scale_override(int) {}
+#endif
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {}
 void experts(const strata::prefill::fused::Batch&, const strata::prefill::fused::NativeGeom&, int, int64_t, const void*,
-             const void*, const int32_t*, void*, float*, void*) {}
+             const void*, const int32_t*, void*, float*, void*, bool, bool* dm16_out) {
+    if (dm16_out != nullptr) *dm16_out = false;
+}
 }  // namespace strata::prefill::fp4_tc
+#if !defined(STRATA_GPU_METAL)
+namespace strata::prefill::dense_fp4_tc {
+void set_enabled_override(int) {}
+}  // namespace strata::prefill::dense_fp4_tc
+#endif
 #endif
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 // P4-SPLIT: built with Strata's own prompt kernels and without llama.cpp's MMQ (-DSTRATA_MMQ=OFF, or HIP without STRATA_PREFILL_MMQ)
@@ -2124,7 +2139,14 @@ bool Prefill::compiled_nvfp4_w4a4_for(int layer) const noexcept {
     if (!compiled_engine_.ok()) return fp4_tc::wanted();
     const auto* pp = compiled_engine_.prefill_for(layer);
     if (pp == nullptr) return false;
-    return pp->kind == execution::PrefillExpertKind::nvfp4_w4a4_tc && fp4_tc::wanted();
+    return pp->kind == execution::PrefillExpertKind::nvfp4_w4a4_tc && compiled_engine_.fp4_tc_runnable;
+}
+void Prefill::sync_compiled_overrides() noexcept {
+    if (compiled_engine_.ok()) {
+        dense_fp4_tc::set_enabled_override(compiled_engine_.frozen.dense_fp4_enabled ? 1 : 0);
+    } else {
+        dense_fp4_tc::set_enabled_override(-1);
+    }
 }
 Prefill::~Prefill() {
     clear_taps();
@@ -4890,18 +4912,27 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
-        if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
-                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
-            }
-            cap = w->elements;
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch per device on this stream
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+            (void) cudaGetLastError();
+            err = "prefill: the STRATA_HC_REQ8 device lookup failed";
+            return false;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
-        wb = scratch;
+        static uint16_t* scratch[32] = {};
+        static int64_t cap[32] = {};
+        if (w->elements > cap[dev]) {
+            if (scratch[dev]) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream);
+                cudaFree(scratch[dev]);
+            }
+            if (cudaMalloc((void**) &scratch[dev], (size_t) w->elements * 2) != cudaSuccess) {
+                scratch[dev] = nullptr; cap[dev] = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
+            }
+            cap[dev] = w->elements;
+        }
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch[dev], (long long) w->elements, stream);
+        wb = scratch[dev];
     }
     const bool ct = g_cold.begin();
     // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
@@ -7736,33 +7767,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
+                            const bool req_dm16 = pf_dm16() && rows_cpu == 0 && !peer_now &&
+                                                  ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
                             if (fp4_nat) {
-                                fp4_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                dm16_used = fp4_tc::dm_f16_used();
-                                fp4_tc::want_dm_f16(false);
+                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs,
+                                                req_dm16, &dm16_used);
                             } else if (fp8_nat) {
-                                fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                dm16_used = fp8_mxf_tc::dm_f16_used();
+                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs,
+                                                    req_dm16, &dm16_used);
                             } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
                                     fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                          m.H, m.Dm, m.cs);
+                                                          m.H, m.Dm, m.cs, req_dm16, &dm16_used);
                                 } else {
                                     fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                          m.Dm, m.cs);
+                                                          m.Dm, m.cs, req_dm16, &dm16_used);
                                 }
-                                dm16_used = fused::dm_f16_used();
                                 p1a_layer = p1a_layer || fused::p1a_used();
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -7792,8 +7820,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
+                        if (fused_nat) fused::p1a_input(nullptr, 0);
                         if (fused_nat && fused::p1a_wanted()) {
-                            fused::p1a_input(nullptr, 0);
                             p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }
                     } else {
@@ -9530,15 +9558,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
                                 pt.mark(kPfGemmGU, cs);
-                                fused::want_dm_f16(false);
-                                fp8_mxf_tc::want_dm_f16(false);
-                                fp4_tc::want_dm_f16(false);
                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
                                 fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
-                                if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                else if (fz_fp8) fp8_mxf_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs, false, nullptr);
+                                else if (fz_fp8) fp8_mxf_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs, false, nullptr);
+                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs, false, nullptr);
                                 fused::p1a_input(nullptr, 0);
                                 if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
                                     const int rel = gg_slots[gg_nslots - 1];
@@ -12042,19 +12067,16 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 b.e1 = e;
                 if (n_staged > 0) cudaStreamWaitEvent(cs, m.copied[staged_in_batch[n_staged - 1]], 0);
                 if (fp4_l) {
-                    fp4_tc::want_dm_f16(false);
-                    fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                    fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs, false, nullptr);
                 } else if (fp8_l) {
-                    fp8_mxf_tc::want_dm_f16(false);
-                    fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                    fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs, false, nullptr);
                 } else {
-                    fused::want_dm_f16(false);
                     fused::p1a_input(nullptr, 0);
                     if (wb) {
                         wb->e0 = b.e0; wb->e1 = b.e1;
-                        fused::experts_native(*wb, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                        fused::experts_native(*wb, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs, false, nullptr);
                     } else {
-                        fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                        fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs, false, nullptr);
                     }
                 }
                 for (int si = 0; si < n_staged; ++si) {
@@ -12587,7 +12609,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const auto& f = lay.fmt[(size_t) l];
             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
-            lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
+            lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm &&
+                     compiled_nvfp4_w4a4_for((int) l);
             lm_fp8 = !lm_fp4 && !f.had_gu && !f.had_d && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
             else if (lm_fp8) fp8_mxf_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
@@ -12722,13 +12745,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fb.e0 = 0;
                 fb.e1 = ngx;
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
-                fused::want_dm_f16(false);
-                fp8_mxf_tc::want_dm_f16(false);
-                fp4_tc::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
-                if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, false, nullptr);
+                else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, false, nullptr);
+                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, false, nullptr);
                 fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // the group's staged blobs are read: one event releases their slots
                     const int rel = fz_rel[fz_nrel - 1];

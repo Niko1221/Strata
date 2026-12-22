@@ -2260,7 +2260,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
 #if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
-        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_, 1.0f)) {
         return;
     }
 #endif

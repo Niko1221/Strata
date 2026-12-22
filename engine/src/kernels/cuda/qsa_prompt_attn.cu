@@ -7300,6 +7300,48 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 #else  // not STRATA_RTX30_CUDA: the base text
             static const int p2_mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_P2"); return v ? std::atoi(v) : 0; }();
 #endif  // STRATA_RTX30_CUDA
+            static const bool i8_gated_on = [] {
+                const char* v = std::getenv("STRATA_PA_I8_GATED");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (i8_gated_on && p2_mode == 0 && pa_device_cc_v3() >= 80) {
+                cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_Q4_OPT)
+                if (cuda_provider::active_schedule.int8_staged && strata::core::q4_opt_enabled() &&
+                    s.page_size == 4 && s.n_head_kv == 2 && cap > 0 && cap <= 2051 &&
+                    n_q >= 128 && n_q <= 65535 && pa_device_cc_v3() == 120) {
+                    static thread_local int configured_g = -1;
+                    int dev = -1;
+                    if (cudaGetDevice(&dev) == cudaSuccess && dev != configured_g) {
+                        if (cudaFuncSetAttribute(staged_attention<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Stripe)) == cudaSuccess &&
+                            cudaFuncSetAttribute(staged_attention<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess)
+                            configured_g = dev;
+                        else cudaGetLastError();
+                    }
+                    if (dev >= 0 && dev == configured_g) {
+                        strata::dispatch::Stats::get().note("qsa_prompt_staged_gated");
+                        const float scale = 1.4426950408889634f / sqrtf((float) HD);
+                        staged_attention<true><<<dim3((unsigned) n_q, 2), THREADS, sizeof(Stripe), st>>>(
+                            q, pools, ids, steps, 2, 4, scale, nullptr, (int) cap, qf, o16, (int) ld16);
+                        if (cudaGetLastError() != cudaSuccess) std::abort();
+                        return true;
+                    }
+                }
+#endif
+                static const int tr_mode = [] {
+                    const char* v = std::getenv("STRATA_PA_I8_TR");
+                    return v != nullptr ? std::atoi(v) : 0;
+                }();
+                if (tr_mode > 0) {
+                    const bool use_ca = (tr_mode == 2 || tr_mode == 3);
+                    const bool use_swz = (tr_mode == 2 || tr_mode == 4);
+                    if (use_ca) {
+                        if (launch_i8v3_tr_impl<true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, use_swz, qf, o16, ld16, nullptr, nullptr)) return true;
+                    } else {
+                        if (launch_i8v3_tr_impl<true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, use_swz, qf, o16, ld16, nullptr, nullptr)) return true;
+                    }
+                }
+            }
             if (p2_mode >= 3 && pa_device_cc_v3() >= 80)
                 return launch_i8_v4<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
         }

@@ -15,6 +15,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/prefill/dense_fp4_tc.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 
@@ -68,5 +69,9 @@ void set_model_has_input_scale(bool) {}
 bool model_has_input_scale() { return true; }
 void want_dm_f16(bool) {}
 bool dm_f16_used() { return false; }
+void set_row_scale_override(int) {}
 }  // namespace fp4_tc
+namespace dense_fp4_tc {
+void set_enabled_override(int) {}
+}  // namespace dense_fp4_tc
 }  // namespace strata::prefill

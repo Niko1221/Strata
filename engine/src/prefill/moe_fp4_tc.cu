@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -659,7 +660,11 @@ const DevState& dev_state() {
     return per[dev];
 }
 
+std::atomic<int> g_row_scale_override{-1};
+
 inline bool row_scale_enabled() {
+    const int ov = g_row_scale_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
     const char* v = std::getenv("STRATA_PF_FP4_ROW_SCALE");
     return v != nullptr && v[0] == '1';
 }
@@ -683,6 +688,10 @@ bool model_has_input_scale() { return g_model_has_input_scale; }
 void want_dm_f16(bool on) { g_dm16_want = on; }
 
 bool dm_f16_used() { return g_dm16_used; }
+
+void set_row_scale_override(int mode) {
+    g_row_scale_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 bool wanted() {
     if (!available()) return false;
@@ -729,8 +738,9 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 }
 
 void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-             const int32_t* src, void* ha, float* dm, void* stream) {
+             const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
     g_dm16_used = false;
+    if (dm16_out != nullptr) *dm16_out = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevState& d = dev_state();
     if (!d.ok || g.gu_type != T_NVFP4 || g.d_type != T_NVFP4) {
@@ -741,7 +751,8 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables_of(scratch, n_expert);
     const bool use_rs = row_scale_enabled();
-    const bool use_dm16 = g_dm16_want && (((uintptr_t) dm & 7u) == 0u);
+    const bool req_dm16 = want_dm16 || g_dm16_want;
+    const bool use_dm16 = req_dm16 && (((uintptr_t) dm & 7u) == 0u);
     const int64_t tiles = (n + TR - 1) / TR + (b.e1 - b.e0);
     const unsigned grid_gu = (unsigned) std::max<int64_t>(
         1, std::min<int64_t>(tiles * (GU_ROWS_N / WR), (int64_t) d.sms * (use_rs ? d.occ_gu_rs : d.occ_gu)));
@@ -755,6 +766,7 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     if (use_dm16) {
         fp4_tc_kernel<false, true, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
         g_dm16_used = true;
+        if (dm16_out != nullptr) *dm16_out = true;
     } else {
         fp4_tc_kernel<false, false, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
     }

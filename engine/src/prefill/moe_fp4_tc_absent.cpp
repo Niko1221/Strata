@@ -16,6 +16,7 @@ void set_model_has_input_scale(bool) {}
 bool model_has_input_scale() { return true; }
 void want_dm_f16(bool) {}
 bool dm_f16_used() { return false; }
+void set_row_scale_override(int) {}
 
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {
     std::fprintf(stderr, "strata: fp4_tc::quantize_act called in a build without sm_120a/sm_121a kernels\n");
@@ -23,7 +24,8 @@ void quantize_act(const float*, int64_t, int64_t, void*, void*) {
 }
 
 void experts(const strata::prefill::fused::Batch&, const strata::prefill::fused::NativeGeom&, int, int64_t, const void*,
-             const void*, const int32_t*, void*, float*, void*) {
+             const void*, const int32_t*, void*, float*, void*, bool, bool* dm16_out) {
+    if (dm16_out != nullptr) *dm16_out = false;
     std::fprintf(stderr, "strata: fp4_tc::experts called in a build without sm_120a/sm_121a kernels\n");
     std::exit(1);
 }

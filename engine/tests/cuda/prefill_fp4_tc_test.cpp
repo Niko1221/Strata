@@ -40,6 +40,15 @@ constexpr int FF = fused::kMoeFF;
 constexpr int K = 10;
 constexpr int BS = 36;   // sizeof(block_nvfp4)
 
+void set_test_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr && value[0] != '\0') setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "prefill_fp4_tc_test: %s: %s\n", w, cudaGetErrorString(e));
@@ -432,7 +441,7 @@ void run_bench_case(int T, int E, cudaStream_t s) {
     ck(cudaEventDestroy(ev0), "d0"); ck(cudaEventDestroy(ev1), "d1");
 }
 
-void run_dense_fp4_parity_case(int T, int N_out, int K_in, float beta, cudaStream_t s) {
+void run_dense_fp4_parity_case(int T, int N_out, int K_in, float beta, cudaStream_t s, float weight_scale_2 = 1.0f) {
     namespace dense_fp4 = strata::prefill::dense_fp4_tc;
     if (!dense_fp4::available()) {
         std::fprintf(stderr, "prefill_fp4_tc_test: dense_fp4_tc::available() is false on fp4_tc-capable device\n");
@@ -475,7 +484,8 @@ void run_dense_fp4_parity_case(int T, int N_out, int K_in, float beta, cudaStrea
     ck(cudaMemcpyAsync(d_x.p, h_x16.data(), h_x16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, s), "dense H2D x");
     ck(cudaMemcpyAsync(d_y.p, h_y_init.data(), h_y_init.size() * sizeof(float), cudaMemcpyHostToDevice, s), "dense H2D y");
 
-    const bool ok = dense_fp4::gemm_f16_nvfp4(d_x.as<uint16_t>(), d_w.p, d_y.as<float>(), T, N_out, K_in, ldy, beta, s);
+    const bool ok = dense_fp4::gemm_f16_nvfp4(d_x.as<uint16_t>(), d_w.p, d_y.as<float>(), T, N_out, K_in, ldy, beta, s,
+                                              weight_scale_2);
     if (!ok) {
         std::fprintf(stderr, "prefill_fp4_tc_test: dense_fp4_tc::gemm_f16_nvfp4 returned false for T=%d N=%d K=%d\n",
                      T, N_out, K_in);
@@ -512,8 +522,8 @@ void run_dense_fp4_parity_case(int T, int N_out, int K_in, float beta, cudaStrea
                 acc_raw += (double) w_row[(size_t) k] * (double) xr[k];
             }
             const double base = (beta == 0.0f) ? 0.0 : (double) beta * (double) h_y_init[(size_t) t * ldy + n];
-            const double ref4 = base + acc4;
-            const double ref_raw = base + acc_raw;
+            const double ref4 = base + acc4 * (double) weight_scale_2;
+            const double ref_raw = base + acc_raw * (double) weight_scale_2;
             const double got = (double) h_y[(size_t) t * ldy + n];
             q4_num += (got - ref4) * (got - ref4);
             q4_den += ref4 * ref4;
@@ -523,8 +533,8 @@ void run_dense_fp4_parity_case(int T, int N_out, int K_in, float beta, cudaStrea
     }
     const double rel4 = q4_den > 0.0 ? std::sqrt(q4_num / q4_den) : 0.0;
     const double rel_raw = raw_den > 0.0 ? std::sqrt(raw_num / raw_den) : 0.0;
-    std::printf("  DENSE T=%4d N=%4d K=%4d beta=%.1f: vs W4A4-FP64 rel RMS = %.6f | vs unquant-FP64 = %.4f\n",
-                T, N_out, K_in, beta, rel4, rel_raw);
+    std::printf("  DENSE T=%4d N=%4d K=%4d beta=%.1f ws2=%.4f: vs W4A4-FP64 rel RMS = %.6f | vs unquant-FP64 = %.4f\n",
+                T, N_out, K_in, beta, weight_scale_2, rel4, rel_raw);
     if (!std::isfinite(rel4) || rel4 > 1e-3) {
         std::fprintf(stderr, "prefill_fp4_tc_test: dense rel4 %.6f exceeded tolerance (1e-3)\n", rel4);
         std::exit(1);
@@ -774,6 +784,7 @@ int main(int argc, char** argv) {
     run_parity_case(517, 64, 2, s);
     run_dense_fp4_parity_case(33, 192, 256, 0.0f, s);
     run_dense_fp4_parity_case(65, 320, 512, 1.0f, s);
+    run_dense_fp4_parity_case(65, 320, 512, 0.0f, s, 0.013f);
     run_dense_fp4_parity_case(130, 2560, 2560, 0.0f, s);
     run_long_dense_case(24576, s);
     run_long_dense_case(45056, s);
@@ -833,31 +844,51 @@ int main(int argc, char** argv) {
             b.e1 = E;
             for (int e = 0; e < E; ++e) b.blob[e] = d_blobs.as<uint8_t>() + (size_t) e * stride;
 
-#if !defined(_WIN32)
-            unsetenv("STRATA_PF_FP4_ROW_SCALE");
-#endif
-            fp4_tc::want_dm_f16(false);
+            set_test_env("STRATA_PF_FP4_ROW_SCALE", nullptr);
+            fp4_tc::set_row_scale_override(-1);
+            bool used_ref = true;
             fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
-            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_ref.as<float>(), s);
-            if (fp4_tc::dm_f16_used()) {
-                std::fprintf(stderr, "prefill_fp4_tc_test: dm_f16_used unexpectedly true\n");
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_ref.as<float>(), s,
+                            false, &used_ref);
+            if (used_ref || fp4_tc::dm_f16_used()) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: dm16_out/dm_f16_used unexpectedly true\n");
                 std::exit(1);
             }
 
-#if !defined(_WIN32)
-            if (row_scale) setenv("STRATA_PF_FP4_ROW_SCALE", "1", 1);
-#endif
-            fp4_tc::want_dm_f16(dm16);
+            if (row_scale) {
+                set_test_env("STRATA_PF_FP4_ROW_SCALE", "1");
+                fp4_tc::set_row_scale_override(1);
+            }
+            bool used16 = !dm16;
             fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
-            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_tst.as<float>(), s);
-            const bool used16 = fp4_tc::dm_f16_used();
-            fp4_tc::want_dm_f16(false);
-#if !defined(_WIN32)
-            unsetenv("STRATA_PF_FP4_ROW_SCALE");
-#endif
-            if (used16 != dm16) {
-                std::fprintf(stderr, "prefill_fp4_tc_test: dm_f16_used=%d want %d\n", (int) used16, (int) dm16);
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_tst.as<float>(), s,
+                            dm16, &used16);
+            set_test_env("STRATA_PF_FP4_ROW_SCALE", nullptr);
+            fp4_tc::set_row_scale_override(-1);
+            if (used16 != dm16 || fp4_tc::dm_f16_used() != dm16) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: dm16_out=%d want %d\n", (int) used16, (int) dm16);
                 std::exit(1);
+            }
+            // Consecutive want_dm16=true -> want_dm16=false without any want_dm_f16(false) reset call.
+            if (dm16 && !row_scale) {
+                DevBuf d_dm_after((size_t) rows * N * sizeof(float));
+                ck(cudaMemsetAsync(d_dm_after.p, 0, (size_t) rows * N * sizeof(float), s), "zero after");
+                bool used_after = true;
+                fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_after.as<float>(), s,
+                                false, &used_after);
+                if (used_after || fp4_tc::dm_f16_used()) {
+                    std::fprintf(stderr, "prefill_fp4_tc_test: sticky dm16 leaked into subsequent want_dm16=false call\n");
+                    std::exit(1);
+                }
+                ck(cudaStreamSynchronize(s), "dm_after sync");
+                std::vector<float> h_ref_chk((size_t) rows * N);
+                std::vector<float> h_after((size_t) rows * N);
+                ck(cudaMemcpy(h_ref_chk.data(), d_dm_ref.p, h_ref_chk.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H ref chk");
+                ck(cudaMemcpy(h_after.data(), d_dm_after.p, h_after.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H after");
+                if (std::memcmp(h_ref_chk.data(), h_after.data(), h_ref_chk.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "prefill_fp4_tc_test: want_dm16=false after want_dm16=true did not match FP32 exactly\n");
+                    std::exit(1);
+                }
             }
             ck(cudaStreamSynchronize(s), "dm_mode sync");
             std::vector<float> h_ref((size_t) rows * N);
@@ -897,10 +928,8 @@ int main(int argc, char** argv) {
         };
         run_dm_mode(true, false, 17, 16);
         run_dm_mode(true, false, 65, 16);
-#if !defined(_WIN32)
         run_dm_mode(false, true, 17, 16);
         run_dm_mode(true, true, 65, 16);
-#endif
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         run_bench_case(512, 512, s);
