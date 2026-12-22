@@ -487,7 +487,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
-| OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
+| OpenAI Responses (stream and non-stream, tools; stateless by default, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
@@ -1058,9 +1058,19 @@ Headers are not recorded. Treat the history as sensitive when Strata is reachabl
 ### The Responses API and Codex CLI
 
 `POST /v1/responses` speaks OpenAI's newer Responses API, which Codex CLI uses. It shares the chat path, so thinking levels,
-budgets, the conversation cache and the API key, Host and Origin checks apply. It is **stateless**: the client sends the whole
-conversation in `input` every time. `previous_response_id`, `conversation`, `background` and the retrieve, delete and cancel
-endpoints are refused with an error that says so.
+budgets, the conversation cache and the API key, Host and Origin checks apply. It is **stateless by default**: the client sends the whole
+conversation in `input` every time. With storage off, `previous_response_id` is refused; `conversation`, `background`, and
+retrieve, delete and cancel endpoints remain unsupported even when storage is on.
+
+To let a client send only new input on later turns, opt in at server start with `--responses-store-mib 64` or
+`"responses_store_mib": 64` in the run config (0 or omitted: off). The server keeps completed or incomplete responses'
+input and output items unless the request specifies `store: false`. Pass the returned ID as `previous_response_id`
+on the next request. Send instructions, tools and sampling settings again; they are not inherited. History is bound
+to the inference API key that created it (keyless requests share one store). Every branch keeps its own history.
+The store expires entries after `responses_store_ttl_s` seconds (default 3600), retains at most 256 responses,
+and evicts the oldest entries to stay within the configured UTF-8 JSON byte limit. Unknown or expired IDs return 404;
+a history exceeding the budget returns 413 (or a failed event if streaming). History is in process memory only, is
+lost on restart, and is separate from the engine's KV cache. Python objects and temporary copies use additional memory.
 
 | Request | What Strata does |
 | --- | --- |
