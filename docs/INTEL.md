@@ -45,6 +45,13 @@ Packed INT8 prompt attention gathers adjacent scale and value groups and normali
 heads together. Single-slot verification with all experts
 resident can use vector loads for INT8 attention. `STRATA_TOPK_OLD=1` restores the original default
 scoring and Top-K kernels. `STRATA_SYCL_QSA_CHUNK_DOWN=0` keeps the original attention reader.
+
+AOT builds that target only Battlemage enable faster Qwen4-35B-A3B GGUF prompt projections by default.
+Set `STRATA_SYCL_QWEN4_PROMPT_XMX=0` to restore the previous paths. With all experts resident and
+the sycl-tla headers in the build, the hyper-connection mix also uses block reads.
+The five-layer causal DFlash 2 Q4_0 pack uses an extra 14.06 MiB of VRAM for its XMX context projections.
+If that allocation fails, the drafter retries with the original buffers.
+
 For native BF16 HC projections with the standard oneMKL settings, prompt chunks of at least 256 rows can
 compute the up projection and the residual mix together. Use `STRATA_HC_UPMIX=0` for separate operations.
 For a fully resident single-slot session with automatic prompt buffers, a chunk of at least 256 rows

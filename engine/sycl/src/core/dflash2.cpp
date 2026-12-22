@@ -11,6 +11,10 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#if defined(STRATA_XMX_SG16)
+#include "strata/kernels/dflash2_prompt.hpp"
+#include "../qwen4_bmg.hpp"
+#endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -211,6 +215,24 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     };
     const size_t B = kRows;
     q4s_prompt_ = q4s_prompt_ && causal_ && N_ == 2048 && NH_ == 16 && NKV_ == 2;
+    // Repack only the context input and each layer's K/V matrices. Keep
+    // decode and ring rebuilds on the existing Q4_0 weights and 8-row calls.
+    std::vector<Tensor*> prompt_mats;
+#if defined(STRATA_XMX_SG16)
+    const char* variant = std::getenv("STRATA_DF2_GEMM4");
+    if (qwen4_bmg::prompt_xmx() && (!variant || !std::atoi(variant)) &&
+        q4s_prompt_ && taps_.size() == 5 && HD_ == 128 && L_ == 5 &&
+        cs_->is_in_order() && qwen4_bmg::supported(cs_->get_device())) {
+        for (auto& t : tensors_) {
+            const bool fc = t.name == "fc.weight" && t.rows == 2048 && t.cols == 10240;
+            const bool kv = t.rows == 256 && t.cols == 2048 && (t.name.ends_with(".self_attn.k_proj.weight") ||
+                t.name.ends_with(".self_attn.v_proj.weight"));
+            if ((fc || kv) && t.dtype == "q4_0" && t.bytes == uint64_t(t.rows * t.cols / 32) * 18)
+                prompt_mats.push_back(&t);
+        }
+        if (prompt_mats.size() != 11) prompt_mats.clear();
+    }
+#endif
     const size_t ctx_rows = q4s_prompt_ ? kPanel : kMaxCtxRows;
     const size_t log_rows = q4s_prompt_ ? kRing : kMaxCtxRows;
     const size_t meta_bytes = kMetaBytes + (q4s_prompt_ ? size_t(kRing) * 129 * sizeof(int32_t) : 0);
@@ -230,16 +252,41 @@ bool Dflash2Drafter::alloc(std::string& err) try {
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2) && dev(&tag_, (size_t) kRing);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], ring_bytes) && dev(&vring_[l], ring_bytes);
         ok = ok && dev(&rb_q_, rb_cap * (size_t) N_) && dev(&rb_d_, rb_cap * (size_t) (N_ / 32)) && dev(&rb_pos_, rb_cap);
+        for (auto* t : prompt_mats) ok = ok && dev(&t->prompt_panel, size_t(t->bytes));
         return ok;
     };
     carve();
-    const size_t slab_total = slab_bytes;
-    slab_ = sycl::malloc_device<uint8_t>(slab_total, *cs_);
+    try {
+        slab_ = sycl::malloc_device<uint8_t>(slab_bytes, *cs_);
+    } catch (const sycl::exception& e) {
+        if (prompt_mats.empty() || e.code() != sycl::errc::memory_allocation) throw;
+        slab_ = nullptr;
+    }
+    if (!slab_ && !prompt_mats.empty()) {
+        std::fprintf(stderr, "strata dflash2: not enough VRAM for XMX prompt panels, retrying without them\n");
+        prompt_mats.clear();
+        slab_bytes = 0;
+        carve();
+        slab_ = sycl::malloc_device<uint8_t>(slab_bytes, *cs_);
+    }
     if (slab_ == nullptr) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
+    const size_t slab_total = slab_bytes;
     slab = slab_;
     slab_bytes = 0;
     const bool ok = carve();
     vram_ += slab_total;
+#if defined(STRATA_XMX_SG16)
+    if (!prompt_mats.empty() && ok) {
+        size_t bytes = 0;
+        for (const auto* t : prompt_mats) {
+            kernels::df2_q4_panel(blob_ + t->off, t->prompt_panel, int(t->cols), int(t->rows), cs_);
+            bytes += size_t(t->bytes);
+        }
+        cs_->wait_and_throw();
+        std::fprintf(stderr, "strata dflash2: %zu XMX prompt projections (%.2f MiB)\n",
+                     prompt_mats.size(), double(bytes) / (1 << 20));
+    }
+#endif
     rb_bytes_ = rb_cap * ((size_t) N_ + (size_t) (N_ / 32) * sizeof(float) + sizeof(int32_t));
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     // The prompt table is filled by columns. Cache it on the host to avoid
@@ -384,14 +431,33 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
 
 void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, const uint8_t* xq, const float* xd) {
     kernels::Df2Mat mats[3];
+#if defined(STRATA_XMX_SG16)
+    const void* panels[3]{};
+#endif
     int n = 0, n_in = 0;
     auto o = outs.begin();
     for (const char* name : names) {
         const Tensor& t = find(name);
         mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0"};
+#if defined(STRATA_XMX_SG16)
+        panels[n] = t.prompt_panel;
+#endif
         if (n == 0) n_in = (int) t.cols;
         ++n;
     }
+#if defined(STRATA_XMX_SG16)
+    if (ncols > kMaxCtxRows && panels[0] &&
+        kernels::df2_q4_panel_gemm(mats, panels, n, xq, xd, n_in, ncols, cs_)) {
+        if (timing_) {
+            static thread_local unsigned seen = 0;
+            if (!(seen & (1u << n))) {
+                std::fprintf(stderr, "strata dflash2: XMX context K=%d rows=%d projections=%d\n", n_in, ncols, n);
+                seen |= 1u << n;
+            }
+        }
+        return;
+    }
+#endif
     kernels::df2_gemm(mats, n, xq, xd, n_in, ncols, cs_);
 }
 
