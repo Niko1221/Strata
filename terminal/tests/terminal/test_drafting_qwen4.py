@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -418,6 +419,36 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
             self.assertNotIn("--mtp", argv_g)
             # Master "mtp": False still disables all drafting
             self.assertNotIn("--draft", argv_g_off)
+
+
+class Qwen4Dflash2LogTests(unittest.TestCase):
+    def test_start_reports_the_selected_window(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+            mock.patch.object(server, "drafting_vram_mib", return_value=16384.0),
+            mock.patch.object(qwen4_family, "card_vram_gib", return_value=16.0),
+        ):
+            root = Path(tmp)
+            exe = _write_fake_gguf_exe(root)
+            _seed_qwen4_selq4_pack(root)
+            name = "qwen4-35b-a3b-ud-q4_k_xl"
+            pack = root / "packs" / name
+            pack.mkdir(parents=True)
+            trunk = root / "model.gguf"
+            trunk.write_bytes(b"stub")
+            args = ["--native", str(trunk), "--pack", str(pack), "--spec", "2"]
+            for user_args, expected in [([], "6"), (["--spec", "4"], "4")]:
+                with self.subTest(user_args=user_args), mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+                    cfg = {"exe": str(exe), "arch": qwen4_family.ARCH, "model_name": name, "drafting": "dflash2",
+                           "args": args.copy(), "args_written": args.copy(), "qwen4_mtp_spec": 3, "user_args": user_args}
+                    quiet = server.engine_args(cfg, str(exe), announce=False)
+                    self.assertEqual(log.getvalue(), "")
+                    argv = server.engine_args(cfg, str(exe), announce=True)
+                    self.assertEqual(argv, quiet)
+                    self.assertEqual(drafting._flag_value(argv, "--draft"), "dflash2")
+                    self.assertEqual(drafting._flag_value(argv, "--spec"), expected)
+                    self.assertRegex(log.getvalue(), rf"drafting: DFlash2 alone .*--spec {expected}\b")
 
 
 class Qwen4Dflash2ApplyBackendTests(unittest.TestCase):
