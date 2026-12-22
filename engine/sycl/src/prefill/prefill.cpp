@@ -4278,6 +4278,17 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const bool reuse = (dense_mode == 4 || dense_prompt) && hc_paired && !m.borrowed &&
                                 m.cache && m.cache->slots() >= g.n_layers * g.n_expert &&
                                 !std::getenv("STRATA_HC_UPMIX_CHECK") && !std::getenv("STRATA_DBG_NAN");
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+                            if (qwen4_bmg::prompt_xmx() && reuse && dense_prompt &&
+                                hc_read_panels::upmix_image(m.lo16, static_cast<const uint16_t*>(wu->data),
+                                                           m.xn16, m.mixed, m.mixed_bf, m.mixed_h, T, m.cs)) {
+                                static std::once_flag log_tla;
+                                std::call_once(log_tla, [] {
+                                    std::fputs("strata prefill: GGUF TLA HC normalized BF16 active\n", stderr);
+                                });
+                                return true;
+                            }
+#endif
                             const bool used = hc_read_panels::upmix(*m.cs, m.lo16, static_cast<const uint16_t*>(wu->data),
                                 m.R, m.grs, static_cast<const float*>(wn->data), m.mixed, m.mixed_bf, m.mixed_h, T,
                                 reuse ? m.xn16 : nullptr);
