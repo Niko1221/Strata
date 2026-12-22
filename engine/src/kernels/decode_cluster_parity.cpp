@@ -342,7 +342,7 @@ int bench() {
             Dev<int32_t> d_st(steps.size()), d_ids((size_t) (nq * cap));
             d_sc.put(sc);
             d_st.put(steps);
-            const float* sp = d_sc.p;
+            float* sp = d_sc.p;
             const int32_t* st = d_st.p;
             int32_t* ids = d_ids.p;
             const float t_old = time_us(cs, [&] { k::qsa_block_topk(sp, st, nq, max_blocks, cap, s, ids, cs); });

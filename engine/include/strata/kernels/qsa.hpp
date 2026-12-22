@@ -121,6 +121,8 @@ inline QsaShapes qsa_real_shapes() {
     return s;
 }
 
+inline int qsa_swa_blocks = 0;
+
 /// The one legal RMSNorm epsilon for this artifact (`attention.layer_norm_rms_epsilon`).
 inline float qsa_rms_eps() { return 1e-6f; }
 /// `rope.freq_base`, the DEFAULT frequency base.  The artifact ships no `rope.scaling` keys, so the
