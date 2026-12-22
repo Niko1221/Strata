@@ -645,6 +645,7 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
 }
 
 struct BatchSlotRuntime {
+    bool parked = false;   // a part-read prompt: all_tokens[0..pos) are in the slot's KV, no request runs
     bool active = false;
     int pos = 0;
     int generated = 0;
@@ -3809,11 +3810,12 @@ struct GlimmerEngine::Impl {
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
             if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+                !batch_slots_state[0].active && !batch_slots_state[0].parked && kv_pool.active_pages[0] > 0) {
                 release_solo_paged_slot0();
                 invalidate_cache();
                 prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
             }
+            if (!prep.ok && drop_parked(slot)) prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
             if (!prep.ok) {
                 err = prep.err;
                 return false;
@@ -4064,11 +4066,60 @@ struct GlimmerEngine::Impl {
             batch_slots_state[0].pos = 0;
             batch_slots_state[0].swa_oldest = 0;
             batch_slots_state[0].active = false;
+            batch_slots_state[0].parked = false;
         }
         kv_valid_end = 0;
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
+    }
+
+    /// Leaves the first `n` tokens of a prompt in `slot` for an admission there to go on from.
+    void park_slot_state(int slot, const std::vector<int32_t>& prompt_ids, int n) {
+        auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        st.all_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + n);
+        st.pos = n;
+        st.swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(n) - batch_swa_cap);
+        st.generated = 0;
+        st.active = false;
+        st.parked = true;
+    }
+
+    /// A solo read (it uses slot 0) parked in `slot`: its global pages are shared, its whole window ring is copied.
+    bool park_solo(int slot, const std::vector<int32_t>& prompt_ids, int n) {
+        if (!paged_batch_active || slot < 0 || slot >= parallel_slots || n <= 0) return false;
+        if (slot != 0) {
+            int64_t pages = 0;
+            std::string err;
+            if (!kv_pool.share_prefix(0, slot, n, pages, err, batch_fence)) return false;
+            upload_slot_page_table_range(slot, 0, pages - 1);
+            copy_slot_swa_prefix(0, slot, n);
+            release_solo_paged_slot0();
+        }
+        invalidate_cache();   // slot 0 no longer holds the last solo conversation
+        park_slot_state(slot, prompt_ids, n);
+        return true;
+    }
+
+    /// Gives back the pages of parked reads other than `keep`; their admission then reads from the start.
+    bool drop_parked(int keep) {
+        bool any = false;
+        for (int s = 0; s < parallel_slots; ++s) {
+            auto& st = batch_slots_state[static_cast<size_t>(s)];
+            if (s == keep || !st.parked) continue;
+            kv_pool.release_from(s, 0, batch_fence);
+            st.all_tokens.clear();
+            st.pos = 0;
+            st.swa_oldest = 0;
+            st.parked = false;
+            any = true;
+        }
+        if (any) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            kv_pool.complete_release(batch_fence);
+        }
+        return any;
     }
 
     int solo_prefill_chunk_cap() const noexcept {
@@ -4089,6 +4140,7 @@ struct GlimmerEngine::Impl {
         if (slot < 0 || slot >= parallel_slots) return;
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         st.active = false;
+        st.parked = false;
         st.pen_hist.clear();
         if (paged_batch_active) {
             if (slot == 0) invalidate_cache();
@@ -4112,7 +4164,7 @@ struct GlimmerEngine::Impl {
     bool batch_admit_impl(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                           const SampleOptions& opts, int32_t& out_first_token,
                           bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
-                          std::string& out_err) {
+                          std::string& out_err, ReadHook* hook = nullptr) {
         out_first_token = 0;
         out_done = false;
         out_prompt_ms = 0.0;
@@ -4157,6 +4209,25 @@ struct GlimmerEngine::Impl {
                 }
             }
         }
+        // This prompt's own part read, parked here: go on where it stopped.
+        int resume = 0;
+        if (st.parked && paged_batch_active && st.pos > 0 && st.pos < n_prompt &&
+            st.pos == static_cast<int>(st.all_tokens.size()) &&
+            std::equal(st.all_tokens.begin(), st.all_tokens.end(), prompt_ids.begin())) {
+            resume = st.pos;
+        }
+        st.parked = false;
+        // The boundary after `read` tokens: 0 to go on, else the read ends here.
+        auto boundary = [&](int read) -> char {
+            if (hook == nullptr || !hook->at_chunk) return 0;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[model.num_gpus - 1].stream));
+            const char what = hook->at_chunk(read, n_prompt);
+            if (what == 0 || (what == 'y' && !paged_batch_active)) return 0;
+            hook->ended = what;
+            hook->read = what == 'y' ? read : 0;
+            return what;
+        };
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
         if (!paged_batch_active) {
@@ -4174,6 +4245,10 @@ struct GlimmerEngine::Impl {
                 const LogitMode lm = is_last ? (greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw)
                                              : LogitMode::None;
                 forward_target(prompt_ids.data() + off, chunk, off, lm, false);
+                if (!is_last && boundary(off + chunk)) {
+                    invalidate_cache();
+                    return false;
+                }
             }
             st.opts = opts;
             st.rng.seed(opts.seed ? opts.seed : 42ULL);
@@ -4216,11 +4291,11 @@ struct GlimmerEngine::Impl {
             kv_pool.complete_release(batch_fence);
         }
 
-        int reused = 0;
+        int reused = resume;
         int best_src_slot = -1;
         // Search active/retained slots for longest prefix with BOTH valid global pages and intact SWA ring.
         const int max_share_lim = n_prompt - 1; // Always run at least the final prompt token to emit exact logits.
-        for (int s = 0; s < parallel_slots; ++s) {
+        for (int s = 0; s < parallel_slots && resume == 0; ++s) {
             if (s == slot) continue;
             const auto& cand = batch_slots_state[static_cast<size_t>(s)];
             const int cand_kv_len = std::min(cand.pos, static_cast<int>(cand.all_tokens.size()));
@@ -4239,6 +4314,7 @@ struct GlimmerEngine::Impl {
             best_src_slot = s;
         }
 
+        out_reused_tokens = resume;
         if (reused > 0 && best_src_slot >= 0) {
             int64_t shared_pages = 0;
             std::string share_err;
@@ -4276,6 +4352,17 @@ struct GlimmerEngine::Impl {
                 st.swa_oldest = 0;
                 st.active = false;
                 return false;
+            }
+            if (off + chunk < prefix_end) {
+                const char what = boundary(off + chunk);
+                if (what == 'y') {
+                    park_slot_state(slot, prompt_ids, off + chunk);
+                    return false;
+                }
+                if (what != 0) {
+                    batch_cancel_impl(slot);
+                    return false;
+                }
             }
         }
         {
@@ -5145,6 +5232,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (on_prefill) {
                 const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    if (read_hook.park_slot >= 0 && pos0_override < 0 && off + chunk < n_prompt &&
+                        impl_->park_solo(read_hook.park_slot, prompt_ids, off + chunk)) {
+                        read_hook.ended = 'y';
+                        read_hook.read = off + chunk;
+                    }
                     stats.pp_s = now_sec() - t_setup_done;
                     stats.wall_s = now_sec() - t_start;
                     return {};
@@ -5162,6 +5254,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                if (read_hook.park_slot >= 0 && pos0_override < 0 && off + chunk < n_prompt &&
+                    impl_->park_solo(read_hook.park_slot, prompt_ids, off + chunk)) {
+                    read_hook.ended = 'y';
+                    read_hook.read = off + chunk;
+                }
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
@@ -5618,7 +5715,7 @@ bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids
                                 bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                                 std::string& out_err) {
     return impl_->batch_admit_impl(slot, prompt_ids, max_tokens, opts,
-                                   out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err);
+                                   out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err, &read_hook);
 }
 
 bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {

@@ -117,8 +117,20 @@ struct EngineRuntimeInfo {
     size_t host_ffn_bytes = 0;
 };
 
+// A prompt read's chunk boundary, set by the serve loop. `at_chunk(read, total)` returns 0 to go on, 's' to end the read or 'y' to
+// park what is read in the slot for a later admission to go on from. For a solo read, returning false from on_prefill with
+// `park_slot` set parks it in that slot. `ended` / `read` say what happened. A backend that never looks here reads to the end.
+struct ReadHook {
+    std::function<char(int read, int total)> at_chunk;
+    int park_slot = -1;
+    char ended = 0;
+    int read = 0;
+};
+
 class GlimmerEngine {
 public:
+    ReadHook read_hook;
+
     explicit GlimmerEngine(const GlimmerEngineOptions& options);
 
     // Backward-compatible constructor forwarding to GlimmerEngineOptions

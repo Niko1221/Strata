@@ -15,11 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -52,6 +53,9 @@ static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
 
 // ---- Non-blocking / blocking line reader for --serve ----
 
+/// STOP, BSTOP <slot> and BYIELD <slot> are never queued: they act on the request whose line came before them (STOP: the latest one;
+/// BSTOP: the slot's latest BGEN; BYIELD: the latest request, when it reads solo or into that slot) and are dropped when that one is
+/// over. So none of them can reach, or be answered to, another client's request.
 class Lines {
 public:
     static std::shared_ptr<Lines> start() {
@@ -59,55 +63,85 @@ public:
         std::thread([lines] { lines->read(); }).detach();
         return lines;
     }
-    bool next(std::string& out) {
+    bool next(std::string& out, uint64_t& seq) {
         std::unique_lock<std::mutex> lk(m_);
         cv_.wait(lk, [this] { return !q_.empty() || eof_ || quit_seen_; });
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
-        return true;
+        return pop(out, seq);
     }
-    bool try_next(std::string& out, bool& out_eof) {
+    bool try_next(std::string& out, uint64_t& seq, bool& out_eof) {
         std::lock_guard<std::mutex> lk(m_);
-        if (!q_.empty()) {
-            out = std::move(q_.front());
-            q_.pop_front();
-            out_eof = false;
-            return true;
+        out_eof = q_.empty() && (eof_ || quit_seen_);
+        return pop(out, seq);
+    }
+    /// The request was told to stop.
+    bool ended(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        return ended_.count(seq) != 0;
+    }
+    /// A newer request with an id came while this one still held the control lines: its owner is gone.
+    bool superseded(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        return newest_with_id_ > seq;
+    }
+    int yield_slot(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        const auto it = yield_.find(seq);
+        return it == yield_.end() ? -1 : it->second;
+    }
+    void over(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        live_.erase(seq);
+        ended_.erase(seq);
+        yield_.erase(seq);
+    }
+    void take(const std::string& line) {
+        std::lock_guard<std::mutex> lk(m_);
+        int slot = -1;
+        if (line == "STOP") {
+            if (live_.count(last_)) ended_.insert(last_);
+        } else if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
+            const auto it = slot_last_.find(slot);
+            if (it != slot_last_.end() && live_.count(it->second)) ended_.insert(it->second);
+        } else if (is_byield_command(line)) {   // never queued: it is not a request, and gets no answer of its own (#11186)
+            if (std::sscanf(line.c_str(), "BYIELD %d", &slot) == 1 && slot >= 0 && live_.count(last_) && (last_slot_ < 0 || last_slot_ == slot)) {
+                yield_[last_] = slot;
+            }
+        } else {
+            const bool solo = line.rfind("GEN ", 0) == 0;
+            const bool batch = std::sscanf(line.c_str(), "BGEN %d", &slot) == 1;
+            const uint64_t seq = ++seq_;
+            if (solo || batch) {
+                last_ = seq;
+                last_slot_ = solo ? -1 : slot;
+                if (batch) slot_last_[slot] = seq;
+                live_.insert(seq);
+                if (request_id(line) >= 0) newest_with_id_ = seq;
+            }
+            if (line == "QUIT") quit_seen_ = true;
+            q_.emplace_back(line, seq);
         }
-        out_eof = eof_ || quit_seen_;
-        return false;
+        cv_.notify_all();
     }
-    bool eof() {
-        std::lock_guard<std::mutex> lk(m_);
-        return eof_;
-    }
-    bool poll_control(std::string& out) {
-        std::lock_guard<std::mutex> lk(m_);
-        while (!q_.empty() && is_byield_command(q_.front())) {
-            // Silently consume BYIELD so it never blocks a subsequent STOP or emits ERR (#11186).
-            q_.pop_front();
-        }
-        if (q_.empty()) return false;
-        if (q_.front() != "STOP") return false;
-        out = std::move(q_.front());
-        q_.pop_front();
-        return true;
+    /// The `rid=` of a request line, -1 without one.
+    static long long request_id(const std::string& line) {
+        const size_t at = line.find(" rid=");
+        return at == std::string::npos ? -1 : std::strtoll(line.c_str() + at + 5, nullptr, 10);
     }
 
 private:
+    bool pop(std::string& out, uint64_t& seq) {
+        if (q_.empty()) return false;
+        out = std::move(q_.front().first);
+        seq = q_.front().second;
+        q_.pop_front();
+        return true;
+    }
     void read() {
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-            const bool is_quit = (line == "QUIT");
-            {
-                std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(std::move(line));
-                if (is_quit) quit_seen_ = true;
-            }
-            cv_.notify_all();
-            if (is_quit) return;
+            take(line);
+            if (line == "QUIT") return;
         }
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -117,7 +151,12 @@ private:
     }
     std::mutex m_;
     std::condition_variable cv_;
-    std::deque<std::string> q_;
+    std::deque<std::pair<std::string, uint64_t>> q_;
+    std::set<uint64_t> live_, ended_;
+    std::map<uint64_t, int> yield_;
+    std::map<int, uint64_t> slot_last_;
+    uint64_t seq_ = 0, last_ = 0, newest_with_id_ = 0;
+    int last_slot_ = -1;
     bool eof_ = false;
     bool quit_seen_ = false;
 };
@@ -334,6 +373,7 @@ struct ServeBatchSlot {
     bool ignore_eos = false;
     int max_new = 0;
     int generated = 0;
+    uint64_t seq = 0;
     std::chrono::steady_clock::time_point start_tp{};
 };
 
@@ -344,7 +384,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 rid=1\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -359,6 +399,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     auto in = Lines::start();
     std::string line;
     bool eof_seen = false;
+    uint64_t seq = 0;
+    constexpr int kReadWindows = 2;   // decode steps of the running slots between two chunks of a prompt read
 
     auto elapsed_ms_since = [](std::chrono::steady_clock::time_point tp) -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
@@ -369,38 +411,53 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         auto& st = slots[static_cast<size_t>(slot)];
         if (!st.active) return;
         engine.batch_cancel(slot);
+        in->over(st.seq);
         std::printf("BDONE %d %d %s %.1f\n", slot, st.generated, reason, elapsed_ms_since(st.start_tp));
         std::fflush(stdout);
         st = ServeBatchSlot{};
     };
 
+    auto end_told_slots = [&]() {
+        for (int s = 0; s < n_slots; ++s) {
+            if (slots[static_cast<size_t>(s)].active && in->ended(slots[static_cast<size_t>(s)].seq)) cancel_slot(s, "cancel");
+        }
+    };
+
+    // One decode step of the running slots.
+    auto window = [&]() -> bool {
+        std::vector<BatchSlotStep> steps;
+        const bool stepped = engine.batch_step(steps);
+        for (const auto& step : steps) {
+            if (step.slot < 0 || step.slot >= n_slots) continue;
+            auto& st = slots[static_cast<size_t>(step.slot)];
+            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+            st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
+            const bool is_eos = !st.ignore_eos &&
+                                (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+            if (step.finished || is_eos) {
+                const char* reason = is_eos ? "stop"
+                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                if (!step.finished && is_eos) {
+                    engine.batch_cancel(step.slot);
+                }
+                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
+                std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
+                in->over(st.seq);
+                st = ServeBatchSlot{};
+            }
+        }
+        if (!steps.empty()) std::fflush(stdout);
+        return stepped;
+    };
+
     while (true) {
+        end_told_slots();
         const bool batch_busy = (engine.batch_active_count() > 0);
         bool have_line = false;
         if (batch_busy) {
-            have_line = in->try_next(line, eof_seen);
+            have_line = in->try_next(line, seq, eof_seen);
             if (!have_line) {
-                std::vector<BatchSlotStep> steps;
-                const bool stepped = engine.batch_step(steps);
-                for (const auto& step : steps) {
-                    if (step.slot < 0 || step.slot >= n_slots) continue;
-                    auto& st = slots[static_cast<size_t>(step.slot)];
-                    std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                    st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
-                    const bool is_eos = !st.ignore_eos &&
-                                        (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                    if (step.finished || is_eos) {
-                        const char* reason = is_eos ? "stop"
-                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                        if (!step.finished && is_eos) {
-                            engine.batch_cancel(step.slot);
-                        }
-                        const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
-                        std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                        st = ServeBatchSlot{};
-                    }
-                }
-                if (!steps.empty()) std::fflush(stdout);
+                const bool stepped = window();
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
@@ -412,7 +469,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
         } else {
-            if (!in->next(line)) return 0;
+            if (!in->next(line, seq)) return 0;
         }
 
         if (line.empty()) continue;
@@ -422,26 +479,21 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             return 0;
         }
-        if (line == "STOP") {
-            for (int s = 0; s < n_slots; ++s) {
-                if (slots[static_cast<size_t>(s)].active) cancel_slot(s, "cancel");
+        // The id goes out before anything else of the request, refusals too: what the front end reads before it is not this request's.
+        const long long rid = Lines::request_id(line);
+        const bool is_request = line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0;
+        struct Over {   // a request that does not go on in a slot is over at the end of this turn
+            Lines* in;
+            uint64_t seq;
+            ~Over() { if (in) in->over(seq); }
+        } over{is_request ? in.get() : nullptr, seq};
+        if (rid >= 0 && is_request) {
+            int s = -1;
+            if (std::sscanf(line.c_str(), "BGEN %d", &s) == 1 && s >= 0 && s < n_slots && slots[static_cast<size_t>(s)].active) {
+                cancel_slot(s, "cancel");   // given to a new request: its old one has no reader
             }
-            continue;
-        }
-        if (is_byield_command(line)) {
-            // Silently consume BYIELD without emitting ERR (matching strata-engine / inkling2 when not yielding, #11186).
-            continue;
-        }
-        if (line.rfind("BSTOP ", 0) == 0) {
-            int slot = -1;
-            std::string berr;
-            if (!parse_bstop_command(line, slot, berr) || slot >= n_slots) {
-                std::printf("ERR BSTOP requires valid <slot>\n");
-                std::fflush(stdout);
-                continue;
-            }
-            cancel_slot(slot, "cancel");
-            continue;
+            std::printf("RID %lld %d\n", rid, s);
+            std::fflush(stdout);
         }
         if (line.rfind("BGEN ", 0) == 0) {
             BgenCommand bg;
@@ -476,9 +528,31 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                const auto t_read = std::chrono::steady_clock::now();
+                engine.read_hook = ReadHook{};
+                engine.read_hook.at_chunk = [&](int read, int total) -> char {
+                    const double ms = elapsed_ms_since(t_read);
+                    emit_pp(read, total, ms, ms > 0.0 ? read * 1000.0 / ms : 0.0);
+                    std::fflush(stdout);
+                    end_told_slots();
+                    for (int w = 0; w < kReadWindows && engine.batch_active_count() > 0; ++w) {
+                        if (!window()) break;
+                    }
+                    if (in->ended(seq) || in->superseded(seq)) return 's';
+                    return n_slots > 1 && in->yield_slot(seq) == bg.slot ? 'y' : 0;
+                };
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
                     first_tok, done, prompt_ms, reused, berr);
+                const ReadHook read = engine.read_hook;
+                engine.read_hook = ReadHook{};
+                if (!admitted && read.ended) {
+                    if (read.ended == 'y') std::printf("YIELDED %d %d\n", bg.slot, read.read);
+                    emit_done8(0, r.ids.size(), elapsed_ms_since(t_read), 0.0, "cancel", 0, 0, reused);
+                    std::printf("BADM %d 0\n", bg.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
@@ -506,6 +580,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     st.ignore_eos = r.ignore_eos;
                     st.max_new = r.max_new;
                     st.generated = 1;
+                    st.seq = seq;
+                    over.in = nullptr;
                     st.start_tp = std::chrono::steady_clock::now();
                     std::printf("BADM %d 1\n", bg.slot);
                 }
@@ -662,13 +738,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         long long produced = 0;
         bool hit_eos = false;
         auto control = [&]() -> bool {
-            std::string ctl;
-            bool stop = false;
-            while (in->poll_control(ctl)) {
-                stop = true;
-            }
-            if (stop) cancelled = true;
-            return stop;
+            if (in->ended(seq) || in->superseded(seq)) cancelled = true;
+            return cancelled;
         };
 
         const auto t_req_start = std::chrono::steady_clock::now();
@@ -986,8 +1057,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                          ? static_cast<int>(reported_prompt_tokens)
                                          : (prior_pp_done + total);
                 emit_pp_line(prior_pp_done + done, pp_total, eff_cached);
-                return !control();
+                if (control()) return false;
+                const int to = in->yield_slot(seq);
+                if (to < 0 || to >= n_slots || n_slots < 2 || done >= total || !r.images.empty()) return true;
+                engine.read_hook.park_slot = to;
+                return false;
             };
+            engine.read_hook = ReadHook{};
 #if !defined(STRATA_GLIMMER_SYCL)
             if (cache_prefix_ptr != nullptr) {
                 engine.generate_with_prefix_cache(
@@ -1006,6 +1082,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
                 on_prefill_cb, pen_prompt_ptr);
 #endif
+            const ReadHook read = engine.read_hook;
+            engine.read_hook = ReadHook{};
+            if (read.park_slot >= 0 && !cancelled) {   // (0 read: it could not be parked and is read again in the slot)
+                std::printf("YIELDED %d %d\n", read.park_slot, read.read);
+                cancelled = true;
+            }
 
             if (!cancelled) img_inv_guard.disarm();
 
