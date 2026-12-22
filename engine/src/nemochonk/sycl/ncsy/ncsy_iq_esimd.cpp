@@ -1113,17 +1113,11 @@ bool iq_esimd_moe_batch(sycl::queue& q, int code, const BatchMultiItem* bitems_d
 bool iq_esimd_moe_grouped(sycl::queue& q, int code, const Tile* tiles_d, int ntiles, int N, int K,
                           const Q81Blk* q_raw, float* Y, const int32_t* ymap, const IqTables& tbl) {
     if (ntiles <= 0 || (N & 15) != 0 || (K & 255) != 0) return false;
-    // Eliminate SLM reduction barriers when tile count already saturates all Xe2 cores!
-    const bool ks = ((K >> 8) >= 8) && (ntiles < 32);
-    if (ks) {
-#define DO_GRP_W2(C) launch_esimd_moe_grouped_k<C, true>(q, tiles_d, ntiles, N, K, q_raw, Y, ymap, tbl)
-        NCSY_DISPATCH_IQ_CODE(code, DO_GRP_W2)
-#undef DO_GRP_W2
-    } else {
-#define DO_GRP_W1(C) launch_esimd_moe_grouped_k<C, false>(q, tiles_d, ntiles, N, K, q_raw, Y, ymap, tbl)
-        NCSY_DISPATCH_IQ_CODE(code, DO_GRP_W1)
-#undef DO_GRP_W1
-    }
+    // Always use K_SPLIT=false across all prefill rounds (VRAM hits + staged misses) so prefill
+    // FP32 accumulation order is 100% invariant to VRAM residency & expert pool size (zero 1-ULP drift!).
+#define DO_GRP_W(C) launch_esimd_moe_grouped_k<C, false>(q, tiles_d, ntiles, N, K, q_raw, Y, ymap, tbl)
+    NCSY_DISPATCH_IQ_CODE(code, DO_GRP_W)
+#undef DO_GRP_W
 }
 
 }  // namespace ncsy
