@@ -1,7 +1,7 @@
 // Linux x86-64, CPU only. Run from the repository root:
 // g++ -std=c++17 -O3 -mavx2 -mf16c -mfma -fopenmp engine/tests/muse_cpu_ffn.cpp -o /tmp/muse_cpu_test
 // OMP_NUM_THREADS=4 /tmp/muse_cpu_test
-#include "../src/glimmer/hip/muse_cpu.cpp"
+#include "../src/museglimmer/hip/muse_cpu.cpp"
 
 #include <cstdio>
 #include <random>

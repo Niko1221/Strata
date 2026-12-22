@@ -14,26 +14,19 @@ engines:
 
 | switch | path |
 |---|---|
-| `--kv fp32|fp16|q8|q4` | quantized KV cache (q5_0 exists only on the glimmer subtree) |
+| `--kv fp32|fp16|q8|q4` | quantized KV cache (q5_0 was only in the retired runtime) |
 | `--tier-hot N` | host-resident cold FFN layers |
 | `--dflash`, `--draft-tokens N|auto` | DFlash-2 speculative decoding (drafter proposals per round) |
 | `STRATA_PREFILL_DENSE_I8_TC=0|1` | prefill math (SIMT dp4a vs tensor-core `dense_i8_tc`); `--prefill` is an alias of `--chunk N` |
 | `--chunk N` | prefill chunk rows |
 | `--max-context N` | context and KV size |
 
-The community engine (`engine/src/glimmer`, `strata-glimmer`, opt-in with `STRATA_BUILD_GLIMMER=ON`) is
-in the tree as a second implementation of the same family and a reference for kernels we have not ported.
+The separate community runtime was retired after the branch kept the enhanced Muse implementation and
+ported selected hardening and tests. `strata --glimmer` is now an explicit selector for exactly the
+same implementation as automatic routing. `strata-muse` remains a compatibility CLI over the same
+library; `strata-muse-ref` is for exactness testing. See [Muse Glimmer](MUSE_GLIMMER.md) for build,
+configuration migration, current limits, and comparing the candidate with its previous branch head.
 
-## What ships in one binary
-
-The earlier link collision is resolved: the glimmer subtree internals are namespaced (`strata::glimmer::`),
-`strata` links both implementations, and `--glimmer` dispatches the subtree's CLI while the muse-glimmer
-engine stays the default (see One binary, two engines in `docs/MUSE_GLIMMER.md`). `strata-glimmer` is a
-thin main over the same library objects. On the IQ2_XS pack `--glimmer` and the default dispatch produced
-the same eight greedy tokens.
-
-## The plan
-
-1. Port the remaining kernels (TC/FP8 prefill, q5_0 KV, the rest of the glimmer kernel stack) into the
-   muse implementation as flags - Split-KV/GQA-16, q4 KV and vision are already ported.
-2. Retire the duplicate implementation once parity holds; the default stays the muse-glimmer engine.
+The retired engine remains available in Git history for any future kernel port. q5 KV, CUDA dual-GPU
+layer splitting, continuous batching, and elastic KV are not claimed as current Muse capabilities.
+Backend builds and hardware parity must be checked on a machine with the matching toolkit and device.

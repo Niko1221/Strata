@@ -1,7 +1,14 @@
-// Optional x86-64 cold FFN decode. Read the same pinned GGUF bytes that
-// prefill streams to the GPU. Only the activation and result cross PCIe.
+// Optional CPU cold FFN decode (AVX2/FMA/F16C on x86-64, portable scalar
+// fallback elsewhere). Read the same pinned GGUF bytes that prefill streams
+// to the GPU. Only the activation and result cross PCIe.
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && ((defined(__FMA__) && defined(__F16C__)) || defined(_MSC_VER))
 #include <immintrin.h>
+#define MUSE_CPU_AVX2 1
+#else
+#define MUSE_CPU_AVX2 0
+#endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,9 +26,14 @@ constexpr int kBytes = 144;
 inline float half_at(const uint8_t* p) {
     uint16_t bits;
     std::memcpy(&bits, p, sizeof(bits));
+#if MUSE_CPU_AVX2
     return _cvtsh_ss(bits);
+#else
+    return muse_cpu_q8::detail::f16_to_f32(bits);
+#endif
 }
 
+#if MUSE_CPU_AVX2
 // Scale and minimum each occupy six bits per group. The high two
 // bits of groups 4..7 live alongside the low six bits of groups 0..3.
 inline void coeff(const uint8_t* q, int j, float d, float dm, __m256& scale, __m256& minimum) {
@@ -66,6 +78,35 @@ float dot_q4(const uint8_t* row, const float* x, int width) {
     const __m128 pair = _mm_add_ps(v, _mm_movehl_ps(v, v));
     return _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 0x55)));
 }
+#else
+// Portable scalar fallback for non-x86 or builds without AVX2/FMA/F16C.
+float dot_q4(const uint8_t* row, const float* x, int width) {
+    float acc = 0.0f;
+    for (int k = 0; k < width; k += kBlock, row += kBytes) {
+        const float d = half_at(row);
+        const float dm = half_at(row + 2);
+        const uint8_t* q = row + 4;
+        for (int j = 0; j < 8; j += 2) {
+            int sc0 = 0, mn0 = 0, sc1 = 0, mn1 = 0;
+            muse_cpu_q8::detail::decode_scale_min(q, j, sc0, mn0);
+            muse_cpu_q8::detail::decode_scale_min(q, j + 1, sc1, mn1);
+            const float s0 = d * static_cast<float>(sc0);
+            const float m0 = dm * static_cast<float>(mn0);
+            const float s1 = d * static_cast<float>(sc1);
+            const float m1 = dm * static_cast<float>(mn1);
+            const uint8_t* p = row + 16 + 16 * j;
+            const float* v = x + k + 32 * j;
+            for (int i = 0; i < 32; ++i) {
+                const uint8_t byte = p[i];
+                const float w0 = static_cast<float>(byte & 0x0Fu) * s0 - m0;
+                const float w1 = static_cast<float>(byte >> 4) * s1 - m1;
+                acc += w0 * v[i] + w1 * v[i + 32];
+            }
+        }
+    }
+    return acc;
+}
+#endif
 
 // Use one quantized copy of each input for both projections. The single
 // thread entering the function owns scratch, shared via ordinary pointers.
@@ -79,9 +120,13 @@ void ffn_q8(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
     blocks.resize(std::max(in_blocks, out_blocks));
     Block* q = blocks.data();
     for (int i = 0; i < in_blocks; ++i) quantize(x + i * kBlock, q[i]);
+#ifdef _OPENMP
 #pragma omp parallel
+#endif
     {
+#ifdef _OPENMP
 #pragma omp for schedule(static)
+#endif
         for (int i = 0; i < FF; ++i) {
             const float g = dot(gate + i * in_stride, q, in_blocks);
             const float u = dot(up + i * in_stride, q, in_blocks);
@@ -89,9 +134,13 @@ void ffn_q8(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
         }
         // Both implicit barriers are required. Finish reading q before
         // reusing it, then publish every hidden block before the down dot.
+#ifdef _OPENMP
 #pragma omp for schedule(static)
+#endif
         for (int i = 0; i < out_blocks; ++i) quantize(hidden + i * kBlock, q[i]);
+#ifdef _OPENMP
 #pragma omp for schedule(static)
+#endif
         for (int i = 0; i < N; ++i)
             y[i] = dot(down + i * out_stride, q, out_blocks);
     }
@@ -111,16 +160,22 @@ void muse_cpu_ffn(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
     const char* mode = std::getenv("MUSE_CPU_FFN_Q8");
     if (mode && std::strcmp(mode, "1") == 0)
         return ffn_q8(gate, up, down, x, y, N, FF, hidden);
+#ifdef _OPENMP
 #pragma omp parallel
+#endif
     {
+#ifdef _OPENMP
 #pragma omp for schedule(static)
+#endif
         for (int i = 0; i < FF; ++i) {
             const float g = dot_q4(gate + i * in_stride, x, N);
             const float u = dot_q4(up + i * in_stride, x, N);
             hidden[i] = (g / (1.f + std::exp(-g))) * u;
         }
         // The implicit barrier above makes all hidden elements available.
+#ifdef _OPENMP
 #pragma omp for schedule(static)
+#endif
         for (int i = 0; i < N; ++i)
             y[i] = dot_q4(down + i * out_stride, hidden, FF);
     }

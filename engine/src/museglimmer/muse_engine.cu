@@ -9,7 +9,8 @@
 
 #define STRATA_MUSE_DFLASH
 #include "muse_impl.cuh"
-#include "../glimmer/glimmer_vision.hpp"   // the CPU mmproj encoder, shared with the glimmer subtree
+#include "muse_protocol.hpp"
+#include "glimmer_vision.hpp"   // the retained mmproj encoder
 
 #include <atomic>
 #include <filesystem>
@@ -658,8 +659,8 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::fprintf(stderr, "strata-muse: dflash proposed=%d accepted=%d reuse=%zu\n",
                          proposed, accepted, reuse);
         }
-        std::printf("DONE %lld %d %.1f %.1f %s %d %d %zu\n", produced, (int) r.ids.size(), prompt_ms,
-                    total_ms - prompt_ms, finish, accepted, proposed, reuse);   // the reuse is measured independently of DFlash
+        emit_done(stdout, produced, (int) r.ids.size(), prompt_ms, total_ms - prompt_ms,
+                  finish, accepted, proposed, reuse);
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);

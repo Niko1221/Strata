@@ -165,7 +165,7 @@ image protocol (`img=` or projected `GENI` rows), including when `--glimmer` is 
 
 The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
 Qwen3.8 vision setup. The encoder in the tree is the community implementation from @cobra91:
-`engine/src/glimmer/glimmer_vision.cpp` reads F32, BF16, Q8_0 and Q4_1 mmproj tensors, decodes the
+`engine/src/museglimmer/glimmer_vision.cpp` reads F32, BF16, Q8_0 and Q4_1 mmproj tensors, decodes the
 picture with stb, and produces `[n_tokens, proj_dim]` rows.
 
 `strata-muse` takes `--mmproj PATH --image PATH`; serve takes an `image_url` part, saves the picture,
@@ -283,7 +283,7 @@ BF16 at load - but acceptance is 3/106 proposals and decode falls to 4.2 t/s aga
 same context. The proposal quality does not survive the quantization.
 
 The drafter work these measurements stand on is the community work merged in this branch: @cobra91's
-DFlash-2 engine and kernels (`engine/src/glimmer`, the reference this engine was checked against) and
+DFlash-2 engine and kernels (the original Glimmer reference before consolidation) and
 the selector lattice and verify structure carried there. The Q2/Q3 block formats follow the GGUF
 layouts the shared quant library reads.
 
@@ -397,8 +397,8 @@ generated-token count and t/s. In serve mode the same `--tier-hot` line applies.
 ## Tests and comparison with the previous branch
 
 - CUDA synthetic kernel test: `muse_unit_tests`; no device is a skip, never a pass.
-- CPU-only Release tests: `model_family_test`, `muse_prefix_test`, `muse_sampling_cuda_test`,
-  and `muse_sampling_hip_test`. These names describe the code under test, not installed CUDA/HIP.
+- CPU-only Release tests: `model_family_test`, `muse_prefix_test`,
+  `muse_sampling_test`, `muse_tier_test`, `muse_cpu_ffn_test`, and `muse_vision_host_test`.
 - With weights and a GPU, build the baseline separately at `42bb7534` with `strata-muse` and
   `strata-muse-ref`, and the candidate with `strata` and `strata-muse-ref`. Use the same driver,
   model, optional draft, and environment:
@@ -417,7 +417,7 @@ generated-token count and t/s. In serve mode the same `--tier-hot` line applies.
 
 ## Cleanroom and codebook tables
 
-`engine/src/glimmer/nc_iq_tables.hpp` is a thin wrapper reusing Strata's generated, MIT-attributed
+`engine/src/museglimmer/nc_iq_tables.hpp` is a thin wrapper reusing Strata's generated, MIT-attributed
 GGUF quant header [`engine/include/strata/quant/strata-quant-common.h`](../engine/include/strata/quant/strata-quant-common.h)
 (licence text: [`engine/third_party/ggml/LICENSE`](../engine/third_party/ggml/LICENSE)).
 
@@ -451,7 +451,7 @@ per-run arguments, never constants.
   Slot reuse follows the cold ordinal (`engine/src/museglimmer/muse_tier.hpp`), never the
   physical layer index.
 * `MUSE_HIP_Q4=1` (HIP only) runs Q4_K projections through the wave32 signed integer dots of
-  `engine/src/glimmer/hip/muse_q4_hip.cuh`, with Q8 activations shared across the projections
+  `engine/src/museglimmer/hip/muse_q4_hip.cuh`, with Q8 activations shared across the projections
   that already quantize. This changes rounding compared with the generic floating-point
   projection and is NOT quality-gated. Groups of four rows share weights during speculative
   verification; larger prompts use a separate tiled kernel. Neither path requires WMMA.
@@ -487,8 +487,8 @@ FFN experiment and FFN graph capture come from @aiordanescu's #55 (itself built 
 TheArchitectit's Muse stack and the HIP work in aiordanescu/Strata). The DFlash-2 algorithm
 references include LeoStehlik/skeptikal-strata and Francesco Moca's MIT-licensed
 [Gufo extension](https://github.com/franzmoca/muse-glimmer-gufo-extension/tree/ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf);
-see the notice in `engine/src/glimmer/hip/LICENSE.gufo`. The AVX2 Q4_K x Q8_K dot used by the
-CPU FFN path is the tree's cleanroom rewrite in `engine/src/glimmer/hip/muse_cpu_q8.hpp`.
+see the notice in `engine/src/museglimmer/hip/LICENSE.gufo`. The AVX2 Q4_K x Q8_K dot used by the
+CPU FFN path is the tree's cleanroom rewrite in `engine/src/museglimmer/hip/muse_cpu_q8.hpp`.
 Not ported from #55: its separate GENI still-image reader (`muse_vision.cpp`) and server
 selection by executable - this engine feeds pictures through `--mmproj` / `img=` with the
 boundary tokens and span rules of the Vision section above, and a second image protocol would

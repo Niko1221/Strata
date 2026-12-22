@@ -45,10 +45,9 @@ Engine:
   products on the card. cuBLAS and cuBLASLt returned `CUBLAS_STATUS_NOT_SUPPORTED` inside the serving
   process while standalone probes passed, so the path is the encoder's own tiled BF16 GEMM in
   `glimmer_vision.cpp`. Parity against the CPU reference passed token-identical (`MUSE_VISION_CPU=0` vs `=1`): the GPU rows match the reference rows and the greedy stream is identical; end-to-end ~6 min vs the CPU reference's ~18 min.
-- Single binary: `strata` links the glimmer subtree as `strata_glimmer` and dispatches it with
-  `--glimmer`; the muse-glimmer engine remains the default and `strata-glimmer` is a thin main over
-  the same objects. On the IQ2_XS pack `--glimmer` and the default dispatch produced the same eight
-  greedy tokens.
+- Single implementation: `strata` uses the enhanced Muse runtime for GGUF auto-detection and explicit
+  `--glimmer`. `strata-muse` uses those same library objects. Results obtained against the former
+  separate runtime are historical and do not qualify the merged runtime.
 
 Serve and tools:
 - Muse chat channels (` to=user` / ` to=assistant`, reasoning channel), ATEM tools incl. forced

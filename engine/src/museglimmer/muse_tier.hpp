@@ -11,7 +11,7 @@ struct MuseTier {
     std::vector<int64_t> cold_layers;
     std::vector<int64_t> ordinal;
 
-    MuseTier(int64_t layers = 0, int64_t hot = -1, bool spread = false) : ordinal(layers, -1) {
+    MuseTier(int64_t layers = 0, int64_t hot = -1, bool spread = false) : ordinal(layers > 0 ? layers : 0, -1) {
         if (hot < 0 || hot >= layers) return;
         const int64_t cold = layers - hot;
         for (int64_t i = 0; i < cold; ++i) {

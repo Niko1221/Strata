@@ -1,31 +1,15 @@
-#include "../src/glimmer/hip/muse_tier.hpp"
+#undef NDEBUG
+#include "../src/museglimmer/muse_tier.hpp"
 #include <algorithm>
 #include <cassert>
 #include <limits>
 
-static void geometry_checks() {
-    // 1-D tensor checks non-zero payload.
-    assert(check_tensor_geometry(4, 0, {1}));
-    assert(!check_tensor_geometry(0, 0, {1}));
-    // 2-D matrix exact row-bytes * cols.
-    assert(check_tensor_geometry(256 * 4 * 8, 256 * 4, {256, 8}));
-    assert(!check_tensor_geometry(256 * 4 * 8 - 1, 256 * 4, {256, 8}));
-    assert(!check_tensor_geometry(256 * 4 * 8, 0, {256, 8}));
-    // DFlash conv_base rank-3 F32 shape {6656, 2, 2}: 6656 * 4 * 2 * 2 = 106496 bytes.
-    const size_t conv_rb = 6656u * 4u;
-    assert(check_tensor_geometry(106496u, conv_rb, {6656u, 2u, 2u}));
-    assert(!check_tensor_geometry(53248u, conv_rb, {6656u, 2u, 2u}));
-    assert(!check_tensor_geometry(106495u, conv_rb, {6656u, 2u, 2u}));
-    assert(!check_tensor_geometry(106497u, conv_rb, {6656u, 2u, 2u}));
-    assert(!check_tensor_geometry(0u, conv_rb, {6656u, 2u, 0u}));
-    // Trailing-dimension overflow rejected.
-    const uint64_t umax = (std::numeric_limits<uint64_t>::max)();
-    assert(!check_tensor_geometry(106496u, conv_rb, {6656u, umax, 2u}));
-    assert(!check_tensor_geometry(umax, umax, {2u, 2u, 1u}));
-}
-
 int main() {
-    geometry_checks();
+    for (int layers : {-5, 0}) {
+        MuseTier empty(layers, 0);
+        assert(empty.cold_layers.empty() && empty.ordinal.empty());
+        assert(!empty.cold(0) && !empty.cold(-1));
+    }
     for (int hot = -1; hot <= 53; ++hot) {
         for (bool spread : {false, true}) {
             MuseTier tier(52, hot, spread);

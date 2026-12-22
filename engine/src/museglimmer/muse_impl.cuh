@@ -4,7 +4,7 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/act.hpp"
-#include "../glimmer/nc_iq_tables.hpp"
+#include "nc_iq_tables.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "q4m_block.cuh"   // Q4_M, Muse Glimmer packed INT4 (PR #10497)
 #include "muse_tier.hpp"
@@ -27,7 +27,6 @@
 #include <memory>
 #include <string>
 #include <type_traits>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -52,7 +51,7 @@ namespace {
     } while (0)
 
 #ifdef STRATA_MUSE_CPU_FFN
-// Optional x86-64 cold FFN decode (src/glimmer/hip/muse_cpu.cpp, the #55 CPU experiment).
+// Optional x86-64 cold FFN decode (src/museglimmer/hip/muse_cpu.cpp, the #55 CPU experiment).
 void muse_cpu_ffn(const uint8_t*, const uint8_t*, const uint8_t*, const float*, float*, int, int);
 #endif
 
@@ -1264,8 +1263,8 @@ int8_t* g_xqb = nullptr;  // the batched form: g_xqb_rows rows of n_ff, with the
 float* g_dxqb = nullptr;
 size_t g_xqb_rows = 0;
 
-// The wave32 Q4_K path of #55 (src/glimmer/hip/muse_q4_hip.cuh): opt-in with MUSE_HIP_Q4=1, HIP only.
-#include "../glimmer/hip/muse_q4_hip.cuh"
+// The wave32 Q4_K path of #55 (src/museglimmer/hip/muse_q4_hip.cuh): opt-in with MUSE_HIP_Q4=1, HIP only.
+#include "hip/muse_q4_hip.cuh"
 
 bool can_gemv_q(const Tensor& w) {
     return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && g_xq;
