@@ -158,7 +158,13 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
 // boundary. The allocator may retain pages, so only a new reading admits the read.
 template<class Pools, class Sample>
 inline bool conversation_spill_admit(Pools& pools, uint64_t need, uint64_t floor, Sample sample) {
-    auto available = sample();
+    // A one-off probe error should not cost a temporary spill entry. Retry
+    // the reading once, without reusing an old value or releasing more RAM.
+    auto read_available = [&] {
+        auto value = sample();
+        return value ? value : sample();
+    };
+    auto available = read_available();
     if (need > UINT64_MAX - floor) return false;
     const uint64_t required = floor + need;
     // Bound retries if another process consumes the released memory. A missing
@@ -171,7 +177,7 @@ inline bool conversation_spill_admit(Pools& pools, uint64_t need, uint64_t floor
         const uint64_t gap = required - *available;
         const size_t released = pools.shrink(gap < idle ? static_cast<size_t>(gap) : idle);
         const auto before = *available;
-        available = sample();
+        available = read_available();
         if (!available || released == 0 || *available <= before) break;
     }
     return conversation_memory_admit(available, need, floor);

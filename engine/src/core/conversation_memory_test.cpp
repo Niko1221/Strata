@@ -194,8 +194,13 @@ int main() {
         trial({149, 149}, 128, false, {1}, "no gain");
         trial({140, 120}, 128, false, {10}, "external pressure");
         trial({149}, 0, false, {}, "empty pool");
-        trial({std::nullopt}, 128, false, {}, "unknown memory");
-        trial({149, std::nullopt}, 128, false, {1}, "lost reading");
+        trial({std::nullopt, 150}, 128, true, {}, "retry before touching the pool");
+        trial({std::nullopt, 140, 150}, 128, true, {10}, "use the retry to size the shrink");
+        trial({149, std::nullopt, 150}, 128, true, {1}, "retry after shrink");
+        trial({std::nullopt, 140, std::nullopt, 150}, 128, true, {10}, "one retry per reading");
+        trial({std::nullopt, std::nullopt}, 128, false, {}, "unknown memory");
+        trial({149, std::nullopt, std::nullopt}, 128, false, {1}, "lost reading after shrink");
+        trial({149, std::nullopt, 149}, 128, false, {1}, "retry still shows no gain");
         trial({0, 1, 2, 3}, 512, false, {150, 149, 148}, "bounded retries");
         trial({0, 32}, 32, false, {32}, "pool exhausted");
         trial({UINT64_MAX}, 128, false, {}, "required bytes overflow", UINT64_MAX);
