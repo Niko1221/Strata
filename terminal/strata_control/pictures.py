@@ -465,7 +465,7 @@ def _fetch_nemochonk(config: Path, cfg: dict, foot: "discovery.Footprint", *, da
 def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
                    progress: Progress | None = None, cancel: threading.Event | None = None,
                    endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
-    """Muse-Glimmer 1.5 30B ViT-G/14 mmproj fetcher (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`)."""
+    """Muse-Glimmer 1.5 30B ViT-G/14 mmproj fetcher (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`)."""
     from strata_control import glimmer_family
     report = progress or (lambda *_: None)
     args = [str(a) for a in cfg.get("args") or []]
@@ -479,7 +479,9 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
                 data = parent.parent
                 break
     found = Path(named) if (named and Path(named).is_file()) else glimmer_family.mmproj_sidecar(model_path, data)
-    size = glimmer_family.size_of(glimmer_family.MMPROJ_FILE) or 0
+    pin = glimmer_family.pin_of(glimmer_family.MMPROJ_FILE)
+    size = (pin[0] if pin else glimmer_family.size_of(glimmer_family.MMPROJ_FILE)) or 0
+    sha = pin[1] if pin else None
     fetched = False
     if found is None:
         if named and Path(named).parent.is_dir():
@@ -504,7 +506,7 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
                 continue
             any_online = True
             try:
-                transfer.download(url, partial, size=size or None, sha256=None, cancel=cancel, what="the picture reader",
+                transfer.download(url, partial, size=size or None, sha256=sha if endpoint is None else None, cancel=cancel, what="the picture reader",
                                   progress=lambda d, s: report("Downloading the picture files…", d, s))
                 last_err = None
                 break

@@ -883,6 +883,9 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
+HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
+HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1028,6 +1031,9 @@ REPO_PINS = {
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
     hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
+    glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
+    glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -9465,6 +9471,69 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
     return isinstance(updated, dict) and not state_epoch.is_stale(updated)
 
 
+def _probe_strata_health(port: int, timeout: float = 0.35) -> bool:
+    """Return True if a Strata server is actively answering `/health` on `127.0.0.1:<port>`."""
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        body = resp.read(4096)
+        if resp.status not in (200, 503):
+            return False
+        text = body.decode("utf-8", errors="replace").lower()
+        if "strata" in (resp.getheader("Server") or "").lower():
+            return True
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and any(k in data for k in ("status", "model", "engine", "slots", "version")):
+                return True
+        except ValueError:
+            pass
+        return False
+    except OSError:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def live_local_servers(have: list) -> list[int]:
+    """Return sorted `127.0.0.1` ports where a `strata serve` process is currently listening across this install's configs."""
+    ports: set[int] = set()
+    for cfg_path in have:
+        try:
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+            p = int(cfg.get("port") or 8080)
+            if 1 <= p <= 65535:
+                ports.add(p)
+        except (OSError, ValueError, TypeError):
+            continue
+    live: set[int] = set()
+    try:
+        from strata_control import profiles, runtime
+        for inst in runtime.active_managed_instances():
+            pid = str(inst.get("profile") or "")
+            if not pid:
+                continue
+            try:
+                prof, _rev = profiles.load(pid)
+                p = int((prof.get("overrides") or {}).get("port") or 0)
+                if 1 <= p <= 65535:
+                    live.add(p)
+            except Exception:                                  # noqa: BLE001
+                pass
+    except Exception:                                          # noqa: BLE001
+        pass
+    for p in sorted(ports):
+        if p not in live and _probe_strata_health(p):
+            live.add(p)
+    return sorted(live)
+
+
 def update_install(have: list, a) -> int:
     """#475: `setup.py --update` (START-HERE.bat --update, ./setup.sh --update, after update_pull): what a plain START-HERE.bat does to
     an install before it starts the model, without starting it - the Python packages, the ready-made engine when this
@@ -9510,6 +9579,8 @@ def update_install(have: list, a) -> int:
         say(f"  Next step: check the internet connection (and that the model window is closed), then run {'START-HERE.bat --update' if WIN else './setup.sh --update'} again; "
             "the line above this one says why the engine was not fetched.")
         return 0
+    for live_port in live_local_servers(have):
+        warn(f"A Strata server is still running on 127.0.0.1:{live_port} using the previous version — restart it to apply this update.")
     ok("Strata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
     return 0
@@ -16044,10 +16115,12 @@ GLIMMER_FAMILIES = {
         "glimmer": True,
         "vision": True,
         "about": "Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (DFlash-2 speculative drafter, ViT-G/14 vision, 1M-token context, C1-C64 continuous batching): "
-                 "GSQ-RCO 2.5-3.25 + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
+                 "GSQ-RCO (IQ2_XS..IQ3_S) + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
         "license": glimmer_family.LICENSE_NOTE,
-        "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf"} for b in glimmer_family.BUILDS},
-        "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf"} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
+        "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
+                       "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.BUILDS},
+        "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
+                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
     }
 }
 
@@ -16091,8 +16164,8 @@ def glimmer_fetch(a, filename: str, folder: Path, own: bool) -> Path:
     if not urls:
         fail(f"no download source for {filename} is configured", f"put the file in {dst.parent} or set {glimmer_family.SOURCE_ENV}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    download(urls[0], dst, filename)
-    pin = glimmer_family.GSQ_FILES.get(filename)
+    pin = glimmer_family.pin_of(filename)
+    download(urls[0], dst, filename, expect=pin)
     if pin is not None:
         verify_sha256(dst, pin[0], pin[1], own=own)
     return dst
@@ -16161,14 +16234,37 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     if own and local is None:
         fail(f"no Muse-Glimmer GGUF file was found in {a.gguf_dir}", "name the target .gguf file or folder")
     resolved_model = (glimmer_family.build_of_file(local) if local is not None else None) or glimmer_family.resolve_build(a.model)
-    model = resolved_model or glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
     if a.model and resolved_model is None:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(glimmer_family.BUILDS))
+    rec_model = glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
+    if resolved_model:
+        model = resolved_model
+    elif a.yes or own:
+        model = rec_model
+    else:
+        say()
+        say("  Quants (ISTA-DASLab GSQ-RCO recommended, plus Unsloth & Meta official GGUFs):")
+        menu = list(glimmer_family.BUILDS)
+        magenta, reset = menu_colour("35")
+        for i, b in enumerate(menu, 1):
+            row = glimmer_fit.fit_row(b, vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus, backend=backend)
+            dl_gb = sum((glimmer_family.size_of(n) or 0) for n in glimmer_family.files_of(b, vision=True, dflash=True)) / 1e9
+            fit_tag = "may run slower" if (row["mode"] == "hybrid_cpu_ffn" or not row["feasible"]) else "fits"
+            rec_tag = "   (recommended)" if b == rec_model else ""
+            say(f"  {i}) {magenta}{b:15s}{reset} {glimmer_family.BUILD_ABOUT[b]}; download {dl_gb:.1f} GB   <- {fit_tag}{rec_tag}")
+        rec_idx = str(menu.index(rec_model) + 1) if rec_model in menu else "1"
+        model = menu[int(ask("Which size?", [str(i) for i in range(1, len(menu) + 1)], rec_idx, a.yes)) - 1]
     ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC)"))
     tag = run_tag(a, family, fam, model)
     ctx = a.context or glimmer_family.DEFAULT_CONTEXT
     if not a.context:
         ctxs = glimmer_family.CONTEXTS
+        if not a.yes:
+            say()
+            say(f"  Context length = how much text the model can see at once ({glimmer_family.DEFAULT_CONTEXT // 1024}K by default, up to 1M tokens):")
+            for i, c in enumerate(ctxs, 1):
+                label = f"{c // 1048576}M" if c >= 1048576 and c % 1048576 == 0 else f"{c // 1024}K"
+                say(f"  {i}) {label} tokens" + ("   (recommended)" if c == glimmer_family.DEFAULT_CONTEXT else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(glimmer_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
     ok(f"context: {ctx} tokens")
     parallel = max(1, min(int(getattr(a, "parallel", None) or glimmer_family.DEFAULT_PARALLEL), glimmer_family.PARALLEL_MAX))
@@ -16251,13 +16347,43 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
 
 
 def mac_glimmer_setup(a) -> int:
-    fail(glimmer_family.not_shipped_words("metal"), "Meta Muse-Glimmer 1.5 runs on NVIDIA CUDA GPUs in this release")
-    return 1
+    """Meta Muse-Glimmer 1.5 30B on a Mac (Apple Silicon, Metal): unified memory pool, strata-glimmer Metal component."""
+    from strata_control import mac_fit as MF
+    say("Strata - Meta Muse-Glimmer 1.5 30B on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_glimmer(a, a.family or glimmer_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
 def glimmer_intel_setup(a, intel) -> int:
-    fail(glimmer_family.not_shipped_words("sycl"), "Meta Muse-Glimmer 1.5 runs on NVIDIA CUDA GPUs in this release")
-    return 1
+    """Meta Muse-Glimmer 1.5 30B on an Intel Arc card (SYCL engine strata-glimmer)."""
+    say("Strata: Meta Muse-Glimmer 1.5 30B on an Intel Arc card (the SYCL engine)")
+    step(1, "checking this computer")
+    if not intel:
+        fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (A-series or B-series, 8 GB or more is best) and its graphics driver")
+    sel = _select_sycl_cards(a, intel)
+    main_gpu = {**sel[-1], "count": len(intel)}
+    ok("Intel Arc: " + ", ".join(f"{c['name']} ({float(c['vram_gb']):.0f} GB)" for c in sel))
+    a.backend = "sycl"
+    data, _elsewhere = data_folder_for(a)
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(data / "models")
+    return install_glimmer(a, a.family or glimmer_family.FAMILY, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
 
 
 def nemochonk_folder(a) -> Path:
@@ -16827,7 +16953,7 @@ def main() -> int:
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
-                         "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-2.5..3.25 / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K)")
+                         "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),

@@ -2,7 +2,7 @@
 
 Mirrors `engine/src/glimmer/glimmer_planner.hpp` arithmetic with zero user environment variables:
 - Policy ordering: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K.
-- DFlash-2 auto-enabled when total usable VRAM >= 12 GiB (gated strictly to `GSQ-RCO-2.5` on 12 GB cards).
+- DFlash-2 auto-enabled when total usable VRAM >= 12 GiB (gated strictly to `GSQ-RCO-IQ2_XS` on 12 GB cards).
 - Vision encoder defaults to CPU (0 VRAM) on discrete GPUs < 23.5 GiB and GPU on >= 23.5 GiB / UMA.
 """
 
@@ -61,10 +61,10 @@ def recommend(
     if total_vram >= 30.0:
         return "UD-Q6_K_XL"
     if total_vram >= 19.0:
-        return "GSQ-RCO-3.25"
+        return "GSQ-RCO-IQ3_S"
     if total_vram >= 15.0:
-        return "GSQ-RCO-3.0"
-    return "GSQ-RCO-2.5"
+        return "GSQ-RCO-IQ3_XXS"
+    return "GSQ-RCO-IQ2_XS"
 
 
 def plan(
@@ -87,7 +87,7 @@ def plan(
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
-    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on GSQ-RCO-2.5 (3.25 + draft spills 11 FFN layers to CPU).
+    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on GSQ-RCO-IQ2_XS (IQ3_S + draft spills 11 FFN layers to CPU).
     if draft is not None:
         use_dflash = bool(draft)
     elif is_uma:
@@ -95,7 +95,7 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = (chosen_build == "GSQ-RCO-2.5")
+        use_dflash = (chosen_build == "GSQ-RCO-IQ2_XS")
     else:
         use_dflash = False
 

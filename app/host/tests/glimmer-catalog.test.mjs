@@ -7,9 +7,15 @@ import {
   GLIMMER_ARCH,
   GLIMMER_FAMILY,
   GLIMMER_COMPONENT,
+  GLIMMER_GSQ_REPO,
+  GLIMMER_GSQ_REVISION,
   GLIMMER_GSQ_BUILDS,
+  GLIMMER_GSQ_FILES,
   GLIMMER_UNSLOTH_BUILDS,
   GLIMMER_MODELS,
+  GLIMMER_DFLASH_FILE,
+  GLIMMER_VISION_FILE,
+  GLIMMER_VISION_BF16_FILE,
   GLIMMER_CONTEXTS,
   GLIMMER_DEFAULT_CONTEXT,
   GLIMMER_PARALLEL_MAX,
@@ -17,6 +23,7 @@ import {
   GLIMMER_EFFORTS,
   GLIMMER_DEFAULT_EFFORT,
   GLIMMER_VISION_GPU_MIN_GB,
+  glimmerDownloadUrl,
   isGlimmer,
   isGlimmerFamily,
   isGlimmerInstance,
@@ -43,7 +50,25 @@ test('Glimmer server constants match Python glimmer_family.py and glimmer_fit.py
   assert.equal(GLIMMER_ARCH, 'muse-glimmer');
   assert.equal(GLIMMER_FAMILY, 'glimmer');
   assert.equal(GLIMMER_COMPONENT, 'strata-glimmer');
-  assert.deepEqual(GLIMMER_GSQ_BUILDS, ['GSQ-RCO-2.5', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.25']);
+  assert.equal(GLIMMER_GSQ_REPO, 'ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF');
+  assert.equal(GLIMMER_GSQ_REVISION, '50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1');
+  assert.deepEqual(GLIMMER_GSQ_BUILDS, ['GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
+  assert.equal(GLIMMER_DFLASH_FILE, 'dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf');
+  assert.equal(GLIMMER_VISION_FILE, 'mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf');
+  assert.equal(GLIMMER_VISION_BF16_FILE, 'mmproj-Muse-Glimmer-1.5-30B-BF16.gguf');
+  assert.equal(Object.keys(GLIMMER_GSQ_FILES).length, 7);
+  for (const [fname, pin] of Object.entries(GLIMMER_GSQ_FILES)) {
+    assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
+    assert.ok(pyFam.includes(pin.sha256), `missing sha256 for ${fname} in glimmer_family.py`);
+    assert.equal(
+      glimmerDownloadUrl(fname),
+      `https://huggingface.co/${GLIMMER_GSQ_REPO}/resolve/${GLIMMER_GSQ_REVISION}/${fname}`,
+    );
+  }
+  for (const q of ['GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']) {
+    assert.ok(pyFam.includes(`"${q}"`), `missing ${q} in glimmer_family.py`);
+    assert.ok(tsCat.includes(`'${q}'`), `missing ${q} in glimmer-catalog.ts`);
+  }
   for (const q of ['UD-Q4_K_XL', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'Q8_0', 'UD-IQ4_XS', 'NVFP4']) {
     assert.ok(GLIMMER_UNSLOTH_BUILDS.includes(q), `missing base Unsloth quant ${q}`);
     assert.ok(GLIMMER_MODELS.includes(q), `missing ${q} in GLIMMER_MODELS`);
@@ -58,7 +83,8 @@ test('Glimmer server constants match Python glimmer_family.py and glimmer_fit.py
   assert.equal(GLIMMER_CONTEXTS[0], 4096);
   assert.equal(GLIMMER_CONTEXTS[GLIMMER_CONTEXTS.length - 1], 1048576);
   assert.equal(GLIMMER_VISION_GPU_MIN_GB, 23.5);
-  assert.ok(pyFam.includes('GSQ_REPO = '), '1-line GSQ_REPO constant present');
+  assert.equal(pyFam.match(/GSQ_REPO\s*=\s*"([^"]+)"/)?.[1], GLIMMER_GSQ_REPO, 'official ISTA-DASLab GSQ_REPO present');
+  assert.equal(pyFam.match(/GSQ_REVISION\s*=\s*"([^"]+)"/)?.[1], GLIMMER_GSQ_REVISION, 'official ISTA-DASLab GSQ_REVISION present');
   assert.ok(pyFit.includes('def fit_row('), 'glimmer_fit.fit_row present');
 
   // Pin GLIMMER_ROW_KEYS between TS catalog and Python glimmer_fit.fit_row
@@ -101,9 +127,9 @@ test('Glimmer effort mapping, native-strata helpers, model IDs, and run-config v
   const cfg = {
     exe: 'component:strata-glimmer',
     arch: 'muse-glimmer',
-    args: ['--model', '2.5.gguf', '--ctx', '131072', '--parallel', '16', '--mmproj', 'mmproj.gguf', '--vision-mode', 'cpu'],
-    glimmer_mmproj: 'mmproj.gguf',
-    glimmer_draft: 'dflash.gguf',
+    args: ['--model', 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf', '--ctx', '131072', '--parallel', '16', '--mmproj', GLIMMER_VISION_FILE, '--vision-mode', 'cpu'],
+    glimmer_mmproj: GLIMMER_VISION_FILE,
+    glimmer_draft: GLIMMER_DFLASH_FILE,
     glimmer_vision_device: 'cpu',
     reasoning_effort: 'xhigh',
     parallel: 64,
@@ -114,22 +140,22 @@ test('Glimmer effort mapping, native-strata helpers, model IDs, and run-config v
   assert.equal(isGlimmerInstance({ arch: 'muse-glimmer' }), true);
   assert.equal(isNativeStrata(cfg), true);
   assert.equal(isNativeStrataFamily('glimmer'), true);
-  assert.equal(glimmerVisionShard(cfg), 'mmproj.gguf');
-  assert.equal(nativeStrataVisionShard(cfg), 'mmproj.gguf');
-  assert.deepEqual(withoutGlimmerVision(cfg.args), ['--model', '2.5.gguf', '--ctx', '131072', '--parallel', '16']);
-  assert.deepEqual(withoutNativeStrataVision(cfg, cfg.args), ['--model', '2.5.gguf', '--ctx', '131072', '--parallel', '16']);
+  assert.equal(glimmerVisionShard(cfg), GLIMMER_VISION_FILE);
+  assert.equal(nativeStrataVisionShard(cfg), GLIMMER_VISION_FILE);
+  assert.deepEqual(withoutGlimmerVision(cfg.args), ['--model', 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf', '--ctx', '131072', '--parallel', '16']);
+  assert.deepEqual(withoutNativeStrataVision(cfg, cfg.args), ['--model', 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf', '--ctx', '131072', '--parallel', '16']);
 
   const checked = checkRunConfig(JSON.stringify(cfg));
   assert.equal(checked.ok, true, JSON.stringify(checked.issues));
   assert.equal(checked.issues.filter(i => i.level === 'warning').length, 0, JSON.stringify(checked.issues));
 
   assert.equal(looksLikeStrataModelId('muse-glimmer-1.5-30b'), true);
-  assert.equal(looksLikeStrataModelId('glimmer-gsq-rco-3.25'), true);
-  assert.equal(sameModelName('muse-glimmer-1.5-30b-gsq-rco-3.25', 'glimmer-gsq-rco-3.25'), true);
+  assert.equal(looksLikeStrataModelId('glimmer-gsq-rco-iq3_s'), true);
+  assert.equal(sameModelName('muse-glimmer-1.5-30b-gsq-rco-iq3_s', 'glimmer-gsq-rco-iq3_s'), true);
 
   const refused = engineRefusal(
-    { families: [{ family: 'glimmer', sizes: [{ id: 'glimmer-gsq-rco-2.5', model: 'GSQ-RCO-2.5', offered: false, offered_note: 'No Metal engine yet.', glimmer: { shipped: false } }] }] },
-    'glimmer-gsq-rco-2.5',
+    { families: [{ family: 'glimmer', sizes: [{ id: 'glimmer-gsq-rco-iq2_xs', model: 'GSQ-RCO-IQ2_XS', offered: false, offered_note: 'No Metal engine yet.', glimmer: { shipped: false } }] }] },
+    'glimmer-gsq-rco-iq2_xs',
     null,
   );
   assert.equal(refused, 'No Metal engine yet.');

@@ -1,7 +1,7 @@
 /**
  * Meta Muse-Glimmer 1.5 30B (`strata-glimmer`) catalog, ordering, effort, and Vision helpers for WebUI.
  *
- * Ordering policy: ISTA-DASLab (GSQ-RCO 2.5..3.25) -> Unsloth (NVFP4, UD-Q4_K_XL, UD-IQ4_XS, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16) -> Meta official (INT4-Q4_K).
+ * Ordering policy: ISTA-DASLab (GSQ-RCO IQ2_XS..IQ3_S) -> Unsloth (NVFP4, UD-Q4_K_XL, UD-IQ4_XS, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16) -> Meta official (INT4-Q4_K).
  * `GLIMMER_ROW_KEYS` is pinned against `terminal/strata_control/glimmer_fit.py` by `app/host/tests/glimmer-catalog.test.mjs`.
  */
 export const GLIMMER_FAMILY_ID = 'glimmer';
@@ -16,7 +16,7 @@ export const GLIMMER_ROW_KEYS = [
 ] as const;
 
 export const GLIMMER_ORDER = [
-  'GSQ-RCO-2.5', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.25',
+  'GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S',
   'NVFP4', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'Q8_0', 'BF16',
   'INT4-Q4_K',
 ] as const;
@@ -32,7 +32,7 @@ export const GLIMMER_EFFORT_CHOICES: { value: string; label: string }[] = [
 
 export const GLIMMER_PARALLEL_CHOICES: readonly number[] = Object.freeze([1, 2, 4, 8, 16, 32, 64]);
 export const GLIMMER_KV_CHOICES = ['auto', 'fp16', 'q8_0', 'q5_0', 'q4_1', 'nvfp4', 'q4_0'] as const;
-export const GLIMMER_VISION_GIB = 1.55;
+export const GLIMMER_VISION_GIB = 1.91;
 export const GLIMMER_VISION_GPU_MIN_GB = 23.5;
 
 export interface GlimmerPicturesCard {
