@@ -511,6 +511,22 @@ public:
             std::fprintf(stderr, "CUDA %d Muse Julietta 52L sparse router loaded: %s (Top-%d)\n",
                          dev_, router_file, top_k_);
         }
+        std::ifstream down_ov_f;
+        uint32_t down_ov_layer_bytes = 0;
+        if (const char* ov = (top_k_ > 0) ? std::getenv("STRATA_MUSE_DOWN_OVERLAY") : nullptr; ov && *ov) {
+            down_ov_f.open(ov, std::ios::binary);
+            if (!down_ov_f) throw std::runtime_error(std::string("Cannot open STRATA_MUSE_DOWN_OVERLAY: ") + ov);
+            char magic[8]{};
+            uint32_t hdr[4]{};
+            down_ov_f.read(magic, 8);
+            down_ov_f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+            if (!down_ov_f || std::memcmp(magic, "MGSD0001", 8) != 0 ||
+                int64_t(hdr[0]) != g.n_layers || int64_t(hdr[1]) != g.n_expert || int64_t(hdr[2]) != N)
+                throw std::runtime_error("Invalid MGSD0001 header in STRATA_MUSE_DOWN_OVERLAY");
+            down_ov_layer_bytes = hdr[3];
+            std::fprintf(stderr, "CUDA %d Muse Julietta 52L distilled Q4_K down overlay loaded: %s (%u B/layer)\n",
+                         dev_, ov, down_ov_layer_bytes);
+        }
         if (routed && (N != 6656 || (FF != 5120 && FF != 4992) || g.n_layers != 52 ||
                        g.n_expert != 4 || g.n_expert_used != 4))
             throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K or Q8_0 MoE-4 layout");
@@ -572,6 +588,16 @@ public:
                     continue;
                 }
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
+                if (down_ov_f.is_open() && L.down_exps.tier == Tier::kVram && L.down_exps.resident.raw &&
+                    L.down_exps.bytes == uint64_t(down_ov_layer_bytes)) {
+                    std::vector<uint8_t> buf(down_ov_layer_bytes);
+                    down_ov_f.seekg(std::streamoff(24ULL + uint64_t(l) * uint64_t(down_ov_layer_bytes)));
+                    down_ov_f.read(reinterpret_cast<char*>(buf.data()), std::streamsize(down_ov_layer_bytes));
+                    if (!down_ov_f) throw std::runtime_error("Truncated MGSD0001 layer data");
+                    cuda_check(cudaMemcpy(const_cast<void*>(L.down_exps.resident.raw), buf.data(),
+                                          down_ov_layer_bytes, cudaMemcpyHostToDevice),
+                               "upload distilled Q4_K down overlay");
+                }
                 if (jt_router_loaded_) {
                     const size_t per_layer = size_t(g.n_expert) * size_t(N);
                     L.jt_router_52 = alloc(per_layer);

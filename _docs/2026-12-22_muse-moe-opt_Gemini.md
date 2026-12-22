@@ -108,7 +108,11 @@
       - `Top-3`: `pi` (`27.02 tok/s`)・`pelican` (`26.57 tok/s`) ともにダウン射影未再学習のまま破綻せず正常な英語推論出力を維持（`pagoda` `111.85 tok/s`）。
       - `Top-2`: `68.01–82.65 tok/s` 到達するも、全52層のダウン射影 KL 蒸留なしでの 50% 剪定は出力崩壊が発生することを確認（`Top-2` 実運用には全層ダウン射影 KL 蒸留が必須）。
   - デスクトップショートカット `C:\Users\downl\OneDrive\Desktop\Strata.lnk` を作成済み。
-  - `main` へクリーンコミット＆SSHプッシュ完了（`39d376d06` + `d55395f49` + 本 52L ルーター追補コミット）。
+  - **Julietta 0.2.0 CUDA 全 52 層 Top-2 ダウン射影 KL+MSE 蒸留 (`tools/evolution/muse_julietta_distill_top2_52.py` → `MGSD0001` 3.71 GiB サイドカー) 実装・起動**:
+    - クリーンルーム NumPy Q4_K 量子化セルフテスト合格（cosine `0.996939`）。
+    - `muse_glimmer_gpu.cu` へ `STRATA_MUSE_DOWN_OVERLAY` (`MGSD0001`) ローダーを結線し、統合 `strata.exe`（418,754,048 bytes）を上書きインストール完了。
+    - RTX 3080 で 52 層蒸留実行中（`D:\Strata-Distill\Julietta-Top2-Down52L.mgsd`、Layer 0 で Top-2 `rel_L2: 0.4877 -> 0.2446` と誤差半減を確認、層毎チェックポイント `.distill_state.json` により再起動時も自動レジューム可能、所要約 27 分）。
+  - `main` へクリーンコミット＆SSHプッシュ完了（`39d376d06` → `d55395f49` → `e076cf762` + 本 `MGSD0001` 蒸留対応コミット）。
 - **残留リスク・次の推奨アクション**:
   - `v0.13.2` の GitHub Release 公開は、`docs/data/release.json` の unsigned-manual 契約（`hakua-tag.yml`）に従い、GitHub Actions（`backends.yml` → `hakua-windows.yml` → `hakua-bundle.yml` → `hakua-tag.yml` `prepare_draft` → タグプッシュ）の順で署名なし配布物と `docs/data/hakua-v0.13.2.SHA256SUMS` を固定してから公開する（未検証タグの先行プッシュは禁止のためローカルでは候補ゲート検証まで完了）。
   - `STRATA_MUSE_TOP_K=1|2` を品質劣化なしで実用化するため、学習済みスパースルーター（または Julietta Top-2 ルーター）の学習・結合が次の推奨アクション。
