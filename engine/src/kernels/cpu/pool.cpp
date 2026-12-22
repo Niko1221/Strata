@@ -873,6 +873,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+#if !defined(_WIN32)
+    (void) detail::get_thread_affinity(creator_mask_);   // for start_workers(), which a lazy pool runs after that pin
+#endif
     const char* gov_env = std::getenv("STRATA_CPU_GOVERNOR");
     const bool cpu_gov = gov_env != nullptr && gov_env[0] != '\0' && std::strcmp(gov_env, "0") != 0;
     cpu_gov_ = cpu_gov;
@@ -1118,6 +1121,9 @@ void ExpertPool::start_workers() {
             strata::platform::name_this_thread("strata-pool", i);
 #if defined(_WIN32)
             if (cpu_gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+            // A new thread inherits its creator's mask, by now the host's single CPU: a worker without a CPU of its own would stay there.
+            (void) detail::set_thread_affinity(creator_mask_);
 #endif
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given

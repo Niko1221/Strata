@@ -508,6 +508,9 @@ private:
     CpuTopology topo_;
     bool started_ = false;
     bool cpu_gov_ = false;
+#if !defined(_WIN32)
+    std::vector<unsigned long> creator_mask_;   // the constructing thread's CPUs: a lazy start may run after that thread was pinned
+#endif
     void start_workers();
 };
 

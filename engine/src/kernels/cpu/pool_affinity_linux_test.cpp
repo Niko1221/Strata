@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -250,6 +251,32 @@ static bool failed_pin_preserves_affinity() {
     return helper_unchanged && !invalid.valid && public_unchanged;
 }
 
+// A lazy pool starts its workers at the first run, and by then the engine has pinned the calling thread to the host's CPU.
+// A Linux thread inherits its creator's mask, so a worker without a CPU of its own must get the mask from before that pin.
+static bool lazy_workers_keep_original_mask(const std::vector<int>& allowed) {
+    if (allowed.size() < 2) {
+        std::puts("SKIP lazy pool affinity: fewer than two allowed CPUs");
+        return true;
+    }
+    cpu::ExpertPool pool(2, /*pin=*/false, /*host_works=*/true, cpu::PoolAffinity::All, 0, /*lazy=*/true);
+    const auto previous = cpu::pin_current_thread(allowed.front());
+    std::atomic<int> wide{0}, seen{0};
+    struct Ctx { const std::vector<int>& allowed; std::atomic<int>&wide, &seen; std::thread::id host; }
+        ctx{allowed, wide, seen, std::this_thread::get_id()};
+    // three tasks for three threads, each held until all three run: every thread takes exactly one
+    pool.run_range(3, [](void* p, int) {
+        Ctx& c = *static_cast<Ctx*>(p);
+        std::vector<int> mine;
+        if (std::this_thread::get_id() != c.host && get_affinity(mine) && mine == c.allowed) ++c.wide;
+        ++c.seen;
+        while (c.seen.load() < 3) std::this_thread::yield();
+    }, &ctx);
+    cpu::restore_thread_affinity(previous);
+    if (wide.load() != 2)
+        std::fprintf(stderr, "Linux affinity test: %d of 2 lazily started workers have the pool creator's CPU mask\n", wide.load());
+    return previous.valid && wide.load() == 2;
+}
+
 static size_t mask_popcount(const std::vector<unsigned long>& words) {
     size_t bits = 0;
     for (unsigned long w : words)
@@ -330,6 +357,7 @@ int main(int argc, char** argv) {
     if (ok) ok = negative_cpu_is_noop();
     if (ok) ok = failed_pin_preserves_affinity();
     if (ok) ok = dangling_else_guard(allowed);
+    if (ok) ok = lazy_workers_keep_original_mask(allowed);
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 
