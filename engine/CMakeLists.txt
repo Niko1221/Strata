@@ -1423,6 +1423,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(model_family_registry_test PRIVATE include)
   target_compile_features(model_family_registry_test PRIVATE cxx_std_20)
   add_test(NAME model_family_registry_test COMMAND model_family_registry_test)
+  add_executable(qwen4_nvfp4_e2e_cpu_test tests/core/qwen4_nvfp4_e2e_cpu_test.cpp)
+  target_include_directories(qwen4_nvfp4_e2e_cpu_test PRIVATE include src)
+  target_link_libraries(qwen4_nvfp4_e2e_cpu_test PRIVATE strata_quant)
+  target_compile_features(qwen4_nvfp4_e2e_cpu_test PRIVATE cxx_std_17)
+  add_test(NAME qwen4_nvfp4_e2e_cpu_test COMMAND qwen4_nvfp4_e2e_cpu_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
