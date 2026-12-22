@@ -849,6 +849,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
+        const uint64_t xh = e.tier.hits, xm = e.tier.misses, xw = e.tier.warm_reads, xf = e.tier.ssd_reads, xs = e.xch.n_saved;
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         // Speculative decode: greedy by default; opt-in sampled mode (NCX_SPEC_SAMPLED=1) via lossless Target Direct Sample Match.
@@ -955,6 +956,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.xch.on && gen_cnt > 0) {
+            const double nt = gen_cnt;
+            std::fprintf(stderr, "[ncx] exchange, experts per token: card %.1f, missed %.1f (pageable RAM %.1f, file %.1f, the rest pinned RAM), saved to RAM %.1f\n", (e.tier.hits - xh) / nt,
+                         (e.tier.misses - xm) / nt, (e.tier.warm_reads - xw) / nt, (e.tier.ssd_reads - xf) / nt, (e.xch.n_saved - xs) / nt);
+        }
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
@@ -967,6 +973,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
         std::fflush(stdout);
+        e.xch_check();
     }
     rd.detach();
     return 0;

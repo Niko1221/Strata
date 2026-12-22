@@ -214,8 +214,39 @@ static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retu
 #if defined(_WIN32)
 // Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
 // CreateFileMapping / MapViewOfFile for the read-only view of the pack.
+// NCX_EXCHANGE=1: FILE_FLAG_NO_BUFFERING. The cached path leaves every slab it reads in the working set of the system file cache, which is not given back
+// quickly: the experts that live only in the file cost several GiB of RAM on top of the tiers while a long prompt is read, and the machine runs out of memory.
+static bool raw_read(HANDLE h, uint8_t* d, uint64_t off, uint64_t n, uint64_t size) {  // all aligned to 4096
+    static thread_local HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    while (n > 0) {
+        OVERLAPPED ov = {};
+        ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        ov.hEvent = ev;
+        const DWORD want = (DWORD)std::min<uint64_t>(n, 64ull << 20);
+        DWORD got = 0;
+        if (!::ReadFile(h, d, want, nullptr, &ov) && ::GetLastError() != ERROR_IO_PENDING) return false;
+        if (!::GetOverlappedResult(h, &ov, &got, TRUE) || got == 0) return false;
+        if (off + got >= size) return true;  // the last sector of the file
+        if (got % 4096 != 0) return false;
+        d += got; off += got; n -= got;
+    }
+    return true;
+}
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     uint8_t* d = (uint8_t*)dst;
+    if (win_raw != nullptr && n > 0 && off + n <= size) {
+        if (off % 4096 == 0 && n % 4096 == 0 && (uintptr_t)d % 4096 == 0) return raw_read((HANDLE)win_raw, d, off, n, size);
+        constexpr uint64_t CH = 4ull << 20;
+        static thread_local uint8_t* b = (uint8_t*)::VirtualAlloc(nullptr, (SIZE_T)(CH + 4096), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        while (b != nullptr && n > 0) {
+            const uint64_t lead = off % 4096, take = std::min<uint64_t>(n, CH - lead), span = (lead + take + 4095) & ~4095ull;
+            if (!raw_read((HANDLE)win_raw, b, off - lead, span, size)) return false;
+            std::memcpy(d, b + lead, (size_t)take);
+            d += take; off += take; n -= take;
+        }
+        if (n == 0) return true;
+    }
     while (n > 0) {
         const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
         OVERLAPPED ov = {};
@@ -299,6 +330,7 @@ void Pack::close() {
     map = nullptr;
     if (win_map) ::CloseHandle((HANDLE)win_map);
     win_map = nullptr;
+    if (win_raw) { ::CloseHandle((HANDLE)win_raw); win_raw = nullptr; }
     if (win_file) ::CloseHandle((HANDLE)win_file);
     win_file = nullptr;
 #else
@@ -320,6 +352,10 @@ bool Pack::open(const std::string& p, std::string& err) {
     LARGE_INTEGER li;
     if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }
     size = (uint64_t)li.QuadPart;
+    if (std::getenv("NCX_EXCHANGE") && std::atoi(std::getenv("NCX_EXCHANGE")) != 0) {
+        HANDLE hr = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        if (hr != INVALID_HANDLE_VALUE) win_raw = hr;
+    }
     HANDLE hm = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (hm == nullptr) { err = "CreateFileMapping failed"; return false; }
     win_map = hm;
