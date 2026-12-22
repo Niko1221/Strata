@@ -203,7 +203,8 @@ DEFAULT_PARALLEL = 1
 # ---- Official 1214 control tokens & sampling ----
 BOS_ID = 0
 EOS_ID = 1
-IMAGE_TOKEN_ID = 128815
+IMAGE_TOKEN_ID = 129264
+IMAGE_TOKEN_STR = "<｜deepseek_image｜>"
 END_TEXTS = ("<｜end▁of▁sentence｜>",)
 SAMPLING_DEFAULTS = {
     "temperature": 1.0,

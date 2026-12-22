@@ -11059,7 +11059,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     is_muse = muse_kind.is_muse(cfg)                     # Muse Glimmer 30B: the GGUF's own metadata, written by `strata-muse --export-tokenizer`
-    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse:
+    is_dsv41 = dsv41_kind.is_dsv41(cfg)                  # DeepSeek-V4.1-Flash-1214: GGUF metadata (strata_tokenizer.extract_dir) or sibling HF tokenizer.json
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse and not is_dsv41:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
@@ -11068,6 +11069,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
             is_nemo = True
         elif model_raw and muse_kind.is_muse_model_path(model_raw):
             is_muse = True
+        elif model_raw and dsv41_kind.is_dsv41_model_path(model_raw):
+            is_dsv41 = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
@@ -11080,6 +11083,34 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
+    # 0a. DeepSeek-V4.1-Flash-1214 direct GGUF: extract directly from GGUF metadata or sibling HF tokenizer.json
+    if is_dsv41:
+        try:
+            import strata_tokenizer as ST
+            if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+                ST.extract_dir(model_path, tpath)
+                if (tpath / "vocab.json").is_file():
+                    print(f"[strata] extracted missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                    return True
+        except Exception:                               # noqa: BLE001
+            pass
+        try:
+            import strata_tokenizer as ST
+            cand_dirs = []
+            if model_path is not None:
+                cand_dirs.append(model_path.parent)
+            for d in (tpath, tpath.parent):
+                if d not in cand_dirs:
+                    cand_dirs.append(d)
+            for base in cand_dirs:
+                if (base / "tokenizer.json").is_file():
+                    ST.extract_hf(base, tpath.parent if tpath.name == "tokenizer" else tpath, pre="deepseek-v3")
+                    if (tpath / "vocab.json").is_file():
+                        print(f"[strata] extracted missing tokenizer from {base / 'tokenizer.json'} -> {tpath}", flush=True)
+                        return True
+        except Exception:                               # noqa: BLE001
+            pass
+        return False
     # 0. Muse Glimmer: the GGUF carries the whole tokenizer; the engine writes the serve directory itself (ship/serve format)
     if is_muse and model_path is not None and model_path.is_file():
         try:
@@ -11622,7 +11653,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif svc.dsv41 or dsv41_kind.is_dsv41(cfg):
             svc.set_family("deepseek41")
             if svc.vision is None:
-                ds_pic = ds_pictures.DsPictures.from_config(cfg)
+                from strata_control import dsv41_family as _dsv41_fam
+                tok_ids = getattr(tok, "ids", None)
+                img_tok = tok_ids.get(_dsv41_fam.IMAGE_TOKEN_STR) if isinstance(tok_ids, dict) else None
+                if img_tok is None and isinstance(getattr(engine, "info", None), dict):
+                    raw_img = engine.info.get("image_token_id")
+                    if raw_img is not None:
+                        try:
+                            img_tok = int(raw_img)
+                        except (TypeError, ValueError):
+                            img_tok = None
+                ds_pic = ds_pictures.DsPictures.from_config(cfg, image_token=img_tok)
                 if ds_pic is not None:
                     svc.vision = ds_pic
             print(f"[strata] DeepSeek-V4.1-Flash-1214: reasoning effort is {dsv41_kind.default_effort(cfg)} (thinking ON); sampling temperature 1.0, top_p 1.0 unless the request says", flush=True)

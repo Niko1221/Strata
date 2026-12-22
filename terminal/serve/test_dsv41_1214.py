@@ -152,7 +152,13 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
             # DsPictures works directly with --mmproj (no --pack needed)
             pics = ds_pictures.DsPictures.from_config({**cfg, "args": argv})
             self.assertIsNotNone(pics)
-            self.assertEqual(pics.image_token, 128815)
+            self.assertEqual(pics.image_token, 129264)
+            # Dynamic image_token override takes precedence when resolved from tokenizer/engine
+            pics_dyn = ds_pictures.DsPictures.from_config({**cfg, "args": argv}, image_token=129264)
+            self.assertEqual(pics_dyn.image_token, 129264)
+            # Direct-GGUF pre-tokenizer "joyai-llm" maps to deepseek3 sequence rule
+            import strata_tokenizer as st_tok
+            self.assertEqual(st_tok.pre_tokenizer_kind("joyai-llm"), "deepseek3")
             # Turning vision off strips --mmproj and disables DsPictures
             off_argv = dsv41_kind.engine_args({**cfg, "ui_vision_enabled": False}, announce=False)
             self.assertNotIn("--mmproj", off_argv)
