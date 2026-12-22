@@ -51,7 +51,10 @@ export HIP_PLATFORM=amd HIP_COMPILER=clang HIP_RUNTIME=rocclr ROCM_PATH=$HP HIP_
 # TheRock 7.14.x dists (the Strix Halo / gfx1151 package) keep libnuma, libz, libdrm ... in lib/rocm_sysdeps; older wheels have no such folder
 SYSDEPS=""; [ -d "$HP/lib/rocm_sysdeps" ] && SYSDEPS=";$HP/lib/rocm_sysdeps"
 HIPDEFS=(-DCMAKE_HIP_COMPILER=$HP/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=$HP "-DCMAKE_PREFIX_PATH=$HP;$LIBW$SYSDEPS"
-         "-DCMAKE_HIP_FLAGS=--rocm-path=$HP --rocm-device-lib-path=$HP/lib/llvm/amdgcn/bitcode")
+         "-DCMAKE_HIP_FLAGS=-isystem $HP/include --rocm-path=$HP --rocm-device-lib-path=$HP/lib/llvm/amdgcn/bitcode")
+# a distro HIP dev package (Ubuntu libamdhip64-dev: /usr/include/hip) must not shadow the headers of the ROCm in HP.
+# -isystem, not -I: clang drops a -I folder that is also one of its system folders, and HIP clang puts HP/include after /usr/include
+export CFLAGS="-isystem $HP/include ${CFLAGS:-}" CXXFLAGS="-isystem $HP/include ${CXXFLAGS:-}"
 st "start $V ($ARCHS) commit $COMMIT"
 cd "$SRC" || exit 1
 . "$SRC/tools/packaging/shape_build.sh"; shape_setup "$SRC"
@@ -131,6 +134,7 @@ cp "$OUT/b/strata" "$OUT/bv/bin/strata-vision" "$OUT/bh/bin/strata-vision-hip" "
 [ -n "${SPLIT_DIR:-}" ] && cp "$SPLIT_DIR"/strata-split-*-amd "$STAGE/"
 for f in "$STAGE"/*.so "$STAGE"/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"; done
 for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip"; do
+  patchelf --set-rpath '$ORIGIN' "$f"   # ROCm 10.x clang adds its own absolute runtime folders
   st "RUNPATH $(basename "$f"): $(readelf -d "$f" | grep -E 'RPATH|RUNPATH' | cut -d'[' -f2 | tr -d ']' | paste -sd' ')"
 done
 symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
