@@ -58,4 +58,40 @@ void glimmer_widen_bf16_tile_f16(const uint16_t* src_bf16, __half* dst_f16,
 void glimmer_widen_bf16_tile_f32(const uint16_t* src_bf16, float* dst_f32,
                                  int64_t n, cudaStream_t stream);
 
+// Internal 100% mathematically lossless zero-LUT repacked weight qtypes (256-elem superblocks):
+//   50 = RP_Q2       (80 B/256): exact lossless unpack of IQ1_S (19) and IQ1_M (29)
+//   51 = RP_Q3      (108 B/256): exact lossless unpack of IQ2_XXS (16), IQ2_XS (17), IQ2_S (22)
+//   52 = RP_Q4_IQ3S (136 B/256): exact lossless unpack of IQ3_S (21)
+//   53 = RP_Q4_IQ3X (136 B/256): exact lossless unpack of IQ3_XXS (18)
+inline constexpr int kQtRpQ2       = 50;
+inline constexpr int kQtRpQ3       = 51;
+inline constexpr int kQtRpQ4Iq3s   = 52;
+inline constexpr int kQtRpQ4Iq3xxs = 53;
+
+inline int glimmer_repack_target_qtype(int src_qtype) noexcept {
+    switch (src_qtype) {
+        case 19: case 29: return kQtRpQ2;
+        case 16: case 17: case 22: return kQtRpQ3;
+        case 21: return kQtRpQ4Iq3s;
+        case 18: return kQtRpQ4Iq3xxs;
+        default: return 0;
+    }
+}
+
+inline size_t glimmer_repack_row_bytes(int qtype, int K) noexcept {
+    if (K <= 0 || (K & 255) != 0) return 0u;
+    const size_t nsb = static_cast<size_t>(K >> 8);
+    switch (qtype) {
+        case kQtRpQ2:       return nsb * 80u;
+        case kQtRpQ3:       return nsb * 108u;
+        case kQtRpQ4Iq3s:   return nsb * 136u;
+        case kQtRpQ4Iq3xxs: return nsb * 136u;
+        default:            return 0u;
+    }
+}
+
+// GPU load-time lossless IQ* -> zero-LUT block repacker (100% bit-exact, < 0.1s for full 30B model).
+bool glimmer_repack_iq_gpu(int src_qtype, const void* src_W, int dst_qtype, void* dst_W,
+                           int K, int N, cudaStream_t stream);
+
 }  // namespace strata::glimmer

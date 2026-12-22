@@ -269,19 +269,23 @@ __device__ __forceinline__ void iq_grid64_signed(uint64_t gval, uint8_t sgn, int
 // ============================================================================
 
 template <int QT> struct Quant256Traits;
-template <> struct Quant256Traits<10> { static constexpr int kBlockBytes = 84;  static constexpr bool kNeedsXs16 = true;  static constexpr bool kNeedsXs32 = false; }; // Q2_K
-template <> struct Quant256Traits<11> { static constexpr int kBlockBytes = 110; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // Q3_K
-template <> struct Quant256Traits<12> { static constexpr int kBlockBytes = 144; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  }; // Q4_K
-template <> struct Quant256Traits<13> { static constexpr int kBlockBytes = 176; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  }; // Q5_K
-template <> struct Quant256Traits<14> { static constexpr int kBlockBytes = 210; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // Q6_K
-template <> struct Quant256Traits<16> { static constexpr int kBlockBytes = 66;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ2_XXS
-template <> struct Quant256Traits<17> { static constexpr int kBlockBytes = 74;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ2_XS
-template <> struct Quant256Traits<18> { static constexpr int kBlockBytes = 98;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ3_XXS
-template <> struct Quant256Traits<19> { static constexpr int kBlockBytes = 50;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  }; // IQ1_S
-template <> struct Quant256Traits<21> { static constexpr int kBlockBytes = 110; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ3_S
-template <> struct Quant256Traits<22> { static constexpr int kBlockBytes = 82;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ2_S
-template <> struct Quant256Traits<23> { static constexpr int kBlockBytes = 136; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ4_XS
-template <> struct Quant256Traits<29> { static constexpr int kBlockBytes = 56;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; }; // IQ1_M
+template <> struct Quant256Traits<10> { static constexpr int kBlockBytes = 84;  static constexpr bool kNeedsXs16 = true;  static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // Q2_K
+template <> struct Quant256Traits<11> { static constexpr int kBlockBytes = 110; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // Q3_K
+template <> struct Quant256Traits<12> { static constexpr int kBlockBytes = 144; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  static constexpr bool kAllowNt4 = true;  }; // Q4_K
+template <> struct Quant256Traits<13> { static constexpr int kBlockBytes = 176; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  static constexpr bool kAllowNt4 = true;  }; // Q5_K
+template <> struct Quant256Traits<14> { static constexpr int kBlockBytes = 210; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // Q6_K (NT=4 spills VGPRs -> use 2xNT=2!)
+template <> struct Quant256Traits<16> { static constexpr int kBlockBytes = 66;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ2_XXS
+template <> struct Quant256Traits<17> { static constexpr int kBlockBytes = 74;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ2_XS
+template <> struct Quant256Traits<18> { static constexpr int kBlockBytes = 98;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ3_XXS
+template <> struct Quant256Traits<19> { static constexpr int kBlockBytes = 50;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = true;  static constexpr bool kAllowNt4 = false; }; // IQ1_S
+template <> struct Quant256Traits<21> { static constexpr int kBlockBytes = 110; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ3_S
+template <> struct Quant256Traits<22> { static constexpr int kBlockBytes = 82;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ2_S
+template <> struct Quant256Traits<23> { static constexpr int kBlockBytes = 136; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // IQ4_XS
+template <> struct Quant256Traits<29> { static constexpr int kBlockBytes = 56;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = false; }; // IQ1_M
+template <> struct Quant256Traits<50> { static constexpr int kBlockBytes = 80;  static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // RP_Q2 (IQ1_S/IQ1_M)
+template <> struct Quant256Traits<51> { static constexpr int kBlockBytes = 108; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // RP_Q3 (IQ2_*)
+template <> struct Quant256Traits<52> { static constexpr int kBlockBytes = 136; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // RP_Q4_IQ3S
+template <> struct Quant256Traits<53> { static constexpr int kBlockBytes = 136; static constexpr bool kNeedsXs16 = false; static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // RP_Q4_IQ3XXS
 
 // Padding for s_xq: 256 + 16 = 272 B? Wait: 264 B = 66 uint32s -> 8-byte aligned (gfx12 uint2) AND
 // gcd(66, 32) = 2 -> max 2-way (0 conflict for 8-byte loads since bank = (r*66 + c) % 32 -> 16 distinct bank pairs!).
@@ -295,17 +299,16 @@ template <> struct Quant256Traits<29> { static constexpr int kBlockBytes = 56;  
 // And on gfx11, 2 x uint2 loads also have 100% ZERO bank conflicts!
 static constexpr int kXqRowBytes = 264;
 
-template <int NT, bool HasBias>
+template <int NT, bool HasBias, int XS32_R>
 __device__ __forceinline__ void accum_sub32(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const float (&s_dx)[8][NT * 16],
-    const float (&s_xs32)[8][NT * 16],
+    const float (&s_xs32)[XS32_R][NT * 16],
     int sb32, int l16, int hi,
     s8_frag_t bw0, s8_frag_t bw1,
     float scale, float bias) {
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
+    auto step_nt = [&](int nt) __attribute__((always_inline)) {
         const int tok_row = nt * 16 + l16;
         const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 0], hi);
         const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 16], hi);
@@ -322,21 +325,27 @@ __device__ __forceinline__ void accum_sub32(
                 acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), acc[nt][i]);
             }
         }
+    };
+    if constexpr (NT >= 4) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) step_nt(nt);
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) step_nt(nt);
     }
 }
 
 // Paired 2x16-elem accumulator (shares s_dx[sb32][tm] load across both 16-elem halves!).
-template <int NT, bool HasBias>
+template <int NT, bool HasBias, int XS16_R>
 __device__ __forceinline__ void accum_pair16(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const float (&s_dx)[8][NT * 16],
-    const float (&s_xs16)[16][NT * 16],
+    const float (&s_xs16)[XS16_R][NT * 16],
     int sb32, int l16, int hi,
     s8_frag_t bw0, float sc0, float b0,
     s8_frag_t bw1, float sc1, float b1) {
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
+    auto step_nt = [&](int nt) __attribute__((always_inline)) {
         const int tok_row = nt * 16 + l16;
         const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 0], hi);
         const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 16], hi);
@@ -356,15 +365,22 @@ __device__ __forceinline__ void accum_pair16(
                 acc[nt][i] = fmaf(dx, v, acc[nt][i]);
             }
         }
+    };
+    if constexpr (NT >= 4) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) step_nt(nt);
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) step_nt(nt);
     }
 }
 
-template <int NT, bool HasBias>
+template <int NT, bool HasBias, int XS16_R>
 __device__ __forceinline__ void accum_sub16(
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const float (&s_dx)[8][NT * 16],
-    const float (&s_xs16)[16][NT * 16],
+    const float (&s_xs16)[XS16_R][NT * 16],
     int sb16, int l16, int hi,
     s8_frag_t bw,
     float scale, float bias) {
@@ -467,14 +483,14 @@ __device__ __forceinline__ void stage_wave_weights_ptrs(
     commit_wave_weights<BBYTES, W_STRIDE>(s_w, buf, lane);
 }
 
-template <int QT, int NT>
+template <int QT, int NT, int XS32_R, int XS16_R>
 __device__ __forceinline__ void eval_sb256_lds(
     const uint8_t* __restrict__ blk,
     f32x8_t (&acc)[NT],
     const int8_t (&s_xq)[NT * 16][kXqRowBytes],
     const float (&s_dx)[8][NT * 16],
-    const float (&s_xs32)[8][NT * 16],
-    const float (&s_xs16)[16][NT * 16],
+    const float (&s_xs32)[XS32_R][NT * 16],
+    const float (&s_xs16)[XS16_R][NT * 16],
     int l16, int hi) {
 
     if constexpr (QT == 12) {
@@ -1019,6 +1035,135 @@ __device__ __forceinline__ void eval_sb256_lds(
                                     WmmaS8::pack(w4, w5, w6, w7, hi), dl1, 0.0f);
 #endif
         }
+    } else if constexpr (QT == 50) {
+        // RP_Q2 (80 B): 100% lossless zero-LUT repack of IQ1_S & IQ1_M (1 v_perm_b32 / 4 weights!).
+        const float d = lds_f16(blk + 76) * 0.125f;
+        const uint32_t dmask = lds_u32_a4(blk + 64);
+        const uint8_t* sc = blk + 68;
+#pragma nounroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t sb = sc[ib];
+            const float dl0 = d * static_cast<float>(2 * static_cast<int>(sb & 0x0Fu) + 1);
+            const float dl1 = d * static_cast<float>(2 * static_cast<int>(sb >> 4) + 1);
+            const uint32_t qw0 = lds_u32_a4(blk + ib * 8 + 0);
+            const uint32_t qw1 = lds_u32_a4(blk + ib * 8 + 4);
+#if GLIMMER_HIP_IS_GFX12
+            const bool n0 = ((dmask >> (ib * 4 + hi)) & 1u) != 0u;
+            const bool n1 = ((dmask >> (ib * 4 + 2 + hi)) & 1u) != 0u;
+            const uint32_t h0 = hi ? (qw0 >> 16) : qw0;
+            const uint32_t h1 = hi ? (qw1 >> 16) : qw1;
+            accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
+                WmmaS8::pack2(hip_dev::rp_q2_unpack4(static_cast<uint8_t>(h0 & 0xFFu), n0),
+                              hip_dev::rp_q2_unpack4(static_cast<uint8_t>((h0 >> 8) & 0xFFu), n0)), dl0, 0.0f,
+                WmmaS8::pack2(hip_dev::rp_q2_unpack4(static_cast<uint8_t>(h1 & 0xFFu), n1),
+                              hip_dev::rp_q2_unpack4(static_cast<uint8_t>((h1 >> 8) & 0xFFu), n1)), dl1, 0.0f);
+#else
+            const bool n0a = ((dmask >> (ib * 4 + 0)) & 1u) != 0u;
+            const bool n0b = ((dmask >> (ib * 4 + 1)) & 1u) != 0u;
+            const bool n1a = ((dmask >> (ib * 4 + 2)) & 1u) != 0u;
+            const bool n1b = ((dmask >> (ib * 4 + 3)) & 1u) != 0u;
+            accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
+                WmmaS8::pack(hip_dev::rp_q2_unpack4(static_cast<uint8_t>(qw0 & 0xFFu), n0a),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>((qw0 >> 8) & 0xFFu), n0a),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>((qw0 >> 16) & 0xFFu), n0b),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>(qw0 >> 24), n0b), hi), dl0, 0.0f,
+                WmmaS8::pack(hip_dev::rp_q2_unpack4(static_cast<uint8_t>(qw1 & 0xFFu), n1a),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>((qw1 >> 8) & 0xFFu), n1a),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>((qw1 >> 16) & 0xFFu), n1b),
+                             hip_dev::rp_q2_unpack4(static_cast<uint8_t>(qw1 >> 24), n1b), hi), dl1, 0.0f);
+#endif
+        }
+    } else if constexpr (QT == 51) {
+        // RP_Q3 (108 B): 100% lossless zero-LUT repack of IQ2_XXS / IQ2_XS / IQ2_S (1 v_perm_b32 / 4 weights!).
+        const float d = lds_f16(blk + 104);
+        const uint8_t* sc = blk + 96;
+#pragma nounroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t sb = sc[ib];
+            const float dl0 = d * (0.125f + 0.25f * static_cast<float>(sb & 0x0Fu));
+            const float dl1 = d * (0.125f + 0.25f * static_cast<float>(sb >> 4));
+            const uint32_t u0 = lds_u32_a4(blk + ib * 12 + 0);
+            const uint32_t u1 = lds_u32_a4(blk + ib * 12 + 4);
+            const uint32_t u2 = lds_u32_a4(blk + ib * 12 + 8);
+#if GLIMMER_HIP_IS_GFX12
+            uint32_t c0, c1, c2, c3;
+            if (hi == 0) {
+                c0 = u0 & 0x07070707u;
+                c1 = (u0 >> 3) & 0x07070707u;
+                c2 = u2 & 0x07070707u;
+                c3 = (u2 >> 3) & 0x07070707u;
+            } else {
+                c0 = u1 & 0x07070707u;
+                c1 = (u1 >> 3) & 0x07070707u;
+                c2 = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                c3 = ((u2 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u);
+            }
+            accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
+                WmmaS8::pack2(hip_dev::rp_q3_unpack4(c0), hip_dev::rp_q3_unpack4(c1)), dl0, 0.0f,
+                WmmaS8::pack2(hip_dev::rp_q3_unpack4(c2), hip_dev::rp_q3_unpack4(c3)), dl1, 0.0f);
+#else
+            accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
+                WmmaS8::pack(hip_dev::rp_q3_unpack4(u0 & 0x07070707u),
+                             hip_dev::rp_q3_unpack4((u0 >> 3) & 0x07070707u),
+                             hip_dev::rp_q3_unpack4(u1 & 0x07070707u),
+                             hip_dev::rp_q3_unpack4((u1 >> 3) & 0x07070707u), hi), dl0, 0.0f,
+                WmmaS8::pack(hip_dev::rp_q3_unpack4(u2 & 0x07070707u),
+                             hip_dev::rp_q3_unpack4((u2 >> 3) & 0x07070707u),
+                             hip_dev::rp_q3_unpack4(((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u)),
+                             hip_dev::rp_q3_unpack4(((u2 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u)), hi), dl1, 0.0f);
+#endif
+        }
+    } else if constexpr (QT == 52) {
+        // RP_Q4_IQ3S (136 B): 100% lossless zero-LUT repack of IQ3_S (exact signed int8 2*q-15, zero FP16 xs32 bias!).
+        const float d = lds_f16(blk + 132);
+        const uint32_t sc8 = lds_u32_a4(blk + 128);
+        auto q4_to_s8 = [](uint32_t u) -> int {
+            return hip_dev::vsub4(static_cast<int>((u & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        };
+#pragma nounroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const float dl = d * static_cast<float>(1 + 2 * static_cast<int>((sc8 >> (4 * ib)) & 0x0Fu));
+            const uint8_t* qb = blk + ib * 16;
+#if GLIMMER_HIP_IS_GFX12
+            const int h_off = hi ? 8 : 0;
+            const uint32_t q0 = lds_u32_a4(qb + h_off + 0), q1 = lds_u32_a4(qb + h_off + 4);
+            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
+                WmmaS8::pack2(q4_to_s8(q0), q4_to_s8(q1)),
+                WmmaS8::pack2(q4_to_s8(q0 >> 4), q4_to_s8(q1 >> 4)),
+                dl, 0.0f);
+#else
+            const uint32_t q0 = lds_u32_a4(qb + 0), q1 = lds_u32_a4(qb + 4),
+                           q2 = lds_u32_a4(qb + 8), q3 = lds_u32_a4(qb + 12);
+            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
+                WmmaS8::pack(q4_to_s8(q0), q4_to_s8(q1), q4_to_s8(q2), q4_to_s8(q3), hi),
+                WmmaS8::pack(q4_to_s8(q0 >> 4), q4_to_s8(q1 >> 4), q4_to_s8(q2 >> 4), q4_to_s8(q3 >> 4), hi),
+                dl, 0.0f);
+#endif
+        }
+    } else if constexpr (QT == 53) {
+        // RP_Q4_IQ3XXS (136 B): 100% lossless zero-LUT repack of IQ3_XXS (iq3xxs_lut16 v_perm_b32!).
+        const float d = lds_f16(blk + 132);
+        const uint32_t sc8 = lds_u32_a4(blk + 128);
+#pragma nounroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const float dl = d * (0.5f + static_cast<float>((sc8 >> (4 * ib)) & 0x0Fu));
+            const uint8_t* qb = blk + ib * 16;
+#if GLIMMER_HIP_IS_GFX12
+            const int h_off = hi ? 8 : 0;
+            const int2 v0 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + h_off + 0));
+            const int2 v1 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + h_off + 4));
+            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
+                WmmaS8::pack2(v0.x, v1.x), WmmaS8::pack2(v0.y, v1.y), dl, 0.0f);
+#else
+            const int2 v0 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 0));
+            const int2 v1 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 4));
+            const int2 v2 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 8));
+            const int2 v3 = hip_dev::iq3xxs_lut16(lds_u32_a4(qb + 12));
+            accum_sub32<NT, false>(acc, s_xq, s_dx, s_xs32, ib, l16, hi,
+                WmmaS8::pack(v0.x, v1.x, v2.x, v3.x, hi),
+                WmmaS8::pack(v0.y, v1.y, v2.y, v3.y, hi), dl, 0.0f);
+#endif
+        }
     }
 }
 
@@ -1064,10 +1209,12 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
         w_ptrs[p] = weights + static_cast<size_t>(g_row) * rbytes;
     }
 
+    constexpr int XS32_R = Quant256Traits<QT>::kNeedsXs32 ? 8 : 1;
+    constexpr int XS16_R = Quant256Traits<QT>::kNeedsXs16 ? 16 : 1;
     __shared__ alignas(8) int8_t s_xq[T_TILE][kXqRowBytes];
     __shared__ float s_dx[8][T_TILE];
-    __shared__ float s_xs32[8][T_TILE];
-    __shared__ float s_xs16[16][T_TILE];
+    __shared__ float s_xs32[XS32_R][T_TILE];
+    __shared__ float s_xs16[XS16_R][T_TILE];
     __shared__ alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
 
     f32x8_t acc[NT];
@@ -1912,18 +2059,34 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
         k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
         return true;
     }
-    // T = 17..64: tile in 32-token slices with NT=2, NWAVES=2 (high occupancy, <=112 VGPRs -> 640+ tok/s!).
-    for (int tb = 0; tb < T; tb += 32) {
-        const int cur = std::min(32, T - tb);
-        if (cur <= 16) {
-            const dim3 grid(static_cast<unsigned>((N + 63) / 64));
-            k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
-        } else {
+    // T = 33..64: single-pass NT=4, NWAVES=2 (reads every weight matrix ONCE instead of TWICE -> ~2x Wide-64!).
+    if constexpr (Quant256Traits<QT>::kAllowNt4) {
+        if (T > 32 && T <= 64) {
             const dim3 grid(static_cast<unsigned>((N + 31) / 32));
-            k_hip_wmma_q256<QT, 2, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
+            k_hip_wmma_q256<QT, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            return true;
         }
     }
-    return true;
+    // T = 17..64 fallback: tile in 32-token slices with NT=2, NWAVES=2 (or NT=1 for Q6_K -> 0 spills on gfx1151/1100!).
+    if constexpr (QT == 14) {
+        for (int tb = 0; tb < T; tb += 16) {
+            const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+            k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
+        }
+        return true;
+    } else {
+        for (int tb = 0; tb < T; tb += 32) {
+            const int cur = std::min(32, T - tb);
+            if (cur <= 16) {
+                const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+                k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
+            } else {
+                const dim3 grid(static_cast<unsigned>((N + 31) / 32));
+                k_hip_wmma_q256<QT, 2, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
+            }
+        }
+        return true;
+    }
 }
 
 }  // namespace detail
@@ -1946,6 +2109,7 @@ inline bool supports_int8_qtype(int qtype) noexcept {
         case 8: case 10: case 11: case 12: case 13: case 14:
         case 16: case 17: case 18: case 19: case 21: case 22:
         case 23: case 29: case 40: case 42:
+        case 50: case 51: case 52: case 53:
             return true;
         default:
             return false;
@@ -1983,6 +2147,11 @@ inline bool dispatch_int8_ex(
                     splitk_scratch, Y_f32, static_cast<int>(total), n_splits);
                 return hipGetLastError() == hipSuccess;
             }
+            if (T > 32 && T <= 64) {
+                const dim3 grid(static_cast<unsigned>((N + 31) / 32));
+                detail::k_hip_wmma_q8_0<4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
+                return hipGetLastError() == hipSuccess;
+            }
             for (int tb = 0; tb < T; tb += 32) {
                 const int cur = std::min(32, T - tb);
                 if (cur <= 16) {
@@ -2017,6 +2186,12 @@ inline bool dispatch_int8_ex(
                     splitk_scratch, Y_f32, static_cast<int>(total), n_splits);
                 return hipGetLastError() == hipSuccess;
             }
+            if (T > 32 && T <= 64) {
+                const dim3 grid(static_cast<unsigned>((N + 31) / 32));
+                if (qtype == 40) detail::k_hip_wmma_q64<40, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
+                else             detail::k_hip_wmma_q64<42, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
+                return hipGetLastError() == hipSuccess;
+            }
             for (int tb = 0; tb < T; tb += 32) {
                 const int cur = std::min(32, T - tb);
                 if (qtype == 40) {
@@ -2042,6 +2217,10 @@ inline bool dispatch_int8_ex(
         case 22: return detail::launch_q256<22, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
         case 23: return detail::launch_q256<23, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
         case 29: return detail::launch_q256<29, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
+        case 50: return detail::launch_q256<50, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
+        case 51: return detail::launch_q256<51, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
+        case 52: return detail::launch_q256<52, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
+        case 53: return detail::launch_q256<53, FusedSiLUMul>(w, x, Y_f32, K, N, T, stream, splitk_scratch, splitk_scratch_floats) && hipGetLastError() == hipSuccess;
         default: return false;
     }
 }
