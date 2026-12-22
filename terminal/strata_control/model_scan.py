@@ -33,7 +33,15 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+KNOWN_ARCHS = {
+    "qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop",
+    "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer", "nemochonk",
+    "llama", "qwen2", "qwen3", "qwen2moe", "qwen3next", "gemma", "gemma2", "gemma3",
+    "phi2", "phi3", "phimoe", "mistral", "mistral3", "mixtral", "internlm2",
+    "starcoder2", "command-r", "cohere2", "granite", "granitehybrid", "olmo2",
+    "olmoe", "smollm3", "stablelm", "nemotron", "nemotron_h", "mamba2", "jamba",
+    "bamba", "plamo2", "gptneox", "falcon_h1",
+}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -248,7 +256,7 @@ def build_sets(setup=None) -> list[dict]:
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
     except Exception:                                     # noqa: BLE001
         pass
-    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY")):
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY"), ("glimmer_family", "FAMILY")):
         try:
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             fam = getattr(mod, fam_attr, None) or modname
@@ -263,6 +271,9 @@ def build_sets(setup=None) -> list[dict]:
             elif modname == "nemochonk_family":
                 builds = list(mod.BUILDS)
                 names_of = lambda b: mod.files_of(b, True, True)
+            elif modname == "glimmer_family":
+                builds = list(mod.ALL_BUILDS)
+                names_of = lambda b: mod.files_of(b, True, True)
             else:
                 builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
                 names_of = lambda b: mod.files_of(b, True)
@@ -271,9 +282,10 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]d?mtp5?[-_.]", low) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
+                    sha = (mod.pin_of(n) or (None, None))[1] if modname == "glimmer_family" else mod.sha256_of(n)
                     slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
+                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", "Strata files")]})
                 if slots:
                     prepared = []
                     if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
@@ -567,7 +579,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
     if not builds:
-        guess = _unpinned_models(rows)
+        guess = _unpinned_models(rows, picked=raw if raw.is_file() else None)
         builds += guess
     result["files"] = rows
     result["builds"] = builds
@@ -655,10 +667,14 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set, se
     return out
 
 
-def _unpinned_models(rows: list[dict]) -> list[dict]:
+def _unpinned_models(rows: list[dict], picked: Path | None = None) -> list[dict]:
     """A model file Strata has no pin for (a fine-tune, another maker's quantization): the family it has the layout of, when Control's own checker can tell."""
     out = []
     models_here = [r for r in rows if r["role"] == "model" and r["format"] == "gguf"]
+    if picked is not None:
+        exact = [r for r in models_here if os.path.normcase(r["path"]) == os.path.normcase(str(picked))]
+        if exact:
+            models_here = exact
     if not models_here:
         return out
     try:

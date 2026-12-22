@@ -1180,6 +1180,23 @@ def _dsv41_files(folder: Path) -> dict[str, int]:
 
 NEMOCHONK_ARCH = "nemochonk"
 MUSE_GLIMMER_ARCH = "muse-glimmer"
+#: Quantization types natively implemented in Strata's `engine/include/strata/quant/types.hpp` & `dequant.cpp`.
+STRATA_NATIVE_QUANT_TYPES = frozenset({
+    "F32", "F16", "BF16",
+    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1",
+    "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K",
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS",
+    "TQ1_0", "TQ2_0", "MXFP4", "NVFP4", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
+})
+
+
+def _unified_has_family(family: str) -> bool:
+    try:
+        from strata_control import engine_component as ec
+        main = ec.resolve(full=False)
+        return bool(ec.family_args(main.exe, family))
+    except Exception:                                   # noqa: BLE001
+        return False
 
 
 def nemochonk_files(path: Path) -> list[Path]:
@@ -1188,7 +1205,7 @@ def nemochonk_files(path: Path) -> list[Path]:
     The Strata engine runs them (its main dispatches NemoChonk; setup.py NEMOCHONK_FAMILIES)."""
     p = Path(path).expanduser()
     files = sorted(p.glob("*.gguf")) if p.is_dir() else ([p] if p.is_file() and p.suffix.lower() == ".gguf" else [])
-    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark"))]
+    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark", "dflash"))]
     if not files:
         return []
     try:
@@ -1202,11 +1219,10 @@ def nemochonk_files(path: Path) -> list[Path]:
 def muse_glimmer_files(path: Path) -> list[Path]:
     """The Muse-Glimmer 1.5 30B GGUF files at `path` (one file, or a folder with them), recognised by the first
     file's header (general.architecture muse-glimmer, gguf_preflight.inspect_metadata): [] for another model or a
-    file that cannot be read.  The Strata engine has a reference module for it (engine/src/muse_glimmer; setup.py
-    MUSE_GLIMMER_FAMILIES), but no serving path is distributed yet."""
+    file that cannot be read."""
     p = Path(path).expanduser()
     files = sorted(p.glob("*.gguf")) if p.is_dir() else ([p] if p.is_file() and p.suffix.lower() == ".gguf" else [])
-    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark"))]
+    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark", "dflash"))]
     if not files:
         return []
     try:
@@ -1475,36 +1491,83 @@ def plan_import(raw_path: str) -> dict:
     official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
     if official_deepseek is not None:
         return official_deepseek
-    # The installed ncx component accepts packs only. An explicit integrated engine can preview
-    # a GGUF for the local path. A CLI executable on PATH is no evidence of a compatible engine.
+    # The installed ncx component accepts packs only. An explicit or unified integrated engine with
+    # compiled `nemochonk` support can preview any Strata-quantized NemoChonk GGUF for the local path.
     nemo = None
     if os.environ.get(nemochonk_family.EXE_ENV, "").strip():
         selected = nemochonk_family.local_engine()
         if selected and selected.name.lower() in ("strata", "strata.exe"):
             nemo = nemochonk_files(path)
+    elif _unified_has_family("nemochonk"):
+        nemo = nemochonk_files(path)
     if nemo:
+        nemo_meta = None
+        nemo_obs: list[str] = []
+        nemo_tc = 0
+        try:
+            nemo_meta = inspect_metadata(nemo[0])
+            nemo_obs = sorted((nemo_meta.get("expert_tensor_types") or {}).keys())
+            nemo_tc = int(nemo_meta.get("tensor_count_scanned") or 0)
+        except Exception:                               # noqa: BLE001
+            pass
         return {"source": str(path), "model_dir": str(nemo[0].parent), "scope": "local_gguf_candidate",
-                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in nemo],
-                "file_count": len(nemo), "total_bytes": sum(f.stat().st_size for f in nemo), "metadata": None,
-                "candidate_selection": {"family": "nemochonk", "model": "local", "basis": "gguf_architecture", "expected_expert_types": [],
-                                        "expected_tensor_count": None, "launch_only": True},
-                "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
-                "messages": ["NemoChonk GGUF recognized for the selected local engine. Compatibility is unverified. The ncx component accepts .strata packs only."],
+                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": 3} for f in nemo],
+                "file_count": len(nemo), "total_bytes": sum(f.stat().st_size for f in nemo), "metadata": nemo_meta,
+                "candidate_selection": {"family": "nemochonk", "model": "local", "basis": "nemochonk_gguf", "expected_expert_types": nemo_obs,
+                                        "expected_tensor_count": nemo_tc or None, "launch_only": True,
+                                        "family_title": nemochonk_family.TITLE},
+                "plain_issues": [], "observed_expert_types": nemo_obs, "observed_tensor_count": nemo_tc, "ignored_auxiliary_files": [], "projectors": [],
+                "messages": ["NemoChonk GGUF recognized for Strata's integrated native nemochonk engine. Start from the terminal with `strata launch` or `--family nemochonk`."],
                 "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
                 "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
                 "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
-    muse = muse_glimmer_files(path)                          # Muse-Glimmer 1.5 30B: recognised, no serving path yet
+    muse = muse_glimmer_files(path)
     if muse:
-        return {"source": str(path), "model_dir": str(muse[0].parent), "scope": "local_gguf_candidate",
-                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in muse],
-                "file_count": len(muse), "total_bytes": sum(f.stat().st_size for f in muse), "metadata": None,
-                "candidate_selection": {"family": "muse-glimmer", "model": "local", "basis": "gguf_architecture", "expected_expert_types": [],
-                                        "expected_tensor_count": None,
-                                        "setup_args_hint": ["--family", "muse-glimmer", "--model", "local", "--gguf-dir", str(muse[0].parent)]},
-                "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
-                "messages": ["This is Muse-Glimmer 1.5 30B: its file is recognised by the Strata engine, but this Strata version cannot serve it yet."],
-                "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
-                "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
+        from strata_control import glimmer_family
+        target_file = muse[0]
+        muse_meta = None
+        muse_qtypes: dict[str, int] = {}
+        muse_experts: list[str] = []
+        muse_tc = 0
+        try:
+            muse_meta = inspect_metadata(target_file)
+            muse_qtypes = dict(muse_meta.get("tensor_types") or {})
+            muse_experts = sorted((muse_meta.get("expert_tensor_types") or {}).keys())
+            muse_tc = int(muse_meta.get("tensor_count_scanned") or 0)
+        except Exception:                               # noqa: BLE001
+            pass
+        build = glimmer_family.infer_local_build(target_file, muse_qtypes)
+        exact_pin = glimmer_family.build_of_file(target_file)
+        is_moe4 = bool(muse_experts)
+        official = bool(exact_pin and not is_moe4)
+        unsupported_q = sorted(set(muse_qtypes) - glimmer_family.SUPPORTED_WEIGHT_QTYPES - STRATA_NATIVE_QUANT_TYPES)
+        muse_issues = ["missing_or_unexpected_expert_quantization"] if unsupported_q else []
+        vis_sidecar = glimmer_family.mmproj_sidecar(target_file)
+        muse_msgs = []
+        if is_moe4:
+            muse_msgs.append("Muse-Glimmer 1.5 30B MoE-4 GGUF detected: served natively with Strata's strata-muse-glimmer engine.")
+        elif not official:
+            muse_msgs.append(f"Muse-Glimmer 1.5 30B custom/quantized GGUF detected ({', '.join(sorted(muse_qtypes)) or build}): served natively with Strata's strata-glimmer engine.")
+        if unsupported_q:
+            muse_msgs.append(f"Unsupported tensor quantization types for native Muse-Glimmer: {', '.join(unsupported_q)}.")
+        stem = SHARD.sub(lambda m: m.group(1) + ".gguf", target_file.name)
+        suggestion = gguf_preflight.general_name(target_file) or re.sub(r"(?i)\.gguf\Z", "", stem)
+        cand = {"family": glimmer_family.FAMILY, "model": build, "basis": "glimmer_gguf",
+                "expected_expert_types": muse_experts, "expected_tensor_count": muse_tc or None,
+                "moe4": is_moe4,
+                "setup_args_hint": ["--family", glimmer_family.FAMILY, "--model", build, "--gguf-dir", str(target_file)]}
+        _custom_candidate_info(cand, official=official, kind="gguf", suggestion=suggestion)
+        return {"source": str(path), "model_dir": str(target_file.parent), "scope": "local_gguf_candidate",
+                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": 3} for f in muse],
+                "file_count": len(muse), "total_bytes": sum(f.stat().st_size for f in muse), "file_kind": "gguf",
+                "custom": bool(cand.get("custom")), "metadata": muse_meta,
+                "candidate_selection": cand,
+                "plain_issues": [plain_issue(i) for i in muse_issues], "observed_expert_types": muse_experts,
+                "observed_tensor_count": muse_tc, "ignored_auxiliary_files": [], "projectors": [],
+                "messages": muse_msgs, "already_set_up": None, "reads_pictures": vis_sidecar is not None,
+                "folder_holds": [], "missing_shards": [],
+                "file_set_status": "plausible" if not muse_issues else "invalid_or_incomplete", "issues": muse_issues,
+                "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
                 "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
     notes: list[str] = []
     folder_holds: list[dict] = []
@@ -1861,14 +1924,48 @@ def plan_import(raw_path: str) -> dict:
             "These model files run on Strata’s PrismML engine (bundled with the app). "
             "Use Load with Strata — no native Qwen Q2_0 pack preparation is needed."
         )
+    # Pure-native Universal GGUF fallback: any generative Transformer/MoE/QSA/Mamba-2 GGUF
+    # whose tensor types are all supported by Strata's native C11+CUDA13.5 quant layer
+    # (including arbitrary mixed quantization / GSQ-RCO) runs on `strata-universal`.
+    if candidate is None and metadata is not None and not local_runtime and "multiple_model_groups" not in issues:
+        from strata_control import universal_family
+        u_arch = metadata.get("architecture")
+        u_qtypes = dict(metadata.get("tensor_types") or {})
+        u_unsupported = sorted(set(u_qtypes) - universal_family.SUPPORTED_QUANT_TYPES)
+        if u_arch in universal_family.UNIVERSAL_ARCHITECTURES and not u_unsupported:
+            issues = [i for i in issues if not i.endswith("unsupported_architecture") and i != "unsupported_or_missing_architecture"]
+            messages = [m for m in messages if m != UNSUPPORTED_MODEL_TYPE]
+            u_build = universal_family.infer_local_build(shards[0], u_qtypes)
+            candidate = {
+                "family": universal_family.FAMILY,
+                "model": u_build,
+                "basis": "universal_gguf",
+                "architecture": u_arch,
+                "expected_expert_types": sorted(observed_experts) if observed_experts else [],
+                "expected_tensor_count": observed_tensor_count,
+                "setup_args_hint": ["--family", universal_family.FAMILY, "--model", u_build, "--gguf-dir", str(shards[0])],
+            }
+            qsummary = ", ".join(sorted(u_qtypes)) or u_build
+            messages.append(
+                f"Universal native GGUF ({u_arch}, quant: {qsummary}): runs natively on Strata's pure-native "
+                f"C11/CUDA13.5 universal runner (strata-universal)."
+            )
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13", "nemochonk_gguf_unsupported"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf", "glimmer_gguf", "universal_gguf"):
         expected = set(candidate["expected_expert_types"] or ())
         if (expected or candidate.get("basis") == "published_file_name") and (not observed_experts or observed_experts - expected):
-            issues.append("missing_or_unexpected_expert_quantization")
+            # Allow any quantization variant of a supported Strata family when every observed expert tensor type
+            # is implemented by Strata's native quant layer (`STRATA_NATIVE_QUANT_TYPES`), marking it as custom.
+            if (observed_experts and observed_experts <= STRATA_NATIVE_QUANT_TYPES
+                    and candidate.get("basis") != "published_file_name"):
+                candidate["expected_expert_types"] = sorted(observed_experts)
+                candidate["custom"] = True
+                messages.append(f"Custom quantization ({', '.join(sorted(observed_experts))}) for {candidate['family']}: supported by Strata's native quant layer.")
+            else:
+                issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \

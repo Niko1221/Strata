@@ -886,7 +886,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, muse_glimmer_family, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
+from strata_control import custom_models, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, muse_glimmer_family, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update, universal_family  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
@@ -9040,7 +9040,12 @@ def add_custom_fields(cfg: dict) -> None:
     if not _CUSTOM:
         return
     args = [str(x) for x in cfg.get("args", [])]
-    native = Path(args[args.index("--native") + 1]) if "--native" in args and args.index("--native") + 1 < len(args) else Path(_CUSTOM["source"])
+    if "--native" in args and args.index("--native") + 1 < len(args):
+        native = Path(args[args.index("--native") + 1])
+    elif "--model" in args and args.index("--model") + 1 < len(args):
+        native = Path(args[args.index("--model") + 1])
+    else:
+        native = Path(_CUSTOM["source"])
     if native.is_dir():                                # a folder of safetensors: no single file size
         native = Path(_CUSTOM["source"])
     cfg.update(custom_models.run_fields(_CUSTOM["label"], _CUSTOM["family"], _CUSTOM["model"], custom_weight_bytes(native), _CUSTOM["source"]))
@@ -9160,7 +9165,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         return {"family": big, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
                 "vision": "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None, "cuda": None, "vram_reserve_mib": None}
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}
     own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini
         d = special_fams[own]
@@ -9204,7 +9209,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(MULTI_FILE_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES) | set(MUSE_GLIMMER_FAMILIES) | set(GLIMMER_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(MULTI_FILE_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES) | set(MUSE_GLIMMER_FAMILIES) | set(GLIMMER_FAMILIES) | set(UNIVERSAL_FAMILIES)
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -17788,6 +17793,92 @@ GLIMMER_FAMILIES = {
     }
 }
 
+UNIVERSAL_FAMILIES = {
+    universal_family.FAMILY: {
+        "title": universal_family.TITLE,
+        "by": universal_family.BY,
+        "tag": universal_family.TAG,
+        "name": universal_family.FAMILY,
+        "arch": universal_family.ARCH,
+        "universal": True,
+        "about": "Pure-native C11 multi-ISA + C++20 + CUDA 13.5 universal GGUF runner for Dense/MoE Transformers, "
+                 "QSA (Query-Sparse Attention), Mamba-2 (SSD), Hybrid architectures, and all 27 quant formats including mixed GSQ-RCO",
+        "license": "Model-specific license",
+        "models": {"LOCAL": {"about": "Any local GGUF file (single or mixed quantization)", "ram_gb": 4, "format": "gguf"}},
+    }
+}
+
+
+def install_universal(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for any local GGUF model via Strata's pure-native universal runner (`strata-universal`)."""
+    fam = UNIVERSAL_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}")
+    ok(f"model: {fam['title']}")
+    local_src = getattr(a, "custom_source", None) or getattr(a, "gguf_dir", None)
+    path = universal_family.local_model_in(local_src)
+    if path is None:
+        fail(f"no GGUF file was found in {local_src}", "pass --gguf-dir pointing to a local .gguf file")
+    model = getattr(a, "model", None) or universal_family.infer_local_build(path)
+    tag = run_tag(a, family, fam, model)
+    ctx = int(getattr(a, "context", None) or universal_family.DEFAULT_CONTEXT)
+    ok(f"context: {ctx} tokens")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests")
+
+    step(4, "the universal native engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = universal_family.SHAPE, fam["title"]
+    _llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+
+    step(5, f"using local GGUF {path.name}")
+    ok(f"model file: {path}")
+
+    step(6, "exporting tokenizer from GGUF metadata")
+    data, _ = data_folder_for(a)
+    tok_dst = data / "packs" / tag.lower() / "tokenizer"
+    tokdir = universal_family.export_tokenizer(path, tok_dst)
+    ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    exe_value = engine_exe(eng)
+    n_gpus = len(multi) if isinstance(multi, (list, tuple)) and len(multi) >= 2 else 1
+    args = ["--model", str(path), "--ctx", str(ctx)]
+    if n_gpus >= 2:
+        gpu_ids = [int(c["index"]) if isinstance(c, dict) else int(c) for c in multi]
+        args += ["--device", ",".join(str(i) for i in gpu_ids)]
+    elif isinstance(gpu, dict) and gpu.get("index") is not None:
+        args += ["--device", str(int(gpu["index"]))]
+    cfg = {
+        "exe": exe_value, "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
+        "model_name": f"{universal_family.TAG}{model.lower()}", "arch": fam["arch"],
+        "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs,
+        "port": port, "drafting": "off", "family": family,
+        "sampling": dict(universal_family.SAMPLING_DEFAULTS),
+    }
+    if n_gpus >= 2 and isinstance(multi, (list, tuple)):
+        cfg["gpus"] = [int(c["index"]) if isinstance(c, dict) else int(c) for c in multi]
+        cfg["gpus_asked"] = True
+    elif isinstance(gpu, dict) and (gpu.get("count", 1) > 1 or a.gpu is not None):
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    add_custom_fields(cfg)
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (model: {cfg.get('model_name')})")
+    return 0
+
 
 def glimmer_folder(a) -> Path:
     """Where Muse-Glimmer files live: --gguf-dir, else <models>/glimmer."""
@@ -17894,10 +17985,18 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     n_gpus = 2 if (isinstance(multi, (list, tuple)) and len(multi) >= 2) else 1
     folder = glimmer_folder(a)
     own = bool(getattr(a, "gguf_dir", None))
-    local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
+    local_src = getattr(a, "custom_source", None) or getattr(a, "gguf_dir", None)
+    local = glimmer_family.local_model_in(local_src, a.model) if own else None
     if own and local is None:
         fail(f"no Muse-Glimmer GGUF file was found in {a.gguf_dir}", "name the target .gguf file or folder")
     resolved_model = (glimmer_family.build_of_file(local) if local is not None else None) or glimmer_family.resolve_build(a.model)
+    if resolved_model is None and own and local is not None:
+        try:
+            from strata_control import gguf_preflight
+            t_types = (gguf_preflight.inspect_metadata(local).get("tensor_types") or {})
+        except Exception:                              # noqa: BLE001
+            t_types = None
+        resolved_model = glimmer_family.infer_local_build(local, t_types)
     if a.model and resolved_model is None:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(glimmer_family.BUILDS))
     rec_model = glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
@@ -17966,16 +18065,38 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     ok(f"tokenizer: {tokdir}")
 
     step(7, "writing the start script")
-    vis_path = (glimmer_family.mmproj_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.MMPROJ_FILE, folder, own, "pictures")) if vision else None
+    is_moe4 = False
+    try:
+        from strata_control import gguf_preflight
+        is_moe4 = bool((gguf_preflight.inspect_metadata(path).get("expert_tensor_types") or {}))
+    except Exception:                                  # noqa: BLE001
+        pass
+    vis_path = None if is_moe4 else ((glimmer_family.mmproj_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.MMPROJ_FILE, folder, own, "pictures")) if vision else None)
     ok("pictures: " + (f"on ({vis_path.name}, {pl.vision_mode})" if vis_path is not None else "off"))
-    draft_path = (glimmer_family.dflash_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.DFLASH_FILE, folder, own, "drafting (DFlash-2)")) if pl.use_dflash else None
+    draft_path = None if is_moe4 else ((glimmer_family.dflash_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.DFLASH_FILE, folder, own, "drafting (DFlash-2)")) if pl.use_dflash else None)
     ok("drafting (DFlash-2): " + (f"on ({draft_path.name})" if draft_path is not None else "off"))
-    args = glimmer_fit.launch_plan(
-        path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
-        draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
-    )
+    if is_moe4:
+        muse_moe_name = "strata-muse-glimmer.exe" if os.name == "nt" else "strata-muse-glimmer"
+        muse_moe_exe = (Path(eng) / muse_moe_name) if eng else None
+        exe_value = str(muse_moe_exe) if (muse_moe_exe is not None and muse_moe_exe.is_file()) else engine_exe(eng)
+        gpu_ids = [int(c["index"]) if isinstance(c, dict) else int(c) for c in multi[:2]] if (isinstance(multi, (list, tuple)) and len(multi) >= 2) else [int(gpu.get("index", 0))]
+        args = ["--model", str(path), "--ctx", str(ctx)]
+        if len(gpu_ids) >= 2:
+            args += ["--gpus", ",".join(str(i) for i in gpu_ids)]
+        else:
+            args += ["--device", str(gpu_ids[0])]
+        args += ["--ram-budget-mib", "12288"]
+        qsa_sidecar = path.parent / "muse.qsa"
+        if qsa_sidecar.is_file():
+            args += ["--qsa-index", str(qsa_sidecar)]
+    else:
+        exe_value = engine_exe(eng)
+        args = glimmer_fit.launch_plan(
+            path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
+            draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
+        )
     cfg = {
-        "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
+        "exe": exe_value, "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
         "model_name": f"{glimmer_family.TAG}{model.lower()}", "arch": fam["arch"],
         "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs,
         "port": port, "drafting": "off", "family": family,
@@ -17991,7 +18112,10 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)
     cfg["sampling"] = dict(glimmer_family.SAMPLING_DEFAULTS)
-    if gpu.get("count", 1) > 1 or a.gpu is not None:
+    if n_gpus >= 2 and isinstance(multi, (list, tuple)):
+        cfg["gpus"] = [int(c["index"]) if isinstance(c, dict) else int(c) for c in multi[:2]]
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
     if a.host:
@@ -18000,6 +18124,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
+    add_custom_fields(cfg)
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
@@ -18600,14 +18725,14 @@ def main() -> int:
     _ds_ask = _peek("--family") in MULTI_FILE_FAMILIES
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask and not _ds_ask:
         return mac_setup(sys.argv[1:])
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(MULTI_FILE_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(NEMOCHONK_FAMILIES) + list(QWEN4_FAMILIES) + list(MUSE_GLIMMER_FAMILIES) + list(GLIMMER_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(MULTI_FILE_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(NEMOCHONK_FAMILIES) + list(QWEN4_FAMILIES) + list(MUSE_GLIMMER_FAMILIES) + list(GLIMMER_FAMILIES) + list(UNIVERSAL_FAMILIES),
                     help="nemochonk = Mistral 5 Nano NemoChonk-Nano-95B-A7B (Ultra / Compact; --tier, --effort, --kv, --parallel), qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), deepseek41 = DeepSeek-V4.1-Flash, ornith = Ornith-1.5-35B-A3B (the same engine path; Q4_K_M / Q5_K_M / Q6_K / Q8_0), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
 
@@ -18615,14 +18740,15 @@ def main() -> int:
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
                          "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K)")
-    ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *qwen4_35b.ORDER, *(m for f in PREVIEW_FAMILIES.values()
+    _model_choices = None if _peek("--family") in UNIVERSAL_FAMILIES else list(dict.fromkeys([*MODELS, *qwen4_35b.ORDER, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in MULTI_FILE_FAMILIES.values() for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in MUSE_GLIMMER_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f))])))
+                                                                       *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f))]))
+    ap.add_argument("--model", type=model_alias, choices=_model_choices)
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -18846,7 +18972,7 @@ def main() -> int:
             ap.error(f"--custom-label is for the model families Strata's engines run, not {a.family}: " + ", ".join(sorted(custom_models.SUPPORTED_FAMILIES)))
         a.custom_label = custom_models.clean_label(a.custom_label)
         a.custom_source = os.path.abspath(os.path.expanduser(str(a.gguf_dir)))
-        if Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".gguf" and a.family not in INKLING_FAMILIES:
+        if Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".gguf" and a.family not in {**INKLING_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}:
             global _OWN_FIRST                          # the picked GGUF file itself (its first shard): the file set is this one, not the one under a published name
             _OWN_FIRST = Path(a.custom_source)
             _shard = re.match(r"^(.+)-\d{5}-of-(\d{5})\.gguf$", _OWN_FIRST.name, re.I)
@@ -18857,7 +18983,7 @@ def main() -> int:
         own_files_in(a.gguf_dir)
     if a.family == qwen4_35b.FAMILY:
         a.model = qwen4_model_key(a.model)
-    if a.model and a.model not in MODELS and a.family not in {**PREVIEW_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}:
+    if a.model and a.model not in MODELS and a.family not in {**PREVIEW_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}:
         ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
@@ -18948,7 +19074,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **MUSE_GLIMMER_FAMILIES, **GLIMMER_FAMILIES, **UNIVERSAL_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -19346,6 +19472,8 @@ def main() -> int:
              muse_glimmer_family.UNAVAILABLE_ADVICE)
     if family in GLIMMER_FAMILIES:                     # Meta Muse-Glimmer 1.5 30B: its own engine program (strata-glimmer), GSQ-RCO + Unsloth + Meta GGUFs
         return install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in UNIVERSAL_FAMILIES:                   # Pure-native universal GGUF runner (strata-universal)
+        return install_universal(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

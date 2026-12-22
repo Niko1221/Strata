@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.13.4 LANGUAGES CXX)
+project(strata VERSION 0.13.5 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -1718,4 +1718,16 @@ if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMak
     message(FATAL_ERROR "STRATA_BUILD_GLIMMER requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
   endif()
   add_subdirectory(src/glimmer glimmer)
+endif()
+
+# ---- strata-universal: Pure-native C11 multi-ISA + C++20 + CUDA 13.5 Universal GGUF Runner ----
+# Supports Dense/MoE Transformers, QSA (Query-Sparse Attention), Mamba-2 (SSD), Hybrid architectures,
+# and all 27 GGUF quantization formats including mixed quantization / GSQ-RCO. ZERO llama.cpp dependencies.
+option(STRATA_BUILD_UNIVERSAL "Build strata-universal: pure-native C11+C++20+CUDA13.5 universal GGUF runner" ON)
+if(STRATA_BUILD_UNIVERSAL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/universal_gguf/CMakeLists.txt")
+  add_subdirectory(src/universal_gguf universal_gguf)
+  if(TARGET strata AND TARGET strata_universal)
+    target_link_libraries(strata PRIVATE strata_universal)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_UNIVERSAL=1)
+  endif()
 endif()

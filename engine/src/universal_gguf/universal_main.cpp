@@ -1,0 +1,589 @@
+// engine/src/universal_gguf/universal_main.cpp
+// Pure-native Universal Transformer / MoE / QSA / Mamba-2 GGUF Runner CLI & --serve protocol.
+// Zero llama.cpp / zero ggml runtime dependencies.
+
+#include "universal_engine.hpp"
+#include "universal_config.hpp"
+#include "universal_cpu.hpp"
+#include "universal_cpu_isa.h"
+#if defined(STRATA_HAVE_UNIVERSAL_CUDA)
+#include "universal_gpu.hpp"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef STRATA_VERSION
+#define STRATA_VERSION "0.13.4"
+#endif
+
+namespace strata::universal {
+namespace {
+
+struct SamplingParams {
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
+    float min_p = 0.0f;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 64;
+    uint64_t seed = 42;
+    std::vector<int32_t> stop_tokens;
+};
+
+int32_t sample_logits(std::vector<float>& logits, const SamplingParams& sp,
+                      const std::vector<int32_t>& history, std::mt19937_64& rng) {
+    const int64_t n = static_cast<int64_t>(logits.size());
+    if (n <= 0) return 0;
+
+    // Repetition penalty
+    if (sp.repeat_penalty != 1.0f && sp.repeat_last_n > 0 && !history.empty()) {
+        const size_t start = (history.size() > static_cast<size_t>(sp.repeat_last_n))
+                                 ? (history.size() - static_cast<size_t>(sp.repeat_last_n))
+                                 : 0;
+        std::set<int32_t> seen(history.begin() + static_cast<ptrdiff_t>(start), history.end());
+        for (int32_t id : seen) {
+            if (id >= 0 && id < n) {
+                float& v = logits[static_cast<size_t>(id)];
+                v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
+            }
+        }
+    }
+
+    // Greedy argmax
+    if (sp.temp <= 1e-6f) {
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (int64_t i = 1; i < n; ++i) {
+            if (logits[static_cast<size_t>(i)] > best_v) {
+                best_v = logits[static_cast<size_t>(i)];
+                best = static_cast<int32_t>(i);
+            }
+        }
+        return best;
+    }
+
+    // Temperature + top-k + min-p + top-p
+    std::vector<std::pair<float, int32_t>> cand(static_cast<size_t>(n));
+    const float inv_t = 1.0f / sp.temp;
+    for (int64_t i = 0; i < n; ++i) {
+        cand[static_cast<size_t>(i)] = {logits[static_cast<size_t>(i)] * inv_t, static_cast<int32_t>(i)};
+    }
+    int64_t keep = n;
+    if (sp.top_k > 0 && sp.top_k < keep) {
+        keep = sp.top_k;
+        std::partial_sort(cand.begin(), cand.begin() + keep, cand.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(static_cast<size_t>(keep));
+    } else {
+        std::sort(cand.begin(), cand.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    const float mx = cand[0].first;
+    double sum = 0.0;
+    for (auto& c : cand) {
+        c.first = std::exp(c.first - mx);
+        sum += c.first;
+    }
+    const float inv_sum = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+    for (auto& c : cand) c.first *= inv_sum;
+
+    if (sp.min_p > 0.0f) {
+        const float thresh = cand[0].first * sp.min_p;
+        size_t cut = 1;
+        while (cut < cand.size() && cand[cut].first >= thresh) ++cut;
+        cand.resize(cut);
+    }
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        float cum = 0.0f;
+        size_t cut = 0;
+        for (; cut < cand.size(); ++cut) {
+            cum += cand[cut].first;
+            if (cum >= sp.top_p) { ++cut; break; }
+        }
+        if (cut < 1) cut = 1;
+        if (cut < cand.size()) cand.resize(cut);
+    }
+
+    double total = 0.0;
+    for (const auto& c : cand) total += c.first;
+    std::uniform_real_distribution<double> dist(0.0, total);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (const auto& c : cand) {
+        acc += c.first;
+        if (r <= acc) return c.second;
+    }
+    return cand.back().second;
+}
+
+std::vector<int32_t> parse_csv_ints(const std::string& s) {
+    std::vector<int32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        if (j == std::string::npos) j = s.size();
+        if (j > i) out.push_back(std::stoi(s.substr(i, j - i)));
+        i = j + 1;
+    }
+    return out;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b";  break;
+        case '\f': out += "\\f";  break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    return out;
+}
+
+int export_tokenizer_from_gguf(const std::string& model_path, const std::string& out_dir) {
+    namespace fs = std::filesystem;
+    fs::create_directories(out_dir);
+    const std::string first_shard = gguf_split_paths(model_path).front();
+    std::set<std::string> retain = {
+        "tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.token_type"
+    };
+    GgufFile gf(first_shard, retain, false, 262144);
+    const MetaValue* toks = gf.get("tokenizer.ggml.tokens");
+    const MetaValue* merges = gf.get("tokenizer.ggml.merges");
+    const MetaValue* chat_tpl = gf.get("tokenizer.chat_template");
+    const MetaValue* tok_model = gf.get("tokenizer.ggml.model");
+    const MetaValue* bos = gf.get("tokenizer.ggml.bos_token_id");
+    const MetaValue* eos = gf.get("tokenizer.ggml.eos_token_id");
+
+    if (toks && toks->type == MetaType::ARRAY && !toks->items.empty()) {
+        std::ofstream vf(fs::path(out_dir) / "vocab.json", std::ios::binary);
+        vf << "{\n";
+        for (size_t i = 0; i < toks->items.size(); ++i) {
+            vf << "  \"" << json_escape(toks->items[i].s) << "\": " << i
+               << (i + 1 < toks->items.size() ? ",\n" : "\n");
+        }
+        vf << "}\n";
+    }
+    if (merges && merges->type == MetaType::ARRAY && !merges->items.empty()) {
+        std::ofstream mf(fs::path(out_dir) / "merges.txt", std::ios::binary);
+        mf << "#version: 0.2\n";
+        for (const auto& m : merges->items) mf << m.s << "\n";
+    }
+    if (chat_tpl && chat_tpl->type == MetaType::STRING && !chat_tpl->s.empty()) {
+        std::ofstream cf(fs::path(out_dir) / "chat_template.jinja", std::ios::binary);
+        cf << chat_tpl->s;
+    }
+    {
+        std::ofstream tf(fs::path(out_dir) / "tokenizer_config.json", std::ios::binary);
+        tf << "{\n";
+        tf << "  \"model_type\": \"" << json_escape(tok_model ? tok_model->s : "gpt2") << "\",\n";
+        if (bos && bos->is_num()) tf << "  \"bos_token_id\": " << static_cast<int64_t>(bos->u) << ",\n";
+        if (eos && eos->is_num()) tf << "  \"eos_token_id\": " << static_cast<int64_t>(eos->u) << ",\n";
+        tf << "  \"vocab_size\": " << (toks ? toks->count : 0) << "\n";
+        tf << "}\n";
+    }
+    std::fprintf(stderr, "strata-universal: exported tokenizer metadata to %s\n", out_dir.c_str());
+    return 0;
+}
+
+class RunnerBackend {
+public:
+    virtual ~RunnerBackend() = default;
+    virtual void reset_state() = 0;
+    virtual void forward_token(int32_t token_id, int64_t pos, std::vector<float>& logits_out) = 0;
+    virtual void set_hidden_dump(const std::string&) {}
+    virtual std::string summary() const = 0;
+};
+
+class CpuBackend final : public RunnerBackend {
+public:
+    CpuBackend(const GgufModel& m, const ModelConfig& c, int64_t ctx, int threads)
+        : r_(m, c, ctx, threads) {}
+    void reset_state() override { r_.reset_state(); }
+    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits) override { r_.forward_token(tok, pos, logits); }
+    void set_hidden_dump(const std::string& dir) override { r_.set_hidden_dump_dir(dir); }
+    std::string summary() const override { return std::string("CPU (") + strata_cpu_isa_name() + ")"; }
+private:
+    CpuUniversalRunner r_;
+};
+
+#if defined(STRATA_HAVE_UNIVERSAL_CUDA)
+class CudaBackend final : public RunnerBackend {
+public:
+    CudaBackend(const GgufModel& m, const ModelConfig& c, int64_t ctx, const std::vector<int>& gpus)
+        : r_(m, c, ctx, gpus) {}
+    void reset_state() override { r_.reset_state(); }
+    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits) override { r_.forward_token(tok, pos, logits); }
+    std::string summary() const override { return std::string("CUDA 13.5 (") + r_.summary() + ")"; }
+private:
+    GpuUniversalRunner r_;
+};
+#endif
+
+void print_usage() {
+    std::printf(
+        "strata-universal %s — Pure-Native C11 multi-ISA + C++20 + CUDA 13.5 Universal GGUF Runner\n"
+        "Supports Dense/MoE Transformers, QSA (Query-Sparse Attention), Mamba-2 (SSD), Hybrid layers,\n"
+        "and all 27 GGUF quantization formats including GSQ-RCO mixed I/K-quants, MXFP4, NVFP4, TQ1_0, TQ2_0.\n\n"
+        "Usage:\n"
+        "  strata-universal --model FILE.gguf [--ctx N] [--gpus N | --device 0,1 | --cpu] [--threads N]\n"
+        "                   [--tokens ID,ID,...] [--n MAX_NEW] [--temp T] [--top-p P] [--top-k K]\n"
+        "                   [--dump-logits FILE] [--serve] [--info] [--export-tokenizer DIR] [--version]\n",
+        STRATA_VERSION);
+}
+
+}  // namespace
+
+int run(int argc, char** argv) {
+    strata_cpu_isa_init();
+
+    std::string model_path;
+    std::string tokens_str;
+    std::string dump_logits_path;
+    std::string dump_hidden_dir;
+    std::string export_tok_dir;
+    std::string device_str;
+    int64_t ctx_override = 0;
+    int64_t max_new = 32;
+    int n_gpus = 0;
+    int n_threads = 0;
+    bool force_cpu = false;
+    bool serve_mode = false;
+    bool info_only = false;
+    SamplingParams sp;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](const char* flag) -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + flag);
+            return argv[++i];
+        };
+        if (a == "--version") {
+            std::printf("strata-universal %s (cpu-isa=%s"
+#if defined(STRATA_HAVE_UNIVERSAL_CUDA)
+                        ", cuda=13.5"
+#endif
+                        ")\n", STRATA_VERSION, strata_cpu_isa_name());
+            return 0;
+        } else if (a == "--help" || a == "-h") {
+            print_usage();
+            return 0;
+        } else if (a == "--model" || a == "--native" || a == "-m") {
+            model_path = next(a.c_str());
+        } else if (a == "--ctx" || a == "-c") {
+            ctx_override = std::stoll(next(a.c_str()));
+        } else if (a == "--tokens") {
+            tokens_str = next(a.c_str());
+        } else if (a == "--n" || a == "-n") {
+            max_new = std::stoll(next(a.c_str()));
+        } else if (a == "--dump-logits") {
+            dump_logits_path = next(a.c_str());
+        } else if (a == "--dump-hidden") {
+            dump_hidden_dir = next(a.c_str());
+        } else if (a == "--export-tokenizer") {
+            export_tok_dir = next(a.c_str());
+        } else if (a == "--gpus") {
+            const std::string v = next(a.c_str());
+            if (v.find(',') != std::string::npos) {
+                device_str = v;
+            } else {
+                n_gpus = std::stoi(v);
+            }
+        } else if (a == "--device") {
+            device_str = next(a.c_str());
+        } else if (a == "--threads" || a == "-t") {
+            n_threads = std::stoi(next(a.c_str()));
+        } else if (a == "--cpu") {
+            force_cpu = true;
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--info") {
+            info_only = true;
+        } else if (a == "--temp") {
+            sp.temp = std::stof(next(a.c_str()));
+        } else if (a == "--top-p") {
+            sp.top_p = std::stof(next(a.c_str()));
+        } else if (a == "--top-k") {
+            sp.top_k = std::stoi(next(a.c_str()));
+        } else if (a == "--min-p") {
+            sp.min_p = std::stof(next(a.c_str()));
+        } else if (a == "--repeat-penalty") {
+            sp.repeat_penalty = std::stof(next(a.c_str()));
+        } else if (a == "--seed") {
+            sp.seed = std::stoull(next(a.c_str()));
+        } else if (a == "--kv" || a == "--prompt-cache" || a == "--parallel" || a == "--chunk" ||
+                   a == "--cache-mb" || a == "--expert-cache" || a == "--ram-keep") {
+            // Accepted for compatibility with Strata server launcher flags
+            (void)next(a.c_str());
+        } else if (a == "--deterministic" || a == "--no-mmap" || a == "--no-spec") {
+            // Accepted compatibility switches
+        }
+    }
+
+    if (model_path.empty()) {
+        std::fprintf(stderr, "strata-universal: --model FILE.gguf is required\n");
+        return 2;
+    }
+
+    try {
+        if (!export_tok_dir.empty()) {
+            return export_tokenizer_from_gguf(model_path, export_tok_dir);
+        }
+
+        GgufModel model = GgufModel::open(model_path);
+        ModelConfig cfg = parse_universal_config(model);
+
+        int64_t n_attn = 0, n_qsa = 0, n_mamba2 = 0, n_gdn = 0, n_moe = 0;
+        for (const auto& ls : cfg.layers) {
+            if (ls.mixer == LayerMixer::Attention) ++n_attn;
+            else if (ls.mixer == LayerMixer::QSA) ++n_qsa;
+            else if (ls.mixer == LayerMixer::Mamba2) ++n_mamba2;
+            else if (ls.mixer == LayerMixer::GDN) ++n_gdn;
+            if (ls.has_moe) ++n_moe;
+        }
+
+        if (info_only) {
+            std::printf("arch: %s\nname: %s\nlayers: %lld (attn=%lld qsa=%lld mamba2=%lld gdn=%lld moe=%lld)\n"
+                        "n_embd: %lld\nn_head: %lld\nn_head_kv: %lld\nhead_dim: %lld/%lld\nn_ff: %lld\n"
+                        "n_vocab: %lld\nn_ctx_train: %lld\nrope_neox: %d\nrope_base: %.1f\n"
+                        "cpu_isa: %s\n",
+                        cfg.arch.c_str(), cfg.name.c_str(),
+                        (long long)cfg.n_layers, (long long)n_attn, (long long)n_qsa,
+                        (long long)n_mamba2, (long long)n_gdn, (long long)n_moe,
+                        (long long)cfg.n_embd, (long long)cfg.n_head, (long long)cfg.n_head_kv,
+                        (long long)cfg.head_dim_k, (long long)cfg.head_dim_v, (long long)cfg.n_ff,
+                        (long long)cfg.n_vocab, (long long)cfg.n_ctx_train,
+                        cfg.rope_neox ? 1 : 0, cfg.rope_freq_base, strata_cpu_isa_name());
+            return 0;
+        }
+
+        int64_t ctx = (ctx_override > 0) ? ctx_override : std::min<int64_t>(cfg.n_ctx_train, 8192);
+        if (ctx < 16) ctx = 16;
+
+        std::unique_ptr<RunnerBackend> backend;
+#if defined(STRATA_HAVE_UNIVERSAL_CUDA)
+        if (!force_cpu) {
+            std::vector<int> gpu_ids;
+            if (!device_str.empty()) {
+                for (int32_t d : parse_csv_ints(device_str)) gpu_ids.push_back(d);
+            } else if (n_gpus > 0) {
+                for (int d = 0; d < n_gpus; ++d) gpu_ids.push_back(d);
+            } else {
+                gpu_ids.push_back(0);
+            }
+            try {
+                backend = std::make_unique<CudaBackend>(model, cfg, ctx, gpu_ids);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-universal: CUDA init failed (%s), falling back to CPU (%s)\n",
+                             e.what(), strata_cpu_isa_name());
+            }
+        }
+#endif
+        if (!backend) {
+            backend = std::make_unique<CpuBackend>(model, cfg, ctx, n_threads);
+        }
+        if (!dump_hidden_dir.empty()) {
+            backend->set_hidden_dump(dump_hidden_dir);
+        }
+
+        std::fprintf(stderr, "strata-universal %s: arch=%s layers=%lld (attn=%lld qsa=%lld mamba2=%lld moe=%lld) "
+                             "ctx=%lld backend=%s\n",
+                     STRATA_VERSION, cfg.arch.c_str(), (long long)cfg.n_layers,
+                     (long long)n_attn, (long long)n_qsa, (long long)n_mamba2, (long long)n_moe,
+                     (long long)ctx, backend->summary().c_str());
+
+        if (serve_mode) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            std::printf("READY %lld stop\n", (long long)ctx);
+            std::fflush(stdout);
+
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+                if (line == "QUIT" || line == "EXIT") break;
+                if (line == "STOP") continue;
+                if (line.rfind("GEN ", 0) != 0) {
+                    std::printf("ERR unknown command\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+
+                // Parse: GEN <max_new> [key=value ...] <id,id,...>
+                std::istringstream iss(line.substr(4));
+                int64_t req_max = 128;
+                iss >> req_max;
+                SamplingParams rsp;
+                rsp.temp = 0.7f;
+                rsp.top_p = 0.95f;
+                rsp.top_k = 40;
+                if (cfg.eos_id >= 0) rsp.stop_tokens.push_back(cfg.eos_id);
+
+                std::string tok, csv_toks;
+                while (iss >> tok) {
+                    const size_t eq = tok.find('=');
+                    if (eq != std::string::npos) {
+                        const std::string k = tok.substr(0, eq);
+                        const std::string v = tok.substr(eq + 1);
+                        if (k == "temp") rsp.temp = std::stof(v);
+                        else if (k == "top_p") rsp.top_p = std::stof(v);
+                        else if (k == "top_k") rsp.top_k = std::stoi(v);
+                        else if (k == "min_p") rsp.min_p = std::stof(v);
+                        else if (k == "rep" || k == "repeat_penalty") rsp.repeat_penalty = std::stof(v);
+                        else if (k == "seed") rsp.seed = std::stoull(v);
+                        else if (k == "stop") {
+                            rsp.stop_tokens = parse_csv_ints(v);
+                        }
+                    } else {
+                        csv_toks = tok;
+                    }
+                }
+                std::vector<int32_t> prompt = parse_csv_ints(csv_toks);
+                if (prompt.empty()) {
+                    std::printf("DONE 0 0 0.0 0.0 length\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (static_cast<int64_t>(prompt.size()) >= ctx) {
+                    prompt.resize(static_cast<size_t>(ctx - 1));
+                }
+
+                backend->reset_state();
+                std::vector<float> logits;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (size_t p = 0; p < prompt.size(); ++p) {
+                    backend->forward_token(prompt[p], static_cast<int64_t>(p), logits);
+                    if ((p + 1) % 32 == 0 || p + 1 == prompt.size()) {
+                        const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        const double tps = (ms > 0.0) ? (static_cast<double>(p + 1) * 1000.0 / ms) : 0.0;
+                        std::printf("PP %zu %zu %.1f %.1f\n", p + 1, prompt.size(), ms, tps);
+                        std::fflush(stdout);
+                    }
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+                std::mt19937_64 rng(rsp.seed);
+                std::vector<int32_t> history = prompt;
+                int64_t produced = 0;
+                int64_t pos = static_cast<int64_t>(prompt.size());
+                std::string finish = "length";
+
+                for (int64_t step = 0; step < req_max && pos < ctx; ++step) {
+                    int32_t next_id = sample_logits(logits, rsp, history, rng);
+                    if (std::find(rsp.stop_tokens.begin(), rsp.stop_tokens.end(), next_id) != rsp.stop_tokens.end()) {
+                        finish = "stop";
+                        break;
+                    }
+                    std::printf("T %d\n", next_id);
+                    std::fflush(stdout);
+                    history.push_back(next_id);
+                    ++produced;
+                    if (step + 1 < req_max && pos < ctx) {
+                        backend->forward_token(next_id, pos, logits);
+                    }
+                    ++pos;
+                }
+                const double decode_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t1).count();
+                std::printf("DONE %lld %zu %.1f %.1f %s\n",
+                            (long long)produced, prompt.size(), prompt_ms, decode_ms, finish.c_str());
+                std::fflush(stdout);
+            }
+            return 0;
+        }
+
+        // Direct token-ID mode (--tokens ... --n ... [--dump-logits FILE])
+        std::vector<int32_t> prompt = parse_csv_ints(tokens_str);
+        if (prompt.empty()) {
+            prompt.push_back((cfg.bos_id >= 0) ? cfg.bos_id : 1);
+        }
+        backend->reset_state();
+        std::vector<float> logits;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t p = 0; p < prompt.size(); ++p) {
+            backend->forward_token(prompt[p], static_cast<int64_t>(p), logits);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (!dump_logits_path.empty()) {
+            std::ofstream lf(dump_logits_path, std::ios::binary);
+            if (!lf) {
+                std::fprintf(stderr, "strata-universal: cannot open --dump-logits path: %s\n",
+                             dump_logits_path.c_str());
+                return 1;
+            }
+            lf.write(reinterpret_cast<const char*>(logits.data()),
+                     static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            if (!lf) {
+                std::fprintf(stderr, "strata-universal: failed writing logits to %s\n",
+                             dump_logits_path.c_str());
+                return 1;
+            }
+        }
+
+        std::mt19937_64 rng(sp.seed);
+        std::vector<int32_t> history = prompt;
+        std::vector<int32_t> generated;
+        int64_t pos = static_cast<int64_t>(prompt.size());
+        for (int64_t step = 0; step < max_new && pos < ctx; ++step) {
+            int32_t next_id = sample_logits(logits, sp, history, rng);
+            generated.push_back(next_id);
+            history.push_back(next_id);
+            if (step + 1 < max_new && pos < ctx) {
+                backend->forward_token(next_id, pos, logits);
+            }
+            ++pos;
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        const double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+        std::printf("gen:");
+        for (int32_t id : generated) std::printf(" %d", id);
+        std::printf("\n");
+        std::fprintf(stderr, "strata-universal: prompt=%zu (%.1f ms) gen=%zu (%.1f ms)\n",
+                     prompt.size(), pp_ms, generated.size(), dec_ms);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata-universal error: %s\n", e.what());
+        return 1;
+    }
+}
+
+}  // namespace strata::universal

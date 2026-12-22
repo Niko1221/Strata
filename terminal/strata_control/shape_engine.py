@@ -156,7 +156,9 @@ LING32_SHAPE = "ling32"
 NEMOCHONK_SHAPE = "nemochonk"
 #: Meta Muse-Glimmer 1.5 30B is the fifth (`strata-glimmer`, component id strata-glimmer by the general rule): own program, no Qwen geometry, `--version` names it.
 GLIMMER_SHAPE = "glimmer"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE})
+#: Strata Pure-Native Universal GGUF Runner (`strata-universal`): Dense/MoE/QSA/Mamba-2 GGUFs across all 27 quant types.
+UNIVERSAL_SHAPE = "universal"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE, UNIVERSAL_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -172,6 +174,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-nemochonk"
     elif shape == GLIMMER_SHAPE:
         base = "strata-glimmer"
+    elif shape == UNIVERSAL_SHAPE:
+        base = "strata-universal"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -182,7 +186,7 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", UNIVERSAL_SHAPE: "Strata Universal Native GGUF"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -247,7 +251,13 @@ def find(shape: str, components: Path | None = None, *, backend: str | None = No
             except ec.EngineMissing:
                 pass
             else:
-                family = ec.nemochonk_dispatch(cfg) if shape == NEMOCHONK_SHAPE else shape
+                if shape in CUSTOM_SHAPES:
+                    sibling_name = exe_name(shape, target=main.platform)
+                    sibling = main.root / sibling_name
+                    if sibling.is_file() and not sibling.is_symlink():
+                        from dataclasses import replace
+                        return replace(main, entrypoint=sibling_name, shape=shape)
+                family = ec.nemochonk_dispatch(cfg) if shape == NEMOCHONK_SHAPE else ("muse-glimmer" if shape == GLIMMER_SHAPE else shape)
                 if ec.family_args(main.exe, family):
                     return main
         raise ShapeEngineMissing(shape, exc.reason, root(shape, components), problems=exc.problems, title=title) from None

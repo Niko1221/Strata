@@ -1,0 +1,3 @@
+[dependency-groups]
+# Muse-Glimmer training and reference checks: python -m pip install --group julietta
+julietta = ["julietta==0.2.0"]

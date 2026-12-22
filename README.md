@@ -1,23 +1,17 @@
 # Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.4-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.5-windows-x64-setup.exe` is an unpublished test candidate.
 
 
-## Meet Nekomimi Hakua (猫耳はくあ) · v0.13.4 Release
+### What's New in v0.13.5 (Universal GGUF Runner Oracle Parity + Unified Engine Rebuild)
+- **Pure-Native Universal GGUF Runner (C11 multi-ISA + C++20 + CUDA 13.5)**: Dense/MoE Transformers, QSA, Mamba-2 and **GDN (Gated DeltaNet) hybrid layers**, all 27 GGUF quantization formats (GSQ-RCO mixed I/K-quants, MXFP4, NVFP4, TQ1_0/TQ2_0) with **zero llama.cpp dependencies**. Runtime ISA dispatch across AVX-512 / AVX2+FMA+F16C / scalar, plus `--dump-logits` / `--dump-hidden` oracle tooling.
+- **llama.cpp v1.2.0 Logit-Oracle Parity Achieved**: Qwen3.5-2B hybrid (18 GDN + 6 gated-attention layers, Q8_0) reaches **corr 0.9998 with argmax-identical logits** ("The capital of France is" → " Paris"), Pythia-70m gptneox/Q2_K reaches **corr 1.00000**, and AVX2-vs-scalar ISA parity holds at top-100 Jaccard 1.000 on the same binary.
+- **post_attention_norm Layer-Flow Fix**: the post-attention norm now normalizes the residual sum (the FFN input), matching llama.cpp / Strata-q36 semantics — previously it wrapped the mixer delta, which broke every post-norm architecture (qwen35 family) while post-norm-free ones passed.
+- **Unified 11-Family Engine Rebuilt From Source**: `strata --families` reports `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1 (dsv41) returns to the unified CUDA 13.5 build (`86;120a`) alongside the universal runner and the Muse-Glimmer engines.
+- **Measured Muse-Glimmer Top-2 Physics**: Roofline planner auto-rebalances the dual-GPU layer split (19/33 → 26/26 for 760+448 GB/s), reaching **45.5 tok/s decode** with the quality-guarded Top-2 router — beyond the dense 4/4 bandwidth ceiling of ~37 tok/s.
 
-![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**Nekomimi Hakua (猫耳はくあ)** is the cat-eared mascot and local AI companion of the Hakua / Strata fork — built to push consumer multi-GPU workstations (such as RTX 3080 + RTX 5060 Ti) to their physical roofline with 100% cleanroom CUDA kernels, zero external inference servers, and full local privacy.
-
-### What's New in v0.13.4 (Upstream Strata v0.2.38 3-Way Merge + Cleanroom Optimizations)
-- **Left Sidebar Workspace Folder Actions Restored & Windows Path Normalization**: Restored the always-visible workspace action menu (`…`) on every sidebar folder row (including single-workspace mode) for one-click file CRUD, trash recovery, and batch chat cleanup.
-- **Custom Muse Context Length (CTX) Selector (`4K–256K`)**: Added end-to-end context-length selection (`4K / 8K / 8K(8224 default) / 16K / 32K / 64K / 128K / 256K`) in the Muse MoE / DeepSeek V4.1 UI, Host (`STRATA_MUSE_CTX`), and Terminal workers (`--ctx` / `--max-context`).
-- **Full 3-Way Merge of Official Strata v0.2.38 (engine 0.1.90)**: Integrates upstream `strata-glimmer` (CUDA/HIP/Metal/SYCL), DP4A/softmax/SWA hardening, zero-cuBLAS GPU Vision, ATEM dialect fixes, and single-pass `strata update` while preserving 100% of Hakua's unique capabilities (DeepSeek-V4.1-Flash-1214, Qwen3.8 Dense, Activation Steering, Light-Cone & Sinkhorn doubly-stochastic research primitives).
-- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & Double-Buffered TC32**: Eliminates 52 host-device syncs/token and fuses Gate+Up, Down, Q+G/K+V, and Post-FFN norms — reaching **301.4 tok/s Prefill (2.21×)** and **93.9 tok/s Decode (2.04×)** on dual consumer GPUs.
-- **Official `strata-glimmer` & Hakua `strata-muse-glimmer` DSV4.1-1214 Engram (`--engram-corr` / `--dsv41-shard3`) & QSA Indexer (`--qsa-index`)**: Connects DeepSeek-V4.1-Flash-1214 Layer 1/14 Q8_0 Engram features via a Birkhoff doubly-stochastic Sinkhorn-Knopp mHC-Q8 standalone GGUF (embedded `Q4D4 v2` map, 97.7% O(1) fast-path) plus the Light-Cone (`MuseCone`) QSA Sparse Attention Indexer (`MGQSA001`) across official `strata-glimmer`, `strata-muse-glimmer`, CLI (`muse_kind.py`), and GUI (`glimmer.mjs` / `native-control.mjs`).
-- **Strict Worst-Case O(1) 4-Way Set-Associative Cache**: Hardened Qwen4/Muse shared DSV4.1 Engram reader with 64-byte cache-line 4-way lookup, fp16 subnormal/NaN guards, and zero-seek Win32 `ReadFile(OVERLAPPED)` 64-bit I/O.
 
 ## Local features
 

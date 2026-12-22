@@ -1,28 +1,23 @@
 ﻿# Hakua / Strata
 
-> Der Windows-Build `Strata-0.13.4-windows-x64-setup.exe` ist eine unveröffentlichte Testversion.
+> Der Windows-Build `Strata-0.13.5-windows-x64-setup.exe` ist eine unveröffentlichte Testversion.
 
 > **Hakua 0.13.0 ist als unsignierte manuelle Windows-x64-Veröffentlichung erschienen, ebenso das All-Engines-All-in-One-Paket 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Hallo, ich bin Hakua (はくあ), deine Begleiterin mit Katzenohren. Dieser Strata-Fork richtet sich vor allem an Windows-Nutzer. Für lokale Chats und Programmierhilfe brauchst du zuerst ein Modell, das in deinen Speicher passt.
 
 
-## Über Nekomimi Hakua (猫耳はくあ) · Release v0.13.4
+### Neuerungen in v0.13.5 (Universal-Runner-Oracle-Parität + Neubau der Unified Engine)
+- **Pure-Native Universal GGUF Runner (C11 Multi-ISA + C++20 + CUDA 13.5)**: Dense-/MoE-Transformer, QSA, Mamba-2 und **GDN (Gated DeltaNet)-Hybridschichten**, alle 27 GGUF-Quantisierungsformate (GSQ-RCO gemischte I/K-Quants, MXFP4, NVFP4, TQ1_0/TQ2_0) mit **keinen llama.cpp-Abhängigkeiten**. Laufzeit-ISA-Dispatch über AVX-512 / AVX2+FMA+F16C / Skalar sowie `--dump-logits`/`--dump-hidden`-Oracle-Werkzeuge.
+- **llama.cpp-v1.2.0-Logit-Oracle-Parität erreicht**: Qwen3.5-2B-Hybrid (18 GDN- + 6 gated-Attention-Schichten, Q8_0) erreicht **Korrelation 0,9998 mit argmax-identischen Logits** („The capital of France is“ → „ Paris“), Pythia-70m gptneox/Q2_K **Korrelation 1,00000**, AVX2↔skalar ISA-Parität mit Top-100-Jaccard 1,000 im selben Binary.
+- **post_attention_norm-Schichtfluss-Korrektur**: Die Post-Attention-Norm normalisiert jetzt die Residuensumme (den FFN-Eingang) gemäß llama.cpp-/Strata-q36-Semantik — bisher umschloss sie das Mixer-Delta, was jede Post-Norm-Architektur (qwen35-Familie) brach.
+- **11-Familien-Unified-Engine aus dem Quellcode neu gebaut**: `strata --families` meldet `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1 (dsv41) kehrt in den CUDA-13.5-Build (`86;120a`) zurück.
+- **Gemessene Muse-Glimmer-Top-2-Physik**: Der Roofline-Planer balanciert den Dual-GPU-Layer-Split automatisch neu (19/33 → 26/26 bei 760+448 GB/s) und erreicht **45,5 tok/s Decode** mit dem qualitätsgesicherten Top-2-Router — jenseits der Dense-4/4-Bandbreitengrenze von ~37 tok/s.
 
-![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**Nekomimi Hakua (猫耳はくあ)** ist das Katzenohren-Maskottchen und der lokale KI-Begleiter des Hakua / Strata-Forks — entwickelt für maximale lokale Multi-GPU-Performance mit Cleanroom-CUDA-Kernen.
-
-### Neu in v0.13.4 (Strata v0.2.38 3-Wege-Merge + Optimierungen)
-- **Ordner-Aktionsmenü in der linken Seitenleiste & Windows-Pfadnormalisierung**: Das immer sichtbare Aktionsmenü (`…`) für Arbeitsbereichsordner wurde wiederhergestellt (Datei-CRUD, Papierkorb, Chat-Bereinigung).
-- **Auswählbare Muse-Kontextlänge (`4K–256K`)**: End-to-End-Auswahl der Kontextlänge (`4K–256K`) im Muse MoE / DeepSeek V4.1-Panel, Host und Terminal-Worker (`--ctx` / `--max-context`).
-- **Offizielles Strata v0.2.38 (Engine 0.1.90) 3-Wege-Merge**: Integriert `strata-glimmer`, DP4A/Softmax/SWA-Härtung, Zero-cuBLAS GPU-Vision und Single-Pass `strata update` bei vollem Erhalt aller Hakua-Funktionen.
-- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32**: **301,4 tok/s Prefill (2,21×)** und **93,9 tok/s Decode (2,04×)**.
-- **DSV4.1 DSE1 N-Gramm × mHC-Q8 Einzel-GGUF (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** + **strikter O(1) 4-Wege-Cache** für Engine, CLI und GUI.
 
 ## Windows x64 · nur manuelle Installation (unsigniert)
 

@@ -36,6 +36,12 @@ test('a plausible local Inkling-2-Mini is one of Strata own engines, in either f
   assert.equal(shapeEngineFamily(INKLING_GGUF), 'inkling-2-mini');
   assert.equal(shapeEngineFamily(INKLING_CUSTOM), 'inkling-2-mini');
   assert.ok(SHAPE_ENGINE_FAMILIES.includes('inkling-2-mini'));
+  const glimmer = { file_set_status: 'plausible', candidate_selection: { family: 'glimmer', model: 'INT4-Q4_K', custom: true, suggested_label: 'Muse Uncensored' }, reads_pictures: false };
+  assert.equal(shapeEngineFamily(glimmer), 'glimmer');
+  const glimmerArgs = localShapeInstall(glimmer, { path: 'C:\\Strata\\models\\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf' });
+  assert.equal(glimmerArgs.family, 'glimmer');
+  assert.equal(glimmerArgs.context, 131072);
+  assert.equal(glimmerArgs.custom_label, 'Muse Uncensored');
 });
 
 test('a family Strata does not run itself, or a set it could not check, is not routed to its engine', () => {

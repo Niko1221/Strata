@@ -239,6 +239,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 1;
         bytes = 1;
         return true;
+    case 34:   // TQ1_0: 256 ternary trits (48 bytes qs + 4 bytes qh + 2 bytes fp16 scale d)
+        elems = 256;
+        bytes = 54;
+        return true;
     case 35:   // TQ2_0: 256 ternary trits (64 bytes qs + 2 bytes fp16 scale d)
         elems = 256;
         bytes = 66;

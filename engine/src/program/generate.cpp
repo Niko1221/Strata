@@ -261,6 +261,9 @@ using DraftReady = DraftControl::Readiness;
 #if defined(STRATA_HAVE_NEMOCHONK)
 #include "strata/nemochonk/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_UNIVERSAL)
+#include "../universal_gguf/universal_engine.hpp"
+#endif
 #if defined(STRATA_HAVE_UNIFIED_NCX)
 int strata_ncx_run(int argc, char** argv);
 #endif
@@ -4487,6 +4490,9 @@ constexpr CompiledFamily compiled_families[] = {
 #endif
 #if defined(STRATA_HAVE_UNIFIED_ERGO)
     {"ergo", strata_ergo_run},
+#endif
+#if defined(STRATA_HAVE_UNIVERSAL)
+    {"universal", strata::universal::run},
 #endif
 };
 bool is_q4_lite_geometry() {

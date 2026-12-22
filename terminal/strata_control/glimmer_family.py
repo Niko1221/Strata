@@ -343,6 +343,52 @@ def build_of_file(path: Path | str | None) -> str | None:
     return LEGACY_GSQ_FILENAMES.get(low)
 
 
+#: Supported weight qtypes matching `engine/src/glimmer/glimmer_gguf.hpp:is_supported_weight_qtype`.
+SUPPORTED_WEIGHT_QTYPES = frozenset({
+    "F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1",
+    "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+    "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS", "IQ1_M",
+    "BF16", "MXFP4", "NVFP4", "Q2_0",
+})
+
+
+def infer_local_build(path: Path | str | None, tensor_types: dict[str, int] | None = None) -> str:
+    """Map any local Muse-Glimmer GGUF (official, uncensored, MoE-4, or arbitrary quant) to its closest catalog build."""
+    exact = build_of_file(path)
+    if exact:
+        return exact
+    name = Path(str(path or "")).name.upper()
+    for b in ALL_BUILDS:
+        if b.upper() in name:
+            return b
+    for token, build in (
+        ("NVFP4", "NVFP4"), ("BF16", "BF16"), ("Q8_0", "Q8_0"), ("Q6_K", "UD-Q6_K_XL"),
+        ("Q5_K_XL", "UD-Q5_K_XL"), ("Q5_K_L", "UD-Q5_K_L"), ("Q5_K_M", "UD-Q5_K_M"), ("Q5_K", "UD-Q5_K_XL"),
+        ("IQ4_XS", "UD-IQ4_XS"), ("IQ4_NL", "UD-IQ4_XS"), ("Q4_K_XL", "UD-Q4_K_XL"), ("Q4_K", "INT4-Q4_K"),
+        ("IQ3_S", "GSQ-RCO-IQ3_S"), ("IQ3_XXS", "GSQ-RCO-IQ3_XXS"), ("IQ3_M", "UD-IQ3_M"), ("Q3_K", "UD-Q3_K_XL"),
+        ("IQ2_S", "GSQ-RCO-IQ2_S"), ("IQ2_XS", "GSQ-RCO-IQ2_XS"), ("IQ2_XXS", "UD-IQ2_XXS"), ("IQ2_M", "UD-IQ2_M"),
+        ("Q2_K", "UD-Q2_K_XL"), ("MXFP4", "NVFP4"), ("Q4_0", "INT4-Q4_K"), ("Q4_1", "INT4-Q4_K"),
+        ("Q5_0", "UD-Q5_K_M"), ("Q5_1", "UD-Q5_K_M"), ("Q2_0", "UD-Q2_K_XL"),
+    ):
+        if token in name:
+            return build
+    if isinstance(tensor_types, dict) and tensor_types:
+        non_norm = {k: v for k, v in tensor_types.items() if k not in ("F32", "F16")}
+        dominant = max((non_norm or tensor_types).items(), key=lambda kv: kv[1])[0]
+        by_qtype = {
+            "NVFP4": "NVFP4", "MXFP4": "NVFP4", "BF16": "BF16", "Q8_0": "Q8_0", "Q6_K": "UD-Q6_K_XL",
+            "Q5_K": "UD-Q5_K_XL", "Q5_0": "UD-Q5_K_M", "Q5_1": "UD-Q5_K_M",
+            "Q4_K": "INT4-Q4_K", "Q4_0": "INT4-Q4_K", "Q4_1": "INT4-Q4_K",
+            "IQ4_XS": "UD-IQ4_XS", "IQ4_NL": "UD-IQ4_XS",
+            "IQ3_S": "GSQ-RCO-IQ3_S", "IQ3_XXS": "GSQ-RCO-IQ3_XXS", "Q3_K": "UD-Q3_K_XL",
+            "IQ2_S": "GSQ-RCO-IQ2_S", "IQ2_XS": "GSQ-RCO-IQ2_XS", "IQ2_XXS": "UD-IQ2_XXS",
+            "Q2_K": "UD-Q2_K_XL", "Q2_0": "UD-Q2_K_XL", "IQ1_S": "UD-IQ2_XXS", "IQ1_M": "UD-IQ2_XXS",
+        }
+        if dominant in by_qtype:
+            return by_qtype[dominant]
+    return "INT4-Q4_K"
+
+
 def size_of(name: str) -> int | None:
     return FILE_BYTES.get(name)
 

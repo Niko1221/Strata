@@ -13,9 +13,14 @@ function draftHelp(key: string) {
     'Check the Julietta draft file and GPU. All weights must fit in VRAM on SM 86 or SM 120 CUDA GPUs.');
 }
 
-const MUSE_CONTEXTS: readonly number[] = [4096, 8192, 8224, 16384, 32768, 65536, 131072, 262144];
+const MUSE_CONTEXTS: readonly number[] = [4096, 8192, 8224, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+function formatCtxShort(ctx: number) {
+  if (ctx >= 1048576 && ctx % 1048576 === 0) return `${ctx / 1048576}M`;
+  return ctx >= 1024 && ctx % 1024 === 0 ? `${ctx / 1024}K` : String(ctx);
+}
 function formatCtxLabel(ctx: number) {
   if (ctx === 8224) return t('8K (8224 · 既定)', '8K (8224 · default)');
+  if (ctx >= 1048576 && ctx % 1048576 === 0) return `${ctx / 1048576}M (${ctx.toLocaleString()})`;
   return ctx >= 1024 && ctx % 1024 === 0 ? `${ctx / 1024}K (${ctx.toLocaleString()})` : String(ctx);
 }
 
@@ -23,7 +28,7 @@ export function MuseStatus() {
   const run = useMuseRun();
   const chat = useMuseChat();
   if (chat) return <div className="stack" role="status">
-    <strong>{museTitle(chat.key)} · {phaseName(chat)}{chat.ctx ? ` · CTX ${chat.ctx >= 1024 && chat.ctx % 1024 === 0 ? `${chat.ctx / 1024}K` : chat.ctx}` : ''}{chat.pid && ' · PID '+chat.pid}</strong>
+    <strong>{museTitle(chat.key)} · {phaseName(chat)}{chat.ctx ? ` · CTX ${formatCtxShort(chat.ctx)}` : ''}{chat.pid && ' · PID '+chat.pid}</strong>
     {chat.cards.map((c,i)=><small key={c.bus ?? c.index}>{i===chat.cards.length-1 ? t("メイン","Main") : t("ヘルパー","Helper")} · GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
     {chat.last && <small>{chat.turns} {t('ターン','turns')} · {t('プリフィル','Prefill')} {chat.last.prefillTps} tok/s · {t('デコード','Decode')} {chat.last.tps} tok/s</small>}
     {chat.phase==='error' && <p className="inline-error">{chat.key === DSV41 ? t('DeepSeek のパック、トークナイザー、GPU の設定を確認してください。','Check the DeepSeek pack, tokenizer and GPUs.') : chat.key.endsWith('-draft') ? draftHelp(chat.key) : t('GPUとモデルの設定を確認してください。','Check GPU and model settings.')}</p>}

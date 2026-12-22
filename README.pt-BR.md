@@ -1,28 +1,23 @@
 ﻿# Hakua / Strata
 
-> A versão de teste `Strata-0.13.4-windows-x64-setup.exe` para Windows ainda não foi publicada.
+> A versão de teste `Strata-0.13.5-windows-x64-setup.exe` para Windows ainda não foi publicada.
 
 > **A Hakua 0.13.0 foi publicada como uma versão manual para Windows x64, sem assinatura, e o pacote All-Engines tudo-em-um 0.13.0a também.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Olá, sou a Hakua (はくあ), a guia de orelhas de gato desta variante do Strata com foco no Windows. Quer conversar localmente ou conectar um assistente de programação? Comece com um modelo que caiba na sua máquina.
 
 
-## Conheça a Nekomimi Hakua (猫耳はくあ) · Versão v0.13.4
+### Novidades da v0.13.5 (paridade oráculo do runner universal + reconstrução da engine unificada)
+- **Runner GGUF universal puramente nativo (C11 multi-ISA + C++20 + CUDA 13.5)**: Transformers Dense/MoE, QSA, Mamba-2 e **camadas híbridas GDN (Gated DeltaNet)**, os 27 formatos de quantização GGUF (I/K-quants mistos GSQ-RCO, MXFP4, NVFP4, TQ1_0/TQ2_0) com **zero dependências de llama.cpp**. Despacho ISA em tempo de execução AVX-512 / AVX2+FMA+F16C / escalar, além das ferramentas de oráculo `--dump-logits` / `--dump-hidden`.
+- **Paridade de oráculo de logits com llama.cpp v1.2.0 alcançada**: o híbrido Qwen3.5-2B (18 camadas GDN + 6 de atenção com porta, Q8_0) atinge **correlação 0,9998 com logits argmax idênticos** («The capital of France is» → « Paris»), Pythia-70m gptneox/Q2_K **correlação 1,00000**, e paridade ISA AVX2↔escalar com Jaccard top-100 de 1,000 no mesmo binário.
+- **Correção do fluxo de camadas post_attention_norm**: a norma pós-atenção agora normaliza a soma residual (a entrada do FFN), conforme a semântica de llama.cpp / Strata-q36 — antes envolvia o delta do mixer, quebrando toda arquitetura com pós-norm (família qwen35).
+- **Engine unificada de 11 famílias reconstruída do código-fonte**: `strata --families` informa `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1 (dsv41) retorna ao build CUDA 13.5 (`86;120a`).
+- **Física medida do Muse-Glimmer Top-2**: o planejador Roofline reequilibra automaticamente a divisão de camadas entre GPUs (19/33 → 26/26 para 760+448 GB/s), alcançando **45,5 tok/s de decodificação** com o roteador Top-2 com qualidade garantida — além do teto de banda densa 4/4 de ~37 tok/s.
 
-![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**Nekomimi Hakua (猫耳はくあ)** é a mascote com orelhas de gato e assistente de IA local do fork Hakua / Strata, projetada para extrair o limite físico de GPUs locais com kernels CUDA cleanroom.
-
-### Novidades da v0.13.4 (Merge 3-way Strata v0.2.38 + Otimizações)
-- **Menu de ações de pastas na barra lateral esquerda restaurado e normalização de caminhos no Windows**: Menu sempre visível (`…`) restaurado nas pastas do workspace (CRUD de arquivos, lixeira, limpeza de chats).
-- **Seletor de contexto (CTX) para Muse (`4K–256K`)**: Seleção de comprimento de contexto (`4K–256K`) de ponta a ponta no Muse MoE / DeepSeek V4.1, Host e Terminal (`--ctx` / `--max-context`).
-- **Merge 3-way do Strata v0.2.38 (motor 0.1.90)**: Incorpora `strata-glimmer`, proteção DP4A/softmax/SWA, GPU Vision sem cuBLAS e `strata update` mantendo 100% dos recursos próprios do Hakua.
-- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32**: **301,4 tok/s Prefill (2,21×)** e **93,9 tok/s Decode (2,04×)**.
-- **DSV4.1 DSE1 N-gram × mHC-Q8 GGUF único (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** e **cache estrito O(1) 4-way** integrados ao motor, CLI e GUI.
 
 ## Windows x64 · apenas instalação manual (sem assinatura)
 

@@ -3985,15 +3985,33 @@ class Tools:
         elif family is None:
             fams = [f for f in families if model in s.sizes_of(models, f)]
             family = "qwen" if "qwen" in fams else fams[0]
+        if family == "muse-glimmer" and "glimmer" in families:
+            family = "glimmer"
+            if model == "local" or not model:
+                from strata_control import glimmer_family
+                model = glimmer_family.infer_local_build(gguf_dir) if gguf_dir else "INT4-Q4_K"
+        if family == "universal" and family not in families:
+            families = {**families, "universal": {"title": "Universal GGUF", "about": "Pure-native universal GGUF runner", "tag": "universal-", "license": "Model license", "vision": False, "own_path": True, "universal": True}}
         if family not in families:
             raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
-        sizes = s.sizes_of(models, family)
+        sizes = s.sizes_of(models, family) if family != "universal" else [model or "LOCAL"]
+        if family == "glimmer" and model not in sizes:
+            from strata_control import glimmer_family
+            resolved = glimmer_family.resolve_build(model)
+            if resolved in sizes:
+                model = resolved
+            elif gguf_dir:
+                inferred = glimmer_family.infer_local_build(gguf_dir)
+                model = inferred if inferred in sizes else ("INT4-Q4_K" if "INT4-Q4_K" in sizes else (sizes[0] if sizes else model))
+        if family == "universal" and (not model or model not in sizes):
+            model = model or "LOCAL"
+            sizes = list(sizes) + [model]
         if model not in sizes:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
-        md = s.own_size(family, model) or models[model]   # Qwen3.6-35B-A3B: its sizes are not in setup's MODELS
+        md = s.own_size(family, model) or models.get(model) or {"format": "gguf", "ram_gb": 4, "download_gb": 0.0, "vision": False, "universal": family == "universal"}   # Qwen3.6 / universal local GGUF: sizes not in setup's MODELS
         mac = bool(hw.get("mac"))
         if mac:                                         # a Mac: no card to pick, no KV choice, no RAM mode: unified memory decides
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("universal") and rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:
                 raise ToolError(f"{model} does not fit this Mac: {rec['why']}")
             if md.get("glimmer"):
                 from strata_control import glimmer_family
@@ -4047,6 +4065,9 @@ class Tools:
             elif md.get("glimmer"):
                 from strata_control import glimmer_family
                 context = glimmer_family.DEFAULT_CONTEXT
+            elif md.get("universal"):
+                from strata_control import universal_family
+                context = universal_family.DEFAULT_CONTEXT
             else:
                 context = 131072                          # 128K on every card (owner, 2026-11-01; strata_control/default_context.py)
             own = (getattr(s.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
@@ -4161,8 +4182,8 @@ class Tools:
         qwen4_base = found_base
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
-        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
-        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
+        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer") or md.get("universal")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
+        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer") or md.get("universal")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
         need = (8 if partly else md["download_gb"] + 8) + vision_extra + repack_gb       # a Mac repacks Unsloth's shards into one file for the GPU (mac_fit.repacked_gb)
         free = s.disk_free(target)
         short = None
@@ -4176,7 +4197,7 @@ class Tools:
         args += ["--vision", vision or "no"]
         if family in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
-        own = bool(s.own_families().get(family))
+        own = bool(s.own_families().get(family)) or family == "universal"
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None),
                         ("--models-dir", str(qwen4_base) if qwen4_base else None)):
@@ -4216,7 +4237,7 @@ class Tools:
                 raise ToolError("custom_label is for Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini model files")
         if backend in ("cuda", "hip", "sycl"):
             args += ["--backend", backend]
-        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer"):
+        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("universal"):
             args += ["--drafter", drafter]
         if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air, NemoChonk & Glimmer too: --mtp on|off controls the draft sidecar
             args += ["--mtp", mtp]

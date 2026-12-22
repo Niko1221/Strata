@@ -1,28 +1,23 @@
 ﻿# Hakua / Strata
 
-> La versión de prueba para Windows `Strata-0.13.4-windows-x64-setup.exe` aún no se ha publicado.
+> La versión de prueba para Windows `Strata-0.13.5-windows-x64-setup.exe` aún no se ha publicado.
 
 > **Hakua 0.13.0 se ha publicado como una versión manual de Windows x64 sin firma, y también el paquete todo en uno All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Hola, soy Hakua (はくあ), tu guía con orejas de gato en esta variante de Strata centrada en Windows. ¿Quieres conversar en local o conectar un asistente de programación? Empieza con un modelo que quepa en tu equipo.
 
 
-## Conoce a Nekomimi Hakua (猫耳はくあ) · Versión v0.13.4
+### Novedades de v0.13.5 (Paridad oráculo del runner universal + reconstrucción de la engine unificada)
+- **Runner GGUF universal nativo puro (C11 multi-ISA + C++20 + CUDA 13.5)**: Transformers Dense/MoE, QSA, Mamba-2 y **capas híbridas GDN (Gated DeltaNet)**, los 27 formatos de cuantización GGUF (I/K-quants mixtos GSQ-RCO, MXFP4, NVFP4, TQ1_0/TQ2_0) con **cero dependencias de llama.cpp**. Despacho ISA en tiempo de ejecución AVX-512 / AVX2+FMA+F16C / escalar, además de herramientas de oráculo `--dump-logits` / `--dump-hidden`.
+- **Paridad de oráculo de logits con llama.cpp v1.2.0 lograda**: el híbrido Qwen3.5-2B (18 capas GDN + 6 de atención con puerta, Q8_0) alcanza **correlación 0,9998 con logits argmax idénticos** («The capital of France is» → « Paris»), Pythia-70m gptneox/Q2_K **correlación 1,00000**, y paridad ISA AVX2↔escalar con Jaccard top-100 de 1,000 en el mismo binario.
+- **Corrección del flujo de capas post_attention_norm**: la norma post-atención ahora normaliza la suma residual (la entrada del FFN), según la semántica de llama.cpp / Strata-q36 — antes envolvía el delta del mixer, rompiendo toda arquitectura con post-norm (familia qwen35).
+- **Engine unificada de 11 familias reconstruida desde el código**: `strata --families` informa `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1 (dsv41) regresa al build CUDA 13.5 (`86;120a`).
+- **Física medida de Muse-Glimmer Top-2**: el planificador Roofline reequilibra automáticamente el reparto de capas entre GPU (19/33 → 26/26 para 760+448 GB/s), alcanzando **45,5 tok/s de decodificación** con el router Top-2 con garantía de calidad — más allá del techo de ancho de banda dense 4/4 de ~37 tok/s.
 
-![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**Nekomimi Hakua (猫耳はくあ)** es la mascota con orejas de gato y compañera de IA local del fork Hakua / Strata, diseñada para llevar la inferencia local multi-GPU al límite físico con kernels CUDA cleanroom.
-
-### Novedades en v0.13.4 (Fusión 3-way con Strata v0.2.38 + Optimizaciones)
-- **Menú de acciones de carpetas en la barra lateral izquierda y normalización de rutas en Windows**: Se restauró el menú visible (`…`) en cada carpeta de espacio de trabajo para CRUD de archivos, papelera y limpieza de chats.
-- **Selector de longitud de contexto (CTX) para Muse (`4K–256K`)**: Selección de contexto de extremo a extremo (`4K–256K`) en Muse MoE / DeepSeek V4.1, Host y Terminal (`--ctx` / `--max-context`).
-- **Fusión 3-way de Strata v0.2.38 (motor 0.1.90)**: Incorpora `strata-glimmer`, endurecimiento DP4A/softmax/SWA, visión GPU sin cuBLAS y `strata update` en un paso manteniendo todas las funciones propias de Hakua.
-- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph y DB-TC32**: **301,4 tok/s Prefill (2,21×)** y **93,9 tok/s Decode (2,04×)**.
-- **DSV4.1 DSE1 N-gram × mHC-Q8 GGUF único (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** y **caché estricta O(1) de 4 vías** integrados en motor, CLI y GUI.
 
 ## Windows x64 · solo instalación manual (sin firma)
 

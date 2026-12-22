@@ -1,28 +1,23 @@
 ﻿# Hakua / Strata
 
-> Wersja testowa `Strata-0.13.4-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
+> Wersja testowa `Strata-0.13.5-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
 
 > **Hakua 0.13.0 jest opublikowana jako niepodpisane ręczne wydanie dla Windows x64, podobnie jak pakiet all-in-one All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Cześć, jestem Hakua (はくあ), twoja przewodniczka z kocimi uszami. Ta odmiana Strata powstaje głównie z myślą o Windows. Do lokalnego czatu lub pracy z asystentem programowania wybierz najpierw model, który zmieści się w pamięci komputera.
 
 
-## Poznaj Nekomimi Hakua (猫耳はくあ) · Wydanie v0.13.4
+### Nowości w v0.13.5 (parowość orakularna uniwersalnego runnera + przebudowa zunifikowanej engines)
+- **Czysto natywny uniwersalny runner GGUF (C11 multi-ISA + C++20 + CUDA 13.5)**: Transformatory Dense/MoE, QSA, Mamba-2 oraz **hybrydowe warstwy GDN (Gated DeltaNet)**, wszystkie 27 formatów kwantyzacji GGUF (mieszane I/K-quanty GSQ-RCO, MXFP4, NVFP4, TQ1_0/TQ2_0) z **zerowymi zależnościami od llama.cpp**. Dyspozycja ISA w czasie wykonania: AVX-512 / AVX2+FMA+F16C / skalarne, plus narzędzia oracle `--dump-logits` / `--dump-hidden`.
+- **Osiągnięto parowość oracle logitów z llama.cpp v1.2.0**: hybryda Qwen3.5-2B (18 warstw GDN + 6 uwagi bramkowanej, Q8_0) osiąga **korelację 0,9998 z identycznymi argmax logitami** („The capital of France is” → „ Paris”), Pythia-70m gptneox/Q2_K **korelację 1,00000**, a parowość ISA AVX2↔skalarne utrzymuje Jaccard top-100 = 1,000 na tym samym binarium.
+- **Poprawka przepływu warstw post_attention_norm**: norma post-attention normalizuje teraz sumę rezidualną (wejście FFN), zgodnie z semantyką llama.cpp / Strata-q36 — wcześniej obejmowała deltę miksera, psując każdą architekturę z post-norm (rodzina qwen35).
+- **Zunifikowana engines 11 rodzin przebudowana ze źródeł**: `strata --families` zgłasza `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1 (dsv41) wraca do buildu CUDA 13.5 (`86;120a`).
+- **Zmierzona fizyka Muse-Glimmer Top-2**: planer Roofline automatycznie wyrównowaga podział warstw między GPU (19/33 → 26/26 przy 760+448 GB/s), osiągając **45,5 tok/s dekodowania** z routerem Top-2 z gwarancją jakości — ponad sufit przepustowości dense 4/4 ~37 tok/s.
 
-![Nekomimi Hakua](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**Nekomimi Hakua (猫耳はくあ)** to maskotka z kocimi uszami i lokalny asystent AI forka Hakua / Strata, stworzony do maksymalnego wykorzystania lokalnych konfiguracji multi-GPU w czystych jądrach CUDA.
-
-### Nowości w v0.13.4 (3-drożny merge Strata v0.2.38 + Optymalizacje)
-- **Przywrócone menu akcji folderów w lewym pasku bocznym i normalizacja ścieżek Windows**: Przywrócono zawsze widoczne menu (`…`) dla folderów obszarów roboczych (CRUD plików, kosz, czyszczenie czatów).
-- **Wybór długości kontekstu (CTX) dla Muse (`4K–256K`)**: Pełny wybór długości kontekstu (`4K–256K`) w panelu Muse MoE / DeepSeek V4.1, Host oraz Terminal (`--ctx` / `--max-context`).
-- **3-drożny merge Strata v0.2.38 (silnik 0.1.90)**: Integruje `strata-glimmer`, utwardzenie DP4A/softmax/SWA, GPU Vision bez cuBLAS oraz `strata update` przy zachowaniu 100% funkcji Hakua.
-- **Muse-Glimmer Top-2 Zero-Sync CUDA Graph & DB-TC32**: **301,4 tok/s Prefill (2,21×)** oraz **93,9 tok/s Decode (2,04×)**.
-- **DSV4.1 DSE1 N-gram × mHC-Q8 pojedynczy GGUF (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** i **ścisła pamięć podręczna O(1) 4-way** podłączone do silnika, CLI i GUI.
 
 ## Windows x64 · wyłącznie instalacja ręczna (bez podpisu)
 

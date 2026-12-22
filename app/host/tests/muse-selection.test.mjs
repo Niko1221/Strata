@@ -22,10 +22,13 @@ test('Muse rejects stale, duplicate, malformed and missing cards or budgets',asy
  for(const diff of [{cards:[main,main]},{cards:[{...main,bus:'0000:04:00.0'}]},{cards:[]},{cards:[{...main,name:'GPU B'}]},{ram:-1},{vram:'--model'},{ctx:512},{ctx:2000000},{ctx:'32768'}])
    await assert.rejects(museSelection({...options,...diff},{},query));
 });
-test('Muse accepts valid context length and forwards STRATA_MUSE_CTX',async()=>{
+test('Muse accepts valid context length up to 1M model-card limit and forwards STRATA_MUSE_CTX',async()=>{
  const res=await museSelection({...options,ctx:32768},{},query);
  assert.equal(res.ctx,32768);
  assert.equal(res.local.STRATA_MUSE_CTX,'32768');
+ const maxCtx=await museSelection({...options,ctx:1048576},{},query);
+ assert.equal(maxCtx.ctx,1048576);
+ assert.equal(maxCtx.local.STRATA_MUSE_CTX,'1048576');
  const def=await museSelection(options,{},query);
  assert.equal(def.ctx,8224);
 });

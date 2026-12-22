@@ -197,6 +197,7 @@ from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
 from serve import muse_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
+from serve import universal_kind  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -1512,12 +1513,13 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, nemochonk: bool = False, muse: bool = False, native_family: str | None = None):
+                 inkling: bool = False, nemochonk: bool = False, muse: bool = False, universal: bool = False, native_family: str | None = None):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
         nemochonk = bool(nemochonk) or getattr(self, "_nemo_engine", False)
         muse = bool(muse) or getattr(self, "_shape_muse", False)
+        universal = bool(universal) or getattr(self, "_shape_universal", False)
         # Re-entered on restart: even a failed config/probe must retire the old receipt.
         with self.__dict__.setdefault("_process_guard_lock", threading.RLock()):
             self.proc, self.pump, self.log = None, None, None
@@ -1555,9 +1557,11 @@ class StrataEngine:
         self.nemochonk_engine = nemochonk or nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, no logprobs, no logit bias
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
         self._shape_muse = muse
+        self.universal_engine = universal or self._native_family == "universal" or universal_kind.is_universal_exe(exe)
+        self._shape_universal = universal
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--output-language") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine) and k == "--model")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--output-language") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine or self.universal_engine) and k == "--model")}
         self.model_path = paths.get("--model") or paths.get("--native") or paths.get("--pack", "pack/full")
         self.output_language = paths.get("--output-language", "model-default")
         self.log_path = log
@@ -5440,7 +5444,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or universal_kind.is_universal(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -5458,7 +5462,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or universal_kind.is_universal(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -5578,6 +5582,8 @@ def _adapter_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -
         return nemochonk_kind.engine_args(cfg, exe, announce=announce)
     if muse_kind.is_muse(cfg):                   # the Muse Glimmer engine takes its own flags (serve/muse_kind.py)
         return muse_kind.engine_args(cfg, exe, announce=announce)
+    if universal_kind.is_universal(cfg):         # the pure-native universal GGUF runner takes its own flags
+        return universal_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -6418,7 +6424,7 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     supports_metal4(), Hy4 compiles with a fallback) and are left alone.  Says why, once per process and macOS version.  Returns the names added."""
     if (platform_name or sys.platform) != "darwin" or cfg.get("backend") != "metal":
         return []
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or universal_kind.is_universal(cfg):
         return []
     from strata_control import mac_fit
     ver = mac_fit.macos_version() if version is None else version
@@ -7213,6 +7219,12 @@ class Service:
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
         if self.muse:
             self.stop_ids = set(self.stop_ids) | muse_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
+        self.universal = getattr(engine, "universal_engine", False) is True
+        if self.universal:
+            self.stop_ids = set(self.stop_ids) | universal_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
@@ -13213,7 +13225,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
                             native_family=engine_component.native_family(cfg),
-                            inkling=inkling_kind.is_inkling(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg), muse=muse_kind.is_muse(cfg))
+                            inkling=inkling_kind.is_inkling(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg), muse=muse_kind.is_muse(cfg), universal=universal_kind.is_universal(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -13244,7 +13256,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
                           native_family=engine_component.native_family(cfg2),
-                          inkling=inkling_kind.is_inkling(cfg2), nemochonk=nemochonk_kind.is_nemochonk(cfg2), muse=muse_kind.is_muse(cfg2))
+                          inkling=inkling_kind.is_inkling(cfg2), nemochonk=nemochonk_kind.is_nemochonk(cfg2), muse=muse_kind.is_muse(cfg2), universal=universal_kind.is_universal(cfg2))
     engine.info["split_fallback"] = True
     return engine
 
@@ -13275,7 +13287,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
                                       env=replica_env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
                                       native_family=engine_component.native_family(rc),
-                                      inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc), muse=muse_kind.is_muse(rc))
+                                      inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc), muse=muse_kind.is_muse(rc), universal=universal_kind.is_universal(rc))
             # Resolve once at launch. The status endpoint must never start a CUDA probe.
             if rc.get("backend") in (None, "cuda"):
                 projected = nvidia_pci.monitor_env(replica_env)
@@ -13348,7 +13360,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
                                          native_family=engine_component.native_family(rc),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc), muse=muse_kind.is_muse(rc))
+                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc), muse=muse_kind.is_muse(rc), universal=universal_kind.is_universal(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -14057,7 +14069,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     if control_vector.split(native_merged_args(cfg))[1] and (a.engine != "strata" or a.slot_save_path or cfg.get("slot_save_path")):
         ap.error("control vectors require native execution without external slot save/restore")
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not universal_kind.is_universal(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None

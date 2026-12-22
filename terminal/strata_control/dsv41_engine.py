@@ -60,7 +60,7 @@ def version_key(folder_name: str) -> tuple:
 
 def find(dest: Path) -> Path | None:
     """The strata-dsv41 a start uses from `dest` (engine-dsv41/): the package the person chose in Settings > Engine (the `.chosen` file), else the newest
-    installed one.  None when there is none."""
+    installed one, else a sibling `strata-dsv41` bundled in the installed unified `strata-engine` component.  None when there is none."""
     try:
         pin = (Path(dest) / ".chosen").read_text(encoding="utf-8-sig").strip()
         if pin and "/" not in pin and "\\" not in pin and (Path(dest) / pin / exe_name()).is_file():
@@ -70,8 +70,18 @@ def find(dest: Path) -> Path | None:
     try:
         folders = sorted((d for d in Path(dest).iterdir() if d.is_dir() and (d / exe_name()).is_file()), key=lambda d: (version_key(d.name), d.name))
     except OSError:
-        return None
-    return folders[-1] / exe_name() if folders else None
+        folders = []
+    if folders:
+        return folders[-1] / exe_name()
+    try:
+        from strata_control import engine_component as ec
+        main = ec.resolve(full=False)
+        sibling = main.root / exe_name()
+        if sibling.is_file() and not sibling.is_symlink():
+            return sibling
+    except Exception:                                      # noqa: BLE001
+        pass
+    return None
 
 
 def cards_words(archs) -> str:

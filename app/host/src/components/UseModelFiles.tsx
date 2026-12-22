@@ -86,9 +86,11 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
         try {
             const roles = scan.use.files, pictures = !!(roles.mmproj || roles.vision) && native?.visionReader === true;
             const files = isQwen4Gguf(build) ? Object.fromEntries(Object.entries(roles).filter(([r]) => ['shard1', 'shard2', 'mmproj', 'mtp'].includes(r))) : undefined;
+            const isGlimmer = scan.use.family === 'glimmer';
+            const isUniversal = scan.use.family === 'universal';
             const target = scan.kind === 'file' && !isQwen4Gguf(build) ? scan.path : scan.use.gguf_dir;
             const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { family: scan.use.family, model: scan.use.model, gguf_dir: target, ...(files ? { gguf_files: files } : {}),
-                ...(beside && build.prepared.length ? { prepared_beside: true } : {}), context: scan.use.family === 'inkling-2-mini' ? 32768 : (native?.catalog?.recommendation?.context ?? 32768), vision: pictures ? 'yes' : 'no', kv: 'int8', loadAfter: true } });
+                ...(beside && build.prepared.length ? { prepared_beside: true } : {}), context: scan.use.family === 'inkling-2-mini' ? 32768 : isGlimmer ? 131072 : isUniversal ? 8192 : (native?.catalog?.recommendation?.context ?? 32768), vision: pictures ? 'yes' : 'no', kv: (isGlimmer || isUniversal) ? 'auto' : 'int8', loadAfter: true } });
             setJobId(result.id);
         }
         catch (e) { setError(e instanceof Error ? e.message : String(e)); }

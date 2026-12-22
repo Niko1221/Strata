@@ -87,3 +87,25 @@ test('resident chat forwards custom --ctx and announces matching contextMax', as
   stop();
   child.emit('close');
 });
+
+test('resident chat forwards 1M model-card context limit (1048576)', async () => {
+  const child = worker();
+  const withCtx = { ...local, STRATA_MUSE_CTX: '1048576' };
+  let seenArgs = [];
+  start('moe4', { local: withCtx, chosen, qsa: true, ctx: 1048576 }, (_, args) => {
+    seenArgs = args;
+    return child;
+  });
+  assert.equal(seenArgs[seenArgs.indexOf('--ctx') + 1], '1048576');
+  assert.equal(status().ctx, 1048576);
+  child.stdout.write(JSON.stringify({ type: 'ready', pid: 23, cards: chosen }) + '\n');
+  const controller = new AbortController();
+  const frames = [];
+  const promise = chat(23, [{ role: 'user', content: 'hi' }], f => frames.push(f), controller.signal);
+  child.stdout.write(JSON.stringify({ type: 'done', turns: 1, tokensIn: 10, tokensOut: 4, prefillTps: 100, tps: 50 }) + '\n');
+  await promise;
+  assert.equal(frames[0].contextMax, 1048576);
+  assert.equal(frames[1].contextMax, 1048576);
+  stop();
+  child.emit('close');
+});

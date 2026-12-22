@@ -1,28 +1,23 @@
 ﻿# Hakua / Strata
 
-> Windows 测试候选版本 `Strata-0.13.4-windows-x64-setup.exe` 尚未发布。
+> Windows 测试候选版本 `Strata-0.13.5-windows-x64-setup.exe` 尚未发布。
 
 > **Hakua 0.13.0 已作为未签名的 Windows x64 手动发布版发布，0.13.0a All-Engines 一体化包也已发布。**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.4 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 你好，我是猫耳向导 Hakua（はくあ）。这个 Strata 分支主要面向 Windows。无论是本地聊天还是接入编程助手，第一步都是选一个适合你电脑的模型。
 
 
-## 认识猫耳白娅（Nekomimi Hakua / 猫耳はくあ）· v0.13.4 发布
+### v0.13.5 主要更新（Universal Runner 预言机奇偶校验达成 + 统一引擎重建）
+- **纯原生 Universal GGUF 运行器（C11 multi-ISA + C++20 + CUDA 13.5）**：支持 Dense/MoE Transformer、QSA、Mamba-2 与 **GDN（Gated DeltaNet）混合层**，覆盖全部 27 种 GGUF 量化格式（GSQ-RCO 混合 I/K-quant、MXFP4、NVFP4、TQ1_0/TQ2_0），**零 llama.cpp 依赖**。运行时 ISA 分发覆盖 AVX-512 / AVX2+FMA+F16C / 标量，并配备 `--dump-logits` / `--dump-hidden` 预言机工具。
+- **达成 llama.cpp v1.2.0 logits 预言机奇偶校验**：Qwen3.5-2B 混合架构（18 层 GDN + 6 层门控注意力，Q8_0）达到 **corr 0.9998 且 argmax 完全一致**（“The capital of France is” → “ Paris”），Pythia-70m gptneox/Q2_K 达到 **corr 1.00000**，同一二进制的 AVX2↔标量 ISA 奇偶校验 top-100 Jaccard 为 1.000。
+- **post_attention_norm 层流修正**：注意力后归一化现在作用于残差和（即 FFN 输入），符合 llama.cpp / Strata-q36 语义——此前它包裹了 mixer 的增量，破坏了所有带 post-norm 的架构（qwen35 系）。
+- **从源码重建 11 家族统一引擎**：`strata --families` 报告 `qwen4exp qwen35moe qwen35 nemochonk muse-glimmer deepseek41 ncx ling32 hy4 inkling2 ergo` — DeepSeek-V4.1（dsv41）随 Universal 运行器与 Muse-Glimmer 引擎回归 CUDA 13.5（`86;120a`）统一构建。
+- **Muse-Glimmer Top-2 实测物理**：Roofline 规划器自动再平衡双 GPU 层分割（19/33 → 26/26，对应 760+448 GB/s），以质量受控的 Top-2 路由达到 **45.5 tok/s 解码**——超越 dense 4/4 约 37 tok/s 的带宽天花板。
 
-![猫耳白娅 (Nekomimi Hakua)](docs/media/hakua-v0133-nekomimi-release.jpg)
-
-**猫耳白娅（Nekomimi Hakua / 猫耳はくあ）** 是 Hakua / Strata 分支的猫耳吉祥物与本地 AI 伙伴，致力于通过 100% 洁净室 CUDA 内核与多 GPU 物理极限优化，在消费级双卡（如 RTX 3080 + RTX 5060 Ti）上流畅运行 30B–100B+ 本地模型。
-
-### v0.13.4 核心更新（官方 Strata v0.2.38 三路合并 + 自研优化）
-- **恢复左侧工作区文件夹操作菜单与 Windows 路径规范化**：在左侧边栏工作区行恢复常驻操作菜单（`…`），一键访问文件 CRUD、回收站与批量清理。
-- **自研 Muse 上下文长度 (CTX) 可选（`4K–256K`）**：在 Muse MoE / DeepSeek V4.1 界面、Host 与 Terminal（`--ctx` / `--max-context`）全链路支持 `4K–256K` 上下文选择。
-- **官方 Strata v0.2.38 (engine 0.1.90) 三路合并**: 完整合入官方 `strata-glimmer`、DP4A/softmax/SWA 加固、零 cuBLAS GPU 视觉、ATEM 修正与单步 `strata update`，同时 100% 保留 Hakua 独有能力（DeepSeek-V4.1-Flash-1214、Qwen3.8 Dense、Activation Steering、光锥与 Sinkhorn 双随机矩阵研究原语）。
-- **Muse-Glimmer Top-2 零同步 CUDA Graph & 双缓冲 TC32**: 实测 **Prefill `301.4 tok/s` (2.21×) / Decode `93.9 tok/s` (2.04×)**。
-- **DSV4.1 DSE1 N-gram 层 × 4 流 mHC-Q8 单文件 GGUF (`--engram-corr / --dsv41-shard3 / --qsa-index (official strata-glimmer + QSA Indexer)`)** + **严格最坏 O(1) 四路组相联缓存**，已全链路接入引擎、CLI 与 GUI。
 
 ## Windows x64 · 仅限手动安装（未签名）
 
