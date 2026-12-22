@@ -47,6 +47,10 @@ struct NcxVision {
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err);
+    size_t gpu_borrow_need_bytes(int h, int w) const;
+    bool encode_borrowed(const float* rgb_chw_normalized, int h, int w,
+                         void* d_arena, size_t arena_bytes, void* cuda_stream, void* cublas_handle,
+                         std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w, std::string& err);
     size_t vram_bytes() const;  // weights + scratch held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;

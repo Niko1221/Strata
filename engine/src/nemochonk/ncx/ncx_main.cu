@@ -591,6 +591,8 @@ struct Engine {
     void alloc_row_scratch(size_t T);
     int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
+    void* borrow_vision_arena(size_t need_bytes, std::vector<PPEvict>& saved_ev);
+    void restore_vision_arena(const std::vector<PPEvict>& saved_ev);
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
@@ -706,6 +708,8 @@ struct Engine {
     bool img_active = false;
     std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
     size_t img_count = 0, img_next = 0;
+    int img_span_start = 0;
+    std::vector<int32_t> img_pos_map;
     std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
     int32_t* d_amax_id = nullptr;
     float* d_amax_val = nullptr;
@@ -1237,13 +1241,34 @@ struct Engine {
         }
     }
 
-    void embed_rows(const int* ids, int T) {
+    void embed_rows(const int* ids, int T, int pos_base = -1) {
         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
-        if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
-            for (int t = 0; t < T; ++t)
-                if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
+        if (img_active) {  // [IMG] (id 10) positions take the corresponding row of the vision encoder output
+            if (!img_pos_map.empty() && pos_base >= 0) {
+                for (int t = 0; t < T;) {
+                    if (ids[t] != 10) { ++t; continue; }
+                    const int rel = (pos_base + t) - img_span_start;
+                    if (rel < 0 || (size_t)rel >= img_pos_map.size()) { ++t; continue; }
+                    const int ir0 = img_pos_map[(size_t)rel];
+                    if (ir0 < 0 || (size_t)ir0 >= img_count) { ++t; continue; }
+                    int run = 1;
+                    while (t + run < T && ids[t + run] == 10) {
+                        const int rel2 = rel + run;
+                        if (rel2 < 0 || (size_t)rel2 >= img_pos_map.size()) break;
+                        const int ir2 = img_pos_map[(size_t)rel2];
+                        if (ir2 != ir0 + run || (size_t)ir2 >= img_count) break;
+                        ++run;
+                    }
+                    CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + (size_t)ir0 * H, (size_t)run * H * 2, cudaMemcpyHostToDevice, st));
+                    t += run;
+                }
+            } else {
+                for (int t = 0; t < T; ++t)
+                    if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
+            }
+        }
     }
 
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
@@ -2959,6 +2984,53 @@ void Engine::pp_end() {
     pp_ev.clear();
 }
 
+void* Engine::borrow_vision_arena(size_t need_bytes, std::vector<PPEvict>& saved_ev) {
+    saved_ev.clear();
+    if (pp_on || tier.full || peer || tier.nhot_active < 16 || need_bytes == 0) return nullptr;
+    const size_t hot_base = tier.slot_off[0];
+    const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
+    const size_t hot_span = hot_end > hot_base ? (hot_end - hot_base) : 0;
+    if ((double)need_bytes > 0.80 * (double)hot_span) return nullptr;
+    int k = tier.nhot_active - 1;
+    while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need_bytes) --k;
+    const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
+    if (hot_end - start < need_bytes) return nullptr;
+    CK(cudaStreamSynchronize(st));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    for (int s = k; s < tier.nhot_active; ++s) {
+        const int g = tier.slot_g[(size_t)s];
+        if (g >= 0) {
+            saved_ev.push_back({s, g, tier.last[(size_t)s]});
+            tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)s] = -1;
+        }
+    }
+    return tier.d_pool + start;
+}
+
+void Engine::restore_vision_arena(const std::vector<PPEvict>& saved_ev) {
+    CK(cudaStreamSynchronize(st));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    if (saved_ev.empty()) return;
+    const size_t fb = tier.fetch_bytes;
+    std::vector<int> r_gs, r_slots;
+    r_gs.reserve(saved_ev.size());
+    r_slots.reserve(saved_ev.size());
+    for (const PPEvict& v : saved_ev) {
+        r_gs.push_back(v.g);
+        r_slots.push_back(v.slot);
+        tier.res[(size_t)v.g] = v.slot;
+        tier.slot_g[(size_t)v.slot] = v.g;
+        tier.last[(size_t)v.slot] = v.last;
+    }
+    std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc ? stc : st);
+    tier.fetch_bytes = fb;
+    if (stc) { CK(cudaEventRecord(ev_copy, stc)); CK(cudaStreamWaitEvent(st, ev_copy, 0)); }
+}
+
 bool Engine::ensure_stage() {
     if (tier.h_stage) return true;
     if (tier.stage_unavailable) return false;
@@ -3048,7 +3120,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         const int off = c * C;
         const int Tc = std::min(C, M_tot - off);
         if (c > 0) CK(cudaStreamSynchronize(st));
-        embed_rows(ids + off, Tc);
+        embed_rows(ids + off, Tc, pos + off);
         nc_embed_to_wide_streams(d_emb, d_lm_streams + (size_t)off * R * H, Tc, H, R, st);
     }
     // Step 1: inter-layer double-buffered staging runner across ALL MoE layers (zero host sync!)
@@ -3994,7 +4066,7 @@ void Engine::forward(const int* ids, int T) {
     pmark("start");
     kv_ensure(pos + T);
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
-    embed_rows(ids, T);
+    embed_rows(ids, T, pos);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
