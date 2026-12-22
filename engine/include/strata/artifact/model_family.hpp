@@ -86,9 +86,8 @@ inline std::string model_family_not_supported(ModelFamily f) {
                "`strata --families` lists what this build runs";
     if (f == ModelFamily::MuseGlimmer)
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-               "') needs a build made with -DSTRATA_BUILD_MUSE_GLIMMER=ON (CUDA or HIP; strata switches to it), or "
-               "use the separate strata-glimmer built by -DSTRATA_BUILD_GLIMMER=ON (CUDA); this build does not run it "
-               "yet. `strata --families` lists what this build runs";
+               "') needs a build made with -DSTRATA_BUILD_MUSE_GLIMMER=ON (CUDA or HIP). "
+               "This build does not run it yet. `strata --families` lists what this build runs";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";

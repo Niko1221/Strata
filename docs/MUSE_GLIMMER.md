@@ -1,16 +1,15 @@
-# Muse Glimmer 30B / 1.5-30B (`strata-glimmer`)
+# Muse Glimmer 30B / 1.5-30B
 
-`strata-glimmer` is the unified CUDA and AMD HIP (`gfx1030` RDNA2) engine for dense 52-layer
-Muse Glimmer GGUF packs (`muse-glimmer`), with optional DFlash-2 speculative decoding, native
-CPU/RAM vision encoding (`--mmproj`), sliding-window KV ring allocation, and (on CUDA) continuous
-batching and dual-GPU layer splitting.
-`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`) runs the same pack in-process through the
-muse-glimmer engine: one binary serves it via `strata serve` and the generation flags below, and
-`strata --families` lists `muse-glimmer`. `strata-muse` is that entry point built standalone and
-`strata-muse-ref` is its exactness checker; neither is a second engine. The same `strata` binary
-can also link the glimmer subtree, reached with `--glimmer` (`-DSTRATA_BUILD_GLIMMER=ON`); the
-muse-glimmer engine stays the default (see One binary, two engines). The commands below name the
-binary each flag table belongs to.
+`strata` built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON` runs the enhanced `engine/src/museglimmer`
+runtime for Muse Glimmer GGUF models. The model header selects it automatically; `strata --glimmer`
+is an explicit selector for the same runtime. `strata-muse` links the same library for older shell
+scripts, and `strata-muse-ref` is the slow exactness oracle. There is no second production Muse
+runtime or new `strata-glimmer` binary.
+
+Serve uses the installed `component:strata-engine` for blank executable settings and for saved
+`component:strata-muse` / `component:strata-glimmer` references. It keeps explicit executable paths.
+The installed engine for that backend must list `muse-glimmer` in `strata --families`; simply having
+an older Strata component installed does not add Muse support to it.
 
 The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card leaves barely a gibibyte for K / V.
 Two things buy that headroom back without changing a single number in the forward:
@@ -26,96 +25,30 @@ Two things buy that headroom back without changing a single number in the forwar
 
 ## Building
 
-`-DSTRATA_BUILD_GLIMMER=ON` builds `strata-glimmer` (the glimmer subtree, `engine/src/glimmer`).
-On this tree the older `-DSTRATA_BUILD_MUSE_GLIMMER=ON` is not deprecated: it builds the
-muse-glimmer engine (`strata-muse`, `strata-muse-ref`, `engine/src/museglimmer`), and
-`STRATA_BUILD_GLIMMER` defaults to its value so one switch lights both.
+Use CUDA or wave32 HIP. The old `STRATA_BUILD_GLIMMER` switch is a deprecated alias of
+`STRATA_BUILD_MUSE_GLIMMER`; it no longer enables another engine. CPU-only and gfx906 builds do
+not support this runtime.
 
 ```sh
 cmake -S engine -B engine/build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
-  -DSTRATA_BUILD_GLIMMER=ON \
-  -DSTRATA_BUILD_TESTS=ON
-cmake --build engine/build --target strata-glimmer glimmer_unit_tests
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_TESTS=ON
+cmake --build engine/build --target strata strata-muse-ref muse_unit_tests
+engine/build/strata --families
 ```
 
-`strata-glimmer` builds for CUDA (`STRATA_ENABLE_CUDA=ON`) or HIP (`STRATA_ENABLE_HIP=ON`,
-`STRATA_HIP_GFX906=OFF`); the HIP sources under `engine/src/glimmer/hip/` are selected by the build
-(see [Staged HIP helpers](#staged-hip-helpers) and the RDNA2 section below).
-
-For AMD HIP (RDNA2 `gfx1030`, single GPU, fixed KV `fp16`/`q8_0`/`q4_0`, `--batch 1`):
-
-```sh
-cmake -S engine -B engine/build-hip -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
-  -DSTRATA_GEOMETRY=q4_lite \
-  -DSTRATA_BUILD_GLIMMER=ON \
-  -DSTRATA_BUILD_TESTS=ON
-cmake --build engine/build-hip --target strata-glimmer \
-  glimmer_sampling_test glimmer_prefix_test glimmer_tier_test glimmer_protocol_test
-# When -DSTRATA_MUSE_CPU_FFN=ON is set, also build glimmer_cpu_ffn_test.
-ctest --test-dir engine/build-hip -R '^glimmer_' --output-on-failure
-```
-
-Add `-DSTRATA_MUSE_CPU_FFN=ON` on Linux x86-64 (requires AVX2/FMA/F16C, OpenMP, and no
-`STRATA_ISA_FLOOR`) to build the optional CPU cold-FFN decode library and `glimmer_cpu_ffn_test`.
-The hardened HIP integration has not yet been re-compiled or executed on `gfx1030` hardware
-since the rebase onto `38714eb6f`. `STRATA_HIP_GFX906=ON` is excluded.
+For HIP see [Linux HIP build for 16 GiB RDNA2 cards](#linux-hip-build-for-16-gib-rdna2-cards).
+A CPU build can run host tests, not this engine. A hardware-free pass does not qualify a GPU release.
 
 ## Running it
-
-```sh
-strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N] \
-               [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N] \
-               [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1] \
-               [--image-cache-mib N] [--image-cache-dir DIR] \
-               [--image-cache-disk-mib N] [--image-cache-disk-days N] \
-               [--ids 200000,1,...] [--max-tokens N] [--temp T] \
-               [--serve | --serve-stdio]
-strata-glimmer --export-tokenizer MODEL.gguf DIR
-```
-
-| flag | default | meaning |
-|---|---|---|
-| `--model PATH` | required | target Muse Glimmer GGUF pack |
-| `--draft PATH` | unset | optional DFlash-2 draft GGUF pack |
-| `--gpus 1\|2` | `1` | number of CUDA devices (1 or 2) |
-| `--capacity N` (alias `--max-context`) | `4096` | KV context capacity (engine minimum `64`) |
-| `--kv TYPE` | `fp16` | `fp16` (`f16`), `q8_0` (`q8`), `q5_0` (`q5`), or `q4_0` (`q4`); `fp32` is rejected |
-| `--elastic 0\|1` | `0` | virtual-memory elastic KV mapping (`on`/`true` accepted); disabled when `--batch > 1` |
-| `--kv-init N` | `4096` | initial mapped KV positions when `--elastic 1` (minimum `256`) |
-| `--batch N` | `1` | continuous-batching slot count (clamped `1..64`; `BGEN` uses `fp16` or `q8_0` KV) |
-| `--split-layer N` | `0` (auto) | manual layer split between GPU 0 and GPU 1 when `--gpus 2` (CUDA only) |
-| `--tier-hot N` | `-1` (all resident) | HIP only: number of resident FFN layers before streaming cold layers from pinned RAM |
-| `--tier-slots N` | `4` | HIP only: prefetch scratch slots for cold FFN layers (`2..8`) |
-| `--chunk N` | `128` | HIP only: prefill batch chunk size (`16..65535`) |
-| `--draft-tokens N` | `4` | HIP only: DFlash-2 draft tokens proposed per round (`1..15`) |
-| `--mmproj PATH` | unset | optional native CPU/RAM vision projector GGUF (`--mmproj-ram 0\|1` is accepted with parsed default `1`, currently ineffective) |
-| `--image-cache-mib N` | `512` | CUDA only: in-memory image projection cache budget (MiB); ignored on HIP |
-| `--image-cache-dir DIR` | unset | CUDA only: optional on-disk image projection cache directory; ignored on HIP |
-| `--image-cache-disk-mib N` | `2048` | CUDA only: on-disk image projection cache budget (MiB); ignored on HIP |
-| `--image-cache-disk-days N` | `30` | CUDA only: on-disk image projection cache retention (days); ignored on HIP |
-| `--ids CSV` | unset | comma-separated prompt token IDs for CLI one-shot runs |
-| `--max-tokens N` | `128` | maximum tokens to generate in CLI one-shot runs |
-| `--temp T` | `0` | sampling temperature for CLI one-shot runs |
-| `--serve` | off | stdio line protocol driven by `terminal/serve/` |
-| `--serve-stdio` | off | JSON-line stdio mode (`{"ready":true,"capacity":...,"batch":...}`) |
-| `--export-tokenizer GGUF DIR` | n/a | write the pack's tokenizer metadata into `DIR` |
-
-Supported GGUF weight types in `nc_dequant_supported` include `Q8_0`, `Q2_0`, `Q4_K`, `Q6_K`,
-`Q5_K`, `Q3_K`, `Q2_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, **`IQ3_S`**, `IQ4_XS`, `IQ1_S`,
-and `IQ1_M` (plus unquantized `F32`, `F16`, and `BF16` paths).
 
 The muse-glimmer engine takes its own set of generation flags:
 
 ```sh
-strata-muse --model MODEL.gguf [--max-context 8192] [--kv fp32|fp16|q8|q4] \
+strata --model MODEL.gguf [--max-context 8192] [--kv fp32|fp16|q8|q4] \
             [--tier-hot N|auto] [--tier-slots N] [--chunk 512] [--dflash DRAFT.gguf] [--draft-tokens N|auto] \
             (--serve | --tokens IDS | --ids-file FILE) [--n 64]
-strata-muse --export-tokenizer MODEL.gguf DIR
+strata --export-tokenizer MODEL.gguf DIR
 ```
 
 | flag | meaning |
@@ -136,28 +69,10 @@ the row-split repack (parity check); `MUSE_DUMP=1` dumps per-layer activations; 
 `MUSE_HIP_Q4`, `MUSE_CPU_FFN`, `MUSE_HIP_GRAPH`, `MUSE_PREFILL_DUTY`) are documented in the RDNA2
 section below.
 
-## Environment variables
-
-| variable | default | effect |
-|---|---|---|
-| `GLIMMER_LOW_VRAM` | auto (`<= 17 GiB` total VRAM) | enables low-VRAM defaults (BF16 taps; explicit `GLIMMER_LOW_VRAM=1` sets chunk `256`, while automatic chunk sizing picks `256` <= 13 GiB and `512` for 13..17 GiB) |
-| `GLIMMER_TAPS_BF16` | mirrors `GLIMMER_LOW_VRAM` | stores DFlash-2 tap buffers in BF16 instead of FP32 |
-| `GLIMMER_SELECTOR_HOST` | auto (`<= 17 GiB` total or `<= 4 GiB` free) | maps selector weights from pinned host memory |
-| `GLIMMER_PREFILL_CHUNK` | auto (`256` <= 13 GiB, `512` <= 17 GiB, else `1024`) | prefill chunk size, clamped to `256..8192` |
-| `GLIMMER_NC_DEQ_MIB` | `64` (`48` in low-VRAM mode) | tiled-N dequant scratch budget in MiB (`0` allocates full `I * H * 2 B`) |
-| `GLIMMER_DFLASH_TREE` | `0` | enables DFlash-2 tree verification (single GPU, `fp16` KV, block size 16, greedy or ZE) |
-| `GLIMMER_KV_TC_SPLIT` | `1` | enables Tensor Core Split-KV attention when supported |
-| `GLIMMER_KV_SPLIT` | `1` | enables Split-KV attention (32 query heads, 2 KV heads, head dim 128) |
-| `GLIMMER_KV_SPLITS_T1` | `64` | split count override for `1-tok` decode |
-| `GLIMMER_KV_SPLITS_T16` | unset (auto) | split count override for `16-tok` verification (explicit range `1..64`; explicit `0` clamps to `1`) |
-| `GLIMMER_FUSE_S2_GATE` | `1` | fuses Split-KV stage-2 reduction with sigmoid output gate |
-| `GLIMMER_FUSE_FFN_GU` | `1` | fuses FFN gate and up projections |
-| `GLIMMER_VRAM_REPORT` | `0` | prints per-buffer VRAM allocation breakdown on load |
-| `GLIMMER_SPLIT_LAYER` | `0` (auto) | env override for dual-GPU split layer |
-| `GLIMMER_SPLIT_TARGET_FREE_MIB` | `0` | target free VRAM headroom on GPU 0 when auto-splitting |
-| `GLIMMER_DRAFT_DEVICE` | auto | selects `tail` or `0` for dual-GPU draft placement |
-| `STRATA_PEER_DIRECT_SIGNAL` | `0` | enables mapped host-memory direct signaling for dual-GPU residual handoff |
-| `STRATA_GLIMMER_READ_WINDOWS` | `1` | maximum active-slot decode steps run between incomplete prefill chunks, clamped `0..64` (pending rename to `GLIMMER_READ_WINDOWS` and settings-register alignment) |
+Former `--capacity`, `--draft`, `--ids` and `--max-tokens` spellings are accepted as aliases.
+The separate engine's dual-GPU split, continuous batching, elastic KV, q5 KV, JSON-line stdio
+and cache flags are not carried over by those aliases. Do not treat old Glimmer benchmark output
+or `GLIMMER_*` environment settings as measurements or settings for this runtime.
 
 ## Sliding-window KV ring and RoPE
 
@@ -168,7 +83,7 @@ use normalized Q and K without rotation (NoPE).
 On CUDA, for windowed layers, `compute_swa_ring_caps(max_ctx, sw_win, max_write_t)` chooses the smallest
 power-of-two physical ring capacity `>= sw_win + max_write_t`. When that value reaches or exceeds
 `max_ctx`, wrapping is disabled and storage is linear. For example, at `--capacity 8192` and
-`GLIMMER_PREFILL_CHUNK=256`, `2048 + 256 = 2304` rounds up to a **4096-cell** physical ring.
+`--chunk 256`, `2048 + 256 = 2304` rounds up to a **4096-cell** physical ring.
 On HIP, windowed layers allocate `min(ctx, swa + chunk - 1)` cells directly (no power-of-two rounding).
 
 A windowed layer in the muse engine keeps `swa + chunk - 1` cells (at most `--max-context`), a
@@ -218,7 +133,6 @@ early naive-FP16 tiering numbers from the first implementation.
 On startup, `--serve` optionally prints `INFO` capability lines followed by `READY`:
 
 ```text
-INFO batch_slots=<N> slot_cache=1       # only when --batch > 1
 INFO images=1 vision_reader=cpu         # only when --mmproj is set
 READY <slot_cap> stop
 ```
@@ -242,15 +156,12 @@ length — and a trailing 0. The finish word is `nonfinite` on the muse-glimmer 
 when a logits row was not finite: generation stops there and the cached history is dropped, so no
 later turn can trust it. The Terminal integration parses these as its Muse dialect.
 
-Continuous-batching requests use `BGEN <slot> ...`, `BADM <slot> <active>`, `BT <slot> <id>`,
-`BDONE <slot> <made> <finish> <ms>`, and `BSTOP <slot>`. Send `QUIT` to exit cleanly.
+This runtime serves one generation at a time. Send `QUIT` to exit cleanly.
 
 ## Vision (`--mmproj`)
 
-Pass `--mmproj PATH` to load the vision projector natively inside `strata-glimmer` (no external
-`llama.cpp` or `mtmd` executable is required). In `--serve` mode, `strata-glimmer` advertises
-`INFO images=1 vision_reader=cpu` and accepts base64-encoded still PNG, JPEG, or WebP images via
-`terminal/serve/`.
+Pass `--mmproj PATH` to load a vision projector. Serve accepts still pictures and uses the Muse
+image protocol (`img=` or projected `GENI` rows), including when `--glimmer` is explicit.
 
 The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
 Qwen3.8 vision setup. The encoder in the tree is the community implementation from @cobra91:
@@ -477,75 +388,38 @@ gate/up share another. Other tensor types retain the generic fallback.
 Reproduce:
 
 ```sh
-strata-muse --model MODEL.gguf --max-context 8192 --tier-hot 48 --tokens 200000 --n 16
+strata --model MODEL.gguf --max-context 8192 --tier-hot 48 --tokens 200000 --n 16
 ```
 
 The load line reports what stayed resident and what was tiered; the decode line reports the
 generated-token count and t/s. In serve mode the same `--tier-hot` line applies.
 
-## One binary, two engines
+## Tests and comparison with the previous branch
 
-`strata` links the glimmer subtree as the static library `strata_glimmer`; `strata-glimmer` is a thin
-main over the same objects, and `strata --glimmer` dispatches to the subtree's CLI. The default stays
-the muse-glimmer engine, and no second copy of the implementation exists. The subtree merge carries
-two reviewed fixes: an SWA ring clamp and the BF16 selector conversion (the Q4_0 selector codebooks
-dequantize to BF16 at load), both answering @dlaszlo's SWA wraparound and Q4_0 selector-codebook
-reproductions on #10460, reported before our fix commits. Both engines in that binary
-carry the CUDA projector. On the IQ2_XS pack `strata --glimmer` and the default dispatch produced the
-same eight greedy tokens. Flags (`STRATA_PREFILL_DENSE_I8_TC`, KV split, `--mmproj`) still select paths inside
-the muse engine; retiring the duplicate waits on the remaining kernel ports.
-
-## Tests
-
-- Unit tests: run `glimmer_unit_tests` (registered with CTest when `-DSTRATA_BUILD_TESTS=ON`);
-  `muse_unit_tests` beside it covers the muse engine's block readers, and the CPU host tests
-  (`muse_prefix_test`, `muse_sampling_test`, `muse_tier_test`, `glimmer_prefix_test`) pin the
-  prefix, sampling and tier headers.
-- Greedy Split-KV and KV-mode parity across short, `1025`, `2057`, and `4105` (ring-wrap) prompts,
-  plus the strict reference parity cases (see Exactness), selected with `MUSE_CASES`:
+- CUDA synthetic kernel test: `muse_unit_tests`; no device is a skip, never a pass.
+- CPU-only Release tests: `model_family_test`, `muse_prefix_test`, `muse_sampling_cuda_test`,
+  and `muse_sampling_hip_test`. These names describe the code under test, not installed CUDA/HIP.
+- With weights and a GPU, build the baseline separately at `42bb7534` with `strata-muse` and
+  `strata-muse-ref`, and the candidate with `strata` and `strata-muse-ref`. Use the same driver,
+  model, optional draft, and environment:
   ```sh
-  MUSE_MODEL=/path/to/model.gguf MUSE_DRAFT=/path/to/draft.gguf MUSE_BIN=engine/build \
+  MUSE_MODEL=/path/to/model.gguf MUSE_DRAFT=/path/to/draft.gguf \
+    MUSE_BIN=/path/to/candidate-build MUSE_BASE_BIN=/path/to/42bb7534-build \
     ./engine/tests/muse_parity.sh
   ```
-- Tool-call and cache-rewind regression:
-  ```sh
-  MUSE_MODEL=/path/to/model.gguf MUSE_BIN=engine/build \
-    python3 engine/tests/muse_tools.py
-  ```
-- RDNA2 streaming client probe: `engine/tests/muse_rdna2/client.py`.
-- HIP host C++ tests (registered with CTest when `STRATA_ENABLE_HIP=ON` and `STRATA_BUILD_TESTS=ON`):
-  `engine/tests/muse_sampling.cpp`, `engine/tests/muse_prefix.cpp`, `engine/tests/muse_tier.cpp`,
-  `engine/tests/muse_protocol.cpp`, and (with `STRATA_MUSE_CPU_FFN=ON`) `engine/tests/muse_cpu_ffn.cpp`.
-- HIP serve greedy/speculative harness: `engine/tests/muse_hip_greedy.py` (tests draft lengths
-  `1`, `4`, and `15` with `ignore_eos=1` and bounded deadlines; it sets `MUSE_HOST_EMBED=1` and
-  `MUSE_HIP_Q4=1`).
-- `gfx1030` fixed greedy reference regression: `engine/tests/muse_rdna2/greedy.py` and
-  `engine/tests/muse_rdna2/greedy.json` (historical records in
-  `docs/bench-results/glimmer-hip-gfx1030-128k/`).
+  This checks exact token IDs, reports the first difference, and separates baseline parity from
+  explicit-vs-automatic dispatch. Use `MUSE_CASES='dispatch baseline'` for just those two groups.
+  `draft` requires a matching draft artifact. No local GPU result is implied by the script.
+- Tool-call and cache-rewind regression: `MUSE_MODEL=/path/to/model.gguf MUSE_BIN=engine/build
+  python3 engine/tests/muse_tools.py`.
+- HIP greedy and streaming probes: `engine/tests/muse_hip_greedy.py`,
+  `engine/tests/muse_rdna2/client.py`, and `engine/tests/muse_rdna2/greedy.py`.
 
 ## Cleanroom and codebook tables
 
 `engine/src/glimmer/nc_iq_tables.hpp` is a thin wrapper reusing Strata's generated, MIT-attributed
 GGUF quant header [`engine/include/strata/quant/strata-quant-common.h`](../engine/include/strata/quant/strata-quant-common.h)
 (licence text: [`engine/third_party/ggml/LICENSE`](../engine/third_party/ggml/LICENSE)).
-
-## HIP RDNA2 backend
-
-The single-GPU AMD HIP backend (unified from the earlier RDNA2 (`gfx1030`) helper work) lives
-under `engine/src/glimmer/hip/` and is selected by the build when `STRATA_ENABLE_HIP=ON`
-(`hip/glimmer_hip.cu` is the HIP engine source; `muse_cpu.cpp` builds only with
-`-DSTRATA_MUSE_CPU_FFN=ON`):
-
-- `glimmer_hip.cu`, `muse_impl.cuh`, `muse_dflash.cuh`, `muse_graph.cuh`
-- `muse_sampling.hpp`, `muse_prefix.hpp`, `muse_tier.hpp`
-- `muse_q4_hip.cuh`, `muse_cpu.cpp`, `muse_cpu_q8.hpp`, `nc_elastic_hip.hpp`
-- [`LICENSE.gufo`](../engine/src/glimmer/hip/LICENSE.gufo) (MIT notice for Gufo DFlash reference)
-
-HIP shares `glimmer_config.hpp`, `glimmer_protocol.hpp` (`emit_done16`), `glimmer_main.cpp`,
-`glimmer_vision.cpp`, and `nc_iq_tables.hpp` (MIT-attributed IQ4_NL table from
-`strata-quant-common.h`). Current HIP limitations: single GPU only (`--gpus 1`), `--batch 1`,
-fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block RMS norm /
-image-embedding ingest aligned with CUDA.
 
 ## Linux HIP build for 16 GiB RDNA2 cards
 
@@ -560,7 +434,7 @@ and use an empty build directory.
 cmake -S engine -B build-muse -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
   -DSTRATA_BUILD_MUSE_GLIMMER=ON
-cmake --build build-muse --target strata-muse strata-muse-ref -j 8
+cmake --build build-muse --target strata strata-muse strata-muse-ref -j 8
 ```
 
 All of the 16 GiB fit measures are opt-in environment flags with the historical defaults when

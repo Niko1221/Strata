@@ -958,15 +958,15 @@ int run(int argc, char** argv) {
         else if (a.rfind("--native=", 0) == 0 && a.size() > 9) model_path = a.substr(9);
         else if (a == "--mmproj") mmproj_path = next();
         else if (a == "--image") image_path = next();
-        else if (a == "--dflash") assistant = next();
+        else if (a == "--dflash" || a == "--draft") assistant = next();
         else if (a == "--draft-tokens") {
             const std::string v = next();
             draft_tokens = v == "auto" ? 0 : std::atoi(v.c_str());
         }
         else if (a == "--serve") serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
-        else if (a == "--max-new") n_gen = std::atoi(next().c_str());
-        else if (a == "--tokens") tokens_s = next();
+        else if (a == "--max-context" || a == "--ctx" || a == "--capacity") ctx = std::atoi(next().c_str());
+        else if (a == "--max-new" || a == "--max-tokens") n_gen = std::atoi(next().c_str());
+        else if (a == "--tokens" || a == "--ids") tokens_s = next();
         else if (a == "--ids-file") {
             std::ifstream f(next());
             if (!f) {
@@ -976,6 +976,16 @@ int run(int argc, char** argv) {
             std::ostringstream ss;
             ss << f.rdbuf();
             tokens_s = ss.str();
+        }
+        else if (a == "--gpus" || a == "--batch") {
+            if (next() != "1") {
+                std::fprintf(stderr, "strata-muse: %s only supports 1 on the Muse runtime\n", a.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--split-layer" || a == "--elastic" || a == "--kv-init" || a == "--serve-stdio") {
+            std::fprintf(stderr, "strata-muse: %s is not supported by the Muse runtime\n", a.c_str());
+            return 2;
         }
         else if (a == "--tier-slots") tier_slots = std::atoi(next().c_str());
         else if (a == "--n") n_gen = std::atoi(next().c_str());
@@ -1023,6 +1033,15 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse: bad --max-context / --chunk (chunk must be 1..max-context)\n");
         return 2;
     }
+#if defined(__HIPCC__)
+    // All Muse HIP runs use warp32 kernels. Refuse a wave64 device before allocating model weights.
+    int device = 0;
+    cudaDeviceProp props{};
+    if (hipGetDevice(&device) != hipSuccess || cudaGetDeviceProperties(&props, device) != hipSuccess || props.warpSize != 32) {
+        std::fprintf(stderr, "strata-muse: Muse Glimmer HIP requires a visible wave32 device\n");
+        return 2;
+    }
+#endif
     Model m;
     std::string err;
     if (tier_hot_auto) {   // calibrate once at startup; the winner reloads below and serves as before

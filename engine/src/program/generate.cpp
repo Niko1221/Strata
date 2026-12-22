@@ -1,6 +1,3 @@
-#if defined(STRATA_HAVE_GLIMMER)
-namespace strata::glimmer { int run_cli(int, char**); }
-#endif
 #include "../prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -1562,8 +1559,8 @@ void usage() {
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
                  "                       so a caller never has to export environment variables\n"
-#if defined(STRATA_HAVE_GLIMMER)
-                 "  --glimmer            explicitly select the alternate Glimmer runtime\n"
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+                 "  --glimmer            explicitly select the Muse Glimmer runtime\n"
 #endif
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
@@ -4563,11 +4560,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < arity && i + 1 < argc; ++j) filtered.push_back(argv[++i]);
             }
             filtered.push_back(nullptr);
-#if defined(STRATA_HAVE_GLIMMER)
-            return strata::glimmer::run_cli((int) filtered.size() - 1, filtered.data());
-#else
             return strata_dispatch_muse((int) filtered.size() - 1, filtered.data());
-#endif
         }
         if (model_path) {
             strata::ModelFamily family = strata::ModelFamily::Unknown;

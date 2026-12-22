@@ -1,7 +1,9 @@
 #!/bin/sh
-# muse_parity.sh - greedy parity of the Muse-Glimmer engines.
-#
-# Two suites, picked with MUSE_CASES (default: all five groups, the gate a release runs).
+# Compare the current Muse path (strata) to its exactness oracle, its own explicit
+# dispatch, or an independently built baseline. Requires real model weights and GPU.
+# MUSE_BASE_BIN=/path/to/42bb7534/build adds candidate-vs-baseline checks. A path to
+# an executable is also accepted; it must implement the enhanced Muse CLI.
+# Select groups with MUSE_CASES="strict chunk tiers draft dispatch baseline".
 #
 # strict chunk tiers - the src/museglimmer serve engine (strata-muse) against the exactness path
 # (strata-muse-ref):
@@ -19,28 +21,21 @@
 # not fit); the reference has its own fixed layout. An engine that dies is reported with its stderr, never as an
 # empty result.
 #
-# kvs - greedy parity checks for the unified strata-glimmer engine (src/glimmer):
-#
-#   MUSE_MODEL=/path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
-#   MUSE_DRAFT=/path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
-#   MUSE_BIN=/path/to/engine/build ./muse_parity.sh
-#
-#   1) GLIMMER_KV_SPLIT=0 vs GLIMMER_KV_SPLIT=1 exact greedy parity across short,
-#      1025, 2057 (crossing sw_win=2048), and 4105 (crossing the 4096-cell physical
-#      ring selected at capacity=8192 and GLIMMER_PREFILL_CHUNK=256) prompts for
-#      fp16, q8_0, q5_0, and q4_0.
-#   2) fp16 vs q8_0 exact greedy parity at 1025 tokens.
-#
 # Requires a POSIX shell and python3 (on Windows, run under Git Bash or WSL).
 set -eu
 : "${MUSE_MODEL:?set MUSE_MODEL to the pack's GGUF}"
 MUSE_BIN=${MUSE_BIN:-$(dirname "$0")/../../build-muse-cuda}
 MUSE_KV=${MUSE_KV:-}
 MUSE_CHUNK=${MUSE_CHUNK:-256}
-# MUSE_CASES picks groups for iteration: "strict" (reference 1000/2048, the slow ones), "chunk" (2049/2100),
-# "tiers" (--tier-hot 44 and --kv q8), "draft" (primary plain vs DFlash), and "kvs"
-# (strata-glimmer KV-split and cross-KV). Default: all five.
-MUSE_CASES=${MUSE_CASES:-strict chunk tiers draft kvs}
+MUSE_CASES=${MUSE_CASES:-strict chunk tiers draft dispatch}
+# The old "kvs" lane belonged to the retired, separate runtime. Fail explicitly
+# rather than quietly skipping it or applying its GLIMMER_KV_SPLIT knobs to Muse.
+for case_name in $MUSE_CASES; do
+    case "$case_name" in
+        strict|chunk|tiers|draft|dispatch|baseline) ;;
+        *) echo "unknown MUSE_CASES entry: $case_name" >&2; exit 2 ;;
+    esac
+done
 wants() { case " $MUSE_CASES " in *" $1 "*) return 0 ;; esac; return 1; }
 IDS=${1:-}
 TMP=$(mktemp -d)
@@ -55,6 +50,13 @@ PY
     IDS=$TMP/ids
 fi
 
+exe_path() {
+    if [ -x "$1.exe" ]; then printf '%s\n' "$1.exe"
+    elif [ -x "$1" ] && [ ! -d "$1" ]; then printf '%s\n' "$1"
+    else echo "missing executable: $1" >&2; return 2
+    fi
+}
+CANDIDATE=$(exe_path "$MUSE_BIN/strata")
 # ---- strict chunk tiers: strata-muse against the strata-muse-ref exactness path ----
 # every run keeps its stderr and exit status. A present but empty `gen:` line is valid (EOS as the first draw).
 run_gen() {
@@ -68,15 +70,20 @@ run_gen() {
         sed 's/^/  /' "$TMP/$label.err" | tail -n 20 >&2
         return "$rc"
     fi
-    if ! grep -q '^gen:' "$TMP/$label.out"; then
-        echo "$label wrote no gen line; its stderr:" >&2
+    count=$(tr -d '\r' < "$TMP/$label.out" | awk '/^gen:/ { n++ } END { print n+0 }')
+    if [ "$count" -ne 1 ]; then
+        echo "$label wrote $count gen lines, expected exactly one; its stderr:" >&2
         sed 's/^/  /' "$TMP/$label.err" | tail -n 20 >&2
         return 1
     fi
-    sed -n 's/^gen://p' "$TMP/$label.out"
+    ids=$(tr -d '\r' < "$TMP/$label.out" | sed -n 's/^gen://p')
+    case "$ids" in
+        *[!0-9\ ]*) echo "$label wrote malformed token IDs" >&2; return 1 ;;
+    esac
+    printf '%s\n' "$ids"
 }
-eng() { label=$1; shift; run_gen "$MUSE_BIN/strata-muse" "$label" "$@" $MUSE_KV; }
-refgen() { label=$1; shift; run_gen "$MUSE_BIN/strata-muse-ref" "$label" "$@"; }
+eng() { label=$1; shift; run_gen "$CANDIDATE" "$label" "$@" $MUSE_KV; }
+refgen() { label=$1; shift; run_gen "$(exe_path "$MUSE_BIN/strata-muse-ref")" "$label" "$@"; }
 if wants strict; then
 for n in 1000 2048; do
     cut -d, -f1-$n "$IDS" > "$TMP/p"
@@ -116,70 +123,61 @@ accepted=$(sed -n 's/^dflash proposed=[0-9][0-9]* accepted=\([0-9][0-9]*\)$/\1/p
 echo "ok draft:$drafted accepted=$accepted"
 fi
 
-# ---- kvs: unified strata-glimmer KV-split and cross-KV parity ----
-if wants kvs; then
-EXE="$MUSE_BIN/strata-glimmer"
-[ -x "$EXE.exe" ] && EXE="$EXE.exe"
-
-IDS_SHORT="2,100,200,300,400,500,600,700,800,900,1000"
-python3 - "$TMP/ids_1025" "$TMP/ids_2057" "$TMP/ids_4105" <<'PY'
+# Dispatch parity uses the same single implementation by explicit and automatic routing.
+compare_ids() {
+    if [ "$2" != "$3" ]; then
+        python3 - "$1" "$2" "$3" <<'PYTHON'
 import sys
-pat = ["100", "200", "300", "400", "500", "600", "700", "800"]
-open(sys.argv[1], "w", encoding="utf-8").write("2," + ",".join(pat * 128))
-open(sys.argv[2], "w", encoding="utf-8").write("2," + ",".join(pat * 257))
-open(sys.argv[3], "w", encoding="utf-8").write("2," + ",".join(pat * 513))
-PY
-IDS_1025=$(cat "$TMP/ids_1025")
-IDS_2057=$(cat "$TMP/ids_2057")
-IDS_4105=$(cat "$TMP/ids_4105")
-
-run_ids() {
-    kv=$1
-    split=$2
-    ids=$3
-    set -- "$EXE" --model "$MUSE_MODEL"
-    if [ -n "${MUSE_DRAFT:-}" ]; then
-        set -- "$@" --draft "$MUSE_DRAFT"
-    fi
-    set -- "$@" --gpus 1 --kv "$kv" --capacity 8192 --temp 0.0 --max-tokens 64 --ids "$ids"
-
-    GLIMMER_PREFILL_CHUNK="$MUSE_CHUNK" GLIMMER_KV_SPLIT="$split" \
-        "$@" >"$TMP/out" 2>"$TMP/err" || {
-        rc=$?
-        echo "strata-glimmer failed (exit $rc) for kv=$kv split=$split; stderr:" >&2
-        tail -n 20 "$TMP/err" >&2
-        return "$rc"
-    }
-    out=$(sed -n 's/^ids: //p' "$TMP/out")
-    if [ -z "$out" ]; then
-        echo "strata-glimmer produced no ids line for kv=$kv split=$split; stderr:" >&2
-        tail -n 20 "$TMP/err" >&2
+label, a, b = sys.argv[1], sys.argv[2].split(), sys.argv[3].split()
+i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+left = a[i] if i < len(a) else "<end>"
+right = b[i] if i < len(b) else "<end>"
+print(f"MISMATCH {label}: first difference at index {i}: {left} vs {right}", file=sys.stderr)
+PYTHON
         return 1
     fi
-    printf '%s\n' "$out" | grep -Eq '^[0-9]+( [0-9]+)*$' || {
-        echo "strata-glimmer produced malformed ids line: $out" >&2
-        return 1
-    }
-    printf '%s' "$out"
+    printf 'ok %s\n' "$1"
 }
 
-for kv in fp16 q8_0 q5_0 q4_0; do
-    for name in short 1025 2057 4105; do
-        case "$name" in
-            short) ids="$IDS_SHORT" ;;
-            1025)  ids="$IDS_1025" ;;
-            2057)  ids="$IDS_2057" ;;
-            4105)  ids="$IDS_4105" ;;
-        esac
-        a=$(run_ids "$kv" 0 "$ids")
-        b=$(run_ids "$kv" 1 "$ids")
-        [ "$a" = "$b" ] || { echo "MISMATCH split kv=$kv $name"; exit 1; }
-        echo "ok split kv=$kv $name"
+if wants dispatch || wants baseline || [ -n "${MUSE_BASE_BIN:-}" ]; then
+    BASELINE=
+    if wants baseline || [ -n "${MUSE_BASE_BIN:-}" ]; then
+        : "${MUSE_BASE_BIN:?set MUSE_BASE_BIN to the enhanced baseline build or its executable}"
+        if [ -d "$MUSE_BASE_BIN" ]; then
+            BASELINE=$(exe_path "$MUSE_BASE_BIN/strata-muse")
+        else
+            BASELINE=$(exe_path "$MUSE_BASE_BIN")
+        fi
+        [ ! "$BASELINE" -ef "$CANDIDATE" ] || { echo "baseline and candidate are the same file" >&2; exit 2; }
+    fi
+    python3 - "$IDS" "$TMP" <<'PYTHON'
+from pathlib import Path
+import sys
+ids = Path(sys.argv[1]).read_text().replace(",", " ").split()
+if not ids:
+    raise SystemExit("prompt fixture has no token IDs")
+for count in (11, 1025, 2057, 4105):
+    Path(sys.argv[2], f"probe-{count}").write_text(",".join(ids[i % len(ids)] for i in range(count)))
+PYTHON
+    for len in 11 1025 2057 4105; do
+        for kv in fp16 q8; do
+            for draft in off on; do
+                set -- --ids-file "$TMP/probe-$len" --n 16 --ctx 8192 --chunk "$MUSE_CHUNK" --kv "$kv"
+                if [ "$draft" = on ]; then
+                    [ -n "${MUSE_DRAFT:-}" ] || continue
+                    set -- "$@" --dflash "$MUSE_DRAFT" --draft-tokens 4
+                fi
+                label="n=$len kv=$kv draft=$draft"
+                auto=$(run_gen "$CANDIDATE" probe-auto "$@")
+                if wants dispatch; then
+                    explicit=$(run_gen "$CANDIDATE" probe-explicit --glimmer "$@")
+                    compare_ids "explicit-vs-auto $label" "$explicit" "$auto"
+                fi
+                if [ -n "$BASELINE" ]; then
+                    base=$(run_gen "$BASELINE" probe-base "$@")
+                    compare_ids "baseline-vs-candidate $label" "$base" "$auto"
+                fi
+            done
+        done
     done
-done
-
-a=$(run_ids fp16 1 "$IDS_1025")
-b=$(run_ids q8_0 1 "$IDS_1025")
-[ "$a" = "$b" ] || { echo "MISMATCH fp16 vs q8_0 1025"; exit 1; }
-echo "ok fp16 vs q8_0 1025"
 fi

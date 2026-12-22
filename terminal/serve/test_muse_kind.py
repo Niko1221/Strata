@@ -112,7 +112,7 @@ class RefuseTest(unittest.TestCase):
 class UnifiedBinaryTest(unittest.TestCase):
     def test_image_protocol_follows_actual_dispatch(self):
         self.assertTrue(K.uses_muse_reader_cfg("/opt/strata", ["--model", "Muse.gguf"]))
-        self.assertFalse(K.uses_muse_reader_cfg("/opt/strata", ["--glimmer", "--model", "Muse.gguf"]))
+        self.assertTrue(K.uses_muse_reader_cfg("/opt/strata", ["--glimmer", "--model", "Muse.gguf"]))
         self.assertTrue(K.uses_muse_reader_cfg("/opt/strata-muse.exe", []))
         self.assertFalse(K.uses_muse_reader_cfg("C:/bin/strata-glimmer.exe", []))
 
@@ -129,6 +129,21 @@ class UnifiedBinaryTest(unittest.TestCase):
         self.assertEqual(resolve.call_args.args[0], "component:strata-engine")
         self.assertEqual(resolved["exe"], "/opt/bin/strata")
         self.assertTrue(K.uses_muse_reader_cfg(resolved["exe"], resolved["args"]))
+
+    def test_legacy_components_migrate_but_explicit_paths_do_not(self):
+        from serve import server
+        for old in (K.REFERENCE, "component:strata-glimmer",
+                    "component:strata-engine/strata-muse", "component:strata-engine/strata-glimmer"):
+            with self.subTest(old=old):
+                cfg = {"exe": old, "args": ["--model", "renamed.gguf"]}
+                server._autocorrect_shape_config(cfg)
+                self.assertEqual(cfg["arch"], K.ARCH)
+                self.assertEqual(cfg["exe"], K.UNIFIED_REFERENCE)
+                self.assertTrue(K.uses_muse_reader_cfg(cfg["exe"], cfg["args"]))
+        cfg = {"exe": "/opt/previous/strata-glimmer", "args": ["--model", "Muse-Glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual(cfg["exe"], "/opt/previous/strata-glimmer")
+        self.assertFalse(K.uses_muse_reader_cfg(cfg["exe"], cfg["args"]))
 
     def test_generic_strata_exe_is_kept_for_muse_models(self):
         # the unified strata binary runs Muse Glimmer in-process: arch is filled in, exe is not rewritten to a component

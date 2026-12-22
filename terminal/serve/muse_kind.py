@@ -24,6 +24,9 @@ ARCH = "muse-glimmer"
 EXE_PREFIX = "strata-muse"
 EXE_PREFIXES = ("strata-muse", "strata-glimmer")
 REFERENCE = "component:strata-muse"
+UNIFIED_REFERENCE = "component:strata-engine"
+_LEGACY_REFERENCES = frozenset({REFERENCE, "component:strata-glimmer",
+                                "component:strata-engine/strata-muse", "component:strata-engine/strata-glimmer"})
 #: the ids that end a reply: <|eot|> 200008 (the pack's tokenizer.ggml.eot_token_id) and <|end_of_text|> 200001 (eos; the engine stops on it itself)
 END_TEXTS = ("<|eot|>", "<|end_of_text|>")
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent)
@@ -118,7 +121,7 @@ def is_muse(cfg: dict | None) -> bool:
     if cfg.get("arch") in (ARCH, "muse_glimmer"):
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _named(_base(exe)) or (_unified(exe) and _has_flag(cfg.get("args"), "--glimmer"))
+    return exe in _LEGACY_REFERENCES or _named(_base(exe)) or (_unified(exe) and _has_flag(cfg.get("args"), "--glimmer"))
 
 
 def is_muse_exe(exe) -> bool:
@@ -140,7 +143,12 @@ def uses_muse_reader_cfg(exe, args=()) -> bool:
     """The image protocol the unified `strata` will dispatch to, not just the executable's name."""
     if uses_muse_reader(exe):
         return True
-    return _unified(exe) and not _has_flag(args, "--glimmer")
+    return _unified(exe)
+
+
+def unified_placeholder(exe) -> bool:
+    """Only empty and known old component references are migrated, never filesystem paths."""
+    return not exe or exe in _LEGACY_REFERENCES
 
 
 _MUSE_MODEL_RE = re.compile(r"muse[-_]glimmer(?:[-_.].*)?\.gguf$")
