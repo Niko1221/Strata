@@ -931,7 +931,7 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
 
 
 #: EXACT BY DEFAULT for the .strata builds (owner, 2026-12-07): the Control sets the engine's EXACT switches in the engine's environment (serve/qwen4_kind.with_exact_default_env) on the two cards where
-#: they were measured against the released engine: a matched Strix Halo (Radeon 8060S) and a discrete RDNA3 gfx1100 (RX 7900 XT / XTX / GRE).  EXACT = the same greedy answers and golden top-1 / KL
+#: they were measured against the released engine: a matched Strix Halo (Radeon 8060S) and a discrete RDNA3 gfx1100 (RX 7900 XT / XTX; RX 7900 GRE 16 GB mp=40 is excluded by rdna23_match_props, #10593).  EXACT = the same greedy answers and golden top-1 / KL
 #: inside the band as the switch off (see STRATA_HALO_Q4_EXACT / STRATA_RDNA23_EXACT in docs/SETTINGS.md); the engine itself stays opt-in for a bare command line.
 HALO_EXACT_ENV = {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"}
 RDNA23_EXACT_ENV = {"STRATA_RDNA23": "1", "STRATA_RDNA23_EXACT": "1"}
@@ -939,7 +939,7 @@ RDNA3_EXACT_ARCH = "gfx1100"      # gfx1101 / gfx1102 (RX 7800 / 7700 / 7600) an
 
 
 def exact_default_env(backend=None, *, env: dict | None = None, archs=None, components=None) -> dict[str, str]:
-    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a gfx1100,
+    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a supported gfx1100 (RX 7900 XT / XTX, excluding RX 7900 GRE #10593),
     {} everywhere else (CUDA, Metal, SYCL, gfx1101 / gfx1102 / gfx1201 / gfx1031, a mixed set of cards, a card the Control cannot read), and {} without an installed engine >= ENGINE_FEATURE_MIN["exact_defaults"].
     env is the environment the start already has (the process's and the config's): a name of the pair in it, whatever its value (STRATA_HALO_Q4=0 included), is the person's choice and the pair is left alone.
     Never raises."""
@@ -953,7 +953,7 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if all(a == STRIX_HALO_ARCH for a in detected):
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
-            return {} if any(k in have for k in RDNA23_EXACT_ENV) else dict(RDNA23_EXACT_ENV)
+            return {} if any(k in have for k in RDNA23_EXACT_ENV) or not _rdna3_exact_cards_ok() else dict(RDNA23_EXACT_ENV)
         return {}
     except Exception:                                        # noqa: BLE001
         return {}
@@ -1092,6 +1092,35 @@ def _strix_halo_cards_ok() -> bool:
         return bool(cards) and all(c.get("cus") in STRIX_HALO_CARD_CUS for c in cards)
     except Exception:                                        # noqa: BLE001
         return False
+
+
+def _rdna3_exact_cards_ok() -> bool:
+    """#10593: align Control's default STRATA_RDNA23 check with the engine's rdna23_match_props: RX 7900 GRE
+    (gfx1100, 80 CUs / mp=40, 16 GB VRAM) is refused by the engine, so do not claim/set EXACT default on it.
+    Returns True when card details cannot be read (so tests mocking only archs keep working)."""
+    try:
+        from strata_control import engine_component as ec
+        if _on_windows():
+            adapters = [a for a in ec.windows_display_adapters() if a.get("vendor") == "1002"]
+            for a in adapters:
+                name = str(a.get("name") or "").lower()
+                if "7900 gre" in name:
+                    return False
+            return True
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == RDNA3_EXACT_ARCH]
+        if not cards:
+            return True
+        for c in cards:
+            name = str(c.get("name") or "").lower()
+            cus = c.get("cus")
+            vram_gb = c.get("vram_gb")
+            if "7900 gre" in name or cus in (40, 80):
+                return False
+            if isinstance(vram_gb, (int, float)) and 0 < vram_gb < 18.0:
+                return False
+        return True
+    except Exception:                                        # noqa: BLE001
+        return True
 
 
 _HALO_ACTIVE_CACHE: dict = {}
