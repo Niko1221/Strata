@@ -77,6 +77,21 @@ int main() {
     CHECK(emu_contract.supports(OperationKind::moe, OptimizationTier::portable, Quality::bitwise, true));
     CHECK(!emu_contract.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
 
+    // Honest NVFP4 capabilities: sm_120 supports mxf4nvf4 W4A4 prefill; emulated and sm_100 do not.
+    CHECK(contract.supports_nvfp4_routed_decode());
+    CHECK(contract.supports_nvfp4_prefill_w4a8());
+    CHECK(contract.supports_nvfp4_prefill_w4a4());
+    CHECK(contract.profile.nvfp4.dense_prefill_w4a4_tc);
+    CHECK(!contract.profile.nvfp4.dense_decode);
+    CHECK(emu_contract.supports_nvfp4_routed_decode());
+    CHECK(emu_contract.supports_nvfp4_prefill_w4a8());
+    CHECK(!emu_contract.supports_nvfp4_prefill_w4a4());
+    const auto sm100_contract = strata::cuda_provider::to_provider_contract(
+        strata::cuda_provider::snapshot({Backend::cuda, 100, limits, false}, {false, 0}), "sm_100");
+    CHECK(sm100_contract.supports_nvfp4_routed_decode());
+    CHECK(sm100_contract.supports_nvfp4_prefill_w4a8());
+    CHECK(!sm100_contract.supports_nvfp4_prefill_w4a4());
+
     // Non-CUDA device rejected by CUDA adapter reports zero supported operations.
     const auto wrong = strata::cuda_provider::snapshot({Backend::hip, 1100, limits, false}, {});
     const auto wrong_contract = strata::cuda_provider::to_provider_contract(wrong, "gfx1100");

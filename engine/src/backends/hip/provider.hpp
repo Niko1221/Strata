@@ -210,6 +210,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         limits,
         d.integrated,
     };
+    const backends::Nvfp4Capabilities nvfp4{ready, is_gfx11_wmma(d.gcn_arch), false, false, false};
     return {
         caps,
         d.gcn_arch,
@@ -219,6 +220,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         d.shared_per_block,
         false,
         max_tier,
+        nvfp4,
     };
 }
 

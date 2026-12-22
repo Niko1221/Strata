@@ -55,6 +55,8 @@ inline constexpr ModelFamilyDescriptor kDescriptor{
     /*vocab_size=*/200058,
     /*default_max_context=*/32768,
     /*default_drafter=*/"dspark",
+    /*supports_nvfp4=*/true,
+    /*alt_container_format=*/{},
 };
 
 } // namespace strata::models::inkling2

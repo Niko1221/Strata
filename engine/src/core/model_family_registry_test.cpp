@@ -55,6 +55,8 @@ int main() {
     CHECK(q4->attention == AttentionKind::qsa_indexer);
     CHECK(q4->moe.num_experts == 256 && q4->moe.top_k == 8);
     CHECK(q4->has_ple_or_engram);
+    CHECK(q4->supports_nvfp4);
+    CHECK(q4->alt_container_format == "gguf-pack");
 
     const auto* nc = find_family(FamilyId::nemochonk_nano);
     CHECK(nc->recurrence == RecurrenceKind::gdp_p3);
@@ -77,6 +79,8 @@ int main() {
     CHECK(ink->recurrence == RecurrenceKind::short_conv_4tap);
     CHECK(ink->attention == AttentionKind::swa_rel_global);
     CHECK(ink->moe.num_layers == 24 && ink->virtual_visits == 48);
+    CHECK(ink->supports_nvfp4);
+    CHECK(!nc->supports_nvfp4 && !l32->supports_nvfp4 && !hy4->supports_nvfp4);
 
     std::printf("model_family_registry_test passed (%zu families)\n", families.size());
     return 0;

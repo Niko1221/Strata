@@ -48,6 +48,9 @@ int main() {
     CHECK(b70_c.profile.max_tier == OptimizationTier::device);
     CHECK(b70_c.supported_count() == kOperationCount);
     CHECK(b70_c.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
+    CHECK(b70_c.supports_nvfp4_routed_decode());
+    CHECK(b70_c.profile.nvfp4.dense_decode);
+    CHECK(!b70_c.supports_nvfp4_prefill_w4a8() && !b70_c.supports_nvfp4_prefill_w4a4());
 
     // Battlemage without Level Zero loader disables TLA while keeping ESIMD.
     DeviceSnapshot b70_no_ze = b70;

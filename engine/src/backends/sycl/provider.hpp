@@ -164,6 +164,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         limits,
         d.integrated || policy.family == DeviceFamily::igpu_xe2 || policy.family == DeviceFamily::igpu_legacy,
     };
+    const backends::Nvfp4Capabilities nvfp4{ready, false, false, ready, false};
     return {
         caps,
         d.target_name,
@@ -173,6 +174,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         d.slm_bytes,
         false,
         max_tier,
+        nvfp4,
     };
 }
 

@@ -11,11 +11,14 @@
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/memory/kv_format.hpp"
 #include "strata/memory/placement.hpp"
+#include "strata/models/types.hpp"
 #include "strata/operations/moe_block.hpp"
 #include "strata/operations/prefill.hpp"
 #include "strata/operations/prefill_schedule.hpp"
 #include "strata/operations/prepared_prefill.hpp"
 #include "strata/operations/selector.hpp"
+#include "strata/prefill/nvfp4_prefill_mode.hpp"
+#include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/scheduler/admission.hpp"
 
 #include <algorithm>
@@ -107,6 +110,38 @@ struct SchedulerConfig {
     bool unified_memory = false;
 };
 
+enum class Nvfp4DecodePath : std::uint8_t {
+    none = 0,
+    w4a8_dp4a = 1, // Lossless W4A8 sub-warp/DP4A (mxf4nvf4 MoE decode was falsified in PR #9314)
+};
+
+enum class Nvfp4PrefillPolicy : std::uint8_t {
+    none = 0,
+    w4a8 = 1,
+    w4a4 = 2,
+    fp16_reference = 3,
+};
+
+struct Nvfp4WeightConfig {
+    bool enabled = false;
+    int gate_up_type = -1;
+    int down_type = -1;
+    bool has_scale_tail = false;
+    bool has_input_scale = false;
+    bool input_scale_valid = true;
+    bool fp4_tc_available = false;
+    Nvfp4PrefillPolicy requested_prefill = Nvfp4PrefillPolicy::w4a8;
+};
+
+struct Nvfp4ExecutionPlan {
+    bool enabled = false;
+    Nvfp4DecodePath decode = Nvfp4DecodePath::none;
+    Nvfp4PrefillPolicy prefill = Nvfp4PrefillPolicy::none;
+    bool calibrated_w4a4 = false;
+    bool degraded_to_w4a8 = false;
+    bool requires_scale_tail = false;
+};
+
 enum class BuildError : std::uint8_t {
     ok = 0,
     invalid_contract,
@@ -118,6 +153,8 @@ enum class BuildError : std::uint8_t {
     budget_exhausted,
     invalid_moe_descriptor,
     verification_unavailable,
+    invalid_nvfp4_contract,
+    model_geometry_mismatch,
 };
 
 struct BuiltExecutionPlan {
@@ -129,6 +166,8 @@ struct BuiltExecutionPlan {
     EvidenceKind evidence = EvidenceKind::none;
     bool all_resident = false;
     int moe_max_active_groups = 0;
+    models::FamilyId family = models::FamilyId::unknown;
+    Nvfp4ExecutionPlan nvfp4{};
 };
 
 struct BuildResult {
@@ -160,6 +199,18 @@ public:
         return *this;
     }
 
+    EngineBuilder& with_model(const models::ModelFamilyDescriptor& model) noexcept {
+        model_ = model;
+        has_model_ = true;
+        return *this;
+    }
+
+    EngineBuilder& with_nvfp4(const Nvfp4WeightConfig& nvfp4) noexcept {
+        nvfp4_ = nvfp4;
+        has_nvfp4_ = true;
+        return *this;
+    }
+
     EngineBuilder& with_free_bytes(std::uint64_t free_bytes, std::uint64_t reserve_bytes = 0) noexcept {
         free_bytes_ = free_bytes;
         reserve_bytes_ = reserve_bytes;
@@ -180,6 +231,32 @@ public:
             if (!provider.supports(op, tier, contract.numerical.quality, all_resident)) return false;
         }
         return true;
+    }
+
+    static constexpr bool validate_nvfp4_against_provider(
+        const backends::ProviderContract& provider,
+        const Nvfp4WeightConfig& nvfp4) noexcept {
+        if (!nvfp4.enabled) return provider.consistent();
+        if (!provider.supports_nvfp4_routed_decode()) return false;
+        if (!nvfp4.input_scale_valid) return false;
+        constexpr int kNvfp4 = static_cast<int>(quant::Type::NVFP4);
+        if ((nvfp4.gate_up_type == kNvfp4 || nvfp4.down_type == kNvfp4) && !nvfp4.has_scale_tail) {
+            return false;
+        }
+        return true;
+    }
+
+    static constexpr bool provider_supports_calibrated_w4a4(
+        const backends::ProviderContract& provider,
+        const Nvfp4WeightConfig& nvfp4) noexcept {
+        constexpr int kNvfp4 = static_cast<int>(quant::Type::NVFP4);
+        return nvfp4.enabled &&
+               provider.supports_nvfp4_prefill_w4a4() &&
+               nvfp4.has_input_scale &&
+               nvfp4.input_scale_valid &&
+               nvfp4.has_scale_tail &&
+               nvfp4.gate_up_type == kNvfp4 &&
+               nvfp4.down_type == kNvfp4;
     }
 
     BuildResult build() const {
@@ -243,6 +320,74 @@ public:
             }
         }
 
+        if (has_model_) {
+            if (!model_.valid()) {
+                return {BuildError::model_geometry_mismatch, "invalid model family descriptor", {}};
+            }
+            if (has_moe_) {
+                const bool inter_ok = model_.moe.intermediate_dim == 0 ||
+                                      moe_.geometry.intermediate == model_.moe.intermediate_dim;
+                if (moe_.geometry.routes != model_.moe.top_k ||
+                    moe_.geometry.hidden != model_.moe.hidden_dim ||
+                    moe_.num_experts != model_.moe.num_experts ||
+                    !inter_ok) {
+                    return {BuildError::model_geometry_mismatch,
+                            "MoE geometry does not match model family descriptor", {}};
+                }
+            }
+        }
+
+        Nvfp4ExecutionPlan nvfp4_plan{};
+        if (has_nvfp4_ && nvfp4_.enabled) {
+            if (has_model_ && !model_.supports_nvfp4) {
+                return {BuildError::invalid_nvfp4_contract, "model family does not support NVFP4", {}};
+            }
+            if (!nvfp4_.input_scale_valid) {
+                return {BuildError::invalid_nvfp4_contract,
+                        "invalid non-finite or non-positive NVFP4 input_scale", {}};
+            }
+            constexpr int kNvfp4 = static_cast<int>(quant::Type::NVFP4);
+            if (nvfp4_.gate_up_type != kNvfp4 && nvfp4_.down_type != kNvfp4) {
+                return {BuildError::invalid_nvfp4_contract,
+                        "NVFP4 config requires at least one NVFP4 projection type", {}};
+            }
+            if (has_moe_ &&
+                (moe_.gate_up_type != nvfp4_.gate_up_type || moe_.down_type != nvfp4_.down_type)) {
+                return {BuildError::invalid_nvfp4_contract,
+                        "NVFP4 weight types do not match MoE block descriptor", {}};
+            }
+            if (!nvfp4_.has_scale_tail) {
+                return {BuildError::invalid_nvfp4_contract,
+                        "NVFP4 routed experts require 16-byte global scale tail", {}};
+            }
+
+            const bool sm120_family = config_.backend_caps.backend == Backend::cuda &&
+                                      (config_.reported_device_code == 120 || config_.reported_device_code == 121);
+            const bool pair_nvfp4 = nvfp4_.gate_up_type == kNvfp4 && nvfp4_.down_type == kNvfp4;
+            const bool can_w4a4 = sm120_family && nvfp4_.fp4_tc_available && pair_nvfp4;
+            const char* req_env = "w4a8";
+            if (nvfp4_.requested_prefill == Nvfp4PrefillPolicy::w4a4) {
+                req_env = "w4a4";
+            } else if (nvfp4_.requested_prefill == Nvfp4PrefillPolicy::fp16_reference) {
+                req_env = "fp16";
+            }
+            bool degraded = false;
+            const prefill::Nvfp4PrefillPath path = prefill::resolve_nvfp4_prefill_path(
+                req_env, can_w4a4, false, &degraded, nvfp4_.has_input_scale);
+            Nvfp4PrefillPolicy resolved_prefill = Nvfp4PrefillPolicy::w4a8;
+            if (path == prefill::Nvfp4PrefillPath::FusedW4A4) {
+                resolved_prefill = Nvfp4PrefillPolicy::w4a4;
+            } else if (path == prefill::Nvfp4PrefillPath::LegacyMmqOrF16) {
+                resolved_prefill = Nvfp4PrefillPolicy::fp16_reference;
+            }
+            nvfp4_plan.enabled = true;
+            nvfp4_plan.decode = Nvfp4DecodePath::w4a8_dp4a;
+            nvfp4_plan.prefill = resolved_prefill;
+            nvfp4_plan.calibrated_w4a4 = (resolved_prefill == Nvfp4PrefillPolicy::w4a4);
+            nvfp4_plan.degraded_to_w4a8 = degraded;
+            nvfp4_plan.requires_scale_tail = true;
+        }
+
         // Contract enforcement has already run above. Pass an unchecked
         // NumericalContract into the low-level plan_verification adapter, which
         // has no online reference scorer and checks geometry/alignment/slots only.
@@ -275,6 +420,8 @@ public:
         built.evidence = contract_.evidence_required;
         built.all_resident = all_resident;
         built.moe_max_active_groups = moe_groups;
+        built.family = has_model_ ? model_.id : models::FamilyId::unknown;
+        built.nvfp4 = nvfp4_plan;
         return {BuildError::ok, "", std::move(built)};
     }
 
@@ -282,11 +429,15 @@ private:
     ExecutionContract contract_{};
     SchedulerConfig config_{};
     operations::MoEBlockDesc moe_{};
+    models::ModelFamilyDescriptor model_{};
+    Nvfp4WeightConfig nvfp4_{};
     std::uint64_t free_bytes_ = 0;
     std::uint64_t reserve_bytes_ = 0;
     bool has_contract_ = false;
     bool has_config_ = false;
     bool has_moe_ = false;
+    bool has_model_ = false;
+    bool has_nvfp4_ = false;
 };
 
 } // namespace strata::execution

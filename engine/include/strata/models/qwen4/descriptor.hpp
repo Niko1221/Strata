@@ -9,6 +9,7 @@ namespace strata::models::qwen4 {
 
 inline constexpr std::string_view kPackDir = "q4_lite";
 inline constexpr std::string_view kCompatArchKey = "qwen4exp";
+inline constexpr std::string_view kGgufContainerFormat = "gguf-pack";
 
 inline constexpr int kNumAttentionHeads = 16;
 inline constexpr int kNumKvHeads = 2;
@@ -59,6 +60,8 @@ inline constexpr ModelFamilyDescriptor kDescriptor{
     /*vocab_size=*/248320,
     /*default_max_context=*/32768,
     /*default_drafter=*/"mtp",
+    /*supports_nvfp4=*/true,
+    /*alt_container_format=*/kGgufContainerFormat,
 };
 
 } // namespace strata::models::qwen4

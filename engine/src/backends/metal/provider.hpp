@@ -152,6 +152,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         limits,
         true, // Apple Silicon is always unified memory
     };
+    const backends::Nvfp4Capabilities nvfp4{false, false, false, false, false};
     return {
         caps,
         d.chip_name,
@@ -161,6 +162,7 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         d.threadgroup_memory_bytes,
         false,
         max_tier,
+        nvfp4,
     };
 }
 

@@ -54,6 +54,9 @@ int main() {
     CHECK(m4_c.profile.max_tier == OptimizationTier::family);
     CHECK(m4_c.supported_count() == kOperationCount);
     CHECK(m4_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, false));
+    CHECK(!m4_c.supports_nvfp4_routed_decode());
+    CHECK(!m4_c.supports_nvfp4_prefill_w4a8());
+    CHECK(!m4_c.supports_nvfp4_prefill_w4a4());
 
     // 128 GB M5 Max profile (>= kBigMacBytes respects 40% leave share and file-cache floor + 12 GB).
     const DeviceSnapshot m5{"apple-m5-max", 40, 128000000000ull, 96000000000ull, 37200000000ull, 32768, 1024, true, true, true};

@@ -1,4 +1,9 @@
 #include "strata/execution/engine_builder.hpp"
+#include "strata/models/model_family.hpp"
+#include "backends/cuda/provider.hpp"
+#include "backends/hip/provider.hpp"
+#include "backends/metal/provider.hpp"
+#include "backends/sycl/provider.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -207,6 +212,163 @@ int main() {
             cuda_provider, make_bitwise_contract(Backend::cuda, true), true, backends::OptimizationTier::family));
         CHECK(!EngineBuilder::validate_against_provider(
             cuda_provider, make_bitwise_contract(Backend::hip, true), true, backends::OptimizationTier::portable));
+    }
+
+    // Qwen4-35B-A3B NVFP4 planning & validation via EngineBuilder + ModelFamilyDescriptor + ProviderContract.
+    {
+        auto make_qwen4_nvfp4_moe = [](Backend backend, bool resident) {
+            operations::MoEBlockDesc moe{};
+            moe.rows = 16;
+            moe.geometry = operations::Geometry{8, 2048, 512};
+            moe.gate_up_type = static_cast<int>(quant::Type::NVFP4);
+            moe.down_type = static_cast<int>(quant::Type::NVFP4);
+            moe.num_experts = 256;
+            moe.shared = operations::SharedExpert{true, true, 8, 8, 8};
+            moe.all_resident = resident;
+            moe.contract = NumericalContract::stock(backend, resident);
+            return moe;
+        };
+
+        auto make_qwen4_cfg = [](Backend backend, int cc) {
+            auto cfg = make_valid_scheduler(backend, true);
+            cfg.reported_device_code = cc;
+            return cfg;
+        };
+
+        Nvfp4WeightConfig nv_w4a4{};
+        nv_w4a4.enabled = true;
+        nv_w4a4.gate_up_type = static_cast<int>(quant::Type::NVFP4);
+        nv_w4a4.down_type = static_cast<int>(quant::Type::NVFP4);
+        nv_w4a4.has_scale_tail = true;
+        nv_w4a4.has_input_scale = true;
+        nv_w4a4.input_scale_valid = true;
+        nv_w4a4.fp4_tc_available = true;
+        nv_w4a4.requested_prefill = Nvfp4PrefillPolicy::w4a4;
+
+        // sm_120 calibrated Qwen4 NVFP4: W4A8 decode + W4A4 prefill.
+        const auto res_120 = EngineBuilder{}
+                                 .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                 .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                 .with_model(models::qwen4::kDescriptor)
+                                 .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                 .with_nvfp4(nv_w4a4)
+                                 .build();
+        CHECK(res_120.ok());
+        CHECK(res_120.plan.family == models::FamilyId::qwen4_moe);
+        CHECK(res_120.plan.nvfp4.enabled);
+        CHECK(res_120.plan.nvfp4.decode == Nvfp4DecodePath::w4a8_dp4a);
+        CHECK(res_120.plan.nvfp4.prefill == Nvfp4PrefillPolicy::w4a4);
+        CHECK(res_120.plan.nvfp4.calibrated_w4a4);
+        CHECK(!res_120.plan.nvfp4.degraded_to_w4a8);
+        CHECK(res_120.plan.nvfp4.requires_scale_tail);
+
+        // sm_120 without <stem>.input_scale cleanly degrades W4A4 -> W4A8.
+        auto nv_no_iscale = nv_w4a4;
+        nv_no_iscale.has_input_scale = false;
+        const auto res_no_is = EngineBuilder{}
+                                   .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                   .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                   .with_model(models::qwen4::kDescriptor)
+                                   .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                   .with_nvfp4(nv_no_iscale)
+                                   .build();
+        CHECK(res_no_is.ok());
+        CHECK(res_no_is.plan.nvfp4.prefill == Nvfp4PrefillPolicy::w4a8);
+        CHECK(!res_no_is.plan.nvfp4.calibrated_w4a4);
+        CHECK(res_no_is.plan.nvfp4.degraded_to_w4a8);
+
+        // sm_100 (datacenter Blackwell lacks warp mxf4nvf4) cleanly degrades W4A4 -> W4A8.
+        const auto res_100 = EngineBuilder{}
+                                 .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                 .with_scheduler(make_qwen4_cfg(Backend::cuda, 100))
+                                 .with_model(models::qwen4::kDescriptor)
+                                 .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                 .with_nvfp4(nv_w4a4)
+                                 .build();
+        CHECK(res_100.ok());
+        CHECK(res_100.plan.nvfp4.prefill == Nvfp4PrefillPolicy::w4a8);
+        CHECK(!res_100.plan.nvfp4.calibrated_w4a4);
+        CHECK(res_100.plan.nvfp4.degraded_to_w4a8);
+
+        // Invalid non-finite/non-positive input_scale rejected.
+        auto nv_bad_is = nv_w4a4;
+        nv_bad_is.input_scale_valid = false;
+        const auto res_bad_is = EngineBuilder{}
+                                    .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                    .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                    .with_model(models::qwen4::kDescriptor)
+                                    .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                    .with_nvfp4(nv_bad_is)
+                                    .build();
+        CHECK(!res_bad_is && res_bad_is.error == BuildError::invalid_nvfp4_contract);
+
+        // Missing 16-byte global scale tail rejected.
+        auto nv_no_tail = nv_w4a4;
+        nv_no_tail.has_scale_tail = false;
+        const auto res_no_tail = EngineBuilder{}
+                                     .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                     .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                     .with_model(models::qwen4::kDescriptor)
+                                     .with_moe(make_qwen4_nvfp4_moe(Backend::cuda, true))
+                                     .with_nvfp4(nv_no_tail)
+                                     .build();
+        CHECK(!res_no_tail && res_no_tail.error == BuildError::invalid_nvfp4_contract);
+
+        // Flash-Next (hidden=2560) MoE geometry rejected against Qwen4 descriptor (hidden=2048).
+        auto bad_geo_moe = make_qwen4_nvfp4_moe(Backend::cuda, true);
+        bad_geo_moe.geometry.hidden = 2560;
+        const auto res_bad_geo = EngineBuilder{}
+                                     .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                     .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                     .with_model(models::qwen4::kDescriptor)
+                                     .with_moe(bad_geo_moe)
+                                     .with_nvfp4(nv_w4a4)
+                                     .build();
+        CHECK(!res_bad_geo && res_bad_geo.error == BuildError::model_geometry_mismatch);
+
+        // Non-NVFP4 family descriptor (ling32) rejected when NVFP4 enabled.
+        auto ling_moe = make_qwen4_nvfp4_moe(Backend::cuda, true);
+        ling_moe.geometry = operations::Geometry{8, 2560, 768};
+        ling_moe.num_experts = 512;
+        const auto res_ling = EngineBuilder{}
+                                  .with_contract(make_bitwise_contract(Backend::cuda, true))
+                                  .with_scheduler(make_qwen4_cfg(Backend::cuda, 120))
+                                  .with_model(models::ling32::kDescriptor)
+                                  .with_moe(ling_moe)
+                                  .with_nvfp4(nv_w4a4)
+                                  .build();
+        CHECK(!res_ling && res_ling.error == BuildError::invalid_nvfp4_contract);
+
+        // Cross-provider honest NVFP4 capability matrix.
+        const DeviceLimits cuda_lim{170, 48, 102400, 101376, 96ull << 20, 32ull << 30, 1024};
+        const auto c120 = cuda_provider::to_provider_contract(
+            cuda_provider::snapshot({Backend::cuda, 120, cuda_lim, false}, {false, 0}), "sm_120");
+        const auto c100 = cuda_provider::to_provider_contract(
+            cuda_provider::snapshot({Backend::cuda, 100, cuda_lim, false}, {false, 0}), "sm_100");
+        CHECK(EngineBuilder::validate_nvfp4_against_provider(c120, nv_w4a4));
+        CHECK(EngineBuilder::provider_supports_calibrated_w4a4(c120, nv_w4a4));
+        CHECK(EngineBuilder::validate_nvfp4_against_provider(c100, nv_w4a4));
+        CHECK(!EngineBuilder::provider_supports_calibrated_w4a4(c100, nv_w4a4));
+
+        constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+        const auto h1100 = hip_provider::to_provider_contract(
+            {"gfx1100", "AMD Radeon RX 7900 XTX", 96, 32, 24 * kGiB, false, true, 0x744c, 6, 1100});
+        const auto h1201 = hip_provider::to_provider_contract(
+            {"gfx1201", "AMD Radeon AI PRO R9700", 64, 32, 32 * kGiB, false, true, 0x7550, 7, 1201});
+        CHECK(EngineBuilder::validate_nvfp4_against_provider(h1100, nv_w4a4));
+        CHECK(h1100.supports_nvfp4_prefill_w4a8() && !h1100.supports_nvfp4_prefill_w4a4());
+        CHECK(EngineBuilder::validate_nvfp4_against_provider(h1201, nv_w4a4));
+        CHECK(!h1201.supports_nvfp4_prefill_w4a8() && !h1201.supports_nvfp4_prefill_w4a4());
+
+        const auto sycl_bmg = sycl_provider::to_provider_contract(
+            {"bmg-g21", 20, 16, 12 * kGiB, false, 65536, 1024, true});
+        CHECK(EngineBuilder::validate_nvfp4_against_provider(sycl_bmg, nv_w4a4));
+        CHECK(!sycl_bmg.supports_nvfp4_prefill_w4a8() && !sycl_bmg.supports_nvfp4_prefill_w4a4());
+
+        const auto metal_m4 = metal_provider::to_provider_contract(
+            {"apple-m4", 10, 32000000000ull, 24000000000ull, 0, 32768, 1024, true, true, true});
+        CHECK(!EngineBuilder::validate_nvfp4_against_provider(metal_m4, nv_w4a4));
+        CHECK(!metal_m4.supports_nvfp4_routed_decode());
     }
 
     std::printf("engine_builder_test passed\n");

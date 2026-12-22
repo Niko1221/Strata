@@ -103,6 +103,15 @@ struct OperationSupport {
     }
 };
 
+// Backend-neutral NVFP4 capability record (GGUF Type::NVFP4 = 40).
+struct Nvfp4Capabilities {
+    bool routed_decode_w4a8 = false;
+    bool routed_prefill_w4a8 = false;
+    bool routed_prefill_w4a4_tc = false; // sm_120/sm_121 non-emulated mxf4nvf4 only (not sm_100)
+    bool dense_decode = false;
+    bool dense_prefill_w4a4_tc = false;
+};
+
 // Backend-neutral device and policy snapshot.
 struct BackendProfile {
     execution::DeviceCapabilities device;
@@ -113,6 +122,7 @@ struct BackendProfile {
     std::size_t shared_per_block = 0;
     bool emulated = false;
     OptimizationTier max_tier = OptimizationTier::portable;
+    Nvfp4Capabilities nvfp4{};
 
     constexpr BackendKind backend() const noexcept { return device.backend; }
     constexpr bool unified_memory() const noexcept { return device.unified_memory; }
@@ -157,6 +167,19 @@ struct ProviderContract {
                             bool all_resident) const noexcept {
         if (tier > profile.max_tier) return false;
         return support_for(op).accepts(tier, quality, all_resident);
+    }
+
+    constexpr bool supports_nvfp4_routed_decode() const noexcept {
+        return consistent() && supports(OperationKind::moe) && profile.nvfp4.routed_decode_w4a8;
+    }
+
+    constexpr bool supports_nvfp4_prefill_w4a8() const noexcept {
+        return consistent() && supports(OperationKind::moe) && profile.nvfp4.routed_prefill_w4a8;
+    }
+
+    constexpr bool supports_nvfp4_prefill_w4a4() const noexcept {
+        return consistent() && supports(OperationKind::moe) &&
+               profile.nvfp4.routed_prefill_w4a4_tc && !profile.emulated;
     }
 
     constexpr std::size_t supported_count() const noexcept {

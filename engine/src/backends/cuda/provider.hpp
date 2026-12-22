@@ -200,7 +200,7 @@ struct CudaExecutionConfig {
     Tier ceiling;
 };
 
-enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0 };
+enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0, nvfp4_subwarp_m8 };
 struct RoutedCall {
     const operations::MoEBlockDesc& op;
     std::int64_t capacity, grid;
@@ -216,7 +216,8 @@ struct PreparedRoutedOp {
     bool claimed() const noexcept { return path != RoutedPath::legacy_passthrough; }
     bool direct() const noexcept {
         return (path == RoutedPath::fused_gu_m8 && threads == 512) ||
-               (path == RoutedPath::split_m0 && threads == 256);
+               (path == RoutedPath::split_m0 && threads == 256) ||
+               (path == RoutedPath::nvfp4_subwarp_m8 && threads == 256);
     }
 };
 
@@ -434,15 +435,21 @@ public:
     PreparedRoutedOp prepare_routed(const RoutedCall& call, int bench = -1) const noexcept {
         const auto& op = call.op;
         const auto& shape = op.geometry;
+        const bool is_kq = (op.gate_up_type == 12 && (op.down_type == 13 || op.down_type == 14)) ||
+                           (op.gate_up_type == 13 && op.down_type == 14);
+        const bool is_nvfp4 = op.gate_up_type == 40 && op.down_type == 40;
         if (legacy_routes_ || profile_.tuning == Tuning::unsupported ||
             !op.contract.accepts(profile_.device.backend, op.all_resident) ||
             op.contract.quality != execution::Quality::bitwise || op.contract.reference || !op.max_active_groups() ||
             !op.shared.valid() || shape.routes != 8 || shape.hidden != 2048 || shape.intermediate != 512 ||
             call.capacity != std::int64_t(op.rows) * shape.routes || (op.all_resident && !call.vram) ||
-            !((op.gate_up_type == 12 && (op.down_type == 13 || op.down_type == 14)) ||
-              (op.gate_up_type == 13 && op.down_type == 14))) return {};
+            (!is_kq && !is_nvfp4)) return {};
         const auto mode = predict_route(policy_, profile_.policy_code, call.capacity, call.grid, bench);
         if (!mode.supported) return {};
+        if (is_nvfp4) {
+            if (mode.gate != 8 || call.strided() || 256 > profile_.graph_threads) return {};
+            return {RoutedPath::nvfp4_subwarp_m8, 8, 8, 256, 40, 40, call.capacity, call.grid, false};
+        }
         RoutedPath path = RoutedPath::legacy_passthrough;
         if (mode.gate == 8) path = RoutedPath::fused_gu_m8;
         if (mode.gate == 0) path = RoutedPath::split_m0;
@@ -505,9 +512,14 @@ constexpr backends::OptimizationTier to_optimization_tier(Tier tier) noexcept {
 
 constexpr backends::BackendProfile to_backend_profile(const Profile& p,
                                                       std::string_view arch_name = {}) noexcept {
-    const auto max_tier = (p.tuning == Tuning::unsupported || p.emulated)
+    const bool ready = p.device.backend == execution::Backend::cuda &&
+                       p.tuning != Tuning::unsupported;
+    const auto max_tier = (!ready || p.emulated)
         ? backends::OptimizationTier::portable
         : backends::OptimizationTier::device;
+    const bool bw_mxf4 = ready && !p.emulated && (p.hardware_code == 120 || p.hardware_code == 121);
+    const bool sm80_plus = ready && p.hardware_code >= 80 && p.policy_code >= 80;
+    const backends::Nvfp4Capabilities nvfp4{ready, sm80_plus, bw_mxf4, false, bw_mxf4};
     return {
         p.device,
         arch_name,
@@ -517,6 +529,7 @@ constexpr backends::BackendProfile to_backend_profile(const Profile& p,
         p.shared_per_block,
         p.emulated,
         max_tier,
+        nvfp4,
     };
 }
 

@@ -46,6 +46,9 @@ int main() {
     CHECK(xtx_c.profile.max_tier == OptimizationTier::device);
     CHECK(xtx_c.supported_count() == kOperationCount);
     CHECK(xtx_c.supports(OperationKind::moe, OptimizationTier::device, Quality::bitwise, true));
+    CHECK(xtx_c.supports_nvfp4_routed_decode());
+    CHECK(xtx_c.supports_nvfp4_prefill_w4a8());
+    CHECK(!xtx_c.supports_nvfp4_prefill_w4a4());
 
     // RX 7900 XT: rdna23 eligible (still OFF by default), NOT xtx_q4.
     const DeviceSnapshot xt{"gfx1100", "AMD Radeon RX 7900 XT", 84, 32, 20 * kGiB, false, true, 0x744c, 6, 1100};
@@ -67,6 +70,9 @@ int main() {
     const DeviceSnapshot r9700{"gfx1201", "AMD Radeon AI PRO R9700", 64, 32, 32 * kGiB, false, true, 0x7550, 7, 1201};
     const auto r97_r = resolve_routing(r9700);
     CHECK(r97_r.family == ArchFamily::rdna4 && r97_r.wmma && r97_r.r9700_q4_eligible && r97_r.vmm_default_on);
+    const auto r97_c = to_provider_contract(r9700);
+    CHECK(r97_c.supports_nvfp4_routed_decode());
+    CHECK(!r97_c.supports_nvfp4_prefill_w4a8() && !r97_c.supports_nvfp4_prefill_w4a4());
     // RX 9070 XT (16 GiB) is NOT R9700 eligible.
     DeviceSnapshot rx9070xt = r9700;
     rx9070xt.memory_bytes = 16 * kGiB;

@@ -83,6 +83,8 @@ struct ModelFamilyDescriptor {
     int vocab_size = 0;
     int default_max_context = 0;
     std::string_view default_drafter{};
+    bool supports_nvfp4 = false;
+    std::string_view alt_container_format{};
 
     constexpr bool valid() const noexcept {
         return id != FamilyId::unknown && !arch_key.empty() && !display_name.empty() &&
