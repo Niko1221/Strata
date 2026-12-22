@@ -1,6 +1,8 @@
 // ncsy_cpu_moe_avx2.cpp - AVX2+FMA+F16C and scalar CPU expert kernels + async overlap thread pool.
-// Cleanroom implementation for NemoChonk .strata v3.1 expert codecs (S2_E8P, S3_K, S4_K, MXFP4, S2_K, S5_K, S6_K, S8_K).
+// Cleanroom implementation for NemoChonk .strata v3.1 (S2_E8P, S3_K, S4_K, MXFP4, S2_K, S5_K, S6_K, S8_K)
+// and GGUF GSQ-RCO (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q8_0) expert codecs.
 #include "ncsy_cpu_moe.hpp"
+#include "ncsy_iq_tables.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,10 @@ namespace ncsy {
 namespace {
 
 constexpr int C_S2K = 2, C_S3K = 3, C_S4K = 4, C_S5K = 5, C_S6K = 6, C_E8P = 7, C_S8K = 8, C_MXFP4 = 9;
+constexpr int C_GG_IQ1_M = 32, C_GG_IQ2_XXS = 33, C_GG_IQ2_XS = 34, C_GG_IQ2_S = 35;
+constexpr int C_GG_IQ3_XXS = 36, C_GG_IQ3_S = 37, C_GG_IQ4_XS = 38, C_GG_Q4_K = 39, C_GG_Q8_0 = 40;
+
+inline bool is_gguf_code(int code) { return code >= C_GG_IQ1_M && code <= C_GG_Q8_0; }
 
 inline int cpu_sb_bytes(int code) {
     switch (code) {
@@ -31,8 +37,27 @@ inline int cpu_sb_bytes(int code) {
         case C_S6K: return 198;
         case C_E8P: return 70;
         case C_S8K: return 262;
+        case C_GG_IQ1_M:   return 56;
+        case C_GG_IQ2_XXS: return 66;
+        case C_GG_IQ2_XS:  return 74;
+        case C_GG_IQ2_S:   return 82;
+        case C_GG_IQ3_XXS: return 98;
+        case C_GG_IQ3_S:   return 110;
+        case C_GG_IQ4_XS:  return 136;
+        case C_GG_Q4_K:    return 144;
+        case C_GG_Q8_0:    return 272;
         default: return 0;
     }
+}
+
+inline uint16_t rd_u16_le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t rd_u32_le(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
 }
 
 inline float fp16_to_f32_scalar(uint16_t h) {
@@ -59,8 +84,7 @@ inline float fp16_to_f32_scalar(uint16_t h) {
 }
 
 inline float ld_f16_le(const uint8_t* p) {
-    const uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-    return fp16_to_f32_scalar(u);
+    return fp16_to_f32_scalar(rd_u16_le(p));
 }
 
 inline void fwht128_scalar_1(float* s) {
@@ -119,6 +143,206 @@ inline float sb_dec_scalar(const CpuMoeTables& T, int code, const uint8_t* sb, i
     }
 }
 
+// Exact scalar dot product for one row of any GGUF GSQ-RCO codec (32..40), skipping zero 32-elem subblocks
+inline float gguf_row_dot_scalar(int code, const uint8_t* rowp, int K, const float* x, const uint8_t* nz32) {
+    const IqHostTables& ht = iq_host_tables();
+    const int nsb = K >> 8;
+    const size_t sbb = static_cast<size_t>(cpu_sb_bytes(code));
+    float acc = 0.f;
+    for (int sb_i = 0; sb_i < nsb; ++sb_i) {
+        const uint8_t* sb = rowp + static_cast<size_t>(sb_i) * sbb;
+        const float* xs = x + sb_i * 256;
+        if (code == C_GG_IQ1_M) {
+            const uint16_t s0 = rd_u16_le(sb + 48), s1 = rd_u16_le(sb + 50);
+            const uint16_t s2 = rd_u16_le(sb + 52), s3 = rd_u16_le(sb + 54);
+            const uint16_t db = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+            const float d = fp16_to_f32_scalar(db);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint16_t sw = (ib < 2) ? s0 : (ib < 4) ? s1 : (ib < 6) ? s2 : s3;
+                const int sh0 = 6 * (ib & 1);
+                const float dl0 = d * static_cast<float>(2 * ((sw >> sh0) & 7u) + 1);
+                const float dl1 = d * static_cast<float>(2 * ((sw >> (sh0 + 3)) & 7u) + 1);
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t hb = sb[32 + ib * 2 + (l >> 1)];
+                    const uint32_t idx = static_cast<uint32_t>(sb[ib * 4 + l]) |
+                                         ((l & 1) ? ((static_cast<uint32_t>(hb) << 4) & 0x700u)
+                                                  : ((static_cast<uint32_t>(hb) << 8) & 0x700u));
+                    const float delta = (hb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+                    const uint64_t gv = ht.iq1s_grid_s8[idx];
+                    const float dl = (l < 2) ? dl0 : dl1;
+                    float sub = 0.f;
+                    const float* xp = xs + ib * 32 + l * 8;
+                    for (int j = 0; j < 8; ++j)
+                        sub += (static_cast<float>(static_cast<int8_t>((gv >> (8 * j)) & 0xFFu)) + delta) * xp[j];
+                    acc += sub * dl;
+                }
+            }
+        } else if (code == C_GG_IQ2_XXS) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t* gidx = sb + 2 + ib * 8;
+                const uint32_t aux = rd_u32_le(gidx + 4);
+                const float dl = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+                float sub = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t gv = ht.iq2xxs_grid[gidx[l]];
+                    const uint8_t sg = ht.ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const float m = static_cast<float>((gv >> (8 * j)) & 0xFFu);
+                        sub += ((sg & (1u << j)) ? -m : m) * xp[j];
+                    }
+                }
+                acc += sub * dl;
+            }
+        } else if (code == C_GG_IQ2_XS) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t scb = sb[66 + ib];
+                const float dl0 = d * (0.5f + static_cast<float>(scb & 0x0Fu)) * 0.25f;
+                const float dl1 = d * (0.5f + static_cast<float>(scb >> 4)) * 0.25f;
+                float s0 = 0.f, s1 = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t qw = rd_u16_le(sb + 2 + (ib * 4 + l) * 2);
+                    const uint64_t gv = ht.iq2xs_grid[qw & 511u];
+                    const uint8_t sg = ht.ksigns_iq2xs[qw >> 9];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    float sub = 0.f;
+                    for (int j = 0; j < 8; ++j) {
+                        const float m = static_cast<float>((gv >> (8 * j)) & 0xFFu);
+                        sub += ((sg & (1u << j)) ? -m : m) * xp[j];
+                    }
+                    if (l < 2) s0 += sub; else s1 += sub;
+                }
+                acc += s0 * dl0 + s1 * dl1;
+            }
+        } else if (code == C_GG_IQ2_S) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t scb = sb[74 + ib];
+                const float dl0 = d * (0.5f + static_cast<float>(scb & 0x0Fu)) * 0.25f;
+                const float dl1 = d * (0.5f + static_cast<float>(scb >> 4)) * 0.25f;
+                const uint8_t hb = sb[66 + ib];
+                float s0 = 0.f, s1 = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                         ((static_cast<uint32_t>(hb) << (8 - 2 * l)) & 0x300u);
+                    const uint64_t gv = ht.iq2s_grid[idx];
+                    const uint8_t sg = sb[34 + ib * 4 + l];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    float sub = 0.f;
+                    for (int j = 0; j < 8; ++j) {
+                        const float m = static_cast<float>((gv >> (8 * j)) & 0xFFu);
+                        sub += ((sg & (1u << j)) ? -m : m) * xp[j];
+                    }
+                    if (l < 2) s0 += sub; else s1 += sub;
+                }
+                acc += s0 * dl0 + s1 * dl1;
+            }
+        } else if (code == C_GG_IQ3_XXS) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint32_t aux = rd_u32_le(sb + 66 + ib * 4);
+                const float dl = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+                float sub = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t sg = ht.ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                    const uint32_t g0 = ht.iq3xxs_grid[sb[2 + ib * 8 + l * 2 + 0]];
+                    const uint32_t g1 = ht.iq3xxs_grid[sb[2 + ib * 8 + l * 2 + 1]];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    for (int j = 0; j < 4; ++j) {
+                        const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                        const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                        sub += ((sg & (1u << j)) ? -m0 : m0) * xp[j];
+                        sub += ((sg & (1u << (j + 4))) ? -m1 : m1) * xp[j + 4];
+                    }
+                }
+                acc += sub * dl;
+            }
+        } else if (code == C_GG_IQ3_S) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t scb = sb[106 + (ib >> 1)];
+                const float dl = d * static_cast<float>(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0x0Fu)));
+                const uint8_t hb = sb[66 + ib];
+                float sub = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t i0 = static_cast<uint32_t>(sb[2 + ib * 8 + l * 2 + 0]) | ((static_cast<uint32_t>(hb) << (8 - 2 * l)) & 256u);
+                    const uint32_t i1 = static_cast<uint32_t>(sb[2 + ib * 8 + l * 2 + 1]) | ((static_cast<uint32_t>(hb) << (7 - 2 * l)) & 256u);
+                    const uint32_t g0 = ht.iq3s_grid[i0], g1 = ht.iq3s_grid[i1];
+                    const uint8_t sg = sb[74 + ib * 4 + l];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    for (int j = 0; j < 4; ++j) {
+                        const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                        const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                        sub += ((sg & (1u << j)) ? -m0 : m0) * xp[j];
+                        sub += ((sg & (1u << (j + 4))) ? -m1 : m1) * xp[j + 4];
+                    }
+                }
+                acc += sub * dl;
+            }
+        } else if (code == C_GG_IQ4_XS) {
+            const float d = ld_f16_le(sb);
+            const uint16_t sch = rd_u16_le(sb + 2);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t scl = sb[4 + (ib >> 1)];
+                const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 0x0Fu) | (((sch >> (2 * ib)) & 3u) << 4));
+                const float dl = d * static_cast<float>(ls - 32);
+                const uint8_t* qp = sb + 8 + ib * 16;
+                const float* xp = xs + ib * 32;
+                float sub = 0.f;
+                for (int j = 0; j < 16; ++j) {
+                    sub += static_cast<float>(ht.kvalues_iq4nl[qp[j] & 0x0Fu]) * xp[j];
+                    sub += static_cast<float>(ht.kvalues_iq4nl[qp[j] >> 4]) * xp[j + 16];
+                }
+                acc += sub * dl;
+            }
+        } else if (code == C_GG_Q4_K) {
+            const float d = ld_f16_le(sb);
+            const float dmin = ld_f16_le(sb + 2);
+            const uint8_t* sc12 = sb + 4;
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                uint8_t sc = 0, mn = 0;
+                if (ib < 4) { sc = sc12[ib] & 63u; mn = sc12[ib + 4] & 63u; }
+                else {
+                    sc = static_cast<uint8_t>((sc12[ib + 4] & 0x0Fu) | ((sc12[ib - 4] >> 6) << 4));
+                    mn = static_cast<uint8_t>((sc12[ib + 4] >> 4) | ((sc12[ib] >> 6) << 4));
+                }
+                const float dl = d * static_cast<float>(sc);
+                const float ml = dmin * static_cast<float>(mn);
+                const uint8_t* qp = sb + 16 + ((ib >> 1) << 5);
+                const float* xp = xs + ib * 32;
+                float sub = 0.f, xsum = 0.f;
+                if (ib & 1) {
+                    for (int j = 0; j < 32; ++j) { sub += static_cast<float>(qp[j] >> 4) * xp[j]; xsum += xp[j]; }
+                } else {
+                    for (int j = 0; j < 32; ++j) { sub += static_cast<float>(qp[j] & 0x0Fu) * xp[j]; xsum += xp[j]; }
+                }
+                acc += sub * dl - ml * xsum;
+            }
+        } else if (code == C_GG_Q8_0) {
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint8_t* blk = sb + ib * 34;
+                const float d = ld_f16_le(blk);
+                const float* xp = xs + ib * 32;
+                float sub = 0.f;
+                for (int j = 0; j < 32; ++j) sub += static_cast<float>(static_cast<int8_t>(blk[2 + j])) * xp[j];
+                acc += sub * d;
+            }
+        }
+    }
+    return acc;
+}
+
 inline void wait_backoff(unsigned& spins) {
     ++spins;
     if (spins < 256) NCSY_CPU_PAUSE();
@@ -129,11 +353,12 @@ inline void wait_backoff(unsigned& spins) {
 }  // namespace
 
 void CpuMoeTables::build(const uint8_t* e8p) {
-    std::memcpy(e8p_raw, e8p, 2048);
+    if (e8p) std::memcpy(e8p_raw, e8p, 2048);
+    else std::memset(e8p_raw, 0, 2048);
     for (int i = 0; i < 256; ++i) {
         div255[i] = static_cast<float>(static_cast<double>(i) / 255.0);
         for (int k = 0; k < 8; ++k) {
-            e8p_mag[i][k] = static_cast<float>(e8p[i * 8 + k]);
+            e8p_mag[i][k] = static_cast<float>(e8p_raw[i * 8 + k]);
             sign8[i][k] = ((i >> k) & 1) ? 0x80000000u : 0u;
             s3_hi[i][k] = ((i >> k) & 1) ? 4.0f : 0.0f;
         }
@@ -166,7 +391,15 @@ bool cpu_supports_avx2() {
 }
 
 void cpu_rows_dot_scalar(const CpuMoeTables& T, int code, const uint8_t* base, int rows, int K,
-                         int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8) {
+                         int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8,
+                         const uint8_t* nz32) {
+    if (is_gguf_code(code)) {
+        const size_t rowb = static_cast<size_t>(K >> 8) * static_cast<size_t>(cpu_sb_bytes(code));
+        for (int i = 0; i < nrows; ++i) {
+            out[i] = gguf_row_dot_scalar(code, base + static_cast<size_t>(r0 + i) * rowb, K, x, nz32);
+        }
+        return;
+    }
     for (int i = 0; i < nrows; ++i) {
         const int r = r0 + i;
         float acc = 0.f;
@@ -218,9 +451,376 @@ inline float hsum8(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+inline float fp16_f16c(uint16_t bits) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bits))));
+}
+
 inline float sb_scale_avx2(const CpuMoeTables& T, const uint8_t* sb, int j) {
-    const float D = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)(sb[0] | (sb[1] << 8)))));
-    return D * T.div255[sb[2 + j]];
+    return fp16_f16c(rd_u16_le(sb)) * T.div255[sb[2 + j]];
+}
+
+// Convert 8 unsigned bytes in a uint64_t to 8 floats and apply 8-bit sign mask via XOR
+inline __m256 u8x8_signed_f32_avx2(const CpuMoeTables& T, uint64_t u8, uint8_t sgn) {
+    const __m128i b8 = _mm_cvtsi64_si128(static_cast<long long>(u8));
+    const __m256 f8 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b8));
+    const __m256 sm = _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(T.sign8[sgn])));
+    return _mm256_xor_ps(f8, sm);
+}
+
+inline __m256 s8x8_f32_avx2(uint64_t s8) {
+    const __m128i b8 = _mm_cvtsi64_si128(static_cast<long long>(s8));
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8));
+}
+
+// AVX2+FMA+F16C GGUF IQ* / Q4_K / Q8_0 kernels (R=2 rows in parallel sharing activation loads + nz32 W2 sparsity!)
+template <int R>
+inline void rows_iq1m_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        uint16_t scw[R][4];
+        float dsup[R];
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 56;
+            scw[r][0] = rd_u16_le(sb + 48); scw[r][1] = rd_u16_le(sb + 50);
+            scw[r][2] = rd_u16_le(sb + 52); scw[r][3] = rd_u16_le(sb + 54);
+            const uint16_t db = static_cast<uint16_t>((scw[r][0] >> 12) | ((scw[r][1] >> 8) & 0x00F0u) |
+                                                      ((scw[r][2] >> 4) & 0x0F00u) | (scw[r][3] & 0xF000u));
+            dsup[r] = fp16_f16c(db) * 0.125f;
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            __m256 b0[R], b1[R];
+            for (int r = 0; r < R; ++r) { b0[r] = _mm256_setzero_ps(); b1[r] = _mm256_setzero_ps(); }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 56;
+                    const uint8_t hb = sb[32 + ib * 2 + (l >> 1)];
+                    const uint32_t idx = static_cast<uint32_t>(sb[ib * 4 + l]) |
+                                         ((l & 1) ? ((static_cast<uint32_t>(hb) << 4) & 0x700u)
+                                                  : ((static_cast<uint32_t>(hb) << 8) & 0x700u));
+                    const __m256 dv = _mm256_set1_ps((hb & ((l & 1) ? 0x80u : 0x08u)) ? -1.0f : 1.0f);
+                    const __m256 w = _mm256_add_ps(s8x8_f32_avx2(ht.iq1s_grid_s8x8[idx]), dv);
+                    if (l < 2) b0[r] = _mm256_fmadd_ps(w, xv, b0[r]);
+                    else b1[r] = _mm256_fmadd_ps(w, xv, b1[r]);
+                }
+            }
+            const int sh0 = 6 * (ib & 1);
+            for (int r = 0; r < R; ++r) {
+                const uint16_t sw = scw[r][ib >> 1];
+                const float dl0 = dsup[r] * static_cast<float>(2 * ((sw >> sh0) & 7u) + 1);
+                const float dl1 = dsup[r] * static_cast<float>(2 * ((sw >> (sh0 + 3)) & 7u) + 1);
+                acc[r] = _mm256_fmadd_ps(b0[r], _mm256_set1_ps(dl0), acc[r]);
+                acc[r] = _mm256_fmadd_ps(b1[r], _mm256_set1_ps(dl1), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq2xxs_r_avx2(const CpuMoeTables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 66)) * 0.25f;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            uint32_t aux[R];
+            const uint8_t* gidx[R];
+            __m256 b[R];
+            for (int r = 0; r < R; ++r) {
+                gidx[r] = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 66 + 2 + ib * 8;
+                aux[r] = rd_u32_le(gidx[r] + 4);
+                b[r] = _mm256_setzero_ps();
+            }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const __m256 w = u8x8_signed_f32_avx2(T, ht.iq2xxs_grid[gidx[r][l]], ht.ksigns_iq2xs[(aux[r] >> (7 * l)) & 127u]);
+                    b[r] = _mm256_fmadd_ps(w, xv, b[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const float dl = dsup[r] * (0.5f + static_cast<float>(aux[r] >> 28));
+                acc[r] = _mm256_fmadd_ps(b[r], _mm256_set1_ps(dl), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq2xs_r_avx2(const CpuMoeTables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 74)) * 0.25f;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            __m256 b0[R], b1[R];
+            for (int r = 0; r < R; ++r) { b0[r] = _mm256_setzero_ps(); b1[r] = _mm256_setzero_ps(); }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 74;
+                    const uint16_t qw = rd_u16_le(sb + 2 + (ib * 4 + l) * 2);
+                    const __m256 w = u8x8_signed_f32_avx2(T, ht.iq2xs_grid[qw & 511u], ht.ksigns_iq2xs[qw >> 9]);
+                    if (l < 2) b0[r] = _mm256_fmadd_ps(w, xv, b0[r]);
+                    else b1[r] = _mm256_fmadd_ps(w, xv, b1[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const uint8_t scb = rowp0[static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 74 + 66 + ib];
+                acc[r] = _mm256_fmadd_ps(b0[r], _mm256_set1_ps(dsup[r] * (0.5f + static_cast<float>(scb & 0x0Fu))), acc[r]);
+                acc[r] = _mm256_fmadd_ps(b1[r], _mm256_set1_ps(dsup[r] * (0.5f + static_cast<float>(scb >> 4))), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq2s_r_avx2(const CpuMoeTables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 82)) * 0.25f;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            __m256 b0[R], b1[R];
+            uint8_t hb[R];
+            for (int r = 0; r < R; ++r) {
+                b0[r] = _mm256_setzero_ps(); b1[r] = _mm256_setzero_ps();
+                hb[r] = rowp0[static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 82 + 66 + ib];
+            }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 82;
+                    const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                         ((static_cast<uint32_t>(hb[r]) << (8 - 2 * l)) & 0x300u);
+                    const __m256 w = u8x8_signed_f32_avx2(T, ht.iq2s_grid[idx], sb[34 + ib * 4 + l]);
+                    if (l < 2) b0[r] = _mm256_fmadd_ps(w, xv, b0[r]);
+                    else b1[r] = _mm256_fmadd_ps(w, xv, b1[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const uint8_t scb = rowp0[static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 82 + 74 + ib];
+                acc[r] = _mm256_fmadd_ps(b0[r], _mm256_set1_ps(dsup[r] * (0.5f + static_cast<float>(scb & 0x0Fu))), acc[r]);
+                acc[r] = _mm256_fmadd_ps(b1[r], _mm256_set1_ps(dsup[r] * (0.5f + static_cast<float>(scb >> 4))), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq3xxs_r_avx2(const CpuMoeTables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 98)) * 0.5f;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            uint32_t aux[R];
+            __m256 b[R];
+            for (int r = 0; r < R; ++r) {
+                aux[r] = rd_u32_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 98 + 66 + ib * 4);
+                b[r] = _mm256_setzero_ps();
+            }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 98;
+                    const uint64_t g8 = static_cast<uint64_t>(ht.iq3xxs_grid[sb[2 + ib * 8 + l * 2 + 0]]) |
+                                        (static_cast<uint64_t>(ht.iq3xxs_grid[sb[2 + ib * 8 + l * 2 + 1]]) << 32);
+                    const __m256 w = u8x8_signed_f32_avx2(T, g8, ht.ksigns_iq2xs[(aux[r] >> (7 * l)) & 127u]);
+                    b[r] = _mm256_fmadd_ps(w, xv, b[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const float dl = dsup[r] * (0.5f + static_cast<float>(aux[r] >> 28));
+                acc[r] = _mm256_fmadd_ps(b[r], _mm256_set1_ps(dl), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq3s_r_avx2(const CpuMoeTables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 110));
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            uint8_t hb[R];
+            __m256 b[R];
+            for (int r = 0; r < R; ++r) {
+                hb[r] = rowp0[static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 110 + 66 + ib];
+                b[r] = _mm256_setzero_ps();
+            }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 110;
+                    const uint32_t i0 = static_cast<uint32_t>(sb[2 + ib * 8 + l * 2 + 0]) | ((static_cast<uint32_t>(hb[r]) << (8 - 2 * l)) & 256u);
+                    const uint32_t i1 = static_cast<uint32_t>(sb[2 + ib * 8 + l * 2 + 1]) | ((static_cast<uint32_t>(hb[r]) << (7 - 2 * l)) & 256u);
+                    const uint64_t g8 = static_cast<uint64_t>(ht.iq3s_grid[i0]) | (static_cast<uint64_t>(ht.iq3s_grid[i1]) << 32);
+                    const __m256 w = u8x8_signed_f32_avx2(T, g8, sb[74 + ib * 4 + l]);
+                    b[r] = _mm256_fmadd_ps(w, xv, b[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const uint8_t scb = rowp0[static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 110 + 106 + (ib >> 1)];
+                const float dl = dsup[r] * static_cast<float>(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0x0Fu)));
+                acc[r] = _mm256_fmadd_ps(b[r], _mm256_set1_ps(dl), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_iq4xs_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iq_host_tables().kvalues_iq4nl));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        uint16_t sch[R];
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 136;
+            dsup[r] = fp16_f16c(rd_u16_le(sb));
+            sch[r] = rd_u16_le(sb + 2);
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            const float* xp = xs + ib * 32;
+            const __m256 x0 = _mm256_loadu_ps(xp + 0);
+            const __m256 x1 = _mm256_loadu_ps(xp + 8);
+            const __m256 x2 = _mm256_loadu_ps(xp + 16);
+            const __m256 x3 = _mm256_loadu_ps(xp + 24);
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 136;
+                const uint8_t scl = sb[4 + (ib >> 1)];
+                const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 0x0Fu) | (((sch[r] >> (2 * ib)) & 3u) << 4));
+                const float dl = dsup[r] * static_cast<float>(ls - 32);
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb + 8 + ib * 16));
+                const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m0f));
+                const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
+                __m256 b0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), x0);
+                __m256 b1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), x1);
+                b0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), x2, b0);
+                b1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), x3, b1);
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b0, b1), _mm256_set1_ps(dl), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_q4k_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R], dmin[R];
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 144;
+            dsup[r] = fp16_f16c(rd_u16_le(sb));
+            dmin[r] = fp16_f16c(rd_u16_le(sb + 2));
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            const float* xp = xs + ib * 32;
+            const __m256 x0 = _mm256_loadu_ps(xp + 0);
+            const __m256 x1 = _mm256_loadu_ps(xp + 8);
+            const __m256 x2 = _mm256_loadu_ps(xp + 16);
+            const __m256 x3 = _mm256_loadu_ps(xp + 24);
+            const __m256 xsum = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 144;
+                const uint8_t* sc12 = sb + 4;
+                uint8_t sc = 0, mn = 0;
+                if (ib < 4) { sc = sc12[ib] & 63u; mn = sc12[ib + 4] & 63u; }
+                else {
+                    sc = static_cast<uint8_t>((sc12[ib + 4] & 0x0Fu) | ((sc12[ib - 4] >> 6) << 4));
+                    mn = static_cast<uint8_t>((sc12[ib + 4] >> 4) | ((sc12[ib] >> 6) << 4));
+                }
+                const uint8_t* qp = sb + 16 + ((ib >> 1) << 5);
+                __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+                __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp + 16));
+                if (ib & 1) { r0 = _mm_and_si128(_mm_srli_epi16(r0, 4), m0f); r1 = _mm_and_si128(_mm_srli_epi16(r1, 4), m0f); }
+                else { r0 = _mm_and_si128(r0, m0f); r1 = _mm_and_si128(r1, m0f); }
+                __m256 b0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(r0)), x0);
+                __m256 b1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8))), x1);
+                b0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(r1)), x2, b0);
+                b1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(r1, 8))), x3, b1);
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b0, b1), _mm256_set1_ps(dsup[r] * static_cast<float>(sc)), acc[r]);
+                acc[r] = _mm256_fnmadd_ps(xsum, _mm256_set1_ps(dmin[r] * static_cast<float>(mn)), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
+template <int R>
+inline void rows_q80_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            const float* xp = xs + ib * 32;
+            const __m256 x0 = _mm256_loadu_ps(xp + 0);
+            const __m256 x1 = _mm256_loadu_ps(xp + 8);
+            const __m256 x2 = _mm256_loadu_ps(xp + 16);
+            const __m256 x3 = _mm256_loadu_ps(xp + 24);
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* blk = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 272 + ib * 34;
+                const float d = fp16_f16c(rd_u16_le(blk));
+                const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+                const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
+                __m256 b0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), x0);
+                __m256 b1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), x1);
+                b0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), x2, b0);
+                b1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), x3, b1);
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b0, b1), _mm256_set1_ps(d), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
 template <int R>
@@ -299,7 +899,6 @@ inline __m256 mx_blk32_avx2(const uint8_t* wp, const float* xs, __m128i lut, __m
     return _mm256_add_ps(a, b);
 }
 
-// Sparse MXFP4 W2 exploiting ReLU^2 sparsity: iterate ONLY over non-zero 8-element activation groups, 4 output rows at once!
 template <int R>
 inline void rows_mx_sparse_avx2(const CpuMoeTables& T, const uint8_t* w0, const uint8_t* sc0,
                                 size_t rb, size_t sb, const float* x, const int* nz8, int nnz8, float* out) {
@@ -318,7 +917,7 @@ inline void rows_mx_sparse_avx2(const CpuMoeTables& T, const uint8_t* w0, const 
             const __m128i raw = _mm_cvtsi32_si128((int)raw32);
             const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m0f));
             const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
-            const __m128i e0 = _mm_unpacklo_epi8(lo, hi);  // 8 signed int8 (2*E2M1)
+            const __m128i e0 = _mm_unpacklo_epi8(lo, hi);
             const __m256 wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(e0));
             const __m256 sc = _mm256_set1_ps(T.mx_half[sc0[(size_t)r * sb + soff]]);
             acc[r] = _mm256_fmadd_ps(_mm256_mul_ps(wf, sc), xv, acc[r]);
@@ -395,11 +994,55 @@ inline void post128_avx2_impl(float* h, bool do_relu2, bool do_fwht) {
 }  // namespace
 
 void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int rows, int K,
-                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8) {
+                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8,
+                       const uint8_t* nz32) {
+    if (is_gguf_code(code) && (K & 255) == 0) {
+        const int nsb = K >> 8;
+        const size_t rowb = static_cast<size_t>(nsb) * static_cast<size_t>(cpu_sb_bytes(code));
+        int i = 0;
+        switch (code) {
+            case C_GG_IQ1_M:
+                for (; i + 2 <= nrows; i += 2) rows_iq1m_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq1m_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ2_XXS:
+                for (; i + 2 <= nrows; i += 2) rows_iq2xxs_r_avx2<2>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq2xxs_r_avx2<1>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ2_XS:
+                for (; i + 2 <= nrows; i += 2) rows_iq2xs_r_avx2<2>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq2xs_r_avx2<1>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ2_S:
+                for (; i + 2 <= nrows; i += 2) rows_iq2s_r_avx2<2>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq2s_r_avx2<1>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ3_XXS:
+                for (; i + 2 <= nrows; i += 2) rows_iq3xxs_r_avx2<2>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq3xxs_r_avx2<1>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ3_S:
+                for (; i + 2 <= nrows; i += 2) rows_iq3s_r_avx2<2>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq3s_r_avx2<1>(T, base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_IQ4_XS:
+                for (; i + 2 <= nrows; i += 2) rows_iq4xs_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_iq4xs_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_Q4_K:
+                for (; i + 2 <= nrows; i += 2) rows_q4k_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_q4k_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            case C_GG_Q8_0:
+                for (; i + 2 <= nrows; i += 2) rows_q80_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                if (i < nrows) rows_q80_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+                return;
+            default: break;
+        }
+    }
     if (code == C_MXFP4 && (K & 63) == 0) {
         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
         const uint8_t* scb = base + (size_t)rows * rb;
-        // Exploit ReLU^2 sparsity when <65% of 8-element groups are active!
         if (nz8 && nnz8 >= 0 && nnz8 * 3 < (K >> 3) * 2) {
             int i = 0;
             for (; i + 4 <= nrows; i += 4)
@@ -430,7 +1073,7 @@ void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int
         if (i < nrows) rows_s3_r_avx2<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
         return;
     }
-    cpu_rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out, nz8, nnz8);
+    cpu_rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out, nz8, nnz8, nz32);
 }
 
 void cpu_fwht128_buf(float* x, int nblocks) {
@@ -444,8 +1087,9 @@ void cpu_post128_relu2_fwht(float* h, bool do_fwht) {
 #else
 
 void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int rows, int K,
-                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8) {
-    cpu_rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out, nz8, nnz8);
+                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8,
+                       const uint8_t* nz32) {
+    cpu_rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out, nz8, nnz8, nz32);
 }
 
 void cpu_fwht128_buf(float* x, int nblocks) {
@@ -477,11 +1121,11 @@ CpuMoePool::CpuMoePool(const uint8_t* e8p_table, int threads) {
     nthreads = std::max(1, std::min(32, threads));
     h_buf_.resize((size_t)MAX_JOBS * (size_t)W1_N);
     nz8_buf_.resize((size_t)MAX_JOBS * (size_t)(W1_N / 8));
+    nz32_buf_.resize((size_t)MAX_JOBS * (size_t)(W1_N / 32));
     for (int i = 0; i < MAX_JOBS; ++i) {
         p1_left_[i].store(0, std::memory_order_relaxed);
         nnz8_[i].store(-1, std::memory_order_relaxed);
     }
-    // Spawn nthreads workers (all work can execute concurrently while caller drives GPU!)
     for (int i = 0; i < nthreads; ++i) {
         workers_.emplace_back([this, i] { worker_loop(i); });
     }
@@ -505,11 +1149,10 @@ void CpuMoePool::run_item(int item) {
         const CpuMoeJob& job = jobs_[j];
         float* hm = h_buf_.data() + (size_t)j * W1_N + (size_t)b * P1_BLK;
         const float* x1 = job.rot1 ? job.x_rot : job.x_raw;
-        if (use_avx2) cpu_rows_dot_avx2(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1);
-        else cpu_rows_dot_scalar(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1);
+        if (use_avx2) cpu_rows_dot_avx2(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1, nullptr);
+        else cpu_rows_dot_scalar(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1, nullptr);
         cpu_post128_relu2_fwht(hm, job.rot2 != 0);
         if (p1_left_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            // Last W1 block of job j finished: build non-zero 8-group list for MXFP4 sparse W2!
             if (job.w2_code == C_MXFP4 && !job.rot2) {
                 const float* hj = h_buf_.data() + (size_t)j * W1_N;
                 int* dst = nz8_buf_.data() + (size_t)j * (W1_N / 8);
@@ -522,6 +1165,16 @@ void CpuMoePool::run_item(int item) {
                     }
                 }
                 nnz8_[j].store(cnt, std::memory_order_release);
+            } else if (is_gguf_code(job.w2_code) && !job.rot2) {
+                const float* hj = h_buf_.data() + (size_t)j * W1_N;
+                uint8_t* dst = nz32_buf_.data() + (size_t)j * (W1_N / 32);
+                for (int g = 0; g < W1_N / 32; ++g) {
+                    const float* p = hj + g * 32;
+                    uint8_t any = 0;
+                    for (int k = 0; k < 32; ++k) if (p[k] != 0.f) { any = 1; break; }
+                    dst[g] = any;
+                }
+                nnz8_[j].store(1, std::memory_order_release);
             } else {
                 nnz8_[j].store(-1, std::memory_order_release);
             }
@@ -531,20 +1184,23 @@ void CpuMoePool::run_item(int item) {
         const int p2 = item - p1_total_;
         const int j = p2 / P2_ITEMS;
         const int b = p2 % P2_ITEMS;
-        // Wait until job j's W1 phase completes (almost always already done since P1 precedes P2 in queue)
         unsigned sp = 0;
         while (p1_left_[j].load(std::memory_order_acquire) > 0) wait_backoff(sp);
-        // Also wait for nz8_buf_ publication if MXFP4 unrotated
         const CpuMoeJob& job = jobs_[j];
         const int* nz = nullptr;
         int nnz = -1;
+        const uint8_t* nz32 = nullptr;
         if (job.w2_code == C_MXFP4 && !job.rot2) {
             while ((nnz = nnz8_[j].load(std::memory_order_acquire)) < -1) wait_backoff(sp);
             nz = nz8_buf_.data() + (size_t)j * (W1_N / 8);
+        } else if (is_gguf_code(job.w2_code) && !job.rot2) {
+            while (nnz8_[j].load(std::memory_order_acquire) < -1) wait_backoff(sp);
+            nz32 = nz32_buf_.data() + (size_t)j * (W1_N / 32);
         }
         const float* hj = h_buf_.data() + (size_t)j * W1_N;
-        if (use_avx2) cpu_rows_dot_avx2(T, job.w2_code, job.slab + job.w2_off, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz);
-        else cpu_rows_dot_scalar(T, job.w2_code, job.slab + job.w2_off, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz);
+        const uint8_t* w2_base = job.w2_ptr ? job.w2_ptr : (job.slab + job.w2_off);
+        if (use_avx2) cpu_rows_dot_avx2(T, job.w2_code, w2_base, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz, nz32);
+        else cpu_rows_dot_scalar(T, job.w2_code, w2_base, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz, nz32);
     }
     done_items_.fetch_add(1, std::memory_order_release);
 }
@@ -560,7 +1216,6 @@ void CpuMoePool::drain_items() {
 void CpuMoePool::worker_loop(int) {
     uint32_t seen = 0;
     for (;;) {
-        // Brief spin before sleeping to eliminate OS wakeup jitter between consecutive layers (~100 us)
         unsigned sp = 0;
         while (wake_gen_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_relaxed)) {
             if (sp < 2000) { NCSY_CPU_PAUSE(); ++sp; }
