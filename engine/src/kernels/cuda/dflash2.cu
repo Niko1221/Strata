@@ -2867,7 +2867,7 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void topk_part_kernel(const float* logits_, int n, float* cval_, int32_t* cidx_) {
+__global__ void topk_part_kernel(const float* logits_, int n, int ld, float* cval_, int32_t* cidx_) {
     const float* DF2_PDL_RESTRICT logits = logits_;
     float* DF2_PDL_RESTRICT cval = cval_;
     int32_t* DF2_PDL_RESTRICT cidx = cidx_;
@@ -2882,7 +2882,7 @@ __global__ void topk_part_kernel(const float* logits_, int n, float* cval_, int3
     float my_v = -INFINITY;
     int my_i = 0x7fffffff;
     for (int i = tid; i < cs; i += 256) {
-        const float lv = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+        const float lv = (c0 + i < c1) ? logits[(size_t) row * ld + c0 + i] : -INFINITY;
         vals[i] = lv;
         if (better(lv, i, my_v, my_i)) { my_v = lv; my_i = i; }
     }
@@ -3854,11 +3854,12 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q8_tile");
 }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int ld) {
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
+    const int stride = ld > 0 ? ld : n;
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    launch_pdl(topk_part_kernel, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, cval, cidx);
+    launch_pdl(topk_part_kernel, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, stride, cval, cidx);
     check("topk_part");
     launch_pdl(topk_merge_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok);
     check("topk_merge");
