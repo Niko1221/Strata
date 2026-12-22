@@ -82,6 +82,7 @@ struct GpuMatrix {
     void*  d_repack = nullptr;      // Optional evictable GPU shadow tile (RepackR4Block) for lossless IQ* acceleration
     size_t repack_bytes = 0;
     int    repack_mode = -1;        // -1 = none, 0..5 = r4::RepackR4Mode
+    bool   volta_packed = false;    // reordered in place for volta_tc::project (sm_70); no other kernel may read d_ptr
 };
 
 struct GpuVec {

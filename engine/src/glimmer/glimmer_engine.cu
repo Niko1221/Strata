@@ -31,6 +31,7 @@
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
+#include "glimmer_volta_tc.hpp"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 
@@ -731,7 +732,7 @@ struct Fp8LtPlanCache {
     }
 };
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
+enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt, VoltaTile };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
 struct DeviceWorkspace {
@@ -1109,6 +1110,8 @@ struct GlimmerEngine::Impl {
     bool prof_rounds = false;
     bool tap_pinned = false;           // Auto-enabled on dual-GPU without P2P (zero user env vars!)
     bool enable_kv_flash_fp32 = false; // Auto-enabled on Turing/Volta/Pascal (sm < 8.0)
+    int host_pos0 = 0;      // host copy of d_pos for the prompt chunk that is running eagerly
+    int host_pos_T = 0;     // its length; 0 while no caller vouches for host_pos0
     bool enable_sm61_dp4a = false;     // Auto-enabled on Pascal (sm_61) / Volta (sm_70)
     int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; rest host-mapped
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
@@ -1338,7 +1341,7 @@ struct GlimmerEngine::Impl {
 
     bool will_use_q8_1_proj(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
                             bool is_batched_decode) const noexcept {
-        if (is_float_qtype(mat.qtype) || ((mat.n_in & 31) != 0)) return false;
+        if (is_float_qtype(mat.qtype) || ((mat.n_in & 31) != 0) || mat.volta_packed) return false;
         if (mat.nvfp4_prepacked) return T <= 7;
         if (will_use_nvfp4_lt(w, mat, T, is_batched_decode)) return false;
         if (will_use_mxfp8_lt(w, mat, T, is_batched_decode)) return false;
@@ -2327,12 +2330,13 @@ struct GlimmerEngine::Impl {
 
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
         repack_model_nvfp4_weights_blackwell();
+        repack_model_volta();
 
         // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
         {
             const int lm_dev = model.num_gpus - 1;
             if (plan.enable_bitplane_head &&
-                model.output_weight.d_ptr != nullptr &&
+                model.output_weight.d_ptr != nullptr && !model.output_weight.volta_packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
                 bphead::supports_qtype(model.output_weight.qtype) &&
                 bphead::is_beneficial_for_qtype(model.output_weight.qtype)) {
@@ -2539,6 +2543,59 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Load-Time Zero-Overhead Blackwell NVFP4 (qtype=40) Pre-Repack ----
+
+    // Volta (sm_70): reorder every quantized matrix in place for the FP16 tensor-core projection (glimmer_volta_tc.hpp).
+    void repack_model_volta() {
+        const char* env = std::getenv("GLIMMER_VOLTA_TC");
+        if (env != nullptr && std::atoi(env) == 0) return;
+        int dev = -1;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (ws[d].sm_major == 7 && ws[d].sm_minor == 0) { dev = d; break; }
+        }
+        if (dev < 0) return;
+        const double t0 = now_sec();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        if (!volta_tc::init()) {
+            std::fprintf(stderr, "[glimmer] volta_tc: init failed, using the INT8 path\n");
+            cudaSetDevice(0);
+            return;
+        }
+        int packed = 0, left = 0;
+        auto one = [&](GpuMatrix& m) {
+            if (m.d_ptr == nullptr || !m.owns_mem || m.device != dev || m.volta_packed || is_float_qtype(m.qtype)) return;
+            if (m.nvfp4_prepacked || m.nvfp4_scale != 1.0f || !volta_tc::supported(m.qtype, m.n_in, m.n_out)) {
+                std::fprintf(stderr, "[glimmer] volta_tc: not reordered: type %d, %d x %d\n", m.qtype, m.n_in, m.n_out);
+                ++left;
+                return;
+            }
+            if (!volta_tc::repack(m.qtype, m.d_ptr, m.n_in, m.n_out, ws[dev].stream)) {
+                throw std::runtime_error("volta_tc::repack failed qtype=" + std::to_string(m.qtype));
+            }
+            m.volta_packed = true;
+            ++packed;
+        };
+        for (auto& lw : model.layers) {
+            const bool stacked = lw.wkv.d_ptr != nullptr;
+            for (GpuMatrix* m : {&lw.wq, &lw.wk, &lw.wv, &lw.wkv, &lw.wgate, &lw.wo, &lw.wffn_gate, &lw.wffn_up, &lw.wffn_down}) one(*m);
+            if (stacked && lw.wkv.volta_packed) {   // views at multiples of 16 rows stay valid
+                if (!lw.wk.owns_mem) lw.wk.volta_packed = true;
+                if (!lw.wv.owns_mem) lw.wv.volta_packed = true;
+            }
+        }
+        const bool same_head = model.output_weight_draft.d_ptr == model.output_weight.d_ptr;
+        one(model.output_weight);
+        if (same_head) model.output_weight_draft.volta_packed = model.output_weight.volta_packed;
+        else one(model.output_weight_draft);
+        for (auto& dl : model.df_layers) {
+            for (GpuMatrix* m : {&dl.wq, &dl.wk, &dl.wv, &dl.wo, &dl.wffn_gate, &dl.wffn_up, &dl.wffn_down,
+                                 &dl.attn_conv_proj, &dl.ffn_conv_proj}) one(*m);
+        }
+        one(model.df_fc);
+        one(model.df_sel_hidden);
+        std::fprintf(stderr, "[glimmer] volta_tc: %d matrices reordered in place for FP16 tensor cores, %d left on the INT8 path (%.0f ms)\n",
+                     packed, left, (now_sec() - t0) * 1000.0);
+        cudaSetDevice(0);
+    }
 
     void repack_model_nvfp4_weights_blackwell() {
         if (!use_fp8_prefill) return;
@@ -2884,6 +2941,28 @@ struct GlimmerEngine::Impl {
         const int K = mat.n_in;
         const int N = mat.n_out;
         const int qt = mat.qtype;
+
+        if (mat.volta_packed && T > 64) {   // prompt chunks: rows unpacked to FP16 + cuBLAS GEMM
+            if (w.x_f16_fmt != ActBufFormat::Fp16) {
+                kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                w.x_f16_fmt = ActBufFormat::Fp16;
+                w.q8_1_valid = false;   // same buffer
+            }
+            if (volta_tc::project_gemm(w.cublas, qt, mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) return;
+            // no memory for the unpacked rows: the tiled kernel below takes any T
+        }
+        if (mat.volta_packed) {
+            // x_f32 is always filled here: the epilogues that write only Q8_1 check volta_packed of the matrix they feed.
+            if (w.x_f16_fmt != ActBufFormat::VoltaTile) {
+                volta_tc::tile_x(x_f32, w.x_f16, K, T, w.stream);
+                w.x_f16_fmt = ActBufFormat::VoltaTile;
+                w.q8_1_valid = false;   // same buffer
+            }
+            if (!volta_tc::project(qt, mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) {
+                throw std::runtime_error("volta_tc::project failed qtype=" + std::to_string(qt));
+            }
+            return;
+        }
 
         // 1. Float matrices: F32 (0), F16 (1), BF16 (30) — with safe pre-SM80 tiled widening for BF16!
         if (is_float_qtype(qt)) {
@@ -3442,6 +3521,7 @@ struct GlimmerEngine::Impl {
         }
         const bool can_fused_swiglu_gemv =
             (T >= 1 && T <= 3 &&
+             !lw.wffn_gate.volta_packed && !lw.wffn_up.volta_packed && !lw.wffn_down.volta_packed &&
              !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked &&
              !lw.wffn_down.nvfp4_prepacked &&
              !is_float_qtype(lw.wffn_gate.qtype) && !is_float_qtype(lw.wffn_up.qtype) &&
@@ -4054,6 +4134,25 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        // Volta prompt chunks: attention through cuBLAS FP16 tensor-core GEMMs (the FP32 kernels below take most of the prefill time there).
+        static const bool volta_attn = std::getenv("GLIMMER_VOLTA_ATTN") == nullptr || std::atoi(std::getenv("GLIMMER_VOLTA_ATTN")) != 0;
+        if (volta_attn && T > 64 && gqa16_std && w.sm_major == 7 && w.sm_minor == 0 && host_pos_T == T) {
+            const __half* ak = nullptr;
+            const __half* av = nullptr;
+            bool have = false;
+            if (lkv == KvMode::Fp16) {
+                ak = w.cache_k[l];
+                av = w.cache_v[l];
+                have = true;
+            } else if (lkv == KvMode::Q4_1 && kv_cap <= 0) {
+                have = volta_tc::stage_q4_1(w.cache_k8[l], w.cache_v8[l], host_pos0 + T, cfg.n_kv, &ak, &av, w.stream);
+            }
+            if (have && volta_tc::attention(w.cublas, w.q, ak, av, w.attn_out, host_pos0, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale,
+                                            w.stream)) {
+                return;
+            }
+        }
+
         switch (lkv) {
             case KvMode::Q8_0: {
                 if (w.sm_major >= 8 && T > 16 && gqa16_std) {
@@ -4437,6 +4536,7 @@ struct GlimmerEngine::Impl {
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
                 }
             } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
+                       !lw.wq.volta_packed && !lw.wkv.volta_packed && !lw.wgate.volta_packed &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                        !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
                        lw.wq.nvfp4_scale == 1.0f && lw.wkv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
@@ -4624,7 +4724,10 @@ struct GlimmerEngine::Impl {
                                            static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
         note_target_kv_write(pos0, T);
+        host_pos0 = pos0;
+        host_pos_T = T;
         forward_target_body(T, logit_mode, capture_taps);
+        host_pos_T = 0;
     }
 
     void forward_target(const int32_t* token_ids, int T, int pos0,
@@ -4700,7 +4803,10 @@ struct GlimmerEngine::Impl {
                 }
             }
         }
+        host_pos0 = pos0;   // only this eager call (T > 64 has no graph) may use the host position
+        host_pos_T = T;
         run_target();
+        host_pos_T = 0;
     }
 
     void ensure_kv_mapped(int needed_tokens) {
@@ -5123,6 +5229,7 @@ struct GlimmerEngine::Impl {
             const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
                                    !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0) &&
                                    !dl.wq.nvfp4_prepacked && !dl.wk.nvfp4_prepacked && !dl.wv.nvfp4_prepacked &&
+                                   !dl.wq.volta_packed && !dl.wk.volta_packed && !dl.wv.volta_packed &&
                                    !will_use_fp4_tc(w, dl.wq, M) && !will_use_fp4_tc(w, dl.wk, M) &&
                                    !will_use_fp4_tc(w, dl.wv, M);
             kernels::launch_dflash_conv_q8_1(
@@ -5205,6 +5312,7 @@ struct GlimmerEngine::Impl {
             const bool gu_quant = !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
                                   ((H & 31) == 0) &&
                                   !dl.wffn_gate.nvfp4_prepacked && !dl.wffn_up.nvfp4_prepacked &&
+                                  !dl.wffn_gate.volta_packed && !dl.wffn_up.volta_packed &&
                                   !will_use_fp4_tc(w, dl.wffn_gate, M) && !will_use_fp4_tc(w, dl.wffn_up, M);
             kernels::launch_dflash_conv_q8_1(
                 w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -5217,7 +5325,7 @@ struct GlimmerEngine::Impl {
             }
 
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
-                                  !dl.wffn_down.nvfp4_prepacked &&
+                                  !dl.wffn_down.nvfp4_prepacked && !dl.wffn_down.volta_packed &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
             if (ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor) && allow_tc16(w) &&
                 gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
@@ -5272,6 +5380,7 @@ struct GlimmerEngine::Impl {
                                            : model.df_layers[l + 1].attn_norm.d_ptr;
             const int norm_start = last_df ? 1 : 0;
             const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+                               !model.output_weight_draft.volta_packed &&
                                !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -5287,7 +5396,8 @@ struct GlimmerEngine::Impl {
         // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
         // else full LM head projection + fused logit epilogue topk16.
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
-                                 !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
+                                 !model.output_weight_draft.volta_packed &&
+                               !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
         if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
               bp_head.draft_topk16_fast(w.df_norm, reuse_lm_q8 ? w.q8_1 : nullptr, 15,
                                         dc.logit_scale, dc.logit_softcap,
@@ -5583,6 +5693,7 @@ struct GlimmerEngine::Impl {
                     kv_buf = w.attn_out;
                 }
             } else if (kv_stacked && B >= 1 && B <= 3 &&
+                !lw.wq.volta_packed && !lw.wkv.volta_packed && !lw.wgate.volta_packed &&
                 !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                 !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
                 lw.wq.nvfp4_scale == 1.0f && lw.wkv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
