@@ -98,6 +98,22 @@ cache_paths = [
 ]
 
 [[validators]]
+id = "low-vram-wddm-budget"
+track_id = "strata-engine"
+claim = "Baseline 18.6 GiB expert pack with 3.2 GiB fixed dense/KV budget satisfies 8/16/24 GB Windows WDDM and 32 GB Linux residency floors."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate expert residency across 8/16/24 GB Windows WDDM and 32 GB Linux GPU profiles"
+command = "python3 tools/validators/low_vram_wddm_budget.py --pack-gib 18.6 --fixed-gib 3.2 --delta-mib 0"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/low_vram_wddm_budget.py"]
+
+[[validators]]
 id = "msvc-wddm-portability-engine"
 track_id = "strata-engine"
 claim = "Full engine source tree audit for MSVC/WDDM/CUDA portability findings (explicit because platform-specific Metal/HIP files have baseline hits)."
