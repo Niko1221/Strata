@@ -1,4 +1,4 @@
-"""Train & export DSV4.1 DSE1 N-gram + mHC-Q8 (MGEC0001) Top-2 Error Corrector with Dual-Tokenizer Alignment.
+r"""Train & export DSV4.1 DSE1 N-gram + mHC-Q8 (MGEC0001) Top-2 Error Corrector with Dual-Tokenizer Alignment.
 
 Aligns Muse-Glimmer 1.5 30B (262,144 vocab) and DeepSeek-V4.1-Flash-1214 (129,280 vocab + engram.bin ctok):
   1. Decodes causal Muse token suffix -> encodes with DSV4.1 tokenizer -> compresses via engram.bin `token_map`
@@ -126,22 +126,19 @@ def export_mgec_gguf(
     w.add_tensor("mhc_engram.b2", np.ascontiguousarray(b2, dtype=np.float32))
     w.add_tensor(
         "mhc_engram.mhc_w",
-        np.frombuffer(mhc_w_q8, dtype=np.uint8),
-        raw_shape=(20, n_embd),
+        np.frombuffer(mhc_w_q8, dtype=np.uint8).reshape(20, (n_embd // K_Q8_BLOCK) * 34),
         raw_dtype=gguf.GGMLQuantizationType.Q8_0,
     )
     w.add_tensor("mhc_engram.mhc_b", np.ascontiguousarray(mhc_b, dtype=np.float32))
     w.add_tensor(
         "mhc_engram.w1",
-        np.frombuffer(w1_q8, dtype=np.uint8),
-        raw_shape=(K_ORDERS, rank, K_ORDER_DIM),
+        np.frombuffer(w1_q8, dtype=np.uint8).reshape(K_ORDERS, rank, (K_ORDER_DIM // K_Q8_BLOCK) * 34),
         raw_dtype=gguf.GGMLQuantizationType.Q8_0,
     )
     w.add_tensor("mhc_engram.b1", np.ascontiguousarray(b1, dtype=np.float32))
     w.add_tensor(
         "mhc_engram.w2",
-        np.frombuffer(w2_q8, dtype=np.uint8),
-        raw_shape=(K_ORDERS, n_embd, rank),
+        np.frombuffer(w2_q8, dtype=np.uint8).reshape(K_ORDERS, n_embd, (rank // K_Q8_BLOCK) * 34),
         raw_dtype=gguf.GGMLQuantizationType.Q8_0,
     )
     if q4d4_map_path is not None and q4d4_map_path.is_file():

@@ -68,11 +68,16 @@
   - `check_no_ggml.py`: 今回の変更対象ファイル（`engine/src/muse_glimmer/*`, `tools/ds4_to_qwen4_engram/*`, `tools/evolution/*`, `terminal/strata_cli/*`, `app/host/server/*`）は **0 hits**。
 - `Q4D4 v2` 両トークナイザ整合マップ生成:
   - 出力: `D:\Strata-Distill\muse_to_ds4_q4d4.bin`（11.17 MB, 16.1s, `Q4D4_EXIT=0`, O(1) Fast-path 率 **97.7%**）。
-- 両トークナイザ整合 `Aligned-DSV41-mHC-Q8` 学習（RTX 5060 Ti / GPU 1）:
+- 両トークナイザ整合 `Aligned-DSV41-mHC-Q8` 学習＆単一 GGUF v3 出力完了（RTX 5060 Ti / GPU 1, `TRAIN_ALIGNED_EXIT=0`, `CONVERT_EXIT=0`）:
   - Baseline CMoE Top-2: `Val CE=3.8197 (PPL=45.592) KL=0.8737`（整合カバレッジ tr=96.2% / va=96.5%）。
-  - Step 10/15 時点: `w0=0.965, wo=[0.206, 0.203, 0.194]`, **`Val KL=0.8716 (dKL=-0.0020) *BEST*`**（12/15 進行中、[dsv41_mhc_q8_aligned_train.log](file:///C:/Strata/Dev/tmp/dsv41_mhc_q8_aligned_train.log)）。
-- CMoE Top-2 GGUF ベイク:
-  - `C:\Strata\Dev\tmp\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf` へストリーミングベイク進行中（69%, [bake_cmoe_top2_v4.log](file:///C:/Strata/Dev/tmp/bake_cmoe_top2_v4.log)）。
+  - Best Step 10/15: `w0=0.965, wo=[0.206, 0.203, 0.194]`, **`Val KL=0.8716 (dKL=-0.0020) *BEST*`**（15/15 完走 878.2s）。
+  - 単一 GGUF 出力: `D:\Strata-Distill\Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf`（**12.75 MB**, 8 テンソル: `mhc_engram.*` Q8_0/F32 + `mhc_engram.q4d4_map` 11.17 MB 同梱）。
+- NTFS 圧縮解除＆CMoE Top-2 単体 GGUF 非圧縮ベイク完了（`BAKE_UNCOMP_EXIT=0`, 312.2s）:
+  - `C:\Strata\Dev\tmp`, `D:\Strata-Distill`, `D:\Strata-Baked` の NTFS `Compressed` 属性を `compact /u` で解除し、12.5 GB 付近の `Errno 28` を解消。
+  - 出力: `D:\Strata-Baked\Muse-Glimmer-1.5-30B-CMoE-Top2-Q4_K.gguf`（14.9 GB, `expert_used_count=2`, `sha256=b7630907d82f58cf24bc743d00402036e3d80afde1c34ea5be51bb8c109a1efb`、1.06 GB/s 読み戻し検証済み）。
+- 3 アーム A/B/C 実機ベンチマーク（[bench_muse_abc.py](file:///C:/Strata/Dev/Strata/tools/evolution/bench_muse_abc.py)）:
+  - 全アームで DSV4.1-Flash-1214 N-gram 層（`STRATA_MUSE_DSE1_2GRAM=1`, `STRATA_MUSE_NGRAM_OVERLAP=1`, `DeepSeek-V4.1-Flash-1214-...-00003-of-00007.gguf`）を使用。
+  - Arm A（HF アップ済み MoE4）vs Arm B（ベイク済み CMoE Top-2）vs Arm C（ベイク済み CMoE Top-2 + `--engram-corr Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf`）を実行中（[bench_muse_abc.log](file:///C:/Strata/Dev/tmp/bench_muse_abc.log)）。
 
 ## 4. 残留リスク・推奨次アクション
 
