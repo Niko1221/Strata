@@ -109,6 +109,30 @@ class TheConfigsOwnPack(Base):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertNotIn("--draft-tap", cfg["args"], "the default tap (the pinned packs' layer output) adds no flag")
 
+    def test_qwen4_saved_flags_do_not_shadow_the_configs_pack(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input"})
+        cfg["args"] += ["--draft", "dflash2", "--draft-model", "old.pack"]
+        self.assertEqual(self.apply(cfg).drafter, "dflash2")
+        self.assertEqual(cfg["args"].count("--draft-model"), 1)
+        self.assertEqual(self.flag(cfg["args"], "--draft-model"), str(path))
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "block-input")
+
+    def test_qwen4_user_draft_model_still_overrides_saved_flags(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", draft_model="config.pack", user_args=["--draft-model", str(path)])
+        cfg["args"] += ["--draft", "dflash2", "--draft-model", "old.pack"]
+        self.assertEqual(self.apply(cfg).drafter, "dflash2")
+        self.assertEqual(cfg["args"].count("--draft-model"), 1)
+        self.assertEqual(self.flag(cfg["args"], "--draft-model"), str(path))
+
+    def test_qwen4_missing_config_pack_does_not_reuse_a_saved_pack(self):
+        cfg = self.cfg(drafting="dflash2", draft_model=str(self.root / "missing.pack"))
+        cfg["args"] += ["--draft", "dflash2", "--draft-model", str(self.pack())]
+        decision = self.apply(cfg)
+        self.assertEqual((decision.drafter, decision.note), ("mtp", drafting.NOT_DOWNLOADED))
+        self.assertNotIn("--draft-model", cfg["args"])
+
     def test_auto_also_takes_the_configs_pack(self):
         path = self.pack()
         cfg = self.cfg(draft_model=str(path))                      # no "drafting": Auto
@@ -198,7 +222,8 @@ class ThePinnedFlowIsUnchanged(Base):
     def put_stock(self):
         (self.data / "dflash2" / drafting.PACK_NAME).write_bytes(b"s" * (2 << 20))
 
-    def test_a_config_without_the_keys_gets_the_pinned_flags_byte_for_byte(self):
+    @mock.patch.object(drafting, "computer_language_signals", return_value={"ui": ["en"], "region": [], "keyboards": []})
+    def test_a_config_without_the_keys_gets_the_pinned_flags_byte_for_byte(self, _signals):
         self.put_stock()
         cfg = self.cfg(V31, drafting="dflash2")
         decision = self.apply(cfg, archs=("sm_70",))
