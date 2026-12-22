@@ -2179,11 +2179,13 @@ void Verifier::cyc_select(int visit) {
     std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
     std::memcpy(out.launched, launched_, sizeof launched_);
     std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    out.bp_solo = bp_state_.solo;
     const CycGraphs& in = cyc_graphs_[(size_t) visit];
     std::memcpy(exec_, in.exec, sizeof exec_);
     std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
     std::memcpy(launched_, in.launched, sizeof launched_);
     std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    bp_state_.solo = in.bp_solo;
     cyc_loaded_ = visit;
 }
 
@@ -2201,10 +2203,12 @@ void Verifier::select_loop_bypass(bool bypass) {
         std::memcpy(tmp.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(tmp.launched, launched_, sizeof launched_);
         std::memcpy(tmp.launched_nr, launched_nr_, sizeof launched_nr_);
+        tmp.bp_solo = bp_state_.solo;
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        bp_state_.solo = bypass_graphs_.bp_solo;
         bypass_graphs_ = tmp;
     } else if (bypass) {
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
@@ -2213,27 +2217,32 @@ void Verifier::select_loop_bypass(bool bypass) {
             std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
             std::memcpy(out.launched, launched_, sizeof launched_);
             std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+            out.bp_solo = bp_state_.solo;
         }
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        bp_state_.solo = bypass_graphs_.bp_solo;
     } else {
         std::memcpy(bypass_graphs_.exec, exec_, sizeof exec_);
         std::memcpy(bypass_graphs_.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(bypass_graphs_.launched, launched_, sizeof launched_);
         std::memcpy(bypass_graphs_.launched_nr, launched_nr_, sizeof launched_nr_);
+        bypass_graphs_.bp_solo = bp_state_.solo;
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             const CycGraphs& in = cyc_graphs_[(size_t) cyc_loaded_];
             std::memcpy(exec_, in.exec, sizeof exec_);
             std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
             std::memcpy(launched_, in.launched, sizeof launched_);
             std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+            bp_state_.solo = in.bp_solo;
         } else {
             std::memset(exec_, 0, sizeof exec_);
             std::memset(exec_nr_, 0, sizeof exec_nr_);
             std::memset(launched_, 0, sizeof launched_);
             std::memset(launched_nr_, 0, sizeof launched_nr_);
+            bp_state_.solo.clear_all();
         }
     }
     std::swap(commit_exec_, bypass_commit_exec_);
@@ -5878,7 +5887,7 @@ void Verifier::invalidate_solo_graphs() {
             launched_tree_[s][t] = launched_tree_nr_[s][t] = false;
         }
     }
-    bitplane_logits_materialized_ = false;
+    bp_state_.clear_solo_all();
     solo_layer_ar_captured_ = false;
     solo_layer_ar_active_ = false;
     solo_layer_ar_mask_ = 0;
@@ -6138,6 +6147,7 @@ bool Verifier::capture(int T, std::string& err) {
                 }
             launched_[1][t] = launched_nr_[1][t] = false;
         }
+        bp_state_.clear_solo_sel(1);
         split_topk_at_ = 0;
         sel_long_ = 0;
         capture_oom_ = false;
@@ -6145,8 +6155,8 @@ bool Verifier::capture(int T, std::string& err) {
         return capture(T, err);
     }
     if (!made) return false;
-    if (last_rec_bitplane_ >= 0 && T >= 1 && T <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[T] = (last_rec_bitplane_ != 0);
+    if (last_rec_bitplane_ >= 0)
+        bp_state_.record_solo(is_tree, ar_off_, sel_long_, T, last_rec_bitplane_ != 0);
     solo_layer_ar_captured_ = true;
     solo_layer_ar_active_ = layer_ar_.active;
     solo_layer_ar_mask_ = layer_ar_.mask;
@@ -6584,6 +6594,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    bp_state_.select_solo(/*is_tree=*/false, ar_off_, sel_long_, T);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -6687,7 +6698,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
+    bp_state_.reset_materialized();
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -6857,6 +6868,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
@@ -6879,6 +6891,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -7201,6 +7214,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
     const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;   // 2-arg call: 1 row
     if (tmask_on) {
+        ensure_full_logits(T, false);
+        ensure_head_logits(T, false);
         const size_t row_bytes = (size_t) n_vocab_ * sizeof(float);
         const size_t bytes = (size_t) tmask_rows * row_bytes;
         tmask_row_.resize((size_t) tmask_rows * n_vocab_);
@@ -7524,7 +7539,7 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
-    if (bitplane_logits_materialized_ || T < 1 || T > strata::kernels::kVerifyLongT || !head_bitplane_used_[T] ||
+    if (!bp_state_.needs_materialize() || T < 1 ||
         head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
     const OnDevice on_device(device_);
@@ -7540,7 +7555,7 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
     if (sync) (void) cudaStreamSynchronize(cs_);
-    bitplane_logits_materialized_ = true;
+    bp_state_.mark_materialized();
 #endif
 }
 
@@ -8219,15 +8234,16 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
+    const auto bk = bkey(rows, S, hbase);
+    cudaGraphExec_t& ex = exec_bm_[bk];
     if (ex != nullptr) return true;
     cudaGraph_t graph = nullptr;
     if (!record_batch_window_graph(rows, S, hbase, graph, err)) return false;
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = instantiate_evicting(ex, graph, bk, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[S] = (last_rec_bitplane_ != 0);
+    if (last_rec_bitplane_ >= 0)
+        bp_state_.record_batch(bk, last_rec_bitplane_ != 0);
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
@@ -8281,8 +8297,6 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
         entry.layer_ar_active = layer_ar_.active;
         entry.layer_ar_mask = layer_ar_.mask;
     }
-    if (entry.bitplane >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[S] = (entry.bitplane != 0);
     if (res.instantiated_new) {
         std::fprintf(stderr, "strata verify: captured reusable single-slot batch window (S=%d, slot %d%s)\n",
                      S, slot, res.destroyed_prior ? ", replaced after update mismatch" : "");
@@ -8775,7 +8789,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
                                  std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
+    bp_state_.reset_materialized();
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -8786,6 +8800,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
     const auto dkey = bkey_deferred(rows, S, hbase);
+    bp_state_.select_batch(key);
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[dkey], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -8887,6 +8902,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
+    bp_state_.erase_batch(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
@@ -8924,6 +8940,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
                 bank.launched[s][t] = bank.launched_nr[s][t] = false;
             }
+        bank.bp_solo.clear_all();
     };
 #endif
     for (int s = 0; s < 2; ++s)
@@ -8936,6 +8953,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
         }
+    bp_state_.clear_solo_linear();
     {
         bool any_tree = false;
         for (int s = 0; s < 2 && !any_tree; ++s)
@@ -8986,6 +9004,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    bp_state_.clear_solo_entry(ar_off_, sel_long_, victim);
     evicted = true;
     return true;
 }
@@ -9315,7 +9334,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
+    bp_state_.reset_materialized();
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
@@ -9327,8 +9346,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             return false;
         }
         run_exec = it->second.exec;
+        bp_state_.select_single_slot(it->second.bitplane);
     } else {
-        run_exec = exec_bm_[bkey(rows, S, 0)];
+        const auto bk = bkey(rows, S, 0);
+        run_exec = exec_bm_[bk];
+        bp_state_.select_batch(bk);
     }
     const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -9859,7 +9881,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
                                      const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
+    bp_state_.reset_materialized();
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
@@ -9872,6 +9894,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
             return false;
         }
         run_exec = it->second.exec;
+        bp_state_.select_single_slot(it->second.bitplane);
         if (!batch_self_commits(rows, S)) {
             const auto cit = single_slot_commit_bm_.find(last_batch_skey_);
             if (cit == single_slot_commit_bm_.end() || cit->second.exec == nullptr || cit->second.slot != rows[0]) {
@@ -9883,6 +9906,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
     } else {
         const auto bk = bkey(rows, S, hbase);
         run_exec = exec_bm_[bk];
+        bp_state_.select_batch(bk);
         if (!batch_self_commits(rows, S)) commit_exec = commit_bm_[bk];
     }
     cudaError_t le = cudaGraphLaunch(run_exec, cs_);
@@ -10263,7 +10287,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
+    bp_state_.reset_materialized();
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -10295,6 +10319,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         }
     }
     fl_ar_ = ar;
+    bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);
     const cudaError_t le = cudaGraphLaunch(exec_w, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

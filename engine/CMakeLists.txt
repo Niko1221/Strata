@@ -331,6 +331,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(batch_direct_slot_test PRIVATE include)
   add_test(NAME batch_direct_slot_test COMMAND batch_direct_slot_test)
 
+  add_executable(verify_bitplane_state_test tests/core/verify_bitplane_state_test.cpp)
+  target_include_directories(verify_bitplane_state_test PRIVATE include)
+  add_test(NAME verify_bitplane_state_test COMMAND verify_bitplane_state_test)
+
   add_executable(reference_placement_test tests/core/reference_placement_test.cpp)
   target_include_directories(reference_placement_test PRIVATE include)
   target_compile_features(reference_placement_test PRIVATE cxx_std_17)
