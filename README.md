@@ -100,7 +100,7 @@ Input and output are token counts. Rates are in tokens/s. Prefill includes the f
 | Pelican on a bicycle | 162–180 | 282.57 | 23.44 | **664.45** (`31/21`) / 655.50 (`29/23`) | **30.79** (`31/21`, peak **34.68**) | **2.35× / 1.48×** |
 | Proof of π > 3.05 | 219–237 | 237.79 | 23.90 | **587.80** (`31/21` r64) / 577.99 (`26/26`) | **32.08** (`31/21`) / 31.76 (`29/23`) | **2.47× / 1.34×** |
 
-All [12,181 output IDs](docs\bench-results\muse-20261222/generated-ids.json) including the startup probe matched Dense. The five last-prompt logit rows were bit-identical. The [Japanese proof](docs\bench-results\muse-20261222/pi-proof.txt) uses an inscribed regular dodecagon and bounds on square roots without assuming a decimal expansion of π. The [Python response](docs\bench-results\muse-20261222/python-response.txt) passed all 22 boundary tests. The images below are local captures. No official score is claimed.
+All [12,181 output IDs](docs/bench-results/muse-20261222/generated-ids.json) including the startup probe matched Dense. The five last-prompt logit rows were bit-identical. The [Japanese proof](docs/bench-results/muse-20261222/pi-proof.txt) uses an inscribed regular dodecagon and bounds on square roots without assuming a decimal expansion of π. The [Python response](docs/bench-results/muse-20261222/python-response.txt) passed all 22 boundary tests. The images below are local captures. No official score is claimed.
 
 #### Pagoda Bench
 
