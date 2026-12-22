@@ -274,5 +274,6 @@
   "tool.running": "Kör",
   "tool.skipped": "Körs inte",
   "tool.writing": "Skriva",
-  "undo": "Ångra"
+  "undo": "Ångra",
+  "toast.pictureDraft": "Ta bort den oläsbara bilden från meddelandefältet och skicka igen."
 }

@@ -17,5 +17,8 @@
   "upd16": "Du kan ladda den igen från modeller.",
   "upd17": "En modell som inte startades från den här appen körs, så inget ändrades. Stoppa den och uppdatera sedan motorn igen.",
   "upd18": "Strata laddar ner uppdateringen, stoppar den laddade modellen om det finns en, installerar uppdateringen och startar om. Dina modeller, chattar och inställningar behålls, och modellen laddas igen efteråt.",
-  "upd19": "En annan uppdatering körs fortfarande. Vänta tills det är klart."
+  "upd19": "En annan uppdatering körs fortfarande. Vänta tills det är klart.",
+  "upd20": "Förbereder modellen för den snabbare motorn (en gång, cirka {0} min)",
+  "upd21": "Den snabbare motorn behöver {0} GB ledigt diskutrymme en gång. Det finns {1} GB ledigt på {2}. Inget ändrades. Frigör utrymme och tryck sedan på Läs in igen.",
+  "upd22": "Den snabbare motorn behöver bildläsaren och bildfilen, men en av dem saknas. Inget ändrades. Uppdatera motorn i Inställningar och tryck sedan på Läs in igen."
 }

@@ -43,5 +43,9 @@
   "et42": "Välj en motor från listan.",
   "et43": "En nyare motor finns redan på den här datorn. Uppdatera växlar till det; ingenting laddas ner.",
   "et44": "{0} körs på motorn {1} från nästa start. Dina modeller och inställningar förblir som de är. Du kan byta tillbaka när som helst.",
-  "et45": "Din modell är nedladdad, men motorn för denna PC är inte klar än. Öppna Inställningar > Om för att installera det."
+  "et45": "Din modell är nedladdad, men motorn för denna PC är inte klar än. Öppna Inställningar > Om för att installera det.",
+  "et46": "Den installerade motorn är skadad (en fil saknas eller har ändrats) och startades därför inte.",
+  "et47": "Öppna Inställningar → Om och tryck på Uppdatera motorn. Strata hämtar en ren kopia från sin signerade kanal, kontrollerar den och ersätter den skadade. Dina modeller och inställningar behålls.",
+  "et48": "Den här modellens ordtabellsdel (per_layer_token_embd.weight) har ett format som motorn inte kan läsa.",
+  "et49": "Öppna Detaljer för att se formatet och vilka format motorn stöder. Använd sedan en modelldel i ett av de formaten för tabellen (den officiella delen fungerar)."
 }

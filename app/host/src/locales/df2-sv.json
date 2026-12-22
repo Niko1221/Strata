@@ -21,5 +21,14 @@
   "df20": "Drafting: av (korten hade ont om minne)",
   "df21": "På din Mac var DFlash2 snabbare än MTP på den här modellen i våra tester.",
   "df22": "DFlash2 är avstängd som standard på det här grafikkortet för tillfället; välj det i Drafting för att använda det.",
-  "df23": "Drafting: ingen i parallella fack (en token per begäran och steg); en enda begäran är fortfarande utkast"
+  "df23": "Drafting: ingen i parallella fack (en token per begäran och steg); en enda begäran är fortfarande utkast",
+  "df24": "Hämta DFlash2-utkastaren ({0} GB) för snabbare svar",
+  "df25": "DFlash2-utkastaren har hämtats. Modellen fortsätter använda sin nuvarande utkastare tills den läses in igen.",
+  "df26": "Läs in modellen igen för att använda DFlash2",
+  "df27": "DFlash2 stöds inte på det här AMD-kortet ännu.",
+  "df28": "DFlash2 stöds inte på Mac ännu.",
+  "df29": "DFlash2 har inte testats på grafikkort äldre än RTX 20-serien ännu.",
+  "df30": "Den här motorn kan inte köra DFlash2 ännu. Uppdatera motorn.",
+  "df31": "DFlash2 är inte tillgängligt på det här grafikkortet ännu.",
+  "df32": "DFlash2 är vanligtvis långsammare än MTP på det här grafikkortet."
 }

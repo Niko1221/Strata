@@ -120,5 +120,6 @@
   "guic119": "Spara ögonblicksbild",
   "guic120": "Skriv en ny färdighet eller lägg till en mapp som innehåller SKILL.md.",
   "guic121": "Klicka på en genväg och tryck sedan på önskade tangenter. Ändringar sparas på den här enheten. Escape avbryter inspelningen.",
-  "guic122": "Lokala filer"
+  "guic122": "Lokala filer",
+  "guic123": "Intel-grafiken som är inbyggd i processorn stöds inte i Windows ännu. Stratas Intel-motor för Windows körs på Arc Pro B70/B65."
 }
