@@ -333,5 +333,20 @@ int main() {
     }
     CHECK(!active_schedule.any());
 
+    // Qwen4 NVFP4 (40, 40) routed dispatch: mode 8 non-strided uses sub-warp direct path; mode 0 / strided decline.
+    {
+        const auto nv_policy_m8 = resolve_policy({8, 8, Tier::device});
+        const auto nv_policy_m0 = resolve_policy({0, 8, Tier::device});
+        const MoEBlockDesc nv_op{16, {8, 2048, 512}, 40, 40, 256, {true, true, 8, 8, 8},
+                                 true, NumericalContract::stock(Backend::cuda, true)};
+        const auto nv_m8 = make(blackwell, nv_policy_m8).prepare_routed({nv_op, 128, 0, true});
+        CHECK(nv_m8.path == RoutedPath::nvfp4_subwarp_m8);
+        CHECK(nv_m8.threads == 256 && nv_m8.claimed() && nv_m8.direct() && !nv_m8.streaming);
+        const auto nv_strided = make(blackwell, nv_policy_m8).prepare_routed({nv_op, 128, 64, true});
+        CHECK(nv_strided.path == RoutedPath::legacy_passthrough && !nv_strided.claimed() && !nv_strided.direct());
+        const auto nv_m0 = make(blackwell, nv_policy_m0).prepare_routed({nv_op, 128, 0, true});
+        CHECK(nv_m0.path == RoutedPath::legacy_passthrough && !nv_m0.claimed() && !nv_m0.direct());
+    }
+
     std::puts("MoE provider eligibility checks passed");
 }

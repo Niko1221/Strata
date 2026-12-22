@@ -11397,7 +11397,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
         if (core::nibble::layer(l).on) return decline("nibble layer");
 #endif
         if (f.had_gu || f.had_d) return decline("Hadamard-folded layer");
-        const bool fp4_ok = !f.tail_off && f.gu_type == (int) strata::quant::Type::NVFP4 &&
+        const bool fp4_ok = f.gu_type == (int) strata::quant::Type::NVFP4 &&
                             f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
         const bool fp8_ok = !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
         const bool nat_ok = fused::native_supported(f.gu_type, f.d_type);
@@ -11954,7 +11954,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             // Phase 1c: ONE batched routed-MoE pass across ALL T_tot tokens (reads all 256 experts ONCE!).
             const auto& f = lay.fmt[(size_t) l];
             const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-            const bool fp4_l = !f.tail_off && f.gu_type == (int) strata::quant::Type::NVFP4 &&
+            const bool fp4_l = f.gu_type == (int) strata::quant::Type::NVFP4 &&
                                f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
             const bool fp8_l = !fp4_l && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
             if (fp4_l) fp4_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);

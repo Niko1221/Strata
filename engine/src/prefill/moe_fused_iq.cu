@@ -4183,14 +4183,16 @@ bool native_supported(int gu_type, int d_type) {
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
         const bool fp4_avail = strata::prefill::fp4_tc::available();
+        const bool has_input_scale = strata::prefill::fp4_tc::model_has_input_scale();
 #else
         constexpr bool fp4_avail = false;
+        constexpr bool has_input_scale = true;
 #endif
         bool degraded = false;
         // This branch requires explicit STRATA_PF_FUSED=1 below. Prefer its W4A8 kernels on a non-FP4
         // device even if an MMQ build is present; fp16 still explicitly selects the reference path.
         const bool mode_ok = strata::prefill::nvfp4_fused_covers(std::getenv("STRATA_PREFILL_NVFP4"), fp4_avail,
-                                                                 false, &degraded);
+                                                                 false, &degraded, has_input_scale);
         const DevInfo& d = dev_info();
         const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
         const bool takes = gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers &&

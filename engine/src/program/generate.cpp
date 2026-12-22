@@ -105,6 +105,8 @@
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/pf_alias.hpp"
+#include "strata/execution/engine_builder.hpp"
+#include "strata/models/qwen4/descriptor.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -6162,6 +6164,8 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    bool nvfp4_has_input_scale = true;
+    bool nvfp4_invalid_input_scale = false;
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -6185,7 +6189,7 @@ int main(int argc, char** argv) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
                 }
-                // Guard Blackwell W4A4 against uncalibrated NVFP4 weights lacking `<stem>.input_scale`.
+                // Guard Blackwell W4A4 against uncalibrated or invalid NVFP4 `<stem>.input_scale` tensors.
                 bool any_nvfp4_exp = false;
                 bool missing_input_scale = false;
                 for (size_t si = 0; si < model.size(); ++si) {
@@ -6193,12 +6197,45 @@ int main(int argc, char** argv) {
                         if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
                             strata::quant::nvfp4_layer_eligible(t.name)) {
                             any_nvfp4_exp = true;
-                            if (model.find_input_scale_for(t.name) == nullptr) missing_input_scale = true;
+                            size_t is_shard = 0;
+                            const auto* is_t = model.find_input_scale_for(t.name, &is_shard);
+                            if (is_t == nullptr) {
+                                missing_input_scale = true;
+                            } else if (is_t->type == 0) {
+                                const uint64_t nbytes = strata::tensor_payload_bytes(*is_t);
+                                if (nbytes == 0 || (nbytes % sizeof(float)) != 0 || !model.in_bounds(*is_t, is_shard)) {
+                                    nvfp4_invalid_input_scale = true;
+                                    std::fprintf(stderr, "strata generate: --native %s: invalid NVFP4 input_scale tensor %s\n",
+                                                 o.native_preset.c_str(), is_t->name.c_str());
+                                    return 2;
+                                }
+                                std::vector<float> vals(nbytes / sizeof(float));
+                                const auto& sh = model.shard(is_shard);
+                                if (!sh.pread_at(sh.data_start() + is_t->offset, vals.data(), (size_t) nbytes)) {
+                                    nvfp4_invalid_input_scale = true;
+                                    std::fprintf(stderr, "strata generate: --native %s: failed reading NVFP4 input_scale %s\n",
+                                                 o.native_preset.c_str(), is_t->name.c_str());
+                                    return 2;
+                                }
+                                for (float v : vals) {
+                                    if (strata::quant::classify_nvfp4_tensor(
+                                            static_cast<int>(t.type), 12, true, v) ==
+                                        strata::quant::Nvfp4Dispatch::InvalidScale) {
+                                        nvfp4_invalid_input_scale = true;
+                                        std::fprintf(stderr,
+                                                     "strata generate: --native %s: invalid non-finite or non-positive NVFP4 "
+                                                     "input_scale in %s\n",
+                                                     o.native_preset.c_str(), is_t->name.c_str());
+                                        return 2;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if (any_nvfp4_exp) {
-                    strata::prefill::fp4_tc::set_model_has_input_scale(!missing_input_scale);
+                    nvfp4_has_input_scale = !missing_input_scale;
+                    strata::prefill::fp4_tc::set_model_has_input_scale(nvfp4_has_input_scale);
                 }
             }
         } catch (const std::exception& e) {
@@ -6538,6 +6575,116 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& resolved_policy = *config;
+    {
+        strata::execution::Backend active_backend = strata::execution::Backend::cuda;
+        int reported_cc = 0;
+#if defined(STRATA_GPU_METAL)
+        active_backend = strata::execution::Backend::metal;
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        active_backend = strata::execution::Backend::hip;
+#elif !defined(CUDART_VERSION)
+        active_backend = strata::execution::Backend::cpu;
+#else
+        cudaDeviceProp bld_dp{};
+        if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
+            reported_cc = 10 * bld_dp.major + bld_dp.minor;
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        const bool all_res_hint = placement.eligible();
+        const auto quality = resolved_policy.prepared.exact() ? strata::execution::Quality::bitwise
+                                                              : strata::execution::Quality::bounded_drift;
+        strata::execution::ExecutionContract contract{};
+        contract.numerical = {quality, 0,
+            {active_backend, all_res_hint ? strata::execution::Placement::all_gpu : strata::execution::Placement::hybrid, 0}};
+        contract.acceptance.mode = strata::execution::Acceptance::greedy;
+        contract.acceptance.max_verify_rows = strata::kernels::kVerifyMaxT;
+        contract.acceptance.max_slots = std::max(1, int(o.batch));
+        contract.acceptance.indexed_slots = true;
+        contract.acceptance.residual_precision = strata::execution::Precision::fp32;
+        contract.acceptance.fixed_chunk = o.configured_chunk;
+        contract.evidence_required = quality == strata::execution::Quality::bitwise
+                                         ? strata::execution::EvidenceKind::bitwise_parity
+                                         : strata::execution::EvidenceKind::bounded_drift_gate;
+        contract.drift_limits = resolved_policy.prepared.contract;
+
+        strata::execution::SchedulerConfig bcfg{};
+        bcfg.placement_facts = placement;
+        bcfg.memory_policy = resolved_policy.memory;
+        bcfg.selector = resolved_policy.selector;
+        bcfg.prefill = resolved_policy.prefill;
+        bcfg.prepared = resolved_policy.prepared;
+        bcfg.schedule = resolved_policy.schedule;
+        bcfg.admission = resolved_policy.admission;
+        bcfg.drafter.spec = resolved_policy.spec;
+        bcfg.backend_caps = {active_backend, strata::kernels::kVerifyMaxT, std::max(1, int(o.batch)), true, true, 16};
+        bcfg.budget = {strata::kernels::kVerifyMaxT, 0, 0};
+        bcfg.dense_off = resolved_policy.dense_off;
+        bcfg.paired_q8 = resolved_policy.paired_q8;
+        bcfg.reported_device_code = reported_cc;
+
+        strata::execution::EngineBuilder builder;
+        builder.with_contract(contract).with_scheduler(bcfg);
+        const bool is_qwen4_geo = kv_geometry.n_embd == 2048 && kv_geometry.n_ff == 512 &&
+                                  kv_geometry.n_layers == 40 && kv_geometry.n_expert == 256;
+        if (is_qwen4_geo) {
+            builder.with_model(strata::models::qwen4::kDescriptor);
+        }
+        const auto& lay_b = strata::kernels::cpu::expert_layout();
+        const int kNvfp4Type = static_cast<int>(strata::quant::Type::NVFP4);
+        bool saw_nvfp4 = false;
+        int nv_gu = -1, nv_dn = -1;
+        bool nv_all_tail = true;
+        if (lay_b.native) {
+            for (const auto& f : lay_b.fmt) {
+                if (f.gu_type == kNvfp4Type || f.d_type == kNvfp4Type) {
+                    if (!saw_nvfp4) {
+                        nv_gu = f.gu_type;
+                        nv_dn = f.d_type;
+                        saw_nvfp4 = true;
+                    }
+                    if (f.tail_off == 0) nv_all_tail = false;
+                }
+            }
+        }
+        if (saw_nvfp4) {
+            strata::operations::MoEBlockDesc moe_desc{};
+            moe_desc.rows = strata::kernels::kVerifyMaxT;
+            moe_desc.geometry = {kv_geometry.n_expert_used, kv_geometry.n_embd, kv_geometry.n_ff};
+            moe_desc.gate_up_type = nv_gu;
+            moe_desc.down_type = nv_dn;
+            moe_desc.num_experts = kv_geometry.n_expert;
+            moe_desc.shared = {true, true, 0, 0, 0};
+            moe_desc.all_resident = all_res_hint;
+            moe_desc.contract = contract.numerical;
+            strata::execution::Nvfp4WeightConfig nv_cfg{};
+            nv_cfg.enabled = true;
+            nv_cfg.gate_up_type = nv_gu;
+            nv_cfg.down_type = nv_dn;
+            nv_cfg.has_scale_tail = nv_all_tail;
+            nv_cfg.has_input_scale = nvfp4_has_input_scale;
+            nv_cfg.input_scale_valid = !nvfp4_invalid_input_scale;
+            nv_cfg.fp4_tc_available = strata::prefill::fp4_tc::available();
+            const char* pf_env = environment.get("STRATA_PREFILL_NVFP4");
+            if (pf_env && std::strcmp(pf_env, "w4a4") == 0) {
+                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::w4a4;
+            } else if (pf_env && pf_env[0] != '\0' && std::strcmp(pf_env, "w4a8") != 0) {
+                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::fp16_reference;
+            } else {
+                nv_cfg.requested_prefill = strata::execution::Nvfp4PrefillPolicy::w4a8;
+            }
+            builder.with_moe(moe_desc).with_nvfp4(nv_cfg);
+        }
+        const auto built = builder.build();
+        if (!built) {
+            std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", built.reason);
+            return 2;
+        }
+        if (built.plan.nvfp4.enabled && built.plan.nvfp4.degraded_to_w4a8) {
+            strata::prefill::fp4_tc::set_model_has_input_scale(false);
+        }
+    }
     const int reference_slots = resolved_policy.memory.reference_slots;
     if (reference_slots) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || !defined(CUDART_VERSION)
