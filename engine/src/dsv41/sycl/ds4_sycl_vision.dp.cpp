@@ -51,6 +51,56 @@ inline uint16_t bfr(float f) {
     return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
+inline float host_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t host_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+void cpu_gemm_bf16(const uint16_t* W, int ldw, const float* x, int ldx, float* y, int ldy,
+                   int rows, int in, int out, int nthr) {
+    auto worker = [&](int t0, int t1) {
+        for (int o = t0; o < t1; ++o) {
+            const uint16_t* wr = W + static_cast<size_t>(o) * ldw;
+            for (int r = 0; r < rows; ++r) {
+                const float* xr = x + static_cast<size_t>(r) * ldx;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                int k = 0;
+                for (; k + 4 <= in; k += 4) {
+                    s0 += xr[k + 0] * host_bf16_to_f32(wr[k + 0]);
+                    s1 += xr[k + 1] * host_bf16_to_f32(wr[k + 1]);
+                    s2 += xr[k + 2] * host_bf16_to_f32(wr[k + 2]);
+                    s3 += xr[k + 3] * host_bf16_to_f32(wr[k + 3]);
+                }
+                float sum = (s0 + s1) + (s2 + s3);
+                for (; k < in; ++k) sum += xr[k] * host_bf16_to_f32(wr[k]);
+                y[static_cast<size_t>(r) * ldy + o] = sum;
+            }
+        }
+    };
+    const int nt = std::max(1, std::min(nthr, out));
+    if (nt == 1) {
+        worker(0, out);
+        return;
+    }
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        const int a = static_cast<int>(static_cast<int64_t>(out) * t / nt);
+        const int b = static_cast<int>(static_cast<int64_t>(out) * (t + 1) / nt);
+        ths.emplace_back(worker, a, b);
+    }
+    for (auto& th : ths) th.join();
+}
+
 inline float sg_red(sycl::sub_group sg, float v, bool is_max) {
 #pragma unroll
     for (uint32_t o = 16u; o > 0u; o >>= 1) {
@@ -283,14 +333,17 @@ void VisionTower::release_device() {
 }
 
 void VisionTower::release() {
-    if (at_ < 0) return;
-    free_device();
-    int cur = 0;
-    cudaGetDevice(&cur);
-    cudaSetDevice(at_);
-    if (host_) cudaFreeHost(host_);
-    cudaSetDevice(cur);
+    if (at_ >= 0) {
+        free_device();
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(at_);
+        if (host_) cudaFreeHost(host_);
+        cudaSetDevice(cur);
+    }
     host_ = nullptr;
+    host_cpu_.clear();
+    host_cpu_.shrink_to_fit();
     small_host_.clear();
     small_host_.shrink_to_fit();
     smalls_.clear();
@@ -298,13 +351,21 @@ void VisionTower::release() {
     n2_.clear();
     bqkv_.clear();
     bo_.clear();
+    n1_off_.clear();
+    n2_off_.clear();
+    bqkv_off_.clear();
+    bo_off_.clear();
+    cpu_mode_ = false;
     lazy_ = false;
     dev_ = at_ = -1;
     dev_bytes_ = 0;
 }
 
-bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::string& err, int64_t lazy_reserve_mib) {
+bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::string& err, int64_t lazy_reserve_mib,
+                       bool cpu_mode) {
+    release();
     g_ = g;
+    cpu_mode_ = cpu_mode;
     const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = g.heads > 0 ? g.dim / g.heads : 0;
     if (g.layers <= 0 || hd * g.heads != D || hd % 4 != 0 || P <= 0 || M <= 0 || g.max_tokens < 5) {
         err = "vision: geometry not covered";
@@ -321,8 +382,12 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         err = "vision: image patches exceed attention cap";
         return false;
     }
-    cudaSetDevice(device);
-    at_ = device;
+    if (!cpu_mode_) {
+        cudaSetDevice(device);
+        at_ = device;
+    } else {
+        at_ = -1;
+    }
     dev_bytes_ = 0;
 
     struct Want { std::string name; std::vector<int64_t> shape; };
@@ -358,15 +423,22 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
     al1_off_ = block_n_ * g.layers;
     al2_off_ = al1_off_ + static_cast<size_t>(g.out) * D * M * M;
     const size_t host_n = al2_off_ + static_cast<size_t>(g.out) * g.out;
-    if (cudaHostAlloc(reinterpret_cast<void**>(&host_), host_n * 2, cudaHostAllocDefault) != cudaSuccess) {
-        host_ = nullptr;
-        err = "vision: host memory allocation failed";
-        return false;
+    uint16_t* wbuf = nullptr;
+    if (cpu_mode_) {
+        host_cpu_.resize(host_n);
+        wbuf = host_cpu_.data();
+    } else {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&host_), host_n * 2, cudaHostAllocDefault) != cudaSuccess) {
+            host_ = nullptr;
+            err = "vision: host memory allocation failed";
+            return false;
+        }
+        wbuf = host_;
     }
     std::vector<int64_t> s;
     for (int l = 0; l < g.layers; ++l) {
         const std::string B = "vision.blocks." + std::to_string(l) + ".";
-        uint16_t* b = host_ + static_cast<size_t>(l) * block_n_;
+        uint16_t* b = wbuf + static_cast<size_t>(l) * block_n_;
         if (!read(B + "attn.wqkv.weight", s, b) ||
             !read(B + "attn.wo.weight", s, b + static_cast<size_t>(3) * D * D) ||
             !read(B + "mlp.w1.weight", s, b + static_cast<size_t>(4) * D * D) ||
@@ -375,7 +447,7 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
             return false;
         }
     }
-    if (!read("aligner.w1.weight", s, host_ + al1_off_) || !read("aligner.w2.weight", s, host_ + al2_off_)) {
+    if (!read("aligner.w1.weight", s, wbuf + al1_off_) || !read("aligner.w2.weight", s, wbuf + al2_off_)) {
         err = "vision: aligner read failed";
         return false;
     }
@@ -383,9 +455,13 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
     n2_.assign(g.layers, nullptr);
     bqkv_.assign(g.layers, nullptr);
     bo_.assign(g.layers, nullptr);
+    n1_off_.assign(g.layers, 0);
+    n2_off_.assign(g.layers, 0);
+    bqkv_off_.assign(g.layers, 0);
+    bo_off_.assign(g.layers, 0);
     smalls_.clear();
     small_host_.clear();
-    auto stage = [&](const std::string& name, size_t n, uint16_t** slot) -> bool {
+    auto stage = [&](const std::string& name, size_t n, uint16_t** slot, size_t* off_out) -> bool {
         const size_t off = small_host_.size();
         small_host_.resize(off + n);
         std::vector<int64_t> sh;
@@ -393,20 +469,30 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
             err = "vision: read failed: " + name;
             return false;
         }
+        if (off_out) *off_out = off;
         smalls_.push_back({slot, off, n});
         return true;
     };
-    bool ok = stage("vision.patch_embed.proj.weight", static_cast<size_t>(D) * 3 * P * P, &pe_w_) &&
-              stage("vision.patch_embed.proj.bias", D, &pe_b_) &&
-              stage("vision.norm.weight", D, &norm_) &&
-              stage("aligner.w1.bias", g.out, &al1_b_) &&
-              stage("aligner.w2.bias", g.out, &al2_b_);
+    bool ok = stage("vision.patch_embed.proj.weight", static_cast<size_t>(D) * 3 * P * P, &pe_w_, &pe_w_off_) &&
+              stage("vision.patch_embed.proj.bias", D, &pe_b_, &pe_b_off_) &&
+              stage("vision.norm.weight", D, &norm_, &norm_off_) &&
+              stage("aligner.w1.bias", g.out, &al1_b_, &al1_b_off_) &&
+              stage("aligner.w2.bias", g.out, &al2_b_, &al2_b_off_);
     for (int l = 0; l < g.layers && ok; ++l) {
         const std::string B = "vision.blocks." + std::to_string(l) + ".";
-        ok = stage(B + "norm1.weight", D, &n1_[l]) && stage(B + "norm2.weight", D, &n2_[l]) &&
-             stage(B + "attn.wqkv.bias", 3 * D, &bqkv_[l]) && stage(B + "attn.wo.bias", D, &bo_[l]);
+        ok = stage(B + "norm1.weight", D, &n1_[l], &n1_off_[l]) &&
+             stage(B + "norm2.weight", D, &n2_[l], &n2_off_[l]) &&
+             stage(B + "attn.wqkv.bias", 3 * D, &bqkv_[l], &bqkv_off_[l]) &&
+             stage(B + "attn.wo.bias", D, &bo_[l], &bo_off_[l]);
     }
     if (!ok) return false;
+    if (cpu_mode_) {
+        dev_ = -1;
+        lazy_ = false;
+        dev_bytes_ = 0;
+        need_bytes_ = 0;
+        return true;
+    }
     if (!acquire(err)) return false;
     dev_ = device;
     lazy_ = false;
@@ -489,8 +575,181 @@ bool VisionTower::acquire(std::string& err) {
     return true;
 }
 
+bool VisionTower::encode_cpu(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& rows, int& n_h, int& n_w,
+                             std::string& err) {
+    if (host_cpu_.empty()) {
+        err = "vision: CPU tower not loaded";
+        return false;
+    }
+    const VisionGeo& g = g_;
+    const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = D / g.heads, H3 = 3 * D;
+    if (width <= 0 || height <= 0 || (width % P) != 0 || (height % P) != 0) {
+        err = "vision: image dimensions must be multiples of patch size";
+        return false;
+    }
+    const int gh = height / P, gw = width / P, N = gh * gw;
+    n_h = cdiv(gh, M);
+    n_w = cdiv(gw, M);
+    const int L = n_h * n_w;
+    if (N > max_n_ || n_h * (n_w + 1) + 2 > g.max_tokens) {
+        err = "vision: image exceeds max_tokens";
+        return false;
+    }
+    const int nthr = static_cast<int>(std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency())));
+    const int nf = hd / 4;
+    std::vector<float> inv_freq(static_cast<size_t>(nf));
+    for (int i = 0; i < nf; ++i) inv_freq[static_cast<size_t>(i)] = 1.0f / std::pow(g.theta, static_cast<float>(2 * i) / static_cast<float>(hd / 2));
+
+    auto rmsnorm = [&](const std::vector<float>& x, const uint16_t* w, std::vector<float>& out) {
+        out.resize(static_cast<size_t>(N) * D);
+        for (int r = 0; r < N; ++r) {
+            const float* xr = x.data() + static_cast<size_t>(r) * D;
+            float* orow = out.data() + static_cast<size_t>(r) * D;
+            float ss = 0.0f;
+            for (int e = 0; e < D; ++e) ss += xr[e] * xr[e];
+            const float rs = 1.0f / std::sqrt(ss / static_cast<float>(D) + g.eps);
+            for (int e = 0; e < D; ++e) orow[e] = host_bf16_to_f32(host_f32_to_bf16(host_bf16_to_f32(w[e]) * (xr[e] * rs)));
+        }
+    };
+
+    const int pp = P * P, pdim = 3 * pp;
+    std::vector<float> patches(static_cast<size_t>(N) * pdim);
+    for (int i = 0; i < N; ++i) {
+        const int py = (i / gw) * P, px = (i % gw) * P;
+        for (int e = 0; e < pdim; ++e) {
+            const int c = e / pp, r = e % pp;
+            const float u = static_cast<float>(rgb[(static_cast<size_t>(py + r / P) * width + (px + r % P)) * 3 + c]);
+            patches[static_cast<size_t>(i) * pdim + e] = host_bf16_to_f32(host_f32_to_bf16((u / 255.0f - 0.5f) / 0.5f));
+        }
+    }
+    std::vector<float> x(static_cast<size_t>(N) * D), xn(static_cast<size_t>(N) * D), qkv(static_cast<size_t>(N) * H3), o(static_cast<size_t>(N) * D);
+    std::vector<float> y(static_cast<size_t>(N) * std::max({H3, 2 * I, D})), mid(static_cast<size_t>(N) * I);
+    cpu_gemm_bf16(small_host_.data() + pe_w_off_, pdim, patches.data(), pdim, x.data(), D, N, pdim, D, nthr);
+    const uint16_t* pe_b = small_host_.data() + pe_b_off_;
+    for (int r = 0; r < N; ++r)
+        for (int e = 0; e < D; ++e) x[static_cast<size_t>(r) * D + e] += host_bf16_to_f32(pe_b[e]);
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    for (int l = 0; l < g.layers; ++l) {
+        const uint16_t* wqkv = host_cpu_.data() + static_cast<size_t>(l) * block_n_;
+        const uint16_t* wo = wqkv + static_cast<size_t>(H3) * D;
+        const uint16_t* w1 = wo + static_cast<size_t>(D) * D;
+        const uint16_t* w2 = w1 + static_cast<size_t>(2) * I * D;
+        const uint16_t* n1 = small_host_.data() + n1_off_[l];
+        const uint16_t* n2 = small_host_.data() + n2_off_[l];
+        const uint16_t* bqkv = small_host_.data() + bqkv_off_[l];
+        const uint16_t* bo = small_host_.data() + bo_off_[l];
+
+        rmsnorm(x, n1, xn);
+        cpu_gemm_bf16(wqkv, D, xn.data(), D, y.data(), H3, N, D, H3, nthr);
+        const int half = hd / 2;
+        for (int r = 0; r < N; ++r) {
+            const int row = r / gw, col = r % gw;
+            const float* yr = y.data() + static_cast<size_t>(r) * H3;
+            float* qo = qkv.data() + static_cast<size_t>(r) * H3;
+            for (int i = 0; i < 2 * g.heads * half; ++i) {
+                const int base = (i / half) * hd, d = i % half;
+                const float x1 = host_bf16_to_f32(host_f32_to_bf16(yr[base + d] + host_bf16_to_f32(bqkv[base + d])));
+                const float x2 = host_bf16_to_f32(host_f32_to_bf16(yr[base + d + half] + host_bf16_to_f32(bqkv[base + d + half])));
+                const float ang = static_cast<float>(d < nf ? row : col) * inv_freq[static_cast<size_t>(d % nf)];
+                const float sn = std::sin(ang), cs = std::cos(ang);
+                qo[base + d] = host_bf16_to_f32(host_f32_to_bf16(x1 * cs - x2 * sn));
+                qo[base + d + half] = host_bf16_to_f32(host_f32_to_bf16(x2 * cs + x1 * sn));
+            }
+            for (int e = 2 * D; e < H3; ++e) qo[e] = host_bf16_to_f32(host_f32_to_bf16(yr[e] + host_bf16_to_f32(bqkv[e])));
+        }
+        auto attn_worker = [&](int h0, int h1) {
+            std::vector<float> scores(static_cast<size_t>(N));
+            for (int hh = h0; hh < h1; ++hh) {
+                for (int q = 0; q < N; ++q) {
+                    const float* qp = qkv.data() + static_cast<size_t>(q) * H3 + hh * hd;
+                    float mx = -FLT_MAX;
+                    for (int k = 0; k < N; ++k) {
+                        const float* kp = qkv.data() + static_cast<size_t>(k) * H3 + D + hh * hd;
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; ++d) dot += qp[d] * kp[d];
+                        dot *= scale;
+                        scores[static_cast<size_t>(k)] = dot;
+                        if (dot > mx) mx = dot;
+                    }
+                    float sum = 0.0f;
+                    for (int k = 0; k < N; ++k) {
+                        scores[static_cast<size_t>(k)] = std::exp(scores[static_cast<size_t>(k)] - mx);
+                        sum += scores[static_cast<size_t>(k)];
+                    }
+                    const float inv = 1.0f / sum;
+                    for (int k = 0; k < N; ++k) scores[static_cast<size_t>(k)] = host_bf16_to_f32(host_f32_to_bf16(scores[static_cast<size_t>(k)] * inv));
+                    float* op = o.data() + static_cast<size_t>(q) * D + hh * hd;
+                    for (int d = 0; d < hd; ++d) op[d] = 0.0f;
+                    for (int k = 0; k < N; ++k) {
+                        const float p = scores[static_cast<size_t>(k)];
+                        const float* vp = qkv.data() + static_cast<size_t>(k) * H3 + 2 * D + hh * hd;
+                        for (int d = 0; d < hd; ++d) op[d] += p * vp[d];
+                    }
+                    for (int d = 0; d < hd; ++d) op[d] = host_bf16_to_f32(host_f32_to_bf16(op[d]));
+                }
+            }
+        };
+        {
+            const int nt = std::min(nthr, g.heads);
+            std::vector<std::thread> ths;
+            for (int t = 0; t < nt; ++t) ths.emplace_back(attn_worker, g.heads * t / nt, g.heads * (t + 1) / nt);
+            for (auto& th : ths) th.join();
+        }
+        cpu_gemm_bf16(wo, D, o.data(), D, y.data(), D, N, D, D, nthr);
+        for (int r = 0; r < N; ++r)
+            for (int e = 0; e < D; ++e) x[static_cast<size_t>(r) * D + e] += y[static_cast<size_t>(r) * D + e] + host_bf16_to_f32(bo[e]);
+
+        rmsnorm(x, n2, xn);
+        cpu_gemm_bf16(w1, D, xn.data(), D, y.data(), 2 * I, N, D, 2 * I, nthr);
+        for (int r = 0; r < N; ++r) {
+            const float* yr = y.data() + static_cast<size_t>(r) * 2 * I;
+            float* mr = mid.data() + static_cast<size_t>(r) * I;
+            for (int e = 0; e < I; ++e) {
+                const float gt = host_bf16_to_f32(host_f32_to_bf16(yr[e]));
+                const float up = host_bf16_to_f32(host_f32_to_bf16(yr[I + e]));
+                const float sg = host_bf16_to_f32(host_f32_to_bf16(gt / (1.0f + std::exp(-gt))));
+                mr[e] = host_bf16_to_f32(host_f32_to_bf16(sg * up));
+            }
+        }
+        cpu_gemm_bf16(w2, I, mid.data(), I, y.data(), D, N, I, D, nthr);
+        for (int r = 0; r < N; ++r)
+            for (int e = 0; e < D; ++e) x[static_cast<size_t>(r) * D + e] += y[static_cast<size_t>(r) * D + e];
+    }
+
+    rmsnorm(x, small_host_.data() + norm_off_, xn);
+    const int mm = M * M, in1 = D * mm;
+    std::vector<float> un(static_cast<size_t>(L) * in1, 0.0f);
+    for (int l = 0; l < L; ++l) {
+        const int bi = l / n_w, bj = l % n_w;
+        for (int f = 0; f < in1; ++f) {
+            const int c = f / mm, k = f % mm, yy = bi * M + k / M, xx = bj * M + k % M;
+            if (yy < gh && xx < gw) un[static_cast<size_t>(l) * in1 + f] = xn[(static_cast<size_t>(yy) * gw + xx) * D + c];
+        }
+    }
+    std::vector<float> a1(static_cast<size_t>(L) * g.out), a2(static_cast<size_t>(L) * g.out);
+    cpu_gemm_bf16(host_cpu_.data() + al1_off_, in1, un.data(), in1, a1.data(), g.out, L, in1, g.out, nthr);
+    const uint16_t* al1_b = small_host_.data() + al1_b_off_;
+    for (int r = 0; r < L; ++r)
+        for (int e = 0; e < g.out; ++e) {
+            float v = host_bf16_to_f32(host_f32_to_bf16(a1[static_cast<size_t>(r) * g.out + e] + host_bf16_to_f32(al1_b[e])));
+            v = 0.5f * v * (1.0f + std::erff(v * 0.70710678118654752f));
+            a1[static_cast<size_t>(r) * g.out + e] = host_bf16_to_f32(host_f32_to_bf16(v));
+        }
+    cpu_gemm_bf16(host_cpu_.data() + al2_off_, g.out, a1.data(), g.out, a2.data(), g.out, L, g.out, g.out, nthr);
+    const uint16_t* al2_b = small_host_.data() + al2_b_off_;
+    rows.resize(static_cast<size_t>(L) * g.out);
+    for (int r = 0; r < L; ++r)
+        for (int e = 0; e < g.out; ++e) {
+            const float v = host_bf16_to_f32(host_f32_to_bf16(a2[static_cast<size_t>(r) * g.out + e] + host_bf16_to_f32(al2_b[e])));
+            rows[static_cast<size_t>(r) * g.out + e] = host_f32_to_bf16(v);
+        }
+    return true;
+}
+
 bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& rows, int& n_h, int& n_w,
                          std::string& err) {
+    if (cpu_mode_) return encode_cpu(rgb, width, height, rows, n_h, n_w, err);
     if (dev_ < 0) { err = "vision: not loaded"; return false; }
     for (int tries = 0; !ready_; ++tries) {
         if (acquire(err)) break;
