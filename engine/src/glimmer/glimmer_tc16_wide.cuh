@@ -3503,7 +3503,7 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_ffn_gu_swiglu_q8_1(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int RM = 2;
     constexpr int BM = 32;
     constexpr int BN = NTILES * 8;
@@ -4596,11 +4596,21 @@ __device__ __forceinline__ uint32_t pack_bf16x2_f32(float lo, float hi) {
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+    const half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
 #else
     const uint32_t ulo = (__float_as_uint(lo) + 0x7FFFu + ((__float_as_uint(lo) >> 16) & 1u)) >> 16;
     const uint32_t uhi = (__float_as_uint(hi) + 0x7FFFu + ((__float_as_uint(hi) >> 16) & 1u)) >> 16;
     return (ulo & 0xFFFFu) | (uhi << 16);
 #endif
+}
+
+__device__ __forceinline__ uint32_t bf16x2_to_fp16x2_sm75(uint32_t v) {
+    const float lo = __uint_as_float((v & 0xFFFFu) << 16);
+    const float hi = __uint_as_float(v & 0xFFFF0000u);
+    const half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
 }
 
 __device__ __forceinline__ void mma_bf16_f32_m16n8k16(
@@ -4611,6 +4621,17 @@ __device__ __forceinline__ void mma_bf16_f32_m16n8k16(
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a2), "r"(a3), "r"(b1));
 #else
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
@@ -4620,7 +4641,7 @@ template <int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_bf16_gemm_tc_wide(
     const uint16_t* __restrict__ weights, const float* __restrict__ x_f32, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -4722,10 +4743,16 @@ __global__ void __launch_bounds__(256) k_bf16_gemm_tc_wide(
         }
 #pragma unroll
         for (int rm = 0; rm < RM; ++rm) {
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g][k0 + tig * 2]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g + 8][k0 + tig * 2]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g][k0 + 8 + tig * 2]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g + 8][k0 + 8 + tig * 2]);
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g][k0 + tig * 2]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g + 8][k0 + tig * 2]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g][k0 + 8 + tig * 2]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sw[slot][rm * 16 + g + 8][k0 + 8 + tig * 2]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+            a0 = bf16x2_to_fp16x2_sm75(a0);
+            a1 = bf16x2_to_fp16x2_sm75(a1);
+            a2 = bf16x2_to_fp16x2_sm75(a2);
+            a3 = bf16x2_to_fp16x2_sm75(a3);
+#endif
 #pragma unroll
             for (int nt = 0; nt < NTILES; ++nt) {
                 mma_bf16_f32_m16n8k16(acc[rm][nt], a0, a1, a2, a3, b0_h[nt], b1_h[nt]);
@@ -4747,7 +4774,8 @@ __global__ void __launch_bounds__(256) k_bf16_gemm_tc_wide(
 inline bool launch_bf16_tc_wide(const void* weights, const float* x_f32, float* y,
                                 float* scratch, size_t scratch_floats,
                                 int K, int N, int T, int sm_major, int sm_count, cudaStream_t s) {
-    if (sm_major < 8 || !weights || !x_f32 || !y) return false;
+    (void)sm_major;
+    if (!tc16_device_supported() || !weights || !x_f32 || !y) return false;
     if (K <= 0 || N <= 0 || (K & 127) != 0 || T <= 0 || T > 32) return false;
     if ((reinterpret_cast<uintptr_t>(weights) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(x_f32) & 15u) != 0u) return false;
