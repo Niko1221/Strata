@@ -68,6 +68,14 @@ export const DSV41_DEFAULT_CONTEXT = 131072;
 export const DSV41_PARALLEL_CHOICES = Object.freeze([1, 2, 4, 8]);
 export const DSV41_PARALLEL_MAX = 8;
 
+// 12 GB & 16 GB discrete GPUs (<= 17 GiB, single card) run C1-only focused on 32K/64K/128K/256K context lengths
+// so 100% of VRAM serves hot experts and single-stream decode; >= 20-24 GB / multi-GPU / UMA keep full parallel + 1M ctx.
+export const DSV41_TIGHT_VRAM_MAX_GB = 17;
+export const DSV41_TIGHT_CONTEXTS = Object.freeze([32768, 65536, 131072, 262144]);
+export const DSV41_TIGHT_MAX_CONTEXT = 262144;
+export const DSV41_TIGHT_PARALLEL_CHOICES = Object.freeze([1]);
+export const DSV41_TIGHT_PARALLEL_MAX = 1;
+
 export const DSV41_SAMPLING = Object.freeze({ temperature: 1.0, top_p: 1.0 });
 export const DSV41_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'max']);
 export const DSV41_DEFAULT_EFFORT = 'high';
@@ -85,6 +93,34 @@ export const isDsv41Instance = instance =>
 
 export const isUnifiedCard = card =>
   !!card && (card.uma === true || Number(card.unified_gb) > 0 || String(card.vendor ?? '').toLowerCase() === 'apple');
+
+/** True on single discrete <= 17 GiB GPUs (12 GB & 16 GB): C1-only (--parallel 1) and 32K/64K/128K/256K contexts. */
+export function isTightDsv41Card(card, gpus = 1) {
+  if (!card || isUnifiedCard(card) || Number(gpus) > 1) return false;
+  const vram = Number(card?.vram_gb);
+  return Number.isFinite(vram) && vram > 0 && vram <= DSV41_TIGHT_VRAM_MAX_GB;
+}
+
+export const dsv41Contexts = (card, gpus = 1) =>
+  isTightDsv41Card(card, gpus) ? DSV41_TIGHT_CONTEXTS : DSV41_CONTEXTS;
+
+export const dsv41ParallelChoices = (card, gpus = 1) =>
+  isTightDsv41Card(card, gpus) ? DSV41_TIGHT_PARALLEL_CHOICES : DSV41_PARALLEL_CHOICES;
+
+export const dsv41ParallelMax = (card, gpus = 1) =>
+  isTightDsv41Card(card, gpus) ? DSV41_TIGHT_PARALLEL_MAX : DSV41_PARALLEL_MAX;
+
+export function dsv41ClampParallel(requested, card, gpus = 1) {
+  if (isTightDsv41Card(card, gpus)) return 1;
+  const n = Math.trunc(Number(requested) || 1);
+  return Math.max(1, Math.min(DSV41_PARALLEL_MAX, n));
+}
+
+export function dsv41ClampContext(requested, card, gpus = 1) {
+  const n = Math.trunc(Number(requested) || DSV41_DEFAULT_CONTEXT);
+  if (isTightDsv41Card(card, gpus)) return Math.max(32768, Math.min(DSV41_TIGHT_MAX_CONTEXT, n));
+  return Math.max(4096, Math.min(1048576, n));
+}
 
 export const dsv41PicturesCard = hardware =>
   [...(hardware?.gpus ?? [])]

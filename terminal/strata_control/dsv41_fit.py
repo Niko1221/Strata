@@ -18,6 +18,16 @@ from strata_control import dsv41_family as fam
 
 MIN_VRAM_GIB = 11.5
 MIN_RAM_GIB = 64
+TIGHT_VRAM_MAX_GIB = 17.0
+TIGHT_CONTEXTS = (32768, 65536, 131072, 262144)
+TIGHT_MAX_CONTEXT = 262_144
+TIGHT_PARALLEL_CHOICES = (1,)
+TIGHT_PARALLEL_MAX = 1
+
+
+def is_tight_vram(vram_gb: float, *, is_uma: bool = False, gpus: int = 1) -> bool:
+    """Single discrete <= 17 GiB cards (12 GB & 16 GB) run C1-only focused on 32K/64K/128K/256K ctx."""
+    return (not is_uma) and max(1, int(gpus)) == 1 and 0.0 < float(vram_gb) <= TIGHT_VRAM_MAX_GIB
 
 ENGINE_FLAGS = {
     "model": "--model",
@@ -92,11 +102,17 @@ def plan(
     n_gpus = max(1, int(gpus))
     total_vram = card_vram * n_gpus
     ram = max(0.0, float(ram_gb))
+    tight = is_tight_vram(card_vram, is_uma=is_uma, gpus=n_gpus)
     chosen_build = fam.resolve_build(build) if build else recommend(vram_gb, ram_gb, is_uma=is_uma, gpus=n_gpus)
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
     eligible = bool(is_uma and ram >= 64.0) or (card_vram >= MIN_VRAM_GIB)
+
+    # Strict C1-only (--parallel 1) and 32K/64K/128K/256K focus on 12 GB & 16 GB discrete cards (<= 17 GiB).
+    # Larger cards (>= 20-24 GB), multi-GPU rigs, and UMA keep full parallel C4/C8 and up to 1M context.
+    eff_context = max(32768, min(int(context), TIGHT_MAX_CONTEXT)) if tight else max(4096, min(int(context), fam.MAX_CONTEXT))
+    eff_parallel = 1 if tight else max(1, min(int(parallel), fam.PARALLEL_MAX))
 
     # Vision encoder: CPU (0 VRAM) default on < 22 GB discrete cards, GPU on >= 24 GB / UMA, explicit override wins.
     v_mode = fam.vision_device(card_vram, unified=is_uma, choice=vision_mode)
@@ -119,7 +135,7 @@ def plan(
     dspark_vram = fam.DSPARK_GIB if (use_dspark and dspark_mode == "on") else (fam.DSPARK_TRUNK_GIB if use_dspark else 0.0)
     dspark_ram = 0.0 if (not use_dspark or dspark_mode == "on") else (fam.DSPARK_GIB - fam.DSPARK_TRUNK_GIB)
 
-    kv_reserve = 1.0 if context <= 131_072 else 2.5
+    kv_reserve = (0.25 if eff_context >= 262_144 else 0.15) if tight else (1.0 if eff_context <= 131_072 else 2.5)
     if is_uma:
         usable_pool = max(0.0, ram - 8.0 - trunk_gib - vis_vram - dspark_vram - kv_reserve)
         vram_hot = round(min(experts_gib, usable_pool), 1)
@@ -135,6 +151,8 @@ def plan(
         ssd_overflow = round(max(0.0, rem_experts - ram_overflow), 1)
         if not eligible:
             note = "requires 12 GB+ GPU (or 64 GB+ unified memory)"
+        elif tight:
+            note = "12-16 GB GPU tier (C1-only, 32K-256K ctx): hot expert VRAM pool + RAM overflow + adaptive DSpark-3 + CPU vision (0 VRAM)"
         elif total_vram < 23.5:
             note = "12-20 GB GPU tier: hot expert VRAM pool + RAM overflow + adaptive DSpark-3 + CPU vision (0 VRAM)"
         else:
@@ -147,8 +165,8 @@ def plan(
         use_suffix=use_suffix,
         vision_mode=v_mode,
         engram_format=engram_format,
-        context=max(4096, min(int(context), fam.MAX_CONTEXT)),
-        parallel=max(1, min(int(parallel), fam.PARALLEL_MAX)),
+        context=eff_context,
+        parallel=eff_parallel,
         gpus=n_gpus,
         vram_hot_gib=vram_hot,
         ram_overflow_gib=ram_overflow,
@@ -270,6 +288,7 @@ def fit_row(
     ssd_use = round(p.ssd_overflow_gib, 1)
     shipped = fam.engine_offered(backend, feed)
     mode = "unified" if is_uma else ("ssd_spill" if ssd_use > 0.0 else "hybrid_ram_vram")
+    tight = is_tight_vram(vram_gb, is_uma=is_uma, gpus=gpus)
     return {
         "build": b,
         "label": fam.BUILD_LABELS[b],
@@ -281,10 +300,10 @@ def fit_row(
         "placement": {"vram_gb": vram_use, "ram_gb": ram_use, "ssd_gb": ssd_use},
         "unified": bool(is_uma),
         "context": p.context,
-        "contexts": list(fam.CONTEXTS),
+        "contexts": list(TIGHT_CONTEXTS) if tight else list(fam.CONTEXTS),
         "parallel": p.parallel,
-        "parallel_choices": list(fam.PARALLEL_CHOICES),
-        "parallel_max": fam.PARALLEL_MAX,
+        "parallel_choices": list(TIGHT_PARALLEL_CHOICES) if tight else list(fam.PARALLEL_CHOICES),
+        "parallel_max": TIGHT_PARALLEL_MAX if tight else fam.PARALLEL_MAX,
         "dspark": p.use_dspark,
         "dspark_mode": p.dspark_mode,
         "suffix": p.use_suffix,
