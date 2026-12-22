@@ -258,6 +258,25 @@ inline bool finite_row(const float* lg, int V) {
     return true;
 }
 
+inline std::string expert_placement_info(const GpuModel& g) {
+#ifdef STRATA_HY4_DISTRIBUTED
+    if (g.expert_shard >= 0) return {};  // one rank cannot report the whole model
+#endif
+    const auto total = g.rd.expert_directory().size();
+    const bool full = g.expert_tier.empty();  // one allocation, either on device or mapped from host
+    const bool mapped = full && g.h_arena;
+    auto gpu = [](int dev, uint64_t count, uint64_t bytes) {
+        return std::to_string(dev) + ":" + std::to_string(count) + ":" + std::to_string(bytes);
+    };
+    std::string cards = gpu(g.primary_gpu, full && !mapped ? total : g.n_vram_experts,
+                            full && !mapped ? g.sec4_bytes : g.static_expert_bytes);
+    for (const auto& pr : g.peers) cards += "," + gpu(pr.dev, pr.n_experts, pr.vram_bytes);
+    return " experts=" + std::to_string(total) + " expert_gpus=" + cards +
+           " ram_experts=" + std::to_string(mapped ? total : g.n_host_experts) +
+           " ram_expert_bytes=" + std::to_string(mapped ? g.sec4_bytes : g.ram_expert_bytes) +
+           " ssd_experts=" + std::to_string(g.n_ssd_experts) + " ssd_expert_bytes=" + std::to_string(g.ssd_expert_bytes);
+}
+
 // ---- the loop --------------------------------------------------------------------------------------------------------------------------------------------------
 inline int hy4_serve_main(const ServeOpts& o) {
     hipDeviceProp_t p;
@@ -366,8 +385,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
     if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
-    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+    // The per-device list can exceed proto's 512-byte buffer. READY flushes both lines.
+    printf("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d%s\n", base.c_str(), r.c.n_layers, V, r.Tc,
+           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1, expert_placement_info(g).c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
