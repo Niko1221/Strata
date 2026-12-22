@@ -4372,6 +4372,63 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
 }
 
+static void test_batch_sync_consolidate_parity() {
+    constexpr int B = 4, vocab = 256;
+    SplitMix64 rng(0xba7c511cULL);
+    std::vector<float> h_logits(static_cast<size_t>(B) * vocab);
+    for (float& v : h_logits) v = rng.uniform(-5.0f, 5.0f);
+
+    const float rep[B]  = {1.0f, 1.4f, 1.25f, 1.7f};
+    const float freq[B] = {0.0f, 0.25f, 0.0f, 0.15f};
+    const float pres[B] = {0.0f, 0.15f, 0.35f, 0.05f};
+
+    std::vector<int32_t> h_rows, h_ids, h_cnts;
+    for (int r = 0; r < B; ++r) {
+        if (r == 0) continue; // inactive row
+        for (int k = 0; k < 24; ++k) {
+            const int32_t id = (r * 37 + k * 7) % vocab;
+            h_rows.push_back(r);
+            h_ids.push_back(id);
+            h_cnts.push_back(1 + (k % 4));
+        }
+    }
+    const int n_entries = static_cast<int>(h_ids.size());
+
+    DeviceBuf<float> d_ref(h_logits.size()), d_got(h_logits.size());
+    d_ref.upload(h_logits);
+    d_got.upload(h_logits);
+    DeviceBuf<int32_t> d_rows(n_entries), d_ids(n_entries), d_cnts(n_entries);
+    d_rows.upload(h_rows);
+    d_ids.upload(h_ids);
+    d_cnts.upload(h_cnts);
+    DeviceBuf<float> d_rep(B), d_freq(B), d_pres(B);
+    d_rep.upload(rep, B);
+    d_freq.upload(freq, B);
+    d_pres.upload(pres, B);
+
+    // Reference: per-row k_apply_penalties_sparse (matching upstream batch_step loop).
+    int off = 0;
+    for (int r = 0; r < B; ++r) {
+        int cnt = 0;
+        while (off + cnt < n_entries && h_rows[static_cast<size_t>(off + cnt)] == r) ++cnt;
+        if (cnt > 0) {
+            kern::k_apply_penalties_sparse<<<(cnt + 255) / 256, 256>>>(
+                d_ref.ptr, vocab, d_rows.ptr + off, d_ids.ptr + off, d_cnts.ptr + off,
+                cnt, rep[r], freq[r], pres[r]);
+        }
+        off += cnt;
+    }
+
+    // Batched: single k_apply_penalties_sparse_per_row launch across all rows.
+    kern::k_apply_penalties_sparse_per_row<<<(n_entries + 255) / 256, 256>>>(
+        d_got.ptr, vocab, d_rows.ptr, d_ids.ptr, d_cnts.ptr,
+        n_entries, d_rep.ptr, d_freq.ptr, d_pres.ptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    check_zero_ulp_bits(d_ref.download(), d_got.download(), "batch_sync_consolidate per_row_penalties");
+    std::printf("[PASS] test_batch_sync_consolidate_parity (0-ULP bit-exact)\n");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4424,6 +4481,7 @@ int main(int argc, char** argv) {
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
+        run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

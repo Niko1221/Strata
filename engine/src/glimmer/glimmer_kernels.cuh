@@ -6926,6 +6926,30 @@ __global__ void k_apply_penalties_sparse(float* __restrict__ logits, int vocab,
     v -= static_cast<float>(c) * freq + present;
 }
 
+// Opt-in batched per-row sparse penalty update: eliminates inter-row host syncs while keeping
+// the exact same arithmetic per (row, tok_id, count) entry as k_apply_penalties_sparse.
+__global__ void k_apply_penalties_sparse_per_row(float* __restrict__ logits, int vocab,
+                                                 const int32_t* __restrict__ rows,
+                                                 const int32_t* __restrict__ tok_ids,
+                                                 const int32_t* __restrict__ counts,
+                                                 int n_entries,
+                                                 const float* __restrict__ row_repeat,
+                                                 const float* __restrict__ row_freq,
+                                                 const float* __restrict__ row_present) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (idx >= n_entries) return;
+    const int id = tok_ids[idx];
+    const int c = counts[idx];
+    if (id < 0 || id >= vocab || c <= 0) return;
+    const int row = rows[idx];
+    const float repeat = row_repeat[row];
+    const float freq = row_freq[row];
+    const float present = row_present[row];
+    float& v = logits[static_cast<size_t>(row) * vocab + id];
+    if (repeat != 1.0f) v = (v > 0.0f) ? (v / repeat) : (v * repeat);
+    v -= static_cast<float>(c) * freq + present;
+}
+
 // ============================================================================
 // Speed-Up Fused Kernels (Stacked-KV Writer, Fused Logits Epilogue,
 // Fused DFlash-2 Pre-Layer, Batched Paged-KV GQA-16 Decode C1..C64)
