@@ -736,7 +736,262 @@ struct Fp8LtPlanCache {
     }
 };
 
-enum class ActBufFormat { Invalid, Fp16, Fp16Perm, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
+
+// ---- Ampere sm_86 High-Throughput Prefill Helpers (Scaled FP16-16F 142T & Per-Row/Per-Tok INT8 IMMA 284T) ----
+__global__ void k_f32_to_f16_rowscale(const float* __restrict__ x, __half* __restrict__ y,
+                                      float* __restrict__ row_scale, int T, int K) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(K);
+    __half* yr = y + static_cast<size_t>(t) * static_cast<size_t>(K);
+    float amax = 0.0f;
+    if ((K & 3) == 0 && (reinterpret_cast<uintptr_t>(xr) & 15u) == 0) {
+        const auto* xr4 = reinterpret_cast<const float4*>(xr);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) amax = fmaxf(amax, fabsf(xr[i]));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        const float sc = (m > 1e-12f) ? (m * (1.0f / 16.0f)) : 1.0f;
+        row_scale[t] = sc;
+        sm[0] = (m > 1e-12f) ? (16.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    if ((K & 3) == 0 && (reinterpret_cast<uintptr_t>(xr) & 15u) == 0 && (reinterpret_cast<uintptr_t>(yr) & 7u) == 0) {
+        const auto* xr4 = reinterpret_cast<const float4*>(xr);
+        auto* yr2 = reinterpret_cast<__half2*>(yr);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            yr2[2 * i]     = __floats2half2_rn(v.x * inv, v.y * inv);
+            yr2[2 * i + 1] = __floats2half2_rn(v.z * inv, v.w * inv);
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) yr[i] = __float2half_rn(xr[i] * inv);
+    }
+}
+
+__global__ void k_f16_to_f32_rowscale(const __half* __restrict__ y16, float* __restrict__ y32,
+                                      const float* __restrict__ s_x, float extra_s,
+                                      int tile_n, int T, int N, int row0) {
+    const int total = T * tile_n;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int t = idx / tile_n;
+    const int r = idx - t * tile_n;
+    y32[static_cast<size_t>(t) * static_cast<size_t>(N) + static_cast<size_t>(row0 + r)] =
+        __half2float(y16[idx]) * (s_x[t] * extra_s);
+}
+
+__global__ void k_f32_to_i8_rowscale(const float* __restrict__ x, int8_t* __restrict__ y,
+                                     float* __restrict__ row_scale, int T, int K) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(K);
+    int8_t* yr = y + static_cast<size_t>(t) * static_cast<size_t>(K);
+    float amax = 0.0f;
+    const bool vec4 = ((K & 3) == 0 && (reinterpret_cast<uintptr_t>(xr) & 15u) == 0 &&
+                       (reinterpret_cast<uintptr_t>(yr) & 3u) == 0);
+    if (vec4) {
+        const auto* xr4 = reinterpret_cast<const float4*>(xr);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) amax = fmaxf(amax, fabsf(xr[i]));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        const float sc = (m > 1e-12f) ? (m * (1.0f / 127.0f)) : 1.0f;
+        row_scale[t] = sc;
+        sm[0] = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    if (vec4) {
+        const auto* xr4 = reinterpret_cast<const float4*>(xr);
+        auto* yr4 = reinterpret_cast<char4*>(yr);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+            const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+            const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+            const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+            yr4[i] = make_char4(static_cast<signed char>(q0), static_cast<signed char>(q1),
+                                static_cast<signed char>(q2), static_cast<signed char>(q3));
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) {
+            yr[i] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(xr[i] * inv))));
+        }
+    }
+}
+
+__global__ void k_bf16_to_i8_rowscale(const __nv_bfloat16* __restrict__ w_bf16, int8_t* __restrict__ w_i8,
+                                      float* __restrict__ w_scale, int tile_n, int K) {
+    const int r = blockIdx.x;
+    if (r >= tile_n) return;
+    const __nv_bfloat16* wr = w_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K);
+    int8_t* yr = w_i8 + static_cast<size_t>(r) * static_cast<size_t>(K);
+    float amax = 0.0f;
+    const int K8 = K >> 3;
+    const auto* wr8 = reinterpret_cast<const uint4*>(wr);
+    for (int i = threadIdx.x; i < K8; i += blockDim.x) {
+        const uint4 p = wr8[i];
+        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&p.x);
+        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&p.y);
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&p.z);
+        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&p.w);
+        const float2 f0 = __bfloat1622float2(b0);
+        const float2 f1 = __bfloat1622float2(b1);
+        const float2 f2 = __bfloat1622float2(b2);
+        const float2 f3 = __bfloat1622float2(b3);
+        const float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        const float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+        amax = fmaxf(amax, fmaxf(m0, m1));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        w_scale[r] = (m > 1e-12f) ? (m * (1.0f / 127.0f)) : 1.0f;
+        sm[0] = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    auto* yr8 = reinterpret_cast<uint2*>(yr);
+    for (int i = threadIdx.x; i < K8; i += blockDim.x) {
+        const uint4 p = wr8[i];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.w));
+        const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0.x * inv))))))
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0.y * inv)))))) << 8)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f1.x * inv)))))) << 16)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f1.y * inv)))))) << 24);
+        const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f2.x * inv))))))
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f2.y * inv)))))) << 8)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f3.x * inv)))))) << 16)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(f3.y * inv)))))) << 24);
+        yr8[i] = make_uint2(q0, q1);
+    }
+}
+
+
+__global__ void k_dequant_q4k_tile_i8_rowscale(const uint8_t* __restrict__ src, int8_t* __restrict__ dst_i8,
+                                               float* __restrict__ w_scale, int row0, int tile_n, int K) {
+    const int r = blockIdx.x;
+    if (r >= tile_n) return;
+    const int nsb_row = K >> 8;
+    const uint8_t* row_src = src + static_cast<size_t>(row0 + r) * static_cast<size_t>(nsb_row) * 144u;
+    int8_t* row_dst = dst_i8 + static_cast<size_t>(r) * static_cast<size_t>(K);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    float amax = 0.0f;
+    for (int sb = warp; sb < nsb_row; sb += 8) {
+        const uint8_t* p = row_src + static_cast<size_t>(sb) * 144u;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
+        const float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x >> 16)));
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t sh = static_cast<uint32_t>(g & 1) * 16u;
+            const bool hi = (g >= 2);
+            const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
+            const uint32_t scp = hi ? ((a2 & 0x0F0Fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3F3Fu);
+            const uint32_t mnp = hi ? (((a2 >> 4) & 0x0F0Fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3F3Fu);
+            const float d0 = d * static_cast<float>(scp & 0xFFu), n0 = dmin * static_cast<float>(mnp & 0xFFu);
+            const float d1 = d * static_cast<float>((scp >> 8) & 0xFFu), n1 = dmin * static_cast<float>((mnp >> 8) & 0xFFu);
+            const uint8_t v = __ldg(p + 16 + 32 * g + lane);
+            amax = fmaxf(amax, fmaxf(fabsf(fmaf(d0, static_cast<float>(v & 15u), -n0)),
+                                     fabsf(fmaf(d1, static_cast<float>(v >> 4),  -n1))));
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        w_scale[r] = (m > 1e-12f) ? (m * (1.0f / 127.0f)) : 1.0f;
+        sm[0] = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    for (int sb = warp; sb < nsb_row; sb += 8) {
+        const uint8_t* p = row_src + static_cast<size_t>(sb) * 144u;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
+        const float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x & 0xFFFFu))) * inv;
+        const float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x >> 16))) * inv;
+        int8_t* y = row_dst + static_cast<size_t>(sb) * 256u;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t sh = static_cast<uint32_t>(g & 1) * 16u;
+            const bool hi = (g >= 2);
+            const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
+            const uint32_t scp = hi ? ((a2 & 0x0F0Fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3F3Fu);
+            const uint32_t mnp = hi ? (((a2 >> 4) & 0x0F0Fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3F3Fu);
+            const float d0 = d * static_cast<float>(scp & 0xFFu), n0 = dmin * static_cast<float>(mnp & 0xFFu);
+            const float d1 = d * static_cast<float>((scp >> 8) & 0xFFu), n1 = dmin * static_cast<float>((mnp >> 8) & 0xFFu);
+            const uint8_t v = __ldg(p + 16 + 32 * g + lane);
+            y[64 * g + lane]      = static_cast<int8_t>(max(-127, min(127, __float2int_rn(fmaf(d0, static_cast<float>(v & 15u), -n0)))));
+            y[64 * g + 32 + lane] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(fmaf(d1, static_cast<float>(v >> 4),  -n1)))));
+        }
+    }
+}
+
+__global__ void k_i32_to_f32_scale_inplace(float* __restrict__ y_f32, const float* __restrict__ s_w,
+                                           const float* __restrict__ s_x, float extra_s,
+                                           int tile_n, int T, int N, int row0) {
+    const int tile_n4 = tile_n >> 2;
+    const int total4 = T * tile_n4;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int t = idx / tile_n4;
+    const int r4 = idx - t * tile_n4;
+    const int r = r4 << 2;
+    const size_t off = static_cast<size_t>(t) * static_cast<size_t>(N) + static_cast<size_t>(row0 + r);
+    const int4 vi = *reinterpret_cast<const int4*>(y_f32 + off);
+    const float4 sw = *reinterpret_cast<const float4*>(s_w + r);
+    const float sx = s_x[t] * extra_s;
+    float4 vf;
+    vf.x = static_cast<float>(vi.x) * (sw.x * sx);
+    vf.y = static_cast<float>(vi.y) * (sw.y * sx);
+    vf.z = static_cast<float>(vi.z) * (sw.z * sx);
+    vf.w = static_cast<float>(vi.w) * (sw.w * sx);
+    *reinterpret_cast<float4*>(y_f32 + off) = vf;
+}
+
+enum class ActBufFormat { Invalid, Fp16, Fp16Perm, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt, Fp16Scaled, Int8Row };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
 struct DeviceWorkspace {
@@ -1116,6 +1371,7 @@ struct GlimmerEngine::Impl {
     int volta_target_blocks = v70::kDefaultTargetBlocks;
     int volta_tiles70_warps = tiles70::kDefaultWarps;
     bool use_fp8_prefill = false;
+    bool use_sm86_fast_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
     bool use_ze_spec = false;
@@ -1589,6 +1845,14 @@ struct GlimmerEngine::Impl {
             // Auto-ON on Pascal (sm_61) which lacks Tensor Cores; Volta (sm_70) uses 125-TFLOPS FP16 TC!
             enable_sm61_dp4a = (preq.sm_major == 6 && preq.sm_minor >= 1);
         }
+        if (preq.sm_major == 8 && preq.sm_minor == 6) {
+            if (std::getenv("GLIMMER_Q4K_GROUP_REPACK") == nullptr) {
+                use_q4k_group_repack = true;
+            }
+            if (std::getenv("GLIMMER_KVQ_TC_SPLIT") == nullptr) {
+                use_kvq_tc_split = true;
+            }
+        }
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
@@ -1646,6 +1910,10 @@ struct GlimmerEngine::Impl {
         } else {
             use_fp8_prefill = sm_has_fp8 && plan.tuning.supports_fp8_tc && !flags.bf16_prefill;
         }
+        // Ampere sm_86 (RTX 3090/3080): Per-Token Scaled FP16-16F (142 TFLOPS, Pos0KL < 0.0015) by default;
+        // respects --no-fp8-prefill and GLIMMER_BF16_PREFILL=1 for bit-exact BF16+FP32 fallback.
+        use_sm86_fast_prefill = (preq.sm_major == 8 && preq.sm_minor == 6) &&
+                                (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
         // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
         // On BwSmall (e.g. RTX 5080), MXFP8 beats NVFP4 on short/mid prefill (+12.9% pp512, +8.1% pp1024, +17.3% pp1536).
         const bool default_nvfp4 = (plan.arch != GlimmerArchClass::BwSmall);
@@ -2043,6 +2311,32 @@ struct GlimmerEngine::Impl {
                 size_t free_ada = 0, total_ada = 0;
                 if (cudaMemGetInfo(&free_ada, &total_ada) == cudaSuccess && free_ada >= 2048ull * kMiB) {
                     w.tile_deq_pool_bytes = 128ull * kMiB;
+                }
+            }
+            if (w.sm_major == 8 && w.sm_minor == 6) {
+                // Expand tile dequantization pool on sm_86 to eliminate tiny 16 MiB tile launch overhead
+                // (fixes dual-GPU PP2 command-queue stall and unlocks full-tile ldg8 GEMMs).
+                // On 1x GPU IQ* models, keep 64 MiB so headroom R4 repacking loses zero matrices.
+                bool dev_has_iq = false;
+                for (const auto& lw : model.layers) {
+                    if (lw.device != d) continue;
+                    if (r4::repack_mode_for_qtype(lw.wffn_gate.qtype) >= 0 ||
+                        r4::repack_mode_for_qtype(lw.wffn_down.qtype) >= 0 ||
+                        r4::repack_mode_for_qtype(lw.wq.qtype) >= 0) {
+                        dev_has_iq = true;
+                        break;
+                    }
+                }
+                const size_t target_pool = (model.num_gpus == 2 || !dev_has_iq)
+                                               ? (256ull * kMiB)
+                                               : (64ull * kMiB);
+                size_t free_amp = 0, total_amp = 0;
+                if (cudaMemGetInfo(&free_amp, &total_amp) == cudaSuccess) {
+                    if (free_amp >= 3072ull * kMiB && w.tile_deq_pool_bytes < target_pool) {
+                        w.tile_deq_pool_bytes = target_pool;
+                    } else if (free_amp >= 1024ull * kMiB && w.tile_deq_pool_bytes < 64ull * kMiB) {
+                        w.tile_deq_pool_bytes = 64ull * kMiB;
+                    }
                 }
             }
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
@@ -2874,7 +3168,7 @@ struct GlimmerEngine::Impl {
             if (mode < 0) return;
             // On SM80+, IQ3_S (3.44 bpw) and IQ3_XXS (3.06 bpw) already saturate native TC kernels (511-692 GB/s);
             // repacking only ultra-low-bit IQ1_M/IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S yields +25%..+81% wins and saves 2.5-4 GiB VRAM.
-            if (ws[0].sm_major >= 8 && (mode == r4::R4_IQ3S_32 || mode == r4::R4_IQ3XXS_32)) return;
+            if (ws[0].sm_major >= 8 && !(ws[0].sm_major == 8 && ws[0].sm_minor == 6) && (mode == r4::R4_IQ3S_32 || mode == r4::R4_IQ3XXS_32)) return;
             if (m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
             const size_t rb = r4::repack_r4_bytes(m.n_in, m.n_out);
             if (rb == 0) return;
@@ -3520,7 +3814,125 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // 4b. SM80+ BF16 Tensor Core tiled prefill (32 MiB double-buffered).
+        // 4b-sm86. Ampere sm_86 High-Throughput Prefill (disabled by --no-fp8-prefill / GLIMMER_BF16_PREFILL=1):
+        //   Default: Per-Token Scaled FP16-16F (142 TFLOPS, Pos0KL < 0.0015, 0 HC-flips).
+        //   Opt-in GLIMMER_SM86_INT8_PREFILL=1: Hybrid Direct Q4_K->INT8 IMMA (284 TOPS, K<=8192) + Scaled FP16-16F (ffn_down).
+        if (use_sm86_fast_prefill && w.sm_major == 8 && w.sm_minor == 6 &&
+            T >= 16 && T <= 16384 && (K & 7) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
+            static bool sm86_i8_optin = []() {
+                const char* e = std::getenv("GLIMMER_SM86_INT8_PREFILL");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            const bool want_i8 = sm86_i8_optin && (K <= 8192);
+            const bool want_f16 = !want_i8;
+            if (want_i8) {
+                auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
+                auto* s_x  = reinterpret_cast<float*>(w.lt_ws);
+                auto* s_w  = s_x + 16384;
+                if (w.x_f16_fmt != ActBufFormat::Int8Row) {
+                    k_f32_to_i8_rowscale<<<T, 256, 0, w.stream>>>(x_f32, x_i8, s_x, T, K);
+                    w.x_f16_fmt = ActBufFormat::Int8Row;
+                    w.q8_1_valid = false;
+                }
+                const bool direct_q4k = (qt == 12 && (K & 255) == 0 && mat.d_repack == nullptr);
+                const size_t panel_cap = direct_q4k ? w.tile_deq_pool_bytes : w.tile_deq_panel_bytes;
+                int max_tile_rows = static_cast<int>(
+                    (panel_cap / (direct_q4k ? sizeof(int8_t) : sizeof(__nv_bfloat16))) / static_cast<size_t>(K));
+                if (max_tile_rows >= 64) max_tile_rows &= ~63;
+                else if (max_tile_rows >= 16) max_tile_rows &= ~15;
+                max_tile_rows = std::min(max_tile_rows, 32768);
+                if (max_tile_rows >= 16) {
+                    auto* panel_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tile_deq_buf);
+                    auto* panel_i8   = direct_q4k
+                        ? reinterpret_cast<int8_t*>(w.tile_deq_buf)
+                        : reinterpret_cast<int8_t*>(w.tile_deq_buf + w.tile_deq_panel_bytes);
+                    const int32_t alpha_i32 = 1;
+                    const int32_t beta_i32 = 0;
+                    for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
+                        const int tile_n = std::min(max_tile_rows, N - row0);
+                        if (direct_q4k) {
+                            k_dequant_q4k_tile_i8_rowscale<<<tile_n, 256, 0, w.stream>>>(
+                                static_cast<const uint8_t*>(mat.d_ptr), panel_i8, s_w, row0, tile_n, K);
+                        } else {
+                            const bool deq_ok = (mat.d_repack != nullptr && mat.repack_mode >= 0)
+                                ? r4::launch_dequant_r4_tile_bf16(mat.repack_mode, mat.d_repack, panel_bf16, row0, tile_n, K, w.stream)
+                                : glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel_bf16, row0, tile_n, K, w.stream);
+                            if (!deq_ok) {
+                                throw std::runtime_error("glimmer_dequant_tile_bf16 (sm86 i8) failed for qtype=" + std::to_string(qt));
+                            }
+                            k_bf16_to_i8_rowscale<<<tile_n, 256, 0, w.stream>>>(panel_bf16, panel_i8, s_w, tile_n, K);
+                        }
+                        const auto st = cublasGemmEx(
+                            w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            tile_n, T, K, &alpha_i32,
+                            panel_i8, CUDA_R_8I, K,
+                            x_i8, CUDA_R_8I, K,
+                            &beta_i32, reinterpret_cast<int32_t*>(y_f32 + row0), CUDA_R_32I, N,
+                            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (st != CUBLAS_STATUS_SUCCESS) {
+                            throw CudaError("cublasGemmEx sm86 INT8 IMMA failed status=" + std::to_string(int(st)));
+                        }
+                        const int total4 = T * (tile_n >> 2);
+                        k_i32_to_f32_scale_inplace<<<(total4 + 255) / 256, 256, 0, w.stream>>>(
+                            y_f32, s_w, s_x, nvfp4_s, tile_n, T, N, row0);
+                    }
+                    return;
+                }
+            } else if (want_f16) {
+                auto* s_x = reinterpret_cast<float*>(w.lt_ws);
+                if (w.x_f16_fmt != ActBufFormat::Fp16Scaled) {
+                    k_f32_to_f16_rowscale<<<T, 256, 0, w.stream>>>(x_f32, w.x_f16, s_x, T, K);
+                    w.x_f16_fmt = ActBufFormat::Fp16Scaled;
+                    w.q8_1_valid = false;
+                }
+                const bool big_pool = (w.tile_deq_pool_bytes >= 64ull * kMiB);
+                const size_t y_buf_bytes = big_pool ? (w.tile_deq_pool_bytes / 4u)
+                                                    : (DeviceWorkspace::kLtWsBytes - 256u * 1024u);
+                const size_t panel_bytes = big_pool ? (w.tile_deq_pool_bytes - y_buf_bytes)
+                                                    : w.tile_deq_panel_bytes;
+                auto* y_f16 = big_pool
+                    ? reinterpret_cast<__half*>(w.tile_deq_buf + panel_bytes)
+                    : reinterpret_cast<__half*>(static_cast<uint8_t*>(w.lt_ws) + 256u * 1024u);
+                const size_t y_f16_cap = y_buf_bytes / sizeof(__half);
+                int max_tile_rows = static_cast<int>(std::min<size_t>(
+                    (panel_bytes / sizeof(__half)) / static_cast<size_t>(K),
+                    y_f16_cap / static_cast<size_t>(T)));
+                if (max_tile_rows >= 64) max_tile_rows &= ~63;
+                else if (max_tile_rows >= 16) max_tile_rows &= ~15;
+                if (max_tile_rows >= 16) {
+                    const __half alpha_h = __float2half(1.0f);
+                    const __half beta_h  = __float2half(0.0f);
+                    for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+                        const int tile_n = std::min(max_tile_rows, N - row0);
+                        auto* panel = big_pool
+                            ? reinterpret_cast<__half*>(w.tile_deq_buf)
+                            : reinterpret_cast<__half*>(w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                        const bool deq_ok = (mat.d_repack != nullptr && mat.repack_mode >= 0)
+                            ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
+                            : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream);
+                        if (!deq_ok) {
+                            throw std::runtime_error("glimmer_dequant_tile_fp16 (sm86 16F) failed for qtype=" + std::to_string(qt));
+                        }
+                        const auto st = cublasGemmEx(
+                            w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            tile_n, T, K, &alpha_h,
+                            panel, CUDA_R_16F, K,
+                            w.x_f16, CUDA_R_16F, K,
+                            &beta_h, y_f16, CUDA_R_16F, tile_n,
+                            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (st != CUBLAS_STATUS_SUCCESS) {
+                            throw CudaError("cublasGemmEx sm86 FP16-16F failed status=" + std::to_string(int(st)));
+                        }
+                        const int total = T * tile_n;
+                        k_f16_to_f32_rowscale<<<(total + 255) / 256, 256, 0, w.stream>>>(
+                            y_f16, y_f32, s_x, nvfp4_s, tile_n, T, N, row0);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 4b. SM80+ BF16 Tensor Core tiled prefill (double-buffered across w.tile_deq_panel_bytes).
         if (w.sm_major >= 8) {
             auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
@@ -3528,7 +3940,7 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            int max_tile_rows = static_cast<int>((DeviceWorkspace::kTileDeqPanelBytes / sizeof(__nv_bfloat16)) /
+            int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) /
                                                  static_cast<size_t>(K));
             if (max_tile_rows >= 64) max_tile_rows &= ~63;
             else if (max_tile_rows >= 16) max_tile_rows &= ~15;
@@ -3540,7 +3952,7 @@ struct GlimmerEngine::Impl {
             for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
-                    w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
+                    w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
                 const bool deq_ok = (mat.d_repack != nullptr && mat.repack_mode >= 0)
                     ? r4::launch_dequant_r4_tile_bf16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
                     : glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream);
@@ -3880,14 +4292,71 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             } else if (T >= 4 && T <= 16) {
+                const bool zero_copy_q4k = (w.sm_major >= 8 && w.ffn_q8_1 != nullptr &&
+                                            !is_float_qtype(lw.wffn_down.qtype) &&
+                                            lw.wffn_down.nvfp4_scale == 1.0f && (ff_dim & 255) == 0);
+                const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!reuse_ffn_q8) {
                     glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wffn_gate.n_in, T, w.stream);
                     w.q8_1_valid = true;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
+                void* q8_dst = zero_copy_q4k ? w.ffn_q8_1 : static_cast<void*>(w.ffn_act);
                 if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
-                        lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act,
+                        lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, q8_dst,
                         lw.wffn_gate.n_in, ff_dim, T, w.stream)) {
+                    if (time_gu) {
+                        cudaEventRecord(ev_op1.get(), w.stream);
+                        cudaEventSynchronize(ev_op1.get());
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                        const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                        op_stats[3].ms += ms; op_stats[3].calls += 2; op_stats[3].bytes += btot;
+                        qtype_stats[12].ms += ms; qtype_stats[12].calls += 2; qtype_stats[12].bytes += btot;
+                    }
+                    if (zero_copy_q4k) {
+                        prof_op_cat = 4;
+                        const bool time_dn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                        if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
+                        bool dn_ok = false;
+                        if (lw.wffn_down.qtype == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0) {
+                            dn_ok = tc16::launch_tc16_q4k_splitk(
+                                lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
+                                ff_dim, lw.wffn_down.n_out, T, w.stream, 0, 0, use_q4k_group_repack);
+                        }
+                        if (!dn_ok && use_q4k_group_repack && lw.wffn_down.qtype == 12) {
+                            const int eff_bm = (tc16_bm_mode != 0) ? tc16_bm_mode : 32;
+                            dn_ok = tc16::launch_tc16_wide(
+                                12, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                                ff_dim, lw.wffn_down.n_out, T, w.stream, eff_bm, true);
+                        }
+                        if (!dn_ok) {
+                            const int eff_bm = (tc16_bm_mode != 0) ? tc16_bm_mode : 32;
+                            dn_ok = glimmer_tc16_dispatch(
+                                lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                                ff_dim, lw.wffn_down.n_out, T, eff_bm, w.stream);
+                        }
+                        if (!dn_ok) {
+                            throw std::runtime_error("tc16 zero-copy ffn_down failed on layer " + std::to_string(l));
+                        }
+                        if (time_dn) {
+                            cudaEventRecord(ev_op1.get(), w.stream);
+                            cudaEventSynchronize(ev_op1.get());
+                            float ms = 0.0f;
+                            cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                            op_stats[4].ms += ms; op_stats[4].calls += 1; op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                            if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                                qtype_stats[lw.wffn_down.qtype].ms += ms;
+                                qtype_stats[lw.wffn_down.qtype].calls += 1;
+                                qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                            }
+                        }
+                        w.q8_1_valid = false;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                        prof_op_cat = -1;
+                        return;
+                    }
                     const size_t ffn_q8_bytes = static_cast<size_t>(T) * (static_cast<size_t>(ff_dim) >> 5) * 36u;
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                         w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
@@ -4706,12 +5175,20 @@ struct GlimmerEngine::Impl {
                     w.q8_1_valid = true;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
-                if (!tc16::launch_tc16_q4k_multi(
+                const bool multi_ok = (w.sm_major == 8 && w.sm_minor == 6 &&
+                    tc16::launch_tc16_q4k_multi_3stage(
                         lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wk.d_ptr, w.k, lw.wk.n_out,
                         lw.wv.d_ptr, w.v, lw.wv.n_out,
                         lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
-                        w.q8_1, lw.wq.n_in, T, w.stream)) {
+                        w.q8_1, lw.wq.n_in, T, w.stream)) ||
+                    tc16::launch_tc16_q4k_multi(
+                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                        lw.wk.d_ptr, w.k, lw.wk.n_out,
+                        lw.wv.d_ptr, w.v, lw.wv.n_out,
+                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, T, w.stream);
+                if (!multi_ok) {
                     project(w, lw.wq, w.x_norm, w.q, T, true);
                     project(w, lw.wk, w.x_norm, w.k, T, true);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
@@ -5504,12 +5981,20 @@ struct GlimmerEngine::Impl {
             }
 
             if (allow_tc16(w) && dl.wq.qtype == 12 && dl.wk.qtype == 12 && dl.wv.qtype == 12 && M >= 4 && M <= 16) {
-                if (!tc16::launch_tc16_q4k_multi(
+                const bool dmulti_ok = (w.sm_major == 8 && w.sm_minor == 6 &&
+                    tc16::launch_tc16_q4k_multi_3stage(
                         dl.wq.d_ptr, w.q, dl.wq.n_out,
                         dl.wk.d_ptr, w.k, dl.wk.n_out,
                         dl.wv.d_ptr, w.v, dl.wv.n_out,
                         nullptr, nullptr, 0,
-                        w.q8_1, dl.wq.n_in, M, w.stream)) {
+                        w.q8_1, dl.wq.n_in, M, w.stream)) ||
+                    tc16::launch_tc16_q4k_multi(
+                        dl.wq.d_ptr, w.q, dl.wq.n_out,
+                        dl.wk.d_ptr, w.k, dl.wk.n_out,
+                        dl.wv.d_ptr, w.v, dl.wv.n_out,
+                        nullptr, nullptr, 0,
+                        w.q8_1, dl.wq.n_in, M, w.stream);
+                if (!dmulti_ok) {
                     project(w, dl.wq, w.df_prep, w.q, M, qkv_quant);
                     project(w, dl.wk, w.df_prep, w.k, M, true);
                     project(w, dl.wv, w.df_prep, w.v, M, true);
@@ -5605,21 +6090,40 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
-                bool df_ffn_fused = false;
+                const bool df_zc = (w.sm_major >= 8 && w.ffn_q8_1 != nullptr &&
+                                    dl.wffn_down.qtype == 12 && (I & 255) == 0);
                 if (gu_quant && dn_quant && allow_tc16(w) &&
                     dl.wffn_gate.qtype == 12 && dl.wffn_up.qtype == 12 &&
                     dl.wffn_gate.n_out == I && dl.wffn_up.n_out == I &&
                     tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
-                        dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr, w.q8_1, w.ffn_act,
+                        dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr, w.q8_1,
+                        df_zc ? w.ffn_q8_1 : static_cast<void*>(w.ffn_act),
                         dl.wffn_gate.n_in, I, M, w.stream)) {
-                    const size_t ffn_q8_bytes = static_cast<size_t>(M) * (static_cast<size_t>(I) >> 5) * 36u;
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                        w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
-                    w.q8_1_valid = true;
-                    w.x_f16_fmt = ActBufFormat::Invalid;
-                    df_ffn_fused = true;
-                }
-                if (!df_ffn_fused) {
+                    if (df_zc) {
+                        bool d_ok = false;
+                        if (w.kv_part_o != nullptr && tc16_bm_mode == 0) {
+                            d_ok = tc16::launch_tc16_q4k_splitk(
+                                dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
+                                I, H, M, w.stream, 0, 0, use_q4k_group_repack);
+                        }
+                        if (!d_ok && use_q4k_group_repack) {
+                            d_ok = tc16::launch_tc16_wide(12, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode, true);
+                        }
+                        if (!d_ok) {
+                            d_ok = glimmer_tc16_dispatch(12, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, tc16_bm_mode, w.stream);
+                        }
+                        if (!d_ok) throw std::runtime_error("draft zero-copy ffn_down failed");
+                        w.q8_1_valid = false;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                    } else {
+                        const size_t ffn_q8_bytes = static_cast<size_t>(M) * (static_cast<size_t>(I) >> 5) * 36u;
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                            w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
+                        w.q8_1_valid = true;
+                        w.x_f16_fmt = ActBufFormat::Invalid;
+                        project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+                    }
+                } else {
                     project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
                     project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
 
@@ -5632,8 +6136,8 @@ struct GlimmerEngine::Impl {
                         kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
                             w.ffn_g, w.ffn_u, M * I);
                     }
+                    project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
                 }
-                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
             }
 
             // Fused post-FFN conv(side=1) + residual add + next layer attn_norm (or output_norm rows 1..15)!
@@ -7161,7 +7665,16 @@ std::vector<int32_t> GlimmerEngine::generate(
         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
         : 0;
 
-    const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    int chunk_cap = impl_->solo_prefill_chunk_cap();
+    if (impl_->model.num_gpus == 2 && !impl_->paged_batch_active &&
+        impl_->ws[0].sm_major == 8 && impl_->ws[0].sm_minor == 6) {
+        // Pipeline-parallel 2x GPU overlap: micro-chunk at 1024 when >= 2048 prompt tokens remain.
+        constexpr int kPp2MicroChunk = 1024;
+        const int rem_prompt = n_prompt - (pos0_override >= 0 ? 0 : cached);
+        if (rem_prompt >= 2 * kPp2MicroChunk) {
+            chunk_cap = std::min(chunk_cap, kPp2MicroChunk);
+        }
+    }
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);

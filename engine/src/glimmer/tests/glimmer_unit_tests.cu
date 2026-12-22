@@ -2157,8 +2157,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
                            w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
-                           w.x_f16_fmt == ActBufFormat::Fp16,
-                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, or Fp16 after Q4_K T=32");
+                           w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
+                           w.x_f16_fmt == ActBufFormat::Int8Row,
+                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
