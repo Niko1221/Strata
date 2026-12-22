@@ -28,7 +28,7 @@ from serve import test_nemochonk_tokenizer as TT
 REAL_TEKKEN = TT.TEKKEN
 REAL_HF = TT.HF_JSON
 BUNDLED = TERMINAL / "data" / "nemochonk-chat_template.jinja"
-PINNED = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093"
+PINNED = "44b49173f3107e0514f754b7dba90cc074f69591e71906aa6d99821d5be14d47"
 WORDS = [b"he", b"ll", b"hell", b"hello", b" w", b"or", b" wor", b"ld", b" world", b"in", b"ing", b"ing ", b"\xc3\xa9", b"\xe4\xbd", b"\xe4\xbd\xa0"]
 
 

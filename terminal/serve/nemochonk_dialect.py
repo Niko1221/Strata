@@ -430,7 +430,7 @@ def wants_thinking(kwargs: dict | None) -> bool:
 # ---- tools and the response schema, in the form mistral_common's Tekken v15 writes (checked against 1.13.1: tests/data/nemochonk/mistral_common_render2.json) ----
 
 #: the SHA-256 of the pack's own chat_template.jinja (LF text): the template this module knows how to extend.  Another template is used as it is: no tool rewrite, no native json_schema.
-PINNED_TEMPLATE_SHA256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093"
+PINNED_TEMPLATE_SHA256 = "44b49173f3107e0514f754b7dba90cc074f69591e71906aa6d99821d5be14d47"
 _SETTINGS_OLD = ("{%- if ns.reasoning_effort is not none -%}\n"
                  "    {{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + ns.reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}\n"
                  "{%- endif -%}")

@@ -67,8 +67,14 @@
         {{- "[TOOL_RESULTS]" -}}
         {%- if msg["content"] is string -%}
             {{- msg["content"] -}}
-        {%- else -%}
-            {{- msg["content"] | tojson -}}
+        {%- elif msg["content"] -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}
+                    {{- "[IMG]" -}}
+                {%- endif -%}
+            {%- endfor -%}
         {%- endif -%}
         {{- "[/TOOL_RESULTS]" -}}
     {%- endif -%}
