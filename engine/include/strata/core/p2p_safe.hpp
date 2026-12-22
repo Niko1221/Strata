@@ -198,6 +198,10 @@ inline cudaError_t p2p_safe_memcpy_sync(void* dst, int dst_dev, const void* src,
     if (prev != dst_dev) (void) cudaSetDevice(prev);
     return e;
 }
+#else
+inline bool p2p_topology_safe(int dev0, int dev1) {
+    return dev0 < 0 || dev1 < 0 || dev0 == dev1;
+}
 #endif
 
 }  // namespace strata::core

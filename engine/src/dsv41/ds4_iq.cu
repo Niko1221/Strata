@@ -1281,7 +1281,11 @@ const IqArchTune& iq_arch_tune() {
             // DGX Spark GB10 (sm_121 UMA): CUDA 12.x libcublas lacks native sm_121 TC SASS (~9.8 TFLOPS fallback),
             // whereas PTX-JIT'd WMMA hits 36-50+ TFLOPS (3.7x+ faster). Keep fat_rows=0 (WMMA tiles beat cuBLAS).
             t.use_tc = allow_tc;
+#ifdef CUDART_VERSION
             t.wmma_dense = allow_tc && (CUDART_VERSION < 13000);
+#else
+            t.wmma_dense = false;
+#endif
             t.fp32_dense = false;
             t.fat_rows_def = 0;
             t.cta_per_sm_cap = 0;
