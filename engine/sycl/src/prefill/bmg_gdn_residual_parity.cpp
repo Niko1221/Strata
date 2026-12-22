@@ -36,7 +36,7 @@ template <class T> bool identical(sycl::queue& q, const T* a, const T* b, size_t
     return ok;
 }
 
-bool compare(sycl::queue& q, int rows, bool with_low, bool timing) {
+bool compare(sycl::queue& q, int rows, bool with_low, bool timing, bool routed=false) {
     constexpr int n = strata::core::kCompiledGeometry.n_embd, hc = strata::core::kCompiledGeometry.hc;
     const int stride = hc * n + (with_low ? 16 : 0);
     const size_t residual_count = size_t(rows) * hc * n, image_count = size_t(rows) * stride;
@@ -56,11 +56,35 @@ bool compare(sycl::queue& q, int rows, bool with_low, bool timing) {
     fill(q, w, hc * n, 9);
     fill(q, inj, rows * (hc + 2), 13);
     q.memcpy(reference, r, residual_count * sizeof(float));
+    constexpr int experts = 10;
+    const size_t routed_rows = size_t(rows) * experts;
+    int* slots = nullptr;
+    float *dm = nullptr, *ws = nullptr, *shared = nullptr, *sg = nullptr;
+    if (routed) {
+        slots = sycl::malloc_device<int>(routed_rows, q);
+        dm = allocate(routed_rows * n);
+        shared = allocate(size_t(rows) * n);
+        ws = allocate(routed_rows);
+        sg = allocate(rows);
+        fill(q, dm, routed_rows * n, 39);
+        fill(q, shared, size_t(rows) * n, 42);
+        fill(q, ws, routed_rows, 47);
+        fill(q, sg, rows, 48);
+        q.parallel_for(sycl::range<1>(routed_rows), [=](sycl::id<1> i) { slots[i] = int(routed_rows - 1 - i[0]); });
+    }
     auto previous = [&] {
+        if (routed) strata::prefill::moe_combine(dm, slots, ws, shared, sg, bo, rows, &q);
         strata::prefill::gr_write_norm_rs(reference, bo, inj, hc + 2, w, 1e-6f, rs_ref, hi_ref, rows, &q, lo_ref,
                                           stride);
     };
     auto tiled = [&] {
+        if constexpr (n == 2560 && hc == 4) {
+            if (routed) {
+                strata::prefill::bmg_gdn_residual::write_norm<true, false, 10>(
+                    q, r, nullptr, inj, hc + 2, w, 1e-6f, rs, hi, lo, rows, stride, {dm, slots, ws, shared, sg});
+                return;
+            }
+        }
         strata::prefill::bmg_gdn_residual::write_norm<n>(q, r, bo, inj, hc + 2, w, 1e-6f, rs, hi, lo, rows, stride);
     };
     previous();
@@ -72,6 +96,10 @@ bool compare(sycl::queue& q, int rows, bool with_low, bool timing) {
     for (void* ptr : std::array<void*, 11>{r, reference, bo, w, inj, rs, rs_ref, hi, hi_ref, lo, lo_ref})
         if (ptr)
             sycl::free(ptr, q);
+    if (routed) {
+        for (void* ptr : std::array<void*, 5>{slots, dm, ws, shared, sg}) sycl::free(ptr, q);
+        std::printf("combine %d rows low=%d against separate kernels: %s\n", rows, int(with_low), ok ? "PASS" : "FAIL");
+    }
     return ok;
 }
 bool routed(sycl::queue& q, int rows, bool low) {
@@ -120,6 +148,8 @@ int main(int argc, char** argv) {
         return 77;
     if constexpr (strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.hc == 4)
         if (!routed(q,31,false) || !routed(q,129,true)) return 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--routed")
+        return compare(q, 513, false, false, true) && compare(q, 1025, true, false, true) ? 0 : 1;
     const bool timing = argc == 2 && std::string_view(argv[1]) == "--timing";
     for (int rows : {511, 512, 1024, 1025, 8192}) {
         if (!compare(q, rows, false, timing))

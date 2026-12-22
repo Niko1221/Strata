@@ -149,6 +149,34 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
         "back");
     int bad = 0;
     for (int t = 0; t < n_tokens; ++t) if (got[(size_t) t] != want[(size_t) t]) ++bad;
+    // Verify and MTP pass existing graph-owned scratch. Check its exact end,
+    // and that one byte short falls back without touching the buffer.
+    int nv = int(logits.size() / n_tokens);
+    if (p.greedy && !d_h && nv > 4096) {
+        auto& q = dpct::get_in_order_queue();
+        const size_t entries = size_t(n_tokens) * ((nv + 4095) / 4096);
+        const size_t bytes = entries * sizeof(sycl::int2);
+        auto* storage = sycl::malloc_device<sycl::int2>(entries + 1, q);
+        if (!storage) {
+            sycl::free(d_l, q);
+            sycl::free(d_o, q);
+            return 1;
+        }
+        std::vector<uint8_t> guard(bytes + sizeof(sycl::int2));
+        for (size_t supplied : {bytes, bytes - 1}) {
+            q.memset(storage, 0x5a, guard.size()).wait();
+            q.memset(d_o, 0xff, got.size() * sizeof(int)).wait();
+            strata::kernels::sample_tokens(d_l, n_tokens, nv, nullptr, 0, p, d_o, nullptr,
+                                            storage, supplied);
+            q.memcpy(got.data(), d_o, got.size() * sizeof(int)).wait();
+            q.memcpy(guard.data(), storage, guard.size()).wait();
+            if (got != want) ++bad;
+            const size_t untouched = supplied == bytes ? bytes : 0;
+            if (!std::all_of(guard.begin() + untouched, guard.end(), [](uint8_t v) { return v == 0x5a; }))
+                ++bad;
+        }
+        sycl::free(storage, q);
+    }
     std::printf("  %-34s %s (%d of %d differ)", name, bad ? "*** WRONG ***" : "matches", bad, n_tokens);
     if (bad) std::printf("   first: want %d got %d", want[0], got[0]);
     std::printf("\n");
@@ -757,6 +785,54 @@ int main(int argc, char** argv) {
 
         strata::kernels::SamplerParams p2 = p0; p2.greedy = true; p2.temperature = 1.0f;
         bad += run("T=1 greedy=true  is the argmax", l, NT3, p2, want);
+    }
+
+    // ---- fixture 5b: GREEDY ROWS OF THE REAL WIDTHS.  The SYCL build splits a row over several work-groups when
+    // there is more than one 4,096-logit slice (sample_greedy_cluster; STRATA_ARGMAX_MULTI=0 keeps one block per row,
+    // and ctest runs this binary both ways).  The answer must be the serial scan's: the LOWEST index of the largest
+    // value above -inf, NaN never winning, and 0 when nothing qualifies.  Ties sit in different slices, the two
+    // zeros compare equal, and the last slice is partial for the odd widths.
+    {
+        auto reference = [](const float* row, int n) {
+            float bv = -std::numeric_limits<float>::infinity();
+            int best = n;
+            for (int v = 0; v < n; ++v) if (row[v] > bv) { bv = row[v]; best = v; }
+            return best < n ? best : 0;
+        };
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        for (const int nv : {248320, 106299, 8192, 4097}) {
+            for (const int nt : {1, 4}) {
+                std::vector<float> l((size_t) nv * nt);
+                uint32_t x = 12345u + (uint32_t) nv;
+                for (float& f : l) { x = x * 1664525u + 1013904223u; f = float(int(x >> 9) % 20001 - 10000) * 1e-3f; }
+                for (int t = 0; t < nt; ++t) {
+                    float* r = l.data() + (size_t) t * nv;
+                    switch (t % 4) {
+                    case 0:   // the maximum three times, in three slices
+                        for (const int v : {nv - 1, nv / 2 + 1, 4096 + 7}) r[v % nv] = 11.0f;
+                        break;
+                    case 1:   // NaN everywhere it can hide, and two +inf
+                        for (int v = 0; v < nv; v += 7) r[v] = nan;
+                        r[(nv * 3) / 5] = inf; r[nv - 2] = inf;
+                        break;
+                    case 2:   // nothing above -inf: the answer is 0
+                        for (int v = 0; v < nv; ++v) r[v] = (v % 3) ? -inf : nan;
+                        break;
+                    default:  // -0.0 and +0.0 are the same maximum: the lower index wins
+                        for (int v = 0; v < nv; ++v) r[v] = -1.0f;
+                        r[nv - 1] = 0.0f; r[nv - 2] = -0.0f;
+                        break;
+                    }
+                }
+                std::vector<int> want((size_t) nt);
+                for (int t = 0; t < nt; ++t) want[(size_t) t] = reference(l.data() + (size_t) t * nv, nv);
+                strata::kernels::SamplerParams pg;
+                pg.top_k = 0; pg.top_p = 1.0f; pg.temperature = 0.0f; pg.greedy = true;
+                char name[64];
+                std::snprintf(name, sizeof name, "greedy width %d x %d rows", nv, nt);
+                bad += run(name, l, nt, pg, want);
+            }
+        }
     }
 
     // ---- fixture 6: PENALTIES IN THE SAMPLED CHAIN.  Fixture 4 pins the greedy (argmax) path; the sampled

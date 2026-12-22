@@ -24,6 +24,7 @@
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "../../flash_next_options.hpp"
 #include "strata/sycl_math.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -1303,8 +1305,8 @@ SampledPath sampled_path() {
     return path;
 }
 
-// A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
-// gets the one-block kernel, which needs no memory of its own.  The legacy stream cannot be captured.
+// A captured sampler can only use graph-owned scratch or the one-block kernel.
+// The legacy stream cannot be captured.
 bool stream_capturing(void *stream) try {
     if (stream == nullptr) return false;
     sycl::ext::oneapi::experimental::queue_state st =
@@ -1399,11 +1401,95 @@ sycl::int2 *split_scratch(void *stream, size_t entries) {
 
 }  // namespace
 
+// SYCL port: no thread-block clusters.  The same argmax runs on several work-groups per row instead: each takes a
+// contiguous slice of kAmSlice logits (kAmSliceThreads threads, every thread kAmSlice / kAmSliceThreads loads in
+// flight, walked in ascending order with a strict `>`), writes its winner to `split_scratch`, and one subgroup per row
+// merges the slices.  Every merge takes the larger value or, on equality, the smaller index, so the token is the
+// one-block kernel's bit for bit (see sampler_greedy_cluster_kernel above); 0 when no logit is above -inf.
+constexpr int kAmSlice = 4096;
+constexpr int kAmSliceThreads = 256;
+class SamplerGreedyArgmaxSlice;
+class SamplerGreedyArgmaxMerge;
+__dpct_inline__ void am_merge_sg(sycl::sub_group sg, float &bv, int &best) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = sycl::permute_group_by_xor(sg, bv, off);
+        const int oi = sycl::permute_group_by_xor(sg, best, off);
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+}
+
 bool sample_greedy_cluster(const float *logits, int n_tokens, int n_vocab,
-                           int *out, void *stream) try {
-#if 1   // SYCL port: no thread-block clusters (sm_90): the caller takes the plain greedy kernel
-    (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
-    return false;
+                           int *out, void *stream, void* greedy_scratch, uint64_t greedy_bytes) try {
+#if 1   // SYCL port: the slices above instead of a thread-block cluster
+    if (n_tokens <= 0 || n_vocab <= 0) return true;
+    if constexpr (!strata::flash_next::geometry) return false;
+    const int parts = (n_vocab - 1) / kAmSlice + 1;
+    if (n_tokens > kSplitMaxRows || parts < 2 || parts > kSplitMaxBlocks) return false;
+    const auto device = strata::q_of(stream)->get_device();
+    if (strata::intel_gpu_gen(device) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(device))
+        return false;
+    const size_t count = size_t(n_tokens) * size_t(parts);
+    // The captured argmax_rows and sampler paths are mutually exclusive. Their storage
+    // belongs to the same graph and stays live across all replays.
+    sycl::int2* scratch = nullptr;
+    if (greedy_scratch != nullptr) {
+        if (greedy_bytes < count * sizeof(sycl::int2) ||
+            reinterpret_cast<uintptr_t>(greedy_scratch) % alignof(sycl::int2)) return false;
+        scratch = static_cast<sycl::int2*>(greedy_scratch);
+    } else if (!stream_capturing(stream)) {
+        scratch = split_scratch(stream, count);
+    }
+    if (scratch == nullptr) return false;
+    constexpr float ninf = -std::numeric_limits<float>::infinity();
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for<SamplerGreedyArgmaxSlice>(
+        sycl::nd_range<2>({size_t(n_tokens), size_t(parts) * kAmSliceThreads}, {1, size_t(kAmSliceThreads)}),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+            constexpr int per = kAmSlice / kAmSliceThreads;
+            auto& sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kAmSliceThreads / 32]>(it.get_group());
+            auto& si = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kAmSliceThreads / 32]>(it.get_group());
+            const int t = int(it.get_group(0)), part = int(it.get_group(1)), tid = int(it.get_local_id(1));
+            const float* l = logits + (size_t) t * (size_t) n_vocab;
+            const int first = part * kAmSlice + tid;
+            float s[per];
+#pragma unroll
+            for (int j = 0; j < per; ++j) {
+                const int v = first + j * kAmSliceThreads;
+                s[j] = v < n_vocab ? l[v] : ninf;
+            }
+            float bv = ninf;
+            int best = n_vocab;   // "no candidate": loses to every real one
+#pragma unroll
+            for (int j = 0; j < per; ++j)
+                if (s[j] > bv) { bv = s[j]; best = first + j * kAmSliceThreads; }
+            am_merge_sg(it.get_sub_group(), bv, best);
+            if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = best; }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (tid == 0) {
+                float wv = sv[0];
+                int wi = si[0];
+#pragma unroll
+                for (int w = 1; w < kAmSliceThreads / 32; ++w)
+                    if (sv[w] > wv || (sv[w] == wv && si[w] < wi)) { wv = sv[w]; wi = si[w]; }
+                scratch[(size_t) t * parts + part] = sycl::int2(sycl::bit_cast<int>(wv), wi);
+            }
+        });
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for<SamplerGreedyArgmaxMerge>(
+        sycl::nd_range<1>(size_t(n_tokens) * 32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int t = int(it.get_group(0)), lane = int(it.get_local_id(0));
+            float bv = ninf;
+            int best = n_vocab;
+            for (int part = lane; part < parts; part += 32) {
+                const sycl::int2 c = scratch[(size_t) t * parts + part];
+                const float ov = sycl::bit_cast<float>(c.x());
+                const int oi = c.y();
+                if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+            }
+            am_merge_sg(it.get_sub_group(), bv, best);
+            if (lane == 0) out[t] = best < n_vocab ? best : 0;
+        });
+    return true;
 #else
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
@@ -1470,7 +1556,8 @@ catch (sycl::exception const &exc) {
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream) {
+                   const SamplerParams& p, int* out, void* stream,
+                   void* greedy_scratch, uint64_t greedy_bytes) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
         std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
@@ -1488,15 +1575,16 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                   sizeof(unsigned) // the penalty bitmap
             : 0;
     if (p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)) {
-        // Without penalties (shmem == 0: no window) on sm_90+, a cluster of CTAs per token - the same token; see
-        // `sampler_greedy_cluster_kernel`.  STRATA_ARGMAX_MULTI=0: always the one-block kernel.
+        // On BMG Flash-Next, split unpenalized rows across work-groups.
+        // STRATA_ARGMAX_MULTI=0 keeps one work-group per row.
         static const bool multi = [] {
             const char* v = std::getenv("STRATA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(multi && shmem == 0 && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream,
+                                                               greedy_scratch, greedy_bytes)))
             /*
             DPCT1049: The work-group size passed to the SYCL kernel may
             exceed the limit. To get the device limit, query
