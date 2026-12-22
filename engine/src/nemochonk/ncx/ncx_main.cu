@@ -466,7 +466,26 @@ struct Engine {
     float* readout = nullptr;
     uint8_t* d_e8p = nullptr;
     uint8_t* d_sec4 = nullptr;
+    uint8_t* d_r4_extra = nullptr;  // evictable surplus-VRAM R4 cache for subset of experts in tier.full
+    size_t r4_extra_bytes = 0;
+    bool r4_extra_active = false;
+    std::vector<ncx::ExpDesc> h_tab_raw;
     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
+    void evict_r4_extra() {
+        if (!r4_extra_active || !d_r4_extra) return;
+        CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        if (d_exp && !h_tab_raw.empty()) {
+            CK(cudaMemcpy(d_exp, h_tab_raw.data(), h_tab_raw.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        }
+        CK(cudaFree(d_r4_extra));
+        d_r4_extra = nullptr;
+        bytes_experts -= r4_extra_bytes;
+        const double freed_gib = r4_extra_bytes / 1073741824.0;
+        r4_extra_bytes = 0;
+        r4_extra_active = false;
+        std::fprintf(stderr, "[kv] evicted R4 expert cache (freed %.2f GiB VRAM for KV growth; fell back to raw IQ*)\n", freed_gib);
+    }
     Tier tier;
     bool pp_readahead = [] { const char* v = std::getenv("NCX_PP_READAHEAD"); return v ? (std::atoi(v) != 0) : true; }();
     std::unique_ptr<PPReadPool> pp_read_pool;  // destroyed before tier and pack
@@ -930,10 +949,22 @@ struct Engine {
                 std::fprintf(stderr, "tensor %s: bad shape for GGUF IQ trunk path\n", name.c_str());
                 std::exit(3);
             }
-            w.code = t->code;
+            static const bool r4_trunk = !std::getenv("NCX_R4_TRUNK") || std::atoi(std::getenv("NCX_R4_TRUNK")) != 0;
+            const uint8_t r4c = r4_trunk ? ncx::r4_code_for(t->code) : 0;
             w.fwht = false;
-            w.raw = dalloc<uint8_t>((size_t)t->bytes, &bytes_trunk);
-            CK(cudaMemcpy(w.raw, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
+            if (r4c != 0) {
+                const size_t nsb = (size_t)(N * K / 256);
+                w.code = r4c;
+                w.raw = dalloc<uint8_t>(nsb * 144u, &bytes_trunk);
+                ensure_stage(t->bytes);
+                CK(cudaMemcpy(d_stage, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
+                ncx::launch_repack_iq_to_r4(t->code, d_stage, w.raw, nsb, st);
+                CK(cudaStreamSynchronize(st));
+            } else {
+                w.code = t->code;
+                w.raw = dalloc<uint8_t>((size_t)t->bytes, &bytes_trunk);
+                CK(cudaMemcpy(w.raw, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
+            }
             if (name.find("layers.") == 0 || name == "output.weight")
                 wscratch_elems = std::max(wscratch_elems, name == "output.weight" ? (size_t)0 : (size_t)(N * K));
             return w;
@@ -1026,7 +1057,8 @@ struct Engine {
         const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
         if (!f16tc || !a16 || !c32 || !wscr || M > Tcap || w.K > 12288 || (w.K & 7)) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
-        if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
+        if (w.is_iq()) ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        else if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
         else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
         ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
@@ -1064,6 +1096,7 @@ struct Engine {
         if (w.is_iq()) {
             if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+            if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
             bf16_linear(x, d_wscratch, y, M, w.N, w.K);
             return;
@@ -1654,6 +1687,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         used0 = tb - fb;  // CUDA context + cuBLAS handle
     }
     ncx::set_gguf_iq_experts(pack.is_gguf);
+    if (pack.is_gguf && !std::getenv("NCX_W2P")) {
+        // Measured across BW_BIG (5090), BW_SMALL (5060 Ti), ADA (4090), AMPERE (3090/3060), TURING (2080 Ti), VOLTA (V100):
+        // W2P=2 wins for raw IQ experts (more CTAs/SM for LUT latency hiding); FULL 100% R4 overrides to W2P=4 in setup_experts().
+        ncx::set_expert_shapes(acfg.w1_rows_per_warp, 2, acfg.expert_int8 ? 1 : 0);
+    }
     embed_t = need("tok_embeddings.weight");
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
@@ -1896,11 +1934,14 @@ void Engine::alloc_row_scratch(size_t T) {
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
 #if !defined(STRATA_USE_HIP)
-    const bool skip_xs_ha = !pack.is_gguf && pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
+    static const bool iq_q8_env = !std::getenv("NCX_IQ_FP32") || std::atoi(std::getenv("NCX_IQ_FP32")) == 0;
+    const bool skip_xs_ha = pp_aliasing && !f16tc && (
+        (pack.is_gguf && iq_q8_env) ||
+        (!pack.is_gguf && !no_grp_env && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active)));
 #else
     const bool skip_xs_ha = false;
 #endif
-    const bool aq_two_plane = (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
+    const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
@@ -2095,9 +2136,73 @@ void Engine::setup_experts() {
     }
     h_tab_meta = tab;
     if (tier.full) {
-        planned_bytes = used_now + n4;
-        d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
         if (pack.is_gguf) {
+            static const bool r4_exp_env = !std::getenv("NCX_R4_EXPERTS") || std::atoi(std::getenv("NCX_R4_EXPERTS")) != 0;
+            constexpr uint64_t R4_MAT_BYTES = (uint64_t)(IDIM * LAT / 256) * 144ull;  // 12288 * 144 = 1,769,472 B
+            uint64_t r4_total = 0;
+            bool any_r4 = false;
+            std::vector<uint64_t> r4_off(total_experts, 0);
+            std::vector<uint32_t> r4_w2off(total_experts, 0);
+            for (size_t i = 0; i < total_experts; ++i) {
+                const auto& x = pack.experts[i];
+                const uint8_t rc1 = ncx::r4_code_for(x.c1), rc2 = ncx::r4_code_for(x.c2);
+                if (rc1 || rc2) any_r4 = true;
+                const uint32_t b1 = rc1 ? (uint32_t)R4_MAT_BYTES : x.w2off;
+                const uint32_t b2 = rc2 ? (uint32_t)R4_MAT_BYTES : (x.bytes - x.w2off);
+                r4_off[i] = r4_total;
+                r4_w2off[i] = b1;
+                r4_total += (uint64_t)b1 + (uint64_t)b2;
+            }
+            const bool full_r4 = r4_exp_env && any_r4 && (r4_total + (2ull << 30) <= avail);
+            if (full_r4) {
+                planned_bytes = used_now + r4_total;
+                d_sec4 = dalloc<uint8_t>((size_t)r4_total, &bytes_experts);
+                const int NT = 4;
+                std::vector<std::thread> th;
+                std::atomic<size_t> next{0};
+                for (int t = 0; t < NT; ++t)
+                    th.emplace_back([&]() {
+                        CK(cudaSetDevice(0));
+                        uint8_t* hb = nullptr;
+                        uint8_t* d_tmp = nullptr;
+                        cudaStream_t s2;
+                        CK(cudaMallocHost(&hb, (size_t)max_slab));
+                        CK(cudaMalloc(&d_tmp, (size_t)max_slab));
+                        CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+                        while (true) {
+                            const size_t i = next.fetch_add(1);
+                            if (i >= total_experts) break;
+                            const auto& x = pack.experts[i];
+                            if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "gguf expert read failed\n"); std::exit(8); }
+                            CK(cudaMemcpyAsync(d_tmp, hb, x.bytes, cudaMemcpyHostToDevice, s2));
+                            uint8_t* dst = d_sec4 + r4_off[i];
+                            const uint8_t rc1 = ncx::r4_code_for(x.c1), rc2 = ncx::r4_code_for(x.c2);
+                            if (rc1) ncx::launch_repack_iq_to_r4(x.c1, d_tmp, dst, (size_t)(IDIM * LAT / 256), s2);
+                            else CK(cudaMemcpyAsync(dst, d_tmp, x.w2off, cudaMemcpyDeviceToDevice, s2));
+                            if (rc2) ncx::launch_repack_iq_to_r4(x.c2, d_tmp + x.w2off, dst + r4_w2off[i], (size_t)(IDIM * LAT / 256), s2);
+                            else CK(cudaMemcpyAsync(dst + r4_w2off[i], d_tmp + x.w2off, x.bytes - x.w2off, cudaMemcpyDeviceToDevice, s2));
+                            CK(cudaStreamSynchronize(s2));
+                        }
+                        CK(cudaStreamDestroy(s2));
+                        CK(cudaFree(d_tmp));
+                        CK(cudaFreeHost(hb));
+                    });
+                for (auto& x : th) x.join();
+                for (size_t i = 0; i < total_experts; ++i) {
+                    const auto& x = pack.experts[i];
+                    tab[i].base = d_sec4 + r4_off[i];
+                    tab[i].w2off = r4_w2off[i];
+                    if (const uint8_t rc1 = ncx::r4_code_for(x.c1)) tab[i].c1 = rc1;
+                    if (const uint8_t rc2 = ncx::r4_code_for(x.c2)) tab[i].c2 = rc2;
+                }
+                d_exp = dalloc<ncx::ExpDesc>(tab.size());
+                CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+                if (!std::getenv("NCX_W2P")) ncx::set_expert_shapes(acfg.w1_rows_per_warp, 4, acfg.expert_int8 ? 1 : 0);
+                std::fprintf(stderr, "[ncx] experts: FULL (100%% R4), %.2f GiB in VRAM, %.1fs\n", bytes_experts / 1073741824.0, now_s() - t0);
+                return;
+            }
+            planned_bytes = used_now + n4;
+            d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
             // Pack all GGUF experts sequentially into d_sec4 using 4 parallel threads + pinned staging
             std::vector<uint64_t> dst_off(total_experts, 0);
             uint64_t cur = 0;
@@ -2128,6 +2233,57 @@ void Engine::setup_experts() {
                 });
             for (auto& x : th) x.join();
             for (size_t i = 0; i < total_experts; ++i) tab[i].base = d_sec4 + dst_off[i];
+            h_tab_raw = tab;
+            // Surplus-VRAM partial evictable R4 cache (e.g. 48 GB cards): repack hottest IQ1-IQ3 experts
+            size_t r4_repacked_n = 0;
+            if (r4_exp_env && any_r4 && avail > n4 + (2ull << 30)) {
+                const size_t extra_cap = avail - n4 - (2ull << 30);
+                std::vector<size_t> prio;
+                prio.reserve(total_experts);
+                for (size_t i = 0; i < total_experts; ++i) {
+                    if (ncx::r4_code_for(pack.experts[i].c1) && ncx::r4_code_for(pack.experts[i].c2)) prio.push_back(i);
+                }
+                std::stable_sort(prio.begin(), prio.end(), [&](size_t a, size_t b) {
+                    return pack.experts[a].p_hit > pack.experts[b].p_hit;
+                });
+                const size_t slab_r4 = (size_t)(2ull * R4_MAT_BYTES);
+                const size_t n_fit = std::min(prio.size(), extra_cap / slab_r4);
+                if (n_fit >= 64) {
+                    const size_t eb = n_fit * slab_r4;
+                    if (cudaMalloc(&d_r4_extra, eb) == cudaSuccess) {
+                        r4_extra_bytes = eb;
+                        bytes_experts += eb;
+                        r4_extra_active = true;
+                        for (size_t k = 0; k < n_fit; ++k) {
+                            const size_t i = prio[k];
+                            const auto& x = pack.experts[i];
+                            uint8_t* dst = d_r4_extra + k * slab_r4;
+                            ncx::launch_repack_iq_to_r4(x.c1, tab[i].base, dst, (size_t)(IDIM * LAT / 256), st);
+                            ncx::launch_repack_iq_to_r4(x.c2, tab[i].base + x.w2off, dst + R4_MAT_BYTES, (size_t)(IDIM * LAT / 256), st);
+                            tab[i].base = dst;
+                            tab[i].w2off = (uint32_t)R4_MAT_BYTES;
+                            tab[i].c1 = ncx::r4_code_for(x.c1);
+                            tab[i].c2 = ncx::r4_code_for(x.c2);
+                        }
+                        CK(cudaStreamSynchronize(st));
+                        r4_repacked_n = n_fit;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+            d_exp = dalloc<ncx::ExpDesc>(tab.size());
+            CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            if (r4_repacked_n > 0)
+                std::fprintf(stderr, "[ncx] experts: FULL + %zu/%zu R4 cache (evictable %.2f GiB), %.2f GiB total in VRAM, %.1fs\n",
+                             r4_repacked_n, total_experts, r4_extra_bytes / 1073741824.0, bytes_experts / 1073741824.0, now_s() - t0);
+            else
+                std::fprintf(stderr, "[ncx] experts: FULL, %.2f GiB in VRAM, %.1fs\n", bytes_experts / 1073741824.0, now_s() - t0);
+            return;
+        }
+        planned_bytes = used_now + n4;
+        d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
+        if (false) {
         } else {
             // sequential large pread() into pinned buffers by 4 threads, each with its own stream (disk read overlaps the copy)
             const size_t CH = 128ull << 20;
@@ -2782,10 +2938,18 @@ bool Engine::ensure_kv_for(int tokens) {
         const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
+        if (fb < need_kv + margin && r4_extra_active) {
+            evict_r4_extra();
+            ncx_mem_info(&fb, &tb);
+        }
         if (fb < need_kv + margin && pool_elastic && !pp_on) {
             shrink_hot_pool_for_kv(need_kv + margin - fb);
         }
         if (!kv_arena.ensure((size_t)tokens)) {
+            if (r4_extra_active) {
+                evict_r4_extra();
+                if (kv_arena.ensure((size_t)tokens)) goto kv_ok_done;
+            }
             if (pool_elastic && !pp_on) {
                 shrink_hot_pool_for_kv(need_kv + (256ull << 20));
                 if (!kv_arena.ensure((size_t)tokens)) return false;
@@ -2793,6 +2957,7 @@ bool Engine::ensure_kv_for(int tokens) {
                 return false;
             }
         }
+    kv_ok_done:;
     }
     const size_t m = kv_arena.mapped_bytes();
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
@@ -3967,7 +4132,13 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
         if (g.split_in) {
-            if (T == 1) {
+            if (T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+                g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+                const int ns[4] = {DQ, DK, DV, DG};
+                ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T, H, dst, st);
+            } else if (T == 1) {
                 qlin(g.w_in_parts[0], d_normed, 1, dst);
                 qlin(g.w_in_parts[1], d_normed, 1, dst + DQ);
                 qlin(g.w_in_parts[2], d_normed, 1, dst + DQ + DK);
@@ -4258,6 +4429,8 @@ void Engine::forward(const int* ids, int T) {
                 } else if (w.code == ncx::C_MXFP4) {
                     go(w.raw, (size_t)w.N * w.K / 2);
                     if (with_sc) go(w.hi, (size_t)w.N * w.K / 32);
+                } else if (w.is_iq()) {
+                    go(w.raw, (size_t)ncx::matrix_bytes(w.code, (uint64_t)w.N, (uint64_t)w.K));
                 }
             };
             if ((pfm & 1) && l.ffn == 2 && !sh_will_early) {
@@ -4265,7 +4438,11 @@ void Engine::forward(const int* ids, int T) {
                 pf_qlin(l.sh_w2, false);
             }
             if ((pfm & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
-                pf_qlin(L[li + 1].gdp.w_in, true);
+                if (L[li + 1].gdp.split_in) {
+                    for (int pi = 0; pi < 4; ++pi) pf_qlin(L[li + 1].gdp.w_in_parts[pi], false);
+                } else {
+                    pf_qlin(L[li + 1].gdp.w_in, true);
+                }
             }
             if ((pfm & 4) && li + 1 == L.size()) pf_qlin(lm_head, false, (size_t)96 << 20);
             if ((pfm & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
