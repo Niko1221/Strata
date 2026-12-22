@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -52,6 +53,8 @@ struct BitplaneHeadHandle {
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static constexpr int kMaxT = 64;
+#elif defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
     static constexpr int kMaxT = 64;
 #else
     static constexpr int kMaxT = 16;
@@ -1176,35 +1179,31 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         }
     }
 #elif !defined(__HIPCC__)
-    const int ntiles = T <= 8 ? 1 : 2;
-    if (is_q6k) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+    auto launch_s1 = [&](auto mode_tag) {
+        constexpr int M = decltype(mode_tag)::value;
+        const uint16_t* mt = (M == 2) ? h->m_tiled : nullptr;
+        if (T <= 8)
+            vhead_stage1_tc_kernel<M, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        else if (T <= 16)
+            vhead_stage1_tc_kernel<M, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+        else if (T <= 32)
+            vhead_stage1_tc_kernel<M, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
         else
-            vhead_stage1_tc_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+            vhead_stage1_tc_kernel<M, 8><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else if (has_off) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    }
+#endif
+    };
+    if (is_q6k) launch_s1(std::integral_constant<int, 1>{});
+    else if (has_off) launch_s1(std::integral_constant<int, 2>{});
+    else launch_s1(std::integral_constant<int, 0>{});
 #endif
 
     const dim3 grid_s2(32u, (unsigned) T);

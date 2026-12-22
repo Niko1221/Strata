@@ -1894,6 +1894,97 @@ int main(int argc, char** argv) {
         bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && (STRATA_VERIFY_MAX_T >= 16)
         bad += fused_wide_hc_parity(dN, dD, dU, dJ, eps);
+        {
+            const char* bfe = std::getenv("STRATA_HC_BF16TC");
+            if (bfe != nullptr && bfe[0] != '\0' && std::atoi(bfe) != 0) {
+                // Compare single-pass wide BF16 TC HC (T = 9, 12, 16, 17, 24) against T <= 8 slices.
+                const int MAX_BT = 24;
+                const size_t qrow_b = strata::kernels::native_q8_1_bytes(N, 1);
+                float *b_r = nullptr, *b_bo = nullptr, *b_ip = nullptr, *b_xn = nullptr, *b_lo = nullptr, *b_rs = nullptr, *b_inj = nullptr, *b_mix = nullptr;
+                uint8_t* b_q = nullptr;
+                unsigned* b_cnt = nullptr;
+                check(cudaMalloc(&b_r, (size_t) MAX_BT * D * 4), "bftc r");
+                check(cudaMalloc(&b_bo, (size_t) MAX_BT * N * 4), "bftc bo");
+                check(cudaMalloc(&b_ip, (size_t) MAX_BT * HC * 4), "bftc ip");
+                check(cudaMalloc(&b_xn, (size_t) MAX_BT * D * 4), "bftc xn");
+                check(cudaMalloc(&b_lo, (size_t) MAX_BT * LR * 4), "bftc lo");
+                check(cudaMalloc(&b_rs, (size_t) MAX_BT * HC * 4), "bftc rs");
+                check(cudaMalloc(&b_inj, (size_t) MAX_BT * HC * 4), "bftc inj");
+                check(cudaMalloc(&b_mix, (size_t) MAX_BT * N * 4), "bftc mix");
+                check(cudaMalloc(&b_q, (size_t) MAX_BT * qrow_b), "bftc q");
+                check(cudaMalloc(&b_cnt, (size_t) (N / 32) * sizeof(unsigned)), "bftc cnt");
+                check(cudaMemcpy(b_r, dR, (size_t) 1 * D * 4, cudaMemcpyDeviceToDevice), "bftc seed");
+                // Fill distinct deterministic inputs per token from host.
+                std::mt19937 brng(9090u);
+                std::normal_distribution<float> bnd(0.0f, 0.5f);
+                std::vector<float> hr((size_t) MAX_BT * D), hbo((size_t) MAX_BT * N), hip((size_t) MAX_BT * HC);
+                for (auto& v : hr) v = bnd(brng);
+                for (auto& v : hbo) v = bnd(brng);
+                for (auto& v : hip) v = bnd(brng);
+                check(cudaMemcpy(b_bo, hbo.data(), hbo.size() * 4, cudaMemcpyHostToDevice), "bftc hbo");
+                check(cudaMemcpy(b_ip, hip.data(), hip.size() * 4, cudaMemcpyHostToDevice), "bftc hip");
+                cudaStream_t bst = nullptr;
+                check(cudaStreamCreate(&bst), "bftc stream");
+                int bf_bad = 0;
+                for (int tt : {9, 12, 16, 17, 24}) {
+                    std::vector<strata::kernels::FusedGrArgs> ba((size_t) tt);
+                    for (int k = 0; k < tt; ++k) {
+                        ba[(size_t) k].R = b_r + (size_t) k * D;
+                        ba[(size_t) k].R_out = b_r + (size_t) k * D;
+                        ba[(size_t) k].apply = true;
+                        ba[(size_t) k].bo_prev = b_bo + (size_t) k * N;
+                        ba[(size_t) k].inj_prev = b_ip + (size_t) k * HC;
+                        ba[(size_t) k].w_norm = dN;
+                        ba[(size_t) k].w_down = dD;
+                        ba[(size_t) k].w_up = dU;
+                        ba[(size_t) k].w_inject = dJ;
+                        ba[(size_t) k].eps = eps;
+                        ba[(size_t) k].lo = b_lo + (size_t) k * LR;
+                        ba[(size_t) k].rs = b_rs + (size_t) k * HC;
+                        ba[(size_t) k].inject_out = b_inj + (size_t) k * HC;
+                        ba[(size_t) k].mixed = b_mix + (size_t) k * N;
+                        ba[(size_t) k].q8_mixed = b_q + (size_t) k * qrow_b;
+                        ba[(size_t) k].q8_cnt = b_cnt;
+                    }
+                    // Reference: 8-row slices
+                    check(cudaMemcpy(b_r, hr.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice), "bftc ref r");
+                    check(cudaMemset(b_cnt, 0, (size_t) (N / 32) * sizeof(unsigned)), "bftc cnt0");
+                    for (int c0 = 0; c0 < tt; c0 += 8) {
+                        const int ct = std::min(8, tt - c0);
+                        strata::kernels::fused_gr_read_multi(ba.data() + c0, ct, b_xn + (size_t) c0 * D, bst);
+                    }
+                    check(cudaStreamSynchronize(bst), "bftc ref sync");
+                    std::vector<float> ref_m((size_t) tt * N), ref_i((size_t) tt * HC);
+                    std::vector<uint8_t> ref_q((size_t) tt * qrow_b);
+                    check(cudaMemcpy(ref_m.data(), b_mix, ref_m.size() * 4, cudaMemcpyDeviceToHost), "bftc ref m");
+                    check(cudaMemcpy(ref_i.data(), b_inj, ref_i.size() * 4, cudaMemcpyDeviceToHost), "bftc ref i");
+                    check(cudaMemcpy(ref_q.data(), b_q, ref_q.size(), cudaMemcpyDeviceToHost), "bftc ref q");
+
+                    // Candidate: single-pass wide BF16 TC
+                    check(cudaMemcpy(b_r, hr.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice), "bftc cand r");
+                    check(cudaMemset(b_cnt, 0, (size_t) (N / 32) * sizeof(unsigned)), "bftc cnt1");
+                    strata::kernels::fused_gr_read_multi(ba.data(), tt, b_xn, bst);
+                    check(cudaStreamSynchronize(bst), "bftc cand sync");
+                    std::vector<float> got_m((size_t) tt * N), got_i((size_t) tt * HC);
+                    std::vector<uint8_t> got_q((size_t) tt * qrow_b);
+                    check(cudaMemcpy(got_m.data(), b_mix, got_m.size() * 4, cudaMemcpyDeviceToHost), "bftc got m");
+                    check(cudaMemcpy(got_i.data(), b_inj, got_i.size() * 4, cudaMemcpyDeviceToHost), "bftc got i");
+                    check(cudaMemcpy(got_q.data(), b_q, got_q.size(), cudaMemcpyDeviceToHost), "bftc got q");
+
+                    const double rm = rel_diff(ref_m, got_m);
+                    const double ri = rel_diff(ref_i, got_i);
+                    const bool q_ok = std::memcmp(ref_q.data(), got_q.data(), ref_q.size()) == 0;
+                    const bool ok = (rm < 1e-5 && ri < 1e-5 && q_ok);
+                    std::printf("  fused GR BF16TC wide T=%2d: %s  mixed rel=%.2e  inj rel=%.2e  q8_exact=%d\n",
+                                tt, ok ? "pass" : "*** FAIL ***", rm, ri, (int) q_ok);
+                    if (!ok) ++bf_bad;
+                }
+                bad += bf_bad;
+                cudaStreamDestroy(bst);
+                cudaFree(b_r); cudaFree(b_bo); cudaFree(b_ip); cudaFree(b_xn); cudaFree(b_lo);
+                cudaFree(b_rs); cudaFree(b_inj); cudaFree(b_mix); cudaFree(b_q); cudaFree(b_cnt);
+            }
+        }
 #endif
         select_activation_mode(0);
         cudaFree(rws_raw);
