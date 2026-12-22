@@ -65,13 +65,31 @@ export function badRequest(res) {
 }
 
 export class InvalidJsonError extends Error {}
+export class BodyTooLargeError extends Error {
+  constructor(limit) {
+    super('Request body too large');
+    this.limit = limit;
+  }
+}
+
+/** Inference request JSON body byte limit (#10675): 128 MiB by default for 1M-context agent sessions,
+ *  configurable via `STRATA_MAX_BODY_MIB` (clamped 1..1024 MiB). */
+export const DEFAULT_INFERENCE_BODY_MIB = 128;
+export function inferenceBodyLimit(env = process.env) {
+  const raw = env?.STRATA_MAX_BODY_MIB;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const mib = Number(raw);
+    if (Number.isFinite(mib) && mib >= 1) return Math.round(Math.min(1024, mib) * 1024 * 1024);
+  }
+  return DEFAULT_INFERENCE_BODY_MIB * 1024 * 1024;
+}
 
 export async function readBody(req, limit = 4 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new Error('Request body too large');
+    if (size > limit) throw new BodyTooLargeError(limit);
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
