@@ -36,11 +36,12 @@ struct StubManifestEntry {
 };
 
 // Explicit retirement manifest for all existing Metal stub files under engine/metal/src/engine/.
-inline constexpr std::array<StubManifestEntry, 17> kStubManifest{{
+inline constexpr std::array<StubManifestEntry, 18> kStubManifest{{
     {"engine/metal/src/engine/stubs.cpp",                 StubCategory::generated,      true},
     {"engine/metal/src/engine/stubs_0145.cpp",            StubCategory::version_bridge, false},
     {"engine/metal/src/engine/stubs_0219.cpp",            StubCategory::cuda_only_noop, false},
     {"engine/metal/src/engine/stubs_023.cpp",             StubCategory::cuda_only_noop, false},
+    {"engine/metal/src/engine/stubs_0237.cpp",            StubCategory::cuda_only_noop, false},
     {"engine/metal/src/engine/stubs_025.cpp",             StubCategory::version_bridge, false},
     {"engine/metal/src/engine/stubs_0291.cpp",            StubCategory::version_bridge, false},
     {"engine/metal/src/engine/stubs_144.cpp",             StubCategory::version_bridge, false},

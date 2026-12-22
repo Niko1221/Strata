@@ -26,11 +26,11 @@ int main() {
     static_assert(std::is_trivially_copyable_v<ResidencyCapabilities>);
 
     // Verify stub retirement manifest counts and uniqueness.
-    static_assert(kStubManifest.size() == 17);
+    static_assert(kStubManifest.size() == 18);
     static_assert(count_stubs(StubCategory::generated) == 1);
     static_assert(count_stubs(StubCategory::version_bridge) == 6);
     static_assert(count_stubs(StubCategory::feature_noop) == 3);
-    static_assert(count_stubs(StubCategory::cuda_only_noop) == 7);
+    static_assert(count_stubs(StubCategory::cuda_only_noop) == 8);
     for (std::size_t i = 0; i < kStubManifest.size(); ++i) {
         CHECK(!kStubManifest[i].path.empty());
         CHECK(kStubManifest[i].path.find("engine/metal/src/engine/stubs") == 0);

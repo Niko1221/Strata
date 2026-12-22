@@ -1,5 +1,12 @@
 #pragma once
 
+#pragma push_macro("DeviceCapabilities")
+#undef DeviceCapabilities
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 // Portable execution planning builder wiring #10198 execution contracts,
 // scheduler admission/window policy, memory placement, and MoE descriptors
 // into a validated ExecutionPlan without any GPU backend dependency.
@@ -443,3 +450,7 @@ private:
 };
 
 } // namespace strata::execution
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
+#pragma pop_macro("DeviceCapabilities")

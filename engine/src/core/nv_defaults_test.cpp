@@ -273,7 +273,7 @@ int main() {
         const auto t80 = nv_default_env(8, 0, false), t90 = nv_default_env(9, 0, false), t100 = nv_default_env(10, 0, false), t61 = nv_default_env(6, 1, false);
         CHECK(t80.size() == 21 + q4n && find(t80, "STRATA_HC_UPMIX") && find(t80, "STRATA_PF_FUSED_KQ"));
         CHECK(t90.size() == 15 + q4n && find(t90, "STRATA_HC_UPMIX") && find(t90, "STRATA_QFUSE") && !find(t90, "STRATA_PF_FUSED_KQ"));
-        CHECK(t100.size() == 17 + q4n && find(t100, "STRATA_HC_UPMIX") && find(t100, "STRATA_PREFILL_NVFP4") && *find(t100, "STRATA_PREFILL_NVFP4") == "w4a4");
+        CHECK(t100.size() == 16 + q4n && find(t100, "STRATA_HC_UPMIX") && !find(t100, "STRATA_PREFILL_NVFP4"));
         CHECK(t61.size() == 10 && find(t61, "STRATA_PASCAL_DP4A") && *find(t61, "STRATA_PASCAL_DP4A") == "1");
         CHECK((find(t90, "STRATA_Q4_D_PDL") != nullptr) == q4 && (find(t100, "STRATA_Q4_D_PDL") != nullptr) == q4);
         CHECK(nv_default_env(8, 0, true).empty() && nv_default_env(9, 0, true).empty() && nv_default_env(10, 0, true).empty() && nv_default_env(6, 1, true).empty());

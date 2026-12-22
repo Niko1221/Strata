@@ -252,7 +252,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
             {"STRATA_PF_GEMM_W8A8", "1"},

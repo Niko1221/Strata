@@ -171,20 +171,24 @@ def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.
             def decode(row):
                 return torch.from_numpy(row.view(np.uint8).copy()).view(torch.float8_e4m3fn).float().numpy() * scale
         else:
-            # nvfp4x16 row (nvfp4_local_pack.py): 80 B packed E2M1 codes (160 values) + 10 B E4M3FN scales (1 per 16)
+            # nvfp4x16 row (nvfp4_local_pack.py): 8 B packed E2M1 codes + 1 B E4M3FN scale per 16 values
+            # (e.g. Qwen3.8: 90 B / 160 values, Qwen4 q4_lite: 72 B / 128 values).
             _e2m1_lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
                                   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
 
             def decode(row):
                 rb = np.asarray(row, dtype=np.uint8).reshape(-1)
-                if rb.size != 90:
-                    raise ValueError("nvfp4x16 row must be 90 bytes, got %d" % rb.size)
-                codes, sc_bytes = rb[:80], rb[80:90]
-                vals = np.empty(160, dtype=np.float32)
+                if rb.size == 0 or rb.size % 9 != 0:
+                    raise ValueError("nvfp4x16 row byte width must be a positive multiple of 9, got %d" % rb.size)
+                n_groups = rb.size // 9
+                n_code_bytes = n_groups * 8
+                n_vals = n_groups * 16
+                codes, sc_bytes = rb[:n_code_bytes], rb[n_code_bytes:]
+                vals = np.empty(n_vals, dtype=np.float32)
                 vals[0::2] = _e2m1_lut[codes & 0x0F]
                 vals[1::2] = _e2m1_lut[(codes >> 4) & 0x0F]
                 sc = torch.from_numpy(sc_bytes.copy()).view(torch.float8_e4m3fn).float().numpy()
-                return (vals.reshape(10, 16) * sc[:, None]).reshape(160) * np.float32(scale)
+                return (vals.reshape(n_groups, 16) * sc[:, None]).reshape(n_vals) * np.float32(scale)
     elif t.tensor_type in PLE_TYPES:
         def decode(row):
             return quants.dequantize(row, t.tensor_type)

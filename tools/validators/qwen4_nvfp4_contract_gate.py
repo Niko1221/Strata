@@ -16,12 +16,71 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def audit(repo: Path) -> list[str]:
+def _strip_cpp_function_body(text: str, signature_substr: str) -> str:
+    idx = text.find(signature_substr)
+    if idx < 0:
+        return text
+    brace = text.find("{", idx)
+    if brace < 0:
+        return text
+    depth = 0
+    for i in range(brace, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[:brace] + text[i + 1:]
+    return text
+
+
+def _extract_cpp_function_body(text: str, signature_substr: str) -> str | None:
+    idx = text.find(signature_substr)
+    if idx < 0:
+        return None
+    brace = text.find("{", idx)
+    if brace < 0:
+        return None
+    depth = 0
+    for i in range(brace, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace + 1:i]
+    return None
+
+
+def _count_call_args(arg_text: str) -> int:
+    s = arg_text.strip()
+    if not s:
+        return 0
+    depth = 0
+    count = 1
+    for ch in s:
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            count += 1
+    return count
+
+
+def audit(repo: Path) -> tuple[list[str], list[str]]:
     failures: list[str] = []
+    stage1b_warnings: list[str] = []
 
     def check(cond: bool, msg: str) -> None:
         if not cond:
             failures.append(msg)
+
+    def check_stage1b(cond: bool, msg: str) -> None:
+        if not cond:
+            stage1b_warnings.append(msg)
 
     # 1. No mxf4nvf4 MoE decode path in Nvfp4DecodePath or routed_launch.cuh.
     eb_path = repo / "engine/include/strata/execution/engine_builder.hpp"
@@ -107,20 +166,151 @@ def audit(repo: Path) -> list[str]:
         if p.exists():
             check(EM_DASH not in read_text(p), f"{rel} contains forbidden em-dash (U+2014)")
 
-    return failures
+    # 10. Metal kStubManifest matches engine/metal/src/engine/stubs*.cpp 1:1.
+    mp_path = repo / "engine/src/backends/metal/provider.hpp"
+    mp_text = read_text(mp_path)
+    m_man = re.search(r"kStubManifest\s*\{\{(.*?)\}\};", mp_text, re.S)
+    check(m_man is not None, "metal/provider.hpp missing kStubManifest array")
+    if m_man is not None:
+        manifest_paths = set(re.findall(r'"(engine/metal/src/engine/stubs[^"]*\.cpp)"', m_man.group(1)))
+        disk_paths = {
+            f"engine/metal/src/engine/{p.name}"
+            for p in (repo / "engine/metal/src/engine").glob("stubs*.cpp")
+        }
+        missing_in_manifest = sorted(disk_paths - manifest_paths)
+        missing_on_disk = sorted(manifest_paths - disk_paths)
+        check(
+            not missing_in_manifest and not missing_on_disk,
+            f"Metal kStubManifest out of sync with disk: missing_in_manifest={missing_in_manifest} "
+            f"missing_on_disk={missing_on_disk}",
+        )
+
+    # 11. Every header under backends/ and execution/ mentioning DeviceCapabilities pushes the macro.
+    dc_headers = sorted(
+        list((repo / "engine/include/strata/backends").glob("*.hpp"))
+        + list((repo / "engine/include/strata/execution").glob("*.hpp"))
+    )
+    for hdr in dc_headers:
+        htext = read_text(hdr)
+        if "DeviceCapabilities" in htext:
+            rel = hdr.relative_to(repo).as_posix()
+            check(
+                'push_macro("DeviceCapabilities")' in htext,
+                f"{rel} references DeviceCapabilities without #pragma push_macro(\"DeviceCapabilities\")",
+            )
+
+    # 12. nvfp4_recipe.hpp classify_nvfp4_tensor must not allow sm_100/sm_103 via sm_major >= 10.
+    nr_path = repo / "engine/include/strata/quant/nvfp4_recipe.hpp"
+    nr_body = _extract_cpp_function_body(read_text(nr_path), "classify_nvfp4_tensor(")
+    check(nr_body is not None, "nvfp4_recipe.hpp missing classify_nvfp4_tensor")
+    if nr_body is not None:
+        check("sm_major >= 10" not in nr_body, "classify_nvfp4_tensor must not use sm_major >= 10")
+        check(re.search(r">=\s*10\b", nr_body) is None, "classify_nvfp4_tensor must not guard on >= 10 (sm_100/sm_103)")
+
+    # 13. nv_defaults.cpp BwDc block must not emit STRATA_PREFILL_NVFP4=w4a4.
+    nd_path = repo / "engine/src/core/nv_defaults.cpp"
+    nd_text = read_text(nd_path)
+    m_bwdc = re.search(r"ac\s*==\s*NvArchClass::BwDc\s*\)\s*\{(.*?)\}\s*else\s+if\s*\(", nd_text, re.S)
+    check(m_bwdc is not None, "nv_defaults.cpp missing NvArchClass::BwDc block")
+    if m_bwdc is not None:
+        check(
+            re.search(r'"STRATA_PREFILL_NVFP4"\s*,\s*"w4a4"', m_bwdc.group(1)) is None,
+            "nv_defaults.cpp BwDc block must not set STRATA_PREFILL_NVFP4 to w4a4",
+        )
+
+    # 14. Zero em-dashes (U+2014) across Qwen4/NVFP4 headers, tests, and validator files.
+    em_dash_files = [
+        "engine/include/strata/execution/engine_builder.hpp",
+        "engine/include/strata/execution/qwen4_engine.hpp",
+        "engine/include/strata/execution/cpu_nvfp4_adapter.hpp",
+        "engine/include/strata/execution/capabilities.hpp",
+        "engine/include/strata/backends/provider.hpp",
+        "engine/include/strata/scheduler/admission.hpp",
+        "engine/include/strata/quant/nvfp4_math.hpp",
+        "engine/include/strata/quant/nvfp4_recipe.hpp",
+        "engine/src/backends/metal/provider.hpp",
+        "engine/src/core/metal_provider_test.cpp",
+        "engine/src/core/nv_defaults.cpp",
+        "engine/src/core/nv_defaults_test.cpp",
+        "engine/tests/core/nvfp4_recipe_test.cpp",
+        "engine/tests/core/qwen4_nvfp4_e2e_cpu_test.cpp",
+        "engine/include/strata/prefill/nvfp4_dispatch_ctx.hpp",
+        "engine/tests/core/nvfp4_dispatch_ctx_test.cpp",
+        "terminal/tools/nvfp4_verify_gguf.py",
+        "terminal/tools/test_nvfp4_verify_gguf_ple.py",
+        "tools/validators/qwen4_nvfp4_contract_gate.py",
+        "validators.toml",
+    ]
+    for rel in em_dash_files:
+        p = repo / rel
+        if p.exists():
+            check(EM_DASH not in read_text(p), f"{rel} contains forbidden em-dash (U+2014)")
+
+    # Stage 1B strict wiring checks (WARN by default, FAIL with --strict-stage1b).
+    gemm_path = repo / "engine/src/prefill/gemm.cu"
+    if gemm_path.exists():
+        gemm_text = read_text(gemm_path)
+        calls = re.findall(r"gemm_f16_nvfp4\s*\(([^;]*?)\)\s*(?:\)|,|;|\{)", gemm_text, re.S)
+        # Parse each occurrence directly via balanced parentheses.
+        gemm_arg_counts: list[int] = []
+        for m in re.finditer(r"gemm_f16_nvfp4\s*\(", gemm_text):
+            start = m.end()
+            depth = 1
+            i = start
+            while i < len(gemm_text) and depth > 0:
+                if gemm_text[i] == "(":
+                    depth += 1
+                elif gemm_text[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth == 0:
+                gemm_arg_counts.append(_count_call_args(gemm_text[start:i - 1]))
+        check_stage1b(
+            bool(gemm_arg_counts) and all(n == 10 for n in gemm_arg_counts),
+            f"gemm.cu must call gemm_f16_nvfp4( with 10 args (explicit weight_scale_2), found {gemm_arg_counts}",
+        )
+        del calls
+
+    pf_outside_compiled = _strip_cpp_function_body(pf_text, "Prefill::compiled_nvfp4_w4a4_for(")
+    wanted_hits = [
+        idx for idx, line in enumerate(pf_outside_compiled.splitlines(), start=1)
+        if "fp4_tc::wanted()" in line
+    ]
+    check_stage1b(
+        not wanted_hits,
+        f"prefill.cpp has {len(wanted_hits)} fp4_tc::wanted() call(s) outside compiled_nvfp4_w4a4_for",
+    )
+
+    want_dm_hits = [
+        idx for idx, line in enumerate(pf_text.splitlines(), start=1)
+        if "want_dm_f16(" in line and not re.search(r"\bvoid\s+want_dm_f16\s*\(", line)
+    ]
+    check_stage1b(
+        not want_dm_hits,
+        f"prefill.cpp has {len(want_dm_hits)} want_dm_f16( call(s) (first lines: {want_dm_hits[:5]})",
+    )
+
+    return failures, stage1b_warnings
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=".", help="Path to repository root")
+    ap.add_argument("--strict-stage1b", action="store_true",
+                    help="Fail (exit 1) if Stage 1B wiring checks have warnings")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
-    failures = audit(repo)
+    failures, warnings = audit(repo)
+    for w in warnings:
+        prefix = "FAIL" if args.strict_stage1b else "WARN"
+        print(f"{prefix} [stage1b]: {w}", file=sys.stderr)
     if failures:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    print("qwen4_nvfp4_contract_gate: 9/9 checks PASS")
+    if args.strict_stage1b and warnings:
+        return 1
+    print(f"qwen4_nvfp4_contract_gate: 14/14 checks PASS ({len(warnings)} stage1b warning(s))")
     return 0
 
 
