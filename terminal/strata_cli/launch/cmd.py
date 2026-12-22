@@ -232,6 +232,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
+    g.add_argument("--cuda-lazy-modules", action="store_true",
+                   help="experimental Flash Next option for one RTX 4090: load CUDA modules on first use, with module data loaded eagerly. "
+                        "This can leave room for faster long prompts. Keep a VRAM reserve for the first use of each kernel")
     g.add_argument("--vram-reserve-mib", type=_reserve_mib, metavar="N",
                    help="target MiB of graphics memory to leave free on engines that support a reserve (same as --set vram-reserve-mib=N)")
     g.add_argument("--pool-cores", metavar="LIST",
@@ -1144,7 +1147,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if not machine:
             _interrupted_move_notice()
         have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
-                            getattr(a, "split_engine", None))
+                            getattr(a, "split_engine", None) or a.cuda_lazy_modules)
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
         no_screens_package = None
@@ -1178,6 +1181,23 @@ def run_launch(a: argparse.Namespace) -> int:
         except LaunchError as e:
             return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
         s, notes = apply_defaults(s, catalog)
+        if a.cuda_lazy_modules:
+            # Resolve the model before expanding this shorthand into replayable Advanced settings.
+            from strata_control import drafting
+            pair = {"CUDA_MODULE_LOADING": "LAZY", "CUDA_MODULE_DATA_LOADING": "EAGER"}
+            conflict = next((k for k in pair if k in s.extra or k in os.environ), None)
+            cards = catalog.computer().usable_gpus
+            if conflict:
+                notices.append(S.Notice("warn", f"--cuda-lazy-modules left out because {conflict} is already set.",
+                                        "Remove the explicit setting to use the paired loading modes."))
+            elif not (catalog.model_name_of(s.family, s.model) or "").startswith(drafting.MODEL_PREFIX):
+                return fail("--cuda-lazy-modules requires a Flash Next model.", 2)
+            elif len(cards) != 1 or not re.search(r"\bRTX 4090$", cards[0].get("name") or "", re.I):
+                return fail("--cuda-lazy-modules requires one desktop RTX 4090.", 2)
+            else:
+                s.extra.update(pair)
+                notices.append(S.Notice("warn", "CUDA modules can use more VRAM on first use.",
+                                        "Keep a reserve and check free memory during long prompts before raising the expert cache."))
         notes = [*notices, *notes]                           # what the flags themselves said (a --pool-cores list that could not be read, a key beside --no-api-key)
         held = [n for n in notes if n.after_write]           # "A new API key was made": said when the run config holding it has been written, never in the plan or before a refusal
         notes = [n for n in notes if not n.after_write]

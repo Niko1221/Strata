@@ -1031,6 +1031,50 @@ GIT_BASH_ENV = {"MSYSTEM": "MINGW64", "CI": "", "STRATA_NO_PROMPT": ""}
 class FlagsCommand(unittest.TestCase):
     """Every `strata launch` flag, run through the real parser with the computer faked and nothing installed."""
 
+    def test_cuda_lazy_modules_plan_and_run_config(self):
+        pair = {"CUDA_MODULE_LOADING": "LAZY", "CUDA_MODULE_DATA_LOADING": "EAGER"}
+        with mock.patch.dict(os.environ):
+            for k in pair:
+                os.environ.pop(k, None)
+            with mock.patch.object(Catalog, "hardware", lambda self, fresh=False: HW_24):
+                args = ["--model", "q2_0", "--set", "expert-cache=4452", "--vram-reserve-mib", "700"]
+                base = self.plan(*args)
+                plan = self.plan(*args, "--cuda-lazy-modules")
+                self.assertEqual(plan["settings"]["extra"], {**base["settings"]["extra"], **pair})
+                for key, value in pair.items():
+                    self.assertIn(f"--set {key}={value}", plan["flags"])
+                cfg = {"backend": "cuda", "args": ["--native", "m.gguf"], "env": {"STRATA_HC_Q8": "1"}}
+
+                def derive(p):
+                    return derive_config(cfg, S.LaunchSettings.from_dict(p["settings"]), bool_flags=frozenset())
+
+                self.assertEqual(derive(plan)["env"], {**cfg["env"], **pair})
+                self.assertEqual(derive(plan)["args"], derive(base)["args"])
+                self.assertEqual(derive(base)["env"], cfg["env"])
+
+    @mock.patch.dict(os.environ)
+    def test_cuda_lazy_modules_rejects_untested_targets(self):
+        os.environ.pop("CUDA_MODULE_LOADING", None)
+        os.environ.pop("CUDA_MODULE_DATA_LOADING", None)
+        for hw, model, reason in ((HW_12, "q2_0", "RTX 4090"), (HW_2X16, "q2_0", "RTX 4090"),
+                                  (HW_24, "Ultra", "Flash Next")):
+            with self.subTest(model=model, hw=hw), mock.patch.object(Catalog, "hardware", lambda self, fresh=False: hw):
+                args = ["--family", "qwen4-35b-a3b"] if model == "Ultra" else []
+                code, out, err = run_cli(["launch", "--plan", *args, "--model", model, "--cuda-lazy-modules"])
+                self.assertEqual(code, 2)
+                self.assertIn(reason, out + err)
+
+    def test_cuda_lazy_modules_does_not_partially_override_a_loading_choice(self):
+        with mock.patch.dict(os.environ):
+            for key in ("CUDA_MODULE_LOADING", "CUDA_MODULE_DATA_LOADING"):
+                os.environ.pop(key, None)
+            plan = self.plan("--model", "q2_0", "--cuda-lazy-modules", "--set", "CUDA_MODULE_LOADING=EAGER")
+            self.assertEqual(plan["settings"]["extra"], {"CUDA_MODULE_LOADING": "EAGER"})
+            os.environ["CUDA_MODULE_DATA_LOADING"] = "LAZY"
+            plan = self.plan("--model", "q2_0", "--cuda-lazy-modules")
+            self.assertEqual(plan["settings"]["extra"], {})
+            self.assertTrue(any("CUDA_MODULE_DATA_LOADING" in w for w in plan["warnings"]))
+
     def test_explicit_vram_reserve_reaches_the_launch_plan(self):
         for value in ("8192", "0"):
             with self.subTest(value=value):

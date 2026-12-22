@@ -100,6 +100,7 @@ strata launch --show-key
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
 | `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
+| `--cuda-lazy-modules` | Opt in to loading CUDA modules on demand with eager data loading. For Flash Next on one desktop RTX 4090. The plan shows `CUDA_MODULE_LOADING=LAZY` and `CUDA_MODULE_DATA_LOADING=EAGER`. Testing used a fixed expert cache. Keep room for kernels loaded during a request. An explicit loading setting in the shell, preset or `--set` takes precedence over the pair. |
 | `--vram-reserve-mib N` | Ask the engine to leave `N` MiB of graphics memory free. For example, `--vram-reserve-mib 8192` asks for 8 GiB. This is the same as `--set vram-reserve-mib=N`. |
 | `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). |
 | `--access local\|lan\|cloudflare\|tailscale`, `--port N` | Who can reach the server. |

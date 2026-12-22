@@ -1,9 +1,0 @@
-# Control config overrides (engine, EAGER arm)
-{"CUDA_MODULE_DATA_LOADING": "EAGER", "CUDA_MODULE_LOADING": "EAGER", "STRATA_SPEC_COST": "1"}
-# Vision overrides in both arms
-{"CUDA_MODULE_DATA_LOADING": "EAGER", "CUDA_MODULE_LOADING": "LAZY"}
-# Vision model + projector
-$ASSETS/trunk40-GSQ-RCO-IQ3_S.gguf
-$ASSETS/mmproj-Qwen4-35B-A3B-Q8_0.gguf
-# Observed engine argv, paths shortened to basenames
-$ENGINE/strata --serve --pack $ASSETS/pack-GSQ-RCO-IQ3_S --native $ASSETS/trunk40-GSQ-RCO-IQ3_S.gguf --native-dense-gguf $ASSETS/trunk40-GSQ-RCO-IQ3_S.gguf --ple-gguf $ASSETS/Qwen4-35B-A3B-engram-Q8_0.gguf_file --expert-profile $ASSETS/expert-profile-40x256.bin --expert-cache 10240 --prefill 4096 --vram-reserve-mib 512 --kv int8 --vision --max-context 262144 --ple-io ram --conversation-cache-mib 10240 --conversation-cache-slots 4 --conversation-cache-min-free-mib 4096 --conversation-cache-min-tokens 1024 --kv-resident 0 --spec 6 --draft dflash2 --draft-model $ASSETS/qwen4-35b-a3b-dflash2.q4_0-selq4.pack --draft-fallback none --mtp-draft-vocab $ASSETS/draft_vocab.bin --draft-conf 0.35 --draft-tap block-input
