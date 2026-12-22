@@ -70,19 +70,22 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
     // 4-tier spill aware RAM room:
     // If full expert arena fits in RAM alongside os_res, account for it so KV doesn't evict the pinned expert arena.
     // Otherwise experts already use bounded RAM LRU / pageable / SSD fallback: reserve os_res + 2 GiB bounce floor.
+    // Take the upper envelope so the ceiling stays continuous and monotonically non-decreasing in avail_host_ram:
+    // crossing slightly above full_arena_need must never collapse the pin ceiling below the 4-tier spill floor.
     const uint64_t full_arena_need = kve3_auto::saturating_add(h.later_host_bytes, os_res);
-    uint64_t ram_cap = 0;
+    uint64_t spill_cap = 0;
+    const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
+    if (h.avail_host_ram > spill_floor) {
+        spill_cap = h.avail_host_ram - spill_floor;
+        // Cap KV to at most 40% of remaining non-OS RAM when host is already spilling experts to SSD/pageable,
+        // so the OS page cache / bounce ring retains healthy headroom.
+        const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
+        if (spill_cap > share_cap) spill_cap = share_cap;
+    }
+    uint64_t ram_cap = spill_cap;
     if (h.avail_host_ram > full_arena_need) {
-        ram_cap = h.avail_host_ram - full_arena_need;
-    } else {
-        const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
-        if (h.avail_host_ram > spill_floor) {
-            ram_cap = h.avail_host_ram - spill_floor;
-            // Cap KV to at most 40% of remaining non-OS RAM when host is already spilling experts to SSD/pageable,
-            // so the OS page cache / bounce ring retains healthy headroom.
-            const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
-            if (ram_cap > share_cap) ram_cap = share_cap;
-        }
+        const uint64_t full_cap = h.avail_host_ram - full_arena_need;
+        if (full_cap > ram_cap) ram_cap = full_cap;
     }
 
     // Windows commit limit guard (#1607): never exceed available RAM + pagefile minus OS reserve.
