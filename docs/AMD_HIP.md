@@ -34,7 +34,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | RX 9060 XT | gfx1200 | Validated by its owner |
 | RX 7800 XT / 7700 XT | gfx1101 | Validated by its owner |
 | RX 7600 XT | gfx1102 | Reported working, not validated |
-| RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
+| RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package. Community-tested: measured on an RX 6700 XT, an RX 6700, an RX 6800 XT and two RX 6900 XT ([RDNA2](#rdna2-gfx1030), [`STRATA_RDNA23`](#rx-7900-xt-navi-22-cards-rx-6800-xt-and-rx-6900-xt-the-opt-in-strata_rdna23-path)) |
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 860M / 840M (Ryzen AI 300, Krackan Point) | gfx1152 | Setup builds the engine for it; the matrix-core kernels are the gfx1151 ones (checked on a Radeon 840M, [report](#community-and-older-card-notes)). No model run reported yet |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
@@ -574,8 +574,10 @@ own rocBLAS and are not affected. Measured on an RX 6900 XT (HIP 0.1.78, 2026-12
 
 The RX 6800 / 6800 XT / 6900 XT / 6950 XT run the same kernels: wave32 and 64 KiB of LDS per workgroup. RDNA2 has no
 `v_dot4_i32_iu8`, so `dp4a` uses the plain signed `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`). There is no WMMA; the QSA scorer
-takes the ordered FP32 fallback. CMake lists gfx1030 as unvalidated. The `rx6000` and `rdna2` packages are built and not tested on
-a real RX 6000 card; the numbers here come from community machines with engines built from source. Please report a run on an
+takes the ordered FP32 fallback. CMake lists gfx1030 as unvalidated. The ready-made packages have run on real RX 6000 cards: the 0.2.2 `rx6000` engine on two
+RX 6900 XT (#3787), the `rx6000` engine 0.1.73 and the `strata-q4-lite` rx6000 package on an RX 6700 XT (#7994), and a 0.1.76
+`hip-rdna2` with its card guard patched on an RX 6800 XT under Windows ([below](#rx-6800-xt-gfx1030)). The other numbers here come
+from community machines with engines built from source. Please report a run on an
 RX 6000 card with the end of `strata-<model>.log`.
 
 hipBLASLt ships no gfx1030 kernels, so there is no hipBLASLt table and the plain hipBLAS path runs. rocBLAS on gfx1030 has tuned
