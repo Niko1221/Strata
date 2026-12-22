@@ -340,6 +340,14 @@ static void test_ids_and_helpers() {
                                                   false, 100, target_sw_win, 3072, 0,
                                                   true, 2048, 16, 0, 0, true) == nullptr,
                    "N6: 64-bit end arithmetic handles >INT32_MAX without signed overflow");
+        bool threw_overflow = false;
+        try {
+            (void)build_multimodal_plan({1, kGlimmerPatchId, 2}, {0x1234ULL}, {16},
+                                        MockGlimmerEngine::kVocab, std::numeric_limits<int>::max() - 1);
+        } catch (const std::overflow_error&) {
+            threw_overflow = true;
+        }
+        CHECK_TRUE(threw_overflow, "N6: build_multimodal_plan throws cleanly instead of signed overflow near INT_MAX");
     }
 
     // H1: single immutable byte snapshot helper read_file_bytes + hash_image_bytes

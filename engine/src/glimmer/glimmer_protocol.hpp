@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -135,20 +136,27 @@ inline MultimodalPlan build_multimodal_plan(const std::vector<int32_t>& ids,
                                             int vocab_size,
                                             int req_pos0 = 0) {
     MultimodalPlan plan;
-    int cur_pos = req_pos0;
+    int64_t cur_pos = static_cast<int64_t>(req_pos0);
     size_t img_idx = 0;
     std::vector<int32_t> seg;
+
+    auto advance_checked = [&](int64_t delta) -> int {
+        if (delta < 0 || cur_pos > static_cast<int64_t>(std::numeric_limits<int>::max()) - delta) {
+            throw std::overflow_error("multimodal plan position exceeds int32 range");
+        }
+        cur_pos += delta;
+        return static_cast<int>(cur_pos);
+    };
 
     auto flush_text = [&]() {
         if (seg.empty()) return;
         MultimodalSegment s;
         s.is_image = false;
-        s.start_pos = cur_pos;
-        s.end_pos = cur_pos + static_cast<int>(seg.size());
+        s.start_pos = static_cast<int>(cur_pos);
+        s.end_pos = advance_checked(static_cast<int64_t>(seg.size()));
         plan.expanded_ids.insert(plan.expanded_ids.end(), seg.begin(), seg.end());
         s.tokens = std::move(seg);
         seg.clear();
-        cur_pos = s.end_pos;
         plan.segments.push_back(std::move(s));
     };
 
@@ -156,13 +164,12 @@ inline MultimodalPlan build_multimodal_plan(const std::vector<int32_t>& ids,
         const int n_img = image_token_counts[idx];
         MultimodalSegment s;
         s.is_image = true;
-        s.start_pos = cur_pos;
-        s.end_pos = cur_pos + n_img;
+        s.start_pos = static_cast<int>(cur_pos);
+        s.end_pos = advance_checked(static_cast<int64_t>(n_img));
         s.image_idx = idx;
         for (int j = 0; j < n_img; ++j) {
             plan.expanded_ids.push_back(glimmer_image_prefix_id(image_hashes[idx], j, vocab_size));
         }
-        cur_pos = s.end_pos;
         plan.segments.push_back(std::move(s));
     };
 
