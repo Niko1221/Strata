@@ -30,7 +30,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
-import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createCognitiveMemoryStore, memoryToolResult } from './cognitive-memory.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
@@ -257,7 +257,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
       citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
       source: 'tool',
     });
-    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+    return memoryToolResult(out);
   }
   if (name === 'memory_recall') {
     const hits = cognitiveMemoryStore.recall({
