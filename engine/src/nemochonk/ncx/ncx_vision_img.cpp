@@ -11,6 +11,9 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
+// internal linkage: nemochonk_core carries its own copy of the stb_image implementation (nc_mmproj.hpp in nc_engine.cu),
+// and the ncx binary links both (the GGUF route pulls encode_image_file). Without this the two global copies collide at link.
+#define STBIDEF static
 #include "stb_image.h"
 
 namespace {

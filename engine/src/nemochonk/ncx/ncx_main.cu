@@ -19,6 +19,7 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "ncx_gguf_serve.hpp"
 #include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
@@ -878,6 +879,10 @@ struct Engine {
         if (d_stage) CK(cudaFree(d_stage));
         CK(cudaMalloc(&d_stage, n));
         stage_cap = n;
+    }
+    // hand the seed staging buffer back before a late allocation (the lazy vision encoder on a 24 GB card): ensure_stage() grows it again on demand
+    void release_stage() {
+        if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
     }
 
     // tensor -> BF16 [N,K] on the GPU (decoding + inverse FWHT128 when the pack says so)
@@ -4664,6 +4669,13 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    // community GGUF (issue #10327): ncx packs carry the STRATA\0\1 magic, a GGUF the "GGUF" magic. A GGUF is not a pack the
+    // ncx Engine can read, but nemochonk_core (linked here) holds the native GGUF reader of PR #10138: route the serve
+    // command to it (the same --serve line protocol, or the OpenAI HTTP server with --port) instead of dying on "not a .strata file".
+    if (cmd == "serve" && !model.empty() && ncx::gguf_model_detected(model)) {
+        std::fprintf(stderr, "[ncx] %s is a GGUF (magic): serving it with the native GGUF reader (strata-nemochonk engine)\n", model.c_str());
+        return ncx::gguf_serve_main(argc, argv);
+    }
     if (cmd == "plan") {
         Engine pe;
         std::string err;
@@ -4720,7 +4732,7 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
-        if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
+        if (!vision_pack.empty() && cmd == "image") {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
@@ -4734,9 +4746,9 @@ int main(int argc, char** argv) {
                 const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
                 e.vision_gib_plan = (double)vused / 1073741824.0;
             }
-            if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
+            // serve: the encoder loads lazily on the first picture (LazyVision, ncx_serve.inc), so nothing is resident here;
+            // the plan still reserves it and setup_experts() leaves the room (vision_res = vision_gib_plan while not loaded).
             e.vision_gib_plan = 1.9;
         }
     }
@@ -4765,7 +4777,14 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+        // The vision encoder is loaded LAZILY, on the first request that carries an image: on a 24 GB card the trunk + the expert
+        // pool leave little free, and an eager load at startup died with "vision load: CUDA out of memory" before a single token
+        // was generated. The plan still reserves the encoder (vision_gib_plan), and the seed staging buffer is released first.
+        LazyVision lzv;
+        lzv.pack = vision_pack;
+        lzv.gpu = vision_gpu;
+        lzv.engine = &e;
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, &lzv,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
     if (cmd == "image") {
