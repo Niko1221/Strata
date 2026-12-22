@@ -3263,15 +3263,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
         for (int tt = 0; tt < nt; ++tt) {
-            float k[32], q[32];
+            float k[32];
             {
                 const float4* k4 = reinterpret_cast<const float4*>(&sqk[b][tt][1][g * QRS]);
-                const float4* q4 = reinterpret_cast<const float4*>(&sqk[b][tt][0][g * QRS]);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const float4 kk = k4[j], qq = q4[j];
+                    const float4 kk = k4[j];
                     k[4 * j] = kk.x; k[4 * j + 1] = kk.y; k[4 * j + 2] = kk.z; k[4 * j + 3] = kk.w;
-                    q[4 * j] = qq.x; q[4 * j + 1] = qq.y; q[4 * j + 2] = qq.z; q[4 * j + 3] = qq.w;
                 }
             }
             const float g_exp = __expf(sgb[b][0][tt]);
@@ -3286,12 +3284,23 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
             const float cbt = sgb[b][1][tt];
             const float d0 = (sv[b][tt][cl0] - g_exp * kvc0) * cbt, d1 = (sv[b][tt][cl1] - g_exp * kvc1) * cbt;
             float o0 = 0.0f, o1 = 0.0f;
+            const float4* q4 = reinterpret_cast<const float4*>(&sqk[b][tt][0][g * QRS]);
 #pragma unroll
-            for (int r = 0; r < 32; ++r) {
-                s0[r] = fmaf(g_exp, s0[r], k[r] * d0);
-                s1[r] = fmaf(g_exp, s1[r], k[r] * d1);
-                o0 = fmaf(s0[r], q[r], o0);
-                o1 = fmaf(s1[r], q[r], o1);
+            for (int j = 0; j < 8; ++j) {
+                const float4 qq = q4[j];
+                const int r = 4 * j;
+                s0[r + 0] = fmaf(g_exp, s0[r + 0], k[r + 0] * d0);
+                s1[r + 0] = fmaf(g_exp, s1[r + 0], k[r + 0] * d1);
+                o0 = fmaf(s0[r + 0], qq.x, o0); o1 = fmaf(s1[r + 0], qq.x, o1);
+                s0[r + 1] = fmaf(g_exp, s0[r + 1], k[r + 1] * d0);
+                s1[r + 1] = fmaf(g_exp, s1[r + 1], k[r + 1] * d1);
+                o0 = fmaf(s0[r + 1], qq.y, o0); o1 = fmaf(s1[r + 1], qq.y, o1);
+                s0[r + 2] = fmaf(g_exp, s0[r + 2], k[r + 2] * d0);
+                s1[r + 2] = fmaf(g_exp, s1[r + 2], k[r + 2] * d1);
+                o0 = fmaf(s0[r + 2], qq.z, o0); o1 = fmaf(s1[r + 2], qq.z, o1);
+                s0[r + 3] = fmaf(g_exp, s0[r + 3], k[r + 3] * d0);
+                s1[r + 3] = fmaf(g_exp, s1[r + 3], k[r + 3] * d1);
+                o0 = fmaf(s0[r + 3], qq.w, o0); o1 = fmaf(s1[r + 3], qq.w, o1);
             }
             const float x0 = __shfl_sync(0xffffffffu, o0, src0), x1 = __shfl_sync(0xffffffffu, o0, src0 + 8),
                         x2 = __shfl_sync(0xffffffffu, o0, src0 + 16), x3 = __shfl_sync(0xffffffffu, o0, src0 + 24);
