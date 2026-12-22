@@ -116,6 +116,27 @@ int main() {
     static_assert(!drift_only.accepts(OptimizationTier::family, Quality::bitwise, true));
     static_assert(!drift_only.accepts(OptimizationTier::family, Quality::bounded_drift, false));
 
+    // qualify_schedule accepts CUDA 13.0+ sm_120+ with >= 160 SMs and rejects older/smaller/emulated devices.
+    const strata::operations::PrefillSchedule req{true, true, true, true, true};
+    const auto q_base = strata::cuda_provider::qualify_schedule(req, {120, 170, 13000, true, false, false, 101376});
+    CHECK(q_base.routed_whole_stage);
+    CHECK(q_base.gdn_inline_double_stage);
+    const auto q_cuda131 = strata::cuda_provider::qualify_schedule(req, {120, 170, 13010, true, false, false, 101376});
+    CHECK(q_cuda131.routed_whole_stage);
+    CHECK(q_cuda131.gdn_inline_double_stage);
+    const auto q_188sm = strata::cuda_provider::qualify_schedule(req, {120, 188, 13000, true, false, false, 101376});
+    CHECK(q_188sm.routed_whole_stage);
+    CHECK(q_188sm.gdn_inline_double_stage);
+    const auto q_sm121 = strata::cuda_provider::qualify_schedule(req, {121, 160, 13010, true, false, false, 101376});
+    CHECK(q_sm121.routed_whole_stage);
+    CHECK(q_sm121.gdn_inline_double_stage);
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {100, 170, 13000, true, false, false, 101376}).any());
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 84, 13000, true, false, false, 101376}).any());
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 159, 13000, true, false, false, 101376}).any());
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 12080, true, false, false, 101376}).any());
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 13000, true, true, false, 101376}).any());
+    CHECK(!strata::cuda_provider::qualify_schedule(req, {120, 170, 13000, false, false, false, 101376}).any());
+
     std::printf("backend_provider_test: ok\n");
     return 0;
 }

@@ -78,7 +78,8 @@ inline ExpertDefaults read_expert_defaults(StartupPolicy original, const Default
     // Explicit requests for paths outside the prepared K-quant subset retain the original launcher.
     for (auto key : {"STRATA_GROUPED_V1", "STRATA_MOE_W64_TC", "STRATA_EXPERT_V2K", "STRATA_EXPDEC",
                      "STRATA_EXPERT_NIBBLE", "STRATA_NO_SUB16_GU", "STRATA_OLD_IQ_MMVQ", "STRATA_DOWN_WS",
-                     "STRATA_KQ_SPLIT", "STRATA_GU_SWIGLU", "STRATA_NIB_GU_PROTO", "STRATA_IQ3_SH9"})
+                     "STRATA_KQ_SPLIT", "STRATA_GU_SWIGLU", "STRATA_NIB_GU_PROTO", "STRATA_IQ3_SH9",
+                     "STRATA_NVFP4_DEC_SM120"})
         if (enabled(key, false)) d.legacy_routes = true;
     return d;
 }

@@ -34,7 +34,7 @@ struct ScheduleLimits {
     std::size_t shared;
 };
 constexpr operations::PrefillSchedule qualify_schedule(operations::PrefillSchedule r, ScheduleLimits d) noexcept {
-    if(!d.single || d.emulated || d.cc!=120 || d.sms!=170 || d.toolkit!=13000) return {};
+    if(!d.single || d.emulated || d.cc<120 || d.sms<160 || d.toolkit<13000) return {};
     r.routed_whole_stage &= d.shared>=101376;
     r.gdn_inline_double_stage &= !d.gdn_alias && d.shared>=100464;
     return r;

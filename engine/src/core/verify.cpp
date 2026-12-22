@@ -5628,7 +5628,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
-        const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
+#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
+        const bool bf16_wide_ok = strata::kernels::fused_gr_bf16tc_wide_active();
+#else
+        const bool bf16_wide_ok = false;
+#endif
+        const bool mix_bf16_wide =
+            !mix_q8_all && hd->hc_q8 == nullptr && hu->hc_q8 == nullptr &&
+            head_ != nullptr && head_->loaded() && (fuse_head_gr || head_mix_multi_enabled()) &&
+            bf16_wide_ok;
+        const int h_step =
+            (single_pass_head && ((mix_q8_all && T <= kFusedGrWideT) || (mix_bf16_wide && T <= std::min(kFusedGrWideT, 24))))
+                ? T
+                : kFusedGrMaxT;
       for (int h0 = 0; h0 < T; h0 += h_step) {
         const int HT = std::min(T - h0, h_step);   // this chunk's columns: h0 .. h0 + HT
         const size_t xq_off = single_pass_head ? (size_t) h0 * (size_t) (N / 32) * 36 : 0;

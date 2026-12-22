@@ -6907,6 +6907,7 @@ static bool launch_bf16tc_wide(const FusedGrArgs* a, int n_tok, float* xn_scratc
                                unsigned long long* stamp_buf, int stamp_i0) {
     if (n_tok <= 8 || n_tok > 24 || a == nullptr || xn_scratch == nullptr) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr || a[0].w_down == nullptr || a[0].w_up == nullptr) return false;
+    if (a[0].q8_mixed != nullptr && a[0].q8_cnt == nullptr) return false;
     for (int k = 1; k < n_tok; ++k) {
         if (a[k].w_norm != a[0].w_norm || a[k].w_down != a[0].w_down || a[k].w_up != a[0].w_up ||
             a[k].w_inject != a[0].w_inject || a[k].eps != a[0].eps || a[k].q8_cnt != a[0].q8_cnt ||
@@ -6941,7 +6942,7 @@ static bool launch_bf16tc_wide(const FusedGrArgs* a, int n_tok, float* xn_scratc
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
         gr_up_bf16_tc_wide_kernel<3><<<UPM_BLOCKS, THREADS, 0, st>>>(mw);
     }
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 #endif
 
@@ -6989,6 +6990,10 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     if (a[0].s_down == nullptr && a[0].s_up == nullptr && hc_bf16tc_native_on()) {
+        if (q8 && a[0].q8_cnt == nullptr) {
+            q8 = false;
+            for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
+        }
         launch_bf16tc_native(m, xn_scratch, st, stamp_buf, stamp_i0);
         const cudaError_t eb = cudaGetLastError();
         if (eb != cudaSuccess) {
@@ -11812,7 +11817,8 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
 #if !defined(__HIPCC__) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
     if (n_tok > kFusedGrMaxT && n_tok <= 24 && hc_bf16tc_native_on() &&
         a[0].q8_down == nullptr && a[0].q8_up == nullptr) {
-        if (launch_bf16tc_wide(a, n_tok, xn_scratch, (cudaStream_t) stream, stamp_buf, stamp_i0)) return false;
+        if (launch_bf16tc_wide(a, n_tok, xn_scratch, (cudaStream_t) stream, stamp_buf, stamp_i0))
+            return a[0].q8_mixed != nullptr;
     }
 #endif
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
@@ -11835,6 +11841,14 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
         q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, c0 == 0 ? stamp_buf : nullptr, stamp_i0);
     }
     return q8;
+}
+
+bool fused_gr_bf16tc_wide_active() noexcept {
+#if !defined(__HIPCC__) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
+    return hc_bf16tc_native_on();
+#else
+    return false;
+#endif
 }
 
 // STRATA_HC_Q8 on a bf16 pack: one warp a Q8_0 block, ggml's reference rounding (d = amax / 127 as fp16, q = round(x * (1 / d)))

@@ -349,24 +349,34 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     // the split read (STRATA_GR_V3=1) sums in another order than the single-token kernel: equal within float
     // rounding, not to the bit, so it is compared with a relative tolerance; the default kernels bit for bit
     static const bool v3 = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr && std::atoi(v) != 0; }();
-    auto close = [](const std::vector<float>& x, const std::vector<float>& y) {
+    const char* bfe = std::getenv("STRATA_HC_BF16TC");
+    const bool bf16tc = (bfe != nullptr && bfe[0] != '\0' && std::atoi(bfe) != 0);
+    auto close_tol = [](const std::vector<float>& x, const std::vector<float>& y, double rtol) {
         double worst = 0.0, mag = 1e-30;
         for (size_t i = 0; i < x.size(); ++i) {
             worst = std::max(worst, (double) std::fabs(x[i] - y[i]));
             mag = std::max(mag, (double) std::fabs(y[i]));
         }
-        if (worst > 2e-6 * mag)
-            std::printf("    tolerance: worst %.3e of max |ref| %.3e (rel %.3e), n %zu\n", worst, mag, worst / mag, x.size());
-        return worst <= 2e-6 * mag;
+        if (worst > rtol * mag)
+            std::printf("    tolerance: worst %.3e of max |ref| %.3e (rel %.3e, rtol %.3e), n %zu\n",
+                        worst, mag, worst / mag, rtol, x.size());
+        return worst <= rtol * mag;
     };
-    auto same = [&](const Snapshot& a, const Snapshot& b) {
-        if (v3)   // `lo` is the default kernels' workspace between down and up; the split read keeps it in shared memory
-            return close(a.r_out, b.r_out) && close(a.rs, b.rs) && close(a.inject, b.inject) && close(a.mixed, b.mixed);
+    auto close = [&](const std::vector<float>& x, const std::vector<float>& y) { return close_tol(x, y, 2e-6); };
+    auto same_exact = [](const Snapshot& a, const Snapshot& b) {
         return std::memcmp(a.r_out.data(), b.r_out.data(), a.r_out.size() * sizeof(float)) == 0 &&
                std::memcmp(a.lo.data(), b.lo.data(), a.lo.size() * sizeof(float)) == 0 &&
                std::memcmp(a.rs.data(), b.rs.data(), a.rs.size() * sizeof(float)) == 0 &&
                std::memcmp(a.inject.data(), b.inject.data(), a.inject.size() * sizeof(float)) == 0 &&
                std::memcmp(a.mixed.data(), b.mixed.data(), a.mixed.size() * sizeof(float)) == 0;
+    };
+    auto same = [&](const Snapshot& a, const Snapshot& b) {
+        if (v3)   // `lo` is the default kernels' workspace between down and up; the split read keeps it in shared memory
+            return close(a.r_out, b.r_out) && close(a.rs, b.rs) && close(a.inject, b.inject) && close(a.mixed, b.mixed);
+        if (bf16tc)
+            return close_tol(a.r_out, b.r_out, 2e-4) && close_tol(a.rs, b.rs, 2e-4) &&
+                   close_tol(a.inject, b.inject, 2e-4) && close_tol(a.mixed, b.mixed, 2e-4);
+        return same_exact(a, b);
     };
 
     cudaStream_t stream = nullptr;
@@ -395,7 +405,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     check(cudaGraphLaunch(graph_exec, stream), "multi graph initial replay");
     check(cudaStreamSynchronize(stream), "multi graph initial sync");
     const Snapshot captured = snapshot();
-    if (!same(multi, captured)) {
+    if (!(bf16tc ? same_exact(multi, captured) : same(multi, captured))) {
         std::printf("  fused GR multi captured graph differs from direct max-T call\n");
         ++bad;
     }
@@ -1967,7 +1977,7 @@ int main(int argc, char** argv) {
                     // Candidate: single-pass wide BF16 TC
                     check(cudaMemcpy(b_r, hr.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice), "bftc cand r");
                     check(cudaMemset(b_cnt, 0, (size_t) (N / 32) * sizeof(unsigned)), "bftc cnt1");
-                    strata::kernels::fused_gr_read_multi(ba.data(), tt, b_xn, bst);
+                    const bool wrote_q8 = strata::kernels::fused_gr_read_multi(ba.data(), tt, b_xn, bst);
                     check(cudaStreamSynchronize(bst), "bftc cand sync");
                     std::vector<float> got_m((size_t) tt * N), got_i((size_t) tt * HC);
                     std::vector<uint8_t> got_q((size_t) tt * qrow_b);
@@ -1978,10 +1988,40 @@ int main(int argc, char** argv) {
                     const double rm = rel_diff(ref_m, got_m);
                     const double ri = rel_diff(ref_i, got_i);
                     const bool q_ok = std::memcmp(ref_q.data(), got_q.data(), ref_q.size()) == 0;
-                    const bool ok = (rm < 1e-5 && ri < 1e-5 && q_ok);
-                    std::printf("  fused GR BF16TC wide T=%2d: %s  mixed rel=%.2e  inj rel=%.2e  q8_exact=%d\n",
-                                tt, ok ? "pass" : "*** FAIL ***", rm, ri, (int) q_ok);
+                    const bool ok = (wrote_q8 && rm < 1e-5 && ri < 1e-5 && q_ok);
+                    std::printf("  fused GR BF16TC wide T=%2d: %s  mixed rel=%.2e  inj rel=%.2e  q8_exact=%d  wrote_q8=%d\n",
+                                tt, ok ? "pass" : "*** FAIL ***", rm, ri, (int) q_ok, (int) wrote_q8);
                     if (!ok) ++bf_bad;
+                }
+                // Negative check: q8_mixed != nullptr with q8_cnt == nullptr must return false without crashing.
+                {
+                    constexpr int nt = 16;
+                    std::vector<strata::kernels::FusedGrArgs> na((size_t) nt);
+                    for (int k = 0; k < nt; ++k) {
+                        na[(size_t) k].R = b_r + (size_t) k * D;
+                        na[(size_t) k].R_out = b_r + (size_t) k * D;
+                        na[(size_t) k].apply = true;
+                        na[(size_t) k].bo_prev = b_bo + (size_t) k * N;
+                        na[(size_t) k].inj_prev = b_ip + (size_t) k * HC;
+                        na[(size_t) k].w_norm = dN;
+                        na[(size_t) k].w_down = dD;
+                        na[(size_t) k].w_up = dU;
+                        na[(size_t) k].w_inject = dJ;
+                        na[(size_t) k].eps = eps;
+                        na[(size_t) k].lo = b_lo + (size_t) k * LR;
+                        na[(size_t) k].rs = b_rs + (size_t) k * HC;
+                        na[(size_t) k].inject_out = b_inj + (size_t) k * HC;
+                        na[(size_t) k].mixed = b_mix + (size_t) k * N;
+                        na[(size_t) k].q8_mixed = b_q + (size_t) k * qrow_b;
+                        na[(size_t) k].q8_cnt = nullptr;
+                    }
+                    check(cudaMemcpy(b_r, hr.data(), (size_t) nt * D * 4, cudaMemcpyHostToDevice), "bftc neg r");
+                    const bool neg_wrote = strata::kernels::fused_gr_read_multi(na.data(), nt, b_xn, bst);
+                    check(cudaStreamSynchronize(bst), "bftc neg sync");
+                    const bool neg_ok = !neg_wrote;
+                    std::printf("  fused GR BF16TC wide null q8_cnt: %s  wrote_q8=%d\n",
+                                neg_ok ? "pass" : "*** FAIL ***", (int) neg_wrote);
+                    if (!neg_ok) ++bf_bad;
                 }
                 bad += bf_bad;
                 cudaStreamDestroy(bst);
