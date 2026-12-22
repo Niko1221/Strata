@@ -780,6 +780,8 @@ ENGINE_PICK = (
     #: tested (QA0234, 0.2.34): QA-WIN-NV on an RTX 5070 (Windows, cuda13: Compact load, chat, picture, MTP; phaseA-tests/qa0234/win-nv.md), RC-Q36 golden on the 5070, QA-LINUX-NV on an RTX 5070 Ti (Linux; phaseA-tests/qa0234/linux-nv.md).
     {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
     {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
+    #: tested (#4559): Balanced on a Jetson AGX Thor (chat, picture, MTP, four parallel chats, a 111K-token prompt) with a community sm_110 engine; the published aarch64 package has sm_121 code only.
+    {"key": "thor", "label": "Jetson AGX Thor", "backend": "cuda", "arch": (110,), "cuda": 13, "cuda12_allowed": False, "level": "tested", "unified": True},
     #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "tested"},
     #: tested (QA0234, 0.2.34): LITE-OUT: RX 7900 XT (boxia), quality checked against BF16 (phaseA-tests/lite-out/notes-lite-out.md); QA-LINUX-AMD flows A-E on the 7900 XT (qa0234/linux-amd.md).
@@ -822,7 +824,10 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         for r in ENGINE_PICK:
             if r["backend"] == "cuda" and cc in r["arch"]:
                 return {**r, "supported": True, "words": _level_words(r, f"sm_{cc}")}
-    return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": f"sm_{cc}: no engine build for a card older than Pascal" if cc is not None else "this card is not known to the engine table"}
+    words = "this card is not known to the engine table"
+    if cc is not None:
+        words = f"sm_{cc}: no engine build for a card older than Pascal" if cc < 60 else f"sm_{cc}: {words}"
+    return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": words}
 
 
 #: AMD cards by the engine build that runs them: an engine package holds machine code for one family (RDNA 2 = the rx6000 / rdna2 packages, RDNA 3 and the Strix chips = rx7900 / halo / rdna3,

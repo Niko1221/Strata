@@ -361,7 +361,7 @@ BLACKWELL_CUDA12_REASON = "update the NVIDIA driver: Qwen4-35B-A3B on this card 
 
 
 def blackwell_card(hardware: dict) -> bool:
-    """Is a Blackwell card (compute capability 10.0 or newer: sm_100 / 103 / 120 / 121) in this PC's CUDA archs?"""
+    """Is a Blackwell card (compute capability 10.0 or newer: sm_100 / 103 / 110 / 120 / 121) in this PC's CUDA archs?"""
     for arch in (hardware or {}).get("cuda_archs") or []:
         n = str(arch)[3:] if str(arch).startswith("sm_") else str(arch)
         if n.isdigit() and int(n) >= 100:
