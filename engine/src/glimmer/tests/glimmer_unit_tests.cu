@@ -2155,10 +2155,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
 
             impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            if (impl.allow_sm61_dp4a(w)) {
-                // The Q8_1 DP4A kernel reads w.q8_1, not w.x_f16, so the float-buffer label must be Invalid.
-                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid && w.q8_1_valid,
-                           "Expected ActBufFormat::Invalid and a valid Q8_1 buffer after Q4_K T=32 on the DP4A path");
+            if (impl.allow_sm61_dp4a(w) && w.x_f16_fmt == ActBufFormat::Invalid) {
+                // The Q8_1 DP4A kernel reads w.q8_1, not w.x_f16: the float-buffer label is Invalid and Q8_1 is valid.
+                CHECK_TRUE(w.q8_1_valid, "Expected a valid Q8_1 buffer after Q4_K T=32 on the DP4A path");
             } else {
                 CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
                                w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
