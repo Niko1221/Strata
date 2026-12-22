@@ -12391,7 +12391,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
         const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
-        const int max_grp_staged = q4s_l ? std::max<int>(1, std::min<int>(kQ4sLmGroupMax, stage_n / 2)) : MMQ_GROUP;
+        // A group holds its staged slots until its launch. Cap staged entries per group at stage_n / 2 (as the Q4S
+        // path already does) so the ring has room for the open group and the one being staged: with a small prompt
+        // chunk (m.ring = STAGE = 8) the old fixed MMQ_GROUP cap let a group hold up to 16 staged experts in an
+        // 8-slot ring, the 9th was never staged and stage_of[u] < 0 read device_slot(-1) = nullptr (#10724).
+        const int max_grp_staged = std::max<int>(1, std::min<int>(max_grp_exps, stage_n / 2));
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
         for (int32_t e : uniq)
@@ -12567,7 +12571,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
-                    blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NEr + e]);
+                    const int32_t res_slot = m.host_res[(size_t) l * NEr + e];
+                    blob_dev = res_slot >= 0 ? m.cache->device_slot(res_slot) : nullptr;
+                    if (blob_dev == nullptr) {
+                        err = "prefill (layer-major): expert " + std::to_string(e) + " of layer " + std::to_string(l) +
+                              " is neither resident nor staged (ring " + std::to_string(stage_n) + ")";
+                        return false;
+                    }
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {
