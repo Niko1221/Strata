@@ -148,6 +148,7 @@ source-checkout option for developers, not a way to start the released app.
   or 1; setup records `hip_ordinal` from `strata-device` automatically, and `--gpu N` / the config's `"gpu"` map to it.
 - **Several cards:** use the app's card selector or `strata launch --gpu 0,1`. [MULTI_GPU.md](MULTI_GPU.md) lists the
   combinations measured. A tested Linux pair does not validate the same pair on Windows.
+
 - **VRAM budget:** `hipMemGetInfo` on Windows does not subtract what the desktop and other programs hold. The engine lowers
   the free figure by what Windows' video memory budget for the process withholds (logged once). `STRATA_WDDM_BUDGET=0` turns
   that off.
