@@ -32,6 +32,7 @@ __device__ __forceinline__ int ncx_atomic_add_agent(int* addr, int val) { return
 __device__ __forceinline__ int ncx_atomic_add_system(int* addr, int val) { return atomicAdd_system(addr, val); }
 #endif
 #include <cstdint>
+#include "ncx_iq_codec.cuh"
 
 namespace ncx {
 
@@ -51,6 +52,7 @@ __device__ __forceinline__ float e2m1_val(uint32_t nib) {
 }
 
 __host__ __device__ __forceinline__ int sb_bytes(int code) {
+    if (is_gguf_iq_code(code)) return iq_sb_bytes(code);
     switch (code) {
         case DC_E8P: return 70;
         case DC_S3: return 102;
@@ -69,6 +71,7 @@ __device__ __forceinline__ float ld_half_le(const uint8_t* p) {
 
 // weight t (0..255) of one 256-weight superblock
 __device__ __forceinline__ float sb_dec(int code, const uint8_t* sb, int t, const uint8_t* e8p) {
+    if (is_gguf_iq_code(code)) return iq_sb_dec_dev(code, sb, t);
     const float D = ld_half_le(sb);
     const float eff = D * ((float)sb[2 + (t >> 6)] * (1.0f / 255.0f));
     switch (code) {

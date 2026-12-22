@@ -225,4 +225,13 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
                            MtpProxyResult* d_out, cudaStream_t st);
 
+// GSQ-RCO GGUF IQ* / Q4_K / Q8_0 kernels
+void set_gguf_iq_experts(bool on);
+void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
+void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
+                        const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
+                        const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
+                        __nv_bfloat16* dst, int T, cudaStream_t st);
+
 }  // namespace ncx
