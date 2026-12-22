@@ -33617,7 +33617,7 @@
    ],
    "status": "opt-in",
    "owner": "inkling2",
-   "note": "Opt-in MappedAttention Sec. 3.3 (Ye et al., arXiv:2612.30315) sparse global decode attention for Inkling-2-Mini on HIP (unset or =0 keeps exact dense global decode with zero allocations): =1 enables online GPU semantic virtual paging (4-tok blocks -> 16-tok pages, sink=64, local=1024, top=64 pages = 1024 remote tokens, min=4096) with GQA-shared FP8 page scoring, 3-pass radix top-K, and GQA-shared sparse FlashDecode inside the HIP graph; optional overrides top=N,local=N,sink=N,min=N,mode=semantic|contiguous. Approximate past min tokens; short contexts (< min) and exact verify rows stay exact.",
+   "note": "Opt-in MappedAttention Sec. 3.3 (Ye et al., arXiv:2612.30315) sparse global decode attention for Inkling-2-Mini on HIP (unset or =0 keeps exact dense global decode with zero allocations): =1 enables online GPU semantic virtual paging (4-tok blocks -> 16-tok pages, sink=64, local=1024, top=256 pages = 4096 remote tokens, effective min=5184) with GQA-shared FP8 page scoring, 3-pass radix top-K, and GQA-shared sparse FlashDecode inside the HIP graph; optional overrides top=N,local=N,sink=N,min=N,mode=semantic|contiguous. An active drafter keeps attention dense. Approximate past min tokens; short contexts (< min) and exact verify rows stay exact.",
    "retire_after": "",
    "retired_in": ""
   },

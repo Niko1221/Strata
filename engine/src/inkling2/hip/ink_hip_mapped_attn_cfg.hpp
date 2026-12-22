@@ -36,7 +36,7 @@ struct Config {
     bool contiguous_pages = false;  // ablation mode: contiguous 16-tok pages instead of semantic clustering
     int  n_sink           = 64;     // always-attended prefix sink tokens (multiple of 4)
     int  n_local          = 1024;   // always-attended local suffix tokens (>= rel_extent=1024)
-    int  top_pages        = 64;     // selected remote virtual pages (64 * 16 = 1,024 remote tokens)
+    int  top_pages        = 256;    // up to 4,096 remote tokens
     int  min_ctx          = 4096;   // activate sparse global decode when cur_pos >= min_ctx
 };
 

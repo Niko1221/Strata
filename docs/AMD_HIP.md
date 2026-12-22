@@ -457,10 +457,11 @@ With an active drafter, Inkling uses dense attention for both decode and verific
 
 - **Inkling-2-Mini opt-in sparse global decode (`STRATA_INK_MAPPED_ATTN`, off by default, approximate):** `STRATA_INK_MAPPED_ATTN=1`
   (with optional `top=N`, `local=N`, `sink=N`, `min=N`, `mode=semantic|contiguous`) implements MappedAttention Sec. 3.3
-  (Ye et al., arXiv:2612.30315) on Inkling-2-Mini's 8 pure-NoPE global attention visits during decode past `min` tokens (default `4096`).
+  (Ye et al., arXiv:2612.30315) on Inkling-2-Mini's 8 pure-NoPE global attention visits during decode past `min` tokens (effective default `5184`).
   Physical KV pools stay untouched; remote 4-token blocks between the prefix sinks (`64`) and exact local window (`1024`, preserving all
   non-zero relative bias distances) are clustered online on GPU into 16-token virtual pages, scored per GQA group, and top-K selected
-  (`64` pages = `1024` remote tokens by default) inside the HIP decode graph. Unset or `0` adds zero allocations and preserves bit-exact baseline output.
+  (256 pages covering up to 4096 remote tokens by default) inside the HIP decode graph. Unset or `0` adds zero allocations and preserves bit-exact baseline output.
+  Use `STRATA_INK_MAPPED_ATTN=top=64` for the smaller 1024-token remote budget and 4096-token threshold.
 - **Build and tests:** `-DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSTRATA_BUILD_TESTS=ON`. On an R9700,
   `ple_parity` (needs the Q2_0 fixture) and `expert_multi_test` (needs AVX-512) fail for reasons outside the GPU.
 - **Architecture check:** a gfx1100-only build stops on a gfx1201 card at startup with a plain message.

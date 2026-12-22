@@ -32,10 +32,13 @@ int main() {
         CHECK(!c.contiguous_pages);
         CHECK(c.n_sink == 64);
         CHECK(c.n_local == 1024);
-        CHECK(c.top_pages == 64);
-        CHECK(c.min_ctx == 4096);
+        CHECK(c.top_pages == 256);
+        CHECK(c.min_ctx == 5184);
         CHECK(warn.empty());
     }
+
+    CHECK(parse_config("top=64", c, &warn));
+    CHECK(c.top_pages == 64 && c.min_ctx == 4096);
 
     // 3. Explicit key=value overrides, whitespace tolerance, and min_ctx clamping to min_safe.
     CHECK(parse_config("top=128, local=1024, sink=64, min=6000, mode=contiguous", c, &warn));
@@ -88,7 +91,7 @@ int main() {
 
     // 5. Initial admission + 512-token generation hysteresis rule.
     CHECK(parse_config("1", c, &warn));
-    CHECK(compute_target_rem_tok(0, 4095, c) == 0);
+    CHECK(compute_target_rem_tok(0, 5183, c) == 0);
     // Initial admission at qp=16384: raw=15361 -> aligned=15360 (minimal local window = 1025)
     const int t0 = compute_target_rem_tok(0, 16384, c);
     CHECK(t0 == 15360);
@@ -99,7 +102,7 @@ int main() {
     // Once local window reaches n_local + 512 = 1536 (qp + 1 - 15360 == 1536 -> qp = 16895), advance cleanly.
     CHECK(compute_target_rem_tok(t0, 15360 + 1024 + 512 - 1, c) == 15872);
     // Rollback below prev_rem_tok re-aligns downward cleanly.
-    CHECK(compute_target_rem_tok(15360, 5000, c) == 3968);
+    CHECK(compute_target_rem_tok(15360, 5184, c) == 4160);
 
     // 6. Multi-slot segment capacity rounding & split-KV sizing.
     CHECK(compute_seg_cap(0, 1) == 0);
