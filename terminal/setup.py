@@ -4073,6 +4073,8 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         ok(f"{what or dst.name} already downloaded")
         return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
+    if pin_here is None and expect and expect[0] and expect[1]:
+        pin_here = (int(expect[0]), str(expect[1]))
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
         # but no internet can start
@@ -4089,6 +4091,25 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             mark(dst, f"sha256 {pin_here[1]}")
             ok(f"{what or dst.name} is already here (checked)")
             return
+    if url.startswith(("http://", "https://")) and not dst.exists():
+        # #10926: reuse an already-downloaded file from the local Hugging Face Hub cache (read-only; never writes there)
+        from strata_control import discovery as _disc
+        hf_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else None)
+        hf_sha = pin_here[1] if pin_here else None
+        cached = _disc.find_in_hf_cache(url, expected_size=hf_size, expected_sha256=hf_sha, hash_fn=_hash_file)
+        if cached is not None:
+            part_hf = dst.with_name(dst.name + ".part")
+            try:
+                say(f"  found {dst.name} in Hugging Face cache ({cached}); copying ...")
+                shutil.copyfile(cached, part_hf)
+                atomic.replace(part_hf, dst)
+                for side in (".chunks", ".src"):
+                    part_hf.with_name(part_hf.name + side).unlink(missing_ok=True)
+                mark(dst, f"sha256 {hf_sha}" if hf_sha else None)
+                ok(f"{what or dst.name} reused from Hugging Face cache")
+                return
+            except OSError:
+                part_hf.unlink(missing_ok=True)
     acquisition.require(what or dst.name)
     if not url.startswith(("http://", "https://")):
         src = Path(url[7:] if url.startswith("file://") else url)
