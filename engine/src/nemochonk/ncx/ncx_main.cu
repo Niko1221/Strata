@@ -622,6 +622,7 @@ struct Engine {
     bool vision_loaded_gpu = false;  // true once vision weights + cuBLAS handle are already resident on GPU before e.load()
     bool vision_loaded_cpu = false;  // true when CPU vision encoder is loaded; preserves extra host RAM headroom (#10739)
     bool pp_aliasing = false;        // true during pp_begin() arena sizing/carving (T > 8, shortcut_overlap & pp.early are always false)
+    bool keep_homeless = false;      // avoid evicting VRAM-only (HOME_PACK) experts while RAM-backed victims exist (#10665)
     bool want_golden = false;
     bool want_hist = false;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
@@ -2596,6 +2597,11 @@ void Engine::setup_experts() {
         }
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
+    {
+        const char* kh = std::getenv("NCX_KEEP_HOMELESS");
+        keep_homeless = kh ? (std::atoi(kh) != 0)
+                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
+    }
     const int hot_slots = tier.nhot;
     for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) {
         fetch_expert(order[(size_t)s], s);
@@ -3340,48 +3346,65 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
     const int lo = hot_region ? 0 : tier.nhot;
     const int hi = hot_region ? tier.nhot_active : tier.nslots;
-    // slots are exact-size: take the highest weighted-age slot of the same size class first, else any slot that is large enough
-    int best = -1, best_any = -1;
-    double ba = -1.0, ba_any = -1.0;
-    for (int s = lo; s < hi; ++s) {
-        if (protect[(size_t)s]) continue;
-        if (hot_region && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = tier.slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const int g = tier.slot_g[(size_t)s];
-        double age = 1e30;  // free slot always wins
-        if (g >= 0) {
-            const uint64_t lu = tier.last[(size_t)s];
-            const double raw_age = (tier.clock > lu) ? (double)(tier.clock - lu) : 0.0;
-            const double inv_w = hot_region ? (double)layer_slot_inv_weight(g / NEXP) : 1.0;
-            age = raw_age * inv_w;
+    // slots are exact-size: take the highest weighted-age slot of the same size class first, else any slot that is large enough.
+    // When keep_homeless is active (#10665), prefer evicting RAM-backed slots before VRAM-only (HOME_PACK) slots, falling back if none exist.
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        double ba = -1.0, ba_any = -1.0;
+        for (int s = lo; s < hi; ++s) {
+            if (protect[(size_t)s]) continue;
+            if (hot_region && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = tier.slot_cap[(size_t)s];
+            if (cap < need) continue;
+            const int g = tier.slot_g[(size_t)s];
+            if (skip_homeless && g >= 0 && source_home(g) == HOME_PACK) continue;
+            double age = 1e30;  // free slot always wins
+            if (g >= 0) {
+                const uint64_t lu = tier.last[(size_t)s];
+                const double raw_age = (tier.clock > lu) ? (double)(tier.clock - lu) : 0.0;
+                const double inv_w = hot_region ? (double)layer_slot_inv_weight(g / NEXP) : 1.0;
+                age = raw_age * inv_w;
+            }
+            if (cap == need) { if (age > ba) { ba = age; best = s; } }
+            else if (age > ba_any) { ba_any = age; best_any = s; }
         }
-        if (cap == need) { if (age > ba) { ba = age; best = s; } }
-        else if (age > ba_any) { ba_any = age; best_any = s; }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless && hot_region) {
+        const int v = scan(true);
+        if (v >= 0) return v;
     }
-    return best >= 0 ? best : best_any;
+    return scan(false);
 }
 
 // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
-    int best = -1, best_any = -1;
-    double bs = 1e30, bs_any = 1e30;
-    uint64_t bl = ~0ull, bl_any = ~0ull;
-    for (int s = 0; s < tier.nhot_active; ++s) {
-        if (protect[(size_t)s]) continue;
-        if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = tier.slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const int gv = tier.slot_g[(size_t)s];
-        const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
-        const uint64_t lu = tier.last[(size_t)s];
-        if (cap == need) {
-            if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
-        } else {
-            if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        double bs = 1e30, bs_any = 1e30;
+        uint64_t bl = ~0ull, bl_any = ~0ull;
+        for (int s = 0; s < tier.nhot_active; ++s) {
+            if (protect[(size_t)s]) continue;
+            if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = tier.slot_cap[(size_t)s];
+            if (cap < need) continue;
+            const int gv = tier.slot_g[(size_t)s];
+            if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
+            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+            const uint64_t lu = tier.last[(size_t)s];
+            if (cap == need) {
+                if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
+            } else {
+                if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+            }
         }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless) {
+        const int v = scan(true);
+        if (v >= 0) return v;
     }
-    return best >= 0 ? best : best_any;
+    return scan(false);
 }
 
 // Async background VRAM promotion on stc (zero current-token stall): promotes CPU-computed misses whose
