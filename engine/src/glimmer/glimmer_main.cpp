@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
+#include "glimmer_protocol.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -31,7 +32,7 @@ namespace {
 using namespace strata::glimmer;
 
 #ifndef GLIMMER_VERSION
-#define GLIMMER_VERSION "0.1.89"
+#define GLIMMER_VERSION "0.1.90"
 #endif
 static constexpr const char* kStrataGlimmerVersion = GLIMMER_VERSION;
 
@@ -870,6 +871,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 constexpr int32_t kPatchId = 200092;
                 constexpr int32_t kImgStartId = 200080;
                 constexpr int32_t kImgEndId = 200081;
+                const size_t placeholders = static_cast<size_t>(
+                    std::count_if(r.ids.begin(), r.ids.end(),
+                                  [](int32_t id) { return id == kPatchId || id == kImgId; }));
+                if (const char* image_error = image_placeholder_error(placeholders, r.images.size())) {
+                    std::printf("ERR %s (%zu placeholders, %zu images)\n", image_error,
+                                placeholders, r.images.size());
+                    std::fflush(stdout);
+                    continue;
+                }
                 text_hist.reserve(r.ids.size());
                 for (int32_t id : r.ids) {
                     if (id != kPatchId && id != kImgId) text_hist.push_back(id);

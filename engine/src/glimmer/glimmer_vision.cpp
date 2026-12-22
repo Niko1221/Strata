@@ -3,6 +3,9 @@
 #include "glimmer_vision.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
+#if defined(STRATA_VISION_CUDA)
+#include "glimmer_vision_cuda.hpp"
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -380,10 +383,70 @@ struct LayerWeights {
     RawTensor ffn_up_w, ffn_up_b, ffn_down_w, ffn_down_b;
 };
 
-void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
+#if defined(STRATA_VISION_CUDA)
+inline bool vision_cuda_env_allowed() noexcept {
+    static const bool ok = []() {
+        const char* e = std::getenv("MUSE_VISION_CPU");
+        return !(e && *e && *e != '0');
+    }();
+    return ok;
+}
+
+inline uint16_t f32_to_bf16_rne_host(float v) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(float));
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+    }
+    const uint32_t rounding_bias = 0x00007FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+#endif
+
+void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
+                  bool use_gpu = false, bool x_staged = false) {
     const int N = w.n_out;
     const int K = w.n_in;
     if (T <= 0 || N <= 0) return;
+    (void)use_gpu;
+    (void)x_staged;
+#if defined(STRATA_VISION_CUDA)
+    if (use_gpu && vision_cuda_env_allowed() && w.data != nullptr) {
+        bool gpu_ok = false;
+        if (vision_cuda::has_cached_weight(w.data)) {
+            gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
+        } else if (w.qtype == 30 && w.row_bytes == static_cast<size_t>(K) * 2u) {
+            gpu_ok = vision_cuda::linear_bf16(
+                w.data, reinterpret_cast<const uint16_t*>(w.data), K, N, x, y, T, x_staged);
+        } else {
+            // One-time host dequant to BF16 for Q8_0/F32/F16/Q4_* mmproj weights, then cached on GPU.
+            std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * static_cast<size_t>(K));
+            std::vector<float> tmp_row(static_cast<size_t>(K));
+            bool deq_ok = true;
+            for (int n = 0; n < N; ++n) {
+                const uint8_t* wrow = w.data + static_cast<size_t>(n) * w.row_bytes;
+                if (!dequant_row(w.qtype, wrow, tmp_row.data(), K)) {
+                    deq_ok = false;
+                    break;
+                }
+                uint16_t* dst = w_bf16.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
+                for (int k = 0; k < K; ++k) dst[k] = f32_to_bf16_rne_host(tmp_row[static_cast<size_t>(k)]);
+            }
+            if (deq_ok) {
+                gpu_ok = vision_cuda::linear_bf16(w.data, w_bf16.data(), K, N, x, y, T, x_staged);
+            }
+        }
+        if (gpu_ok) {
+            if (bias) {
+                for (int t = 0; t < T; ++t) {
+                    float* yt = y + static_cast<size_t>(t) * static_cast<size_t>(N);
+                    for (int n = 0; n < N; ++n) yt[n] += bias[n];
+                }
+            }
+            return;
+        }
+    }
+#endif
     const int workers = std::max(1, std::min(n_threads, N));
     auto run_range = [&](int r0, int r1) {
         for (int n = r0; n < r1; ++n) {
@@ -529,9 +592,25 @@ struct GlimmerVision::Impl {
 };
 
 GlimmerVision::GlimmerVision() : impl_(std::make_unique<Impl>()) {}
-GlimmerVision::~GlimmerVision() = default;
+GlimmerVision::~GlimmerVision() {
+    release_gpu_cache();
+}
+
+void GlimmerVision::set_use_gpu(bool enable) {
+    if (use_gpu_ && !enable) {
+        release_gpu_cache();
+    }
+    use_gpu_ = enable;
+}
+
+void GlimmerVision::release_gpu_cache() {
+#if defined(STRATA_VISION_CUDA)
+    vision_cuda::clear_cache();
+#endif
+}
 
 bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
+    release_gpu_cache();
     try {
         impl_->owned_bufs.clear();
         impl_->reader = GgufReader::open(mmproj_gguf, /*use_mmap=*/true);
@@ -589,6 +668,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 
     proj_dim_ = impl_->proj_dim;
     image_size_ = impl_->image_size;
+    patch_size_ = impl_->patch_size;
+    merge_size_ = impl_->merge_size;
     loaded_ = true;
     return true;
 }
@@ -726,9 +807,10 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         layer_norm_batch(x.data(), Impl::as_f32(lw.ln1_w, "ln1_w"),
                          Impl::as_f32(lw.ln1_b, "ln1_b"),
                          norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads);
-        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads);
-        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads);
+        const bool gpu_on = use_gpu_;
+        linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads, gpu_on, false);
+        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads, gpu_on, true);
+        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads, gpu_on, true);
 
         // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
         const int half_d = head_dim >> 1;
@@ -759,56 +841,66 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         apply_rope_2d(q.data());
         apply_rope_2d(k.data());
 
-        // Multi-head bidirectional self-attention
-        std::vector<std::thread> pool;
-        const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
-        for (int th = 0; th < n_threads; ++th) {
-            const int h0 = th * heads_per;
-            const int h1 = std::min(n_head, h0 + heads_per);
-            if (h0 >= h1) break;
-            pool.emplace_back([&, h0, h1]() {
-                std::vector<float> scores(static_cast<size_t>(n_patches));
-                for (int hd = h0; hd < h1; ++hd) {
-                    const int d0 = hd * head_dim;
-                    for (int t = 0; t < n_patches; ++t) {
-                        const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
-                        float mx = -1e30f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
-                            float dot = 0.0f;
-                            for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
-                            dot *= attn_scale;
-                            scores[s] = dot;
-                            if (dot > mx) mx = dot;
-                        }
-                        float sum = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            scores[s] = std::exp(scores[s] - mx);
-                            sum += scores[s];
-                        }
-                        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                        float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
-                        for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float w = scores[s] * inv;
-                            const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
-                            for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
+        // Multi-head bidirectional self-attention: GPU path when gated on VisionDeviceMode::Gpu, CPU fallback otherwise.
+        bool attn_done = false;
+#if defined(STRATA_VISION_CUDA)
+        if (gpu_on && vision_cuda_env_allowed()) {
+            attn_done = vision_cuda::attention_heads(
+                q.data(), k.data(), v.data(), attn_out.data(),
+                n_patches, H, head_dim, n_head, attn_scale);
+        }
+#endif
+        if (!attn_done) {
+            std::vector<std::thread> pool;
+            const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
+            for (int th = 0; th < n_threads; ++th) {
+                const int h0 = th * heads_per;
+                const int h1 = std::min(n_head, h0 + heads_per);
+                if (h0 >= h1) break;
+                pool.emplace_back([&, h0, h1]() {
+                    std::vector<float> scores(static_cast<size_t>(n_patches));
+                    for (int hd = h0; hd < h1; ++hd) {
+                        const int d0 = hd * head_dim;
+                        for (int t = 0; t < n_patches; ++t) {
+                            const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
+                            float mx = -std::numeric_limits<float>::infinity();
+                            for (int s = 0; s < n_patches; ++s) {
+                                const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
+                                float dot = 0.0f;
+                                for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
+                                dot *= attn_scale;
+                                scores[s] = dot;
+                                if (dot > mx) mx = dot;
+                            }
+                            float sum = 0.0f;
+                            for (int s = 0; s < n_patches; ++s) {
+                                scores[s] = std::exp(scores[s] - mx);
+                                sum += scores[s];
+                            }
+                            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                            float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
+                            for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
+                            for (int s = 0; s < n_patches; ++s) {
+                                const float w = scores[s] * inv;
+                                const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
+                                for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
+            for (auto& th : pool) th.join();
         }
-        for (auto& th : pool) th.join();
 
-        linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads);
+        linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads, gpu_on);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
 
         layer_norm_batch(x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
                          Impl::as_f32(lw.ln2_b, "ln2_b"),
                          norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, n_threads);
+        linear_batch(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, n_threads, gpu_on);
         for (float& val : ffn) val = gelu_f32(val);
-        linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads);
+        linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads, gpu_on);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
     }
 
@@ -849,11 +941,11 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     out.proj_dim = impl_->mm2.n_out;
     out.emb.resize(static_cast<size_t>(n_tok) * out.proj_dim);
 
-    linear_batch(impl_->mm0, nullptr, merged.data(), h0.data(), n_tok, n_threads);
+    linear_batch(impl_->mm0, nullptr, merged.data(), h0.data(), n_tok, n_threads, use_gpu_);
     for (float& val : h0) val = gelu_f32(val);
-    linear_batch(impl_->mm1, nullptr, h0.data(), h1.data(), n_tok, n_threads);
+    linear_batch(impl_->mm1, nullptr, h0.data(), h1.data(), n_tok, n_threads, use_gpu_);
     for (float& val : h1) val = gelu_f32(val);
-    linear_batch(impl_->mm2, nullptr, h1.data(), out.emb.data(), n_tok, n_threads);
+    linear_batch(impl_->mm2, nullptr, h1.data(), out.emb.data(), n_tok, n_threads, use_gpu_);
 
     constexpr float kPerceptionEmbNormEps = 1e-5f;
     rms_norm_inplace_no_weight(out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);

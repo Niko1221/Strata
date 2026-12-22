@@ -7,8 +7,10 @@
 #include "glimmer_tc16.cuh"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <type_traits>
 
 namespace strata::nemochonk {
@@ -5798,7 +5800,11 @@ using strata::nemochonk::glimmer_qtype_row_bytes;
 void glimmer_quantize_q8_1(const float* x_f32, void* x_q8_1, int K, int T, cudaStream_t stream) {
     if (!x_f32 || !x_q8_1 || K <= 0 || T <= 0) return;
     const int64_t n_total = static_cast<int64_t>(K) * static_cast<int64_t>(T);
-    const unsigned blocks = static_cast<unsigned>((n_total + 255) / 256);
+    const int64_t n_blocks = (n_total + 255) / 256;
+    if (n_total <= 0 || n_blocks <= 0 || n_blocks > static_cast<int64_t>(INT_MAX)) {
+        throw std::overflow_error("glimmer_quantize_q8_1 activation count overflow");
+    }
+    const unsigned blocks = static_cast<unsigned>(n_blocks);
     strata::glimmer::pdl::launch(
         strata::nemochonk::detail::k_glimmer_quantize_q8_1,
         dim3(blocks), dim3(256), 0, stream,

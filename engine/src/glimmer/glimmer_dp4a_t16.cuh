@@ -139,7 +139,7 @@ inline bool launch_dp4a_t16_q4k(const void* weights, const void* x_q8_1, float* 
     if (T <= 4) launch_tile<4>(w, x, y, K, N, T, stream);
     else if (T <= 8) launch_tile<8>(w, x, y, K, N, T, stream);
     else launch_tile<16>(w, x, y, K, N, T, stream);
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 }
 
 }  // namespace strata::glimmer::dp4a_sm61

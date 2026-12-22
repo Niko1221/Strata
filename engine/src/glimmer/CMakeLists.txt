@@ -6,7 +6,7 @@ get_filename_component(_glimmer_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." 
 
 # Single-source-of-truth engine version from engine/CMakeLists.txt (matching nemochonk/CMakeLists.txt).
 if(NOT DEFINED GLIMMER_VERSION OR GLIMMER_VERSION STREQUAL "")
-  set(GLIMMER_VERSION "0.1.89")
+  set(GLIMMER_VERSION "0.1.90")
   if(EXISTS "${_glimmer_engine_root}/CMakeLists.txt")
     file(STRINGS "${_glimmer_engine_root}/CMakeLists.txt" _glimmer_ver_lines
       REGEX "^project\\(strata VERSION [0-9]+\\.[0-9]+\\.[0-9]+")
@@ -244,6 +244,7 @@ else()
   set(_glimmer_gpu_srcs
     glimmer_engine.cu
     nc_kquant_kernels.cu
+    glimmer_vision_cuda.cu
   )
 endif()
 if(UNIX AND NOT APPLE)
@@ -307,6 +308,7 @@ if(STRATA_ENABLE_HIP)
     list(APPEND _glimmer_libs dxgi)
   endif()
 else()
+  target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1)
   target_compile_options(strata-glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
@@ -336,6 +338,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
     glimmer_vision.cpp
+    glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
     ${_glimmer_cpu_ffn_srcs}
   )
@@ -346,7 +349,10 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     set_target_properties(glimmer_unit_tests PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
   target_include_directories(glimmer_unit_tests PRIVATE ${_glimmer_includes})
-  target_compile_definitions(glimmer_unit_tests PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}")
+  target_compile_definitions(glimmer_unit_tests PRIVATE
+    GLIMMER_VERSION="${GLIMMER_VERSION}"
+    STRATA_VISION_CUDA=1
+  )
   target_compile_options(glimmer_unit_tests PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>

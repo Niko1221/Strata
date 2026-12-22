@@ -1197,6 +1197,7 @@ struct GlimmerEngine::Impl {
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
     bool kv_corrupted = false;
+    int kv_valid_end = 0;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
@@ -1260,6 +1261,7 @@ struct GlimmerEngine::Impl {
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
+        kv_valid_end = 0;
         kv_corrupted = true;
     }
 
@@ -1667,7 +1669,10 @@ struct GlimmerEngine::Impl {
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
-            std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
+            const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy);
+            vision->set_use_gpu(vision_gpu);
+            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
+                         vision_gpu ? "GPU (zero-cuBLAS BF16, CPU fallback)" : "CPU/RAM (0 VRAM)",
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
             if (!opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
                 const uint64_t ident = NcImageDiskCache::identity(
@@ -1884,7 +1889,9 @@ struct GlimmerEngine::Impl {
             ev_tap[1].create(1, cudaEventDisableTiming);
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
             ev_draft_out.create(model.draft_device, cudaEventDisableTiming);
-            ev_stage_h2d[0].create(0, cudaEventDisableTiming);
+            if (tap_pinned && model.df_cfg.enabled && model.draft_device == 0) {
+                ev_stage_h2d[0].create(0, cudaEventDisableTiming);
+            }
             ev_stage_h2d[1].create(1, cudaEventDisableTiming);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -3096,10 +3103,12 @@ struct GlimmerEngine::Impl {
             }
             if (T <= 16) {
                 if (dp4a_sm61::launch_dp4a_t16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
                     return;
                 }
             } else {
                 if (dp4a_sm61::launch_dp4a_prefill_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
                     return;
                 }
             }
@@ -4332,7 +4341,9 @@ struct GlimmerEngine::Impl {
             if (model.num_gpus == 2 && l == model.split_layer) {
                 const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
                 if (stage_h2d_pending) {
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
+                    if (stage_h2d_dev != 1) {
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
+                    }
                     GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
                     stage_h2d_pending = false;
                 }
@@ -4341,11 +4352,18 @@ struct GlimmerEngine::Impl {
                                                    cudaMemcpyDeviceToHost, ws[0].stream));
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
                 GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
-                                                   cudaMemcpyHostToDevice, ws[1].stream));
-                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
-                stage_h2d_dev = 1;
-                stage_h2d_pending = true;
+                try {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
+                                                       cudaMemcpyHostToDevice, ws[1].stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
+                    stage_h2d_dev = 1;
+                    stage_h2d_pending = true;
+                } catch (...) {
+                    (void)cudaSetDevice(1);
+                    (void)cudaStreamSynchronize(ws[1].stream);
+                    stage_h2d_pending = false;
+                    throw;
+                }
                 if (will_use_q8_1_proj(ws[1], lw.wq, T, false)) {
                     kernels::launch_rmsnorm_q8_1(
                         ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm,
@@ -4536,15 +4554,22 @@ struct GlimmerEngine::Impl {
                         h_stage_res.get(), w.res, t_bytes, cudaMemcpyDeviceToHost, w.stream));
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
                     GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                        tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
-                        5ULL * static_cast<size_t>(H) * sizeof(float),
-                        h_stage_res.get(), static_cast<size_t>(H) * sizeof(float),
-                        static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
-                        cudaMemcpyHostToDevice, tw.stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.draft_device].get(), tw.stream));
-                    stage_h2d_dev = model.draft_device;
-                    stage_h2d_pending = true;
+                    try {
+                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                            tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
+                            5ULL * static_cast<size_t>(H) * sizeof(float),
+                            h_stage_res.get(), static_cast<size_t>(H) * sizeof(float),
+                            static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
+                            cudaMemcpyHostToDevice, tw.stream));
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.draft_device].get(), tw.stream));
+                        stage_h2d_dev = model.draft_device;
+                        stage_h2d_pending = true;
+                    } catch (...) {
+                        (void)cudaSetDevice(model.draft_device);
+                        (void)cudaStreamSynchronize(tw.stream);
+                        stage_h2d_pending = false;
+                        throw;
+                    }
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 } else {
                     if (w.tap_stage_busy) {
@@ -6374,10 +6399,19 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
     if (pos0 < 0) throw std::invalid_argument("prefill_tokens pos0 must be >= 0");
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (pos0 > 0) {
+        if (impl_->kv_corrupted) {
+            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+        }
+        if (pos0 > impl_->kv_valid_end) {
+            throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
+        }
+        if (impl_->target_swa_ring_cap > 0 &&
+            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("prefill_tokens pos0 needs SWA keys older than the live ring");
+        }
     }
-    if (pos0 + T > impl_->max_ctx) {
+    if (static_cast<int64_t>(pos0) + static_cast<int64_t>(T) > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens exceeds max_context");
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
@@ -6390,6 +6424,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -6411,6 +6446,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         }
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
+    impl_->kv_valid_end = pos0 + T;
     inv_guard.disarm();
 }
 
@@ -6418,10 +6454,19 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
     if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (pos0 > 0) {
+        if (impl_->kv_corrupted) {
+            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+        }
+        if (pos0 > impl_->kv_valid_end) {
+            throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
+        }
+        if (impl_->target_swa_ring_cap > 0 &&
+            static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("ingest_embeddings pos0 needs SWA keys older than the live ring");
+        }
     }
-    if (pos0 + T > impl_->max_ctx) {
+    if (static_cast<int64_t>(pos0) + static_cast<int64_t>(T) > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings exceeds max_context");
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
@@ -6434,6 +6479,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -6457,6 +6503,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         }
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
+    impl_->kv_valid_end = pos0 + T;
     inv_guard.disarm();
 }
 
@@ -6615,8 +6662,17 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (opts.penalties_active()) {
         Impl::validate_penalties(opts);
     }
-    if (impl_->kv_corrupted && pos0_override > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    if (pos0_override > 0) {
+        if (impl_->kv_corrupted) {
+            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+        }
+        if (pos0_override > impl_->kv_valid_end) {
+            throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
+        }
+        if (impl_->target_swa_ring_cap > 0 &&
+            static_cast<int64_t>(pos0_override) + 1 - impl_->target_sw_win < impl_->target_swa_oldest) {
+            throw std::runtime_error("Explicit pos0 needs SWA keys older than the live ring");
+        }
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo generate while batch slots are active");
@@ -7255,12 +7311,14 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (pos0_override < 0 && !impl_->paged_batch_active) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
     }
     inv_guard.disarm();
     return generated;

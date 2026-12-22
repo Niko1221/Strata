@@ -871,7 +871,7 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
     float o3[4] = {0.f, 0.f, 0.f, 0.f};
-    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float m_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
 
     if (row_ok) {
@@ -1965,7 +1965,7 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
     float o3[4] = {0.f, 0.f, 0.f, 0.f};
-    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float m_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
 
     if (row_ok) {
@@ -2100,7 +2100,7 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_kvq(
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
     float o3[4] = {0.f, 0.f, 0.f, 0.f};
-    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float m_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
 
     if (row_ok) {
@@ -3892,7 +3892,7 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
     float o3[4] = {0.f, 0.f, 0.f, 0.f};
-    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float m_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
 
     if (row_ok) {
