@@ -392,7 +392,8 @@ RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5
 RAM_KEEP_MAX_GIB = 8
-VRAM_RESERVE_WORK_MIB = 0
+VRAM_RESERVE_WORK_MIB = 1536
+VRAM_RESERVE_WORK_LARGE_MIB = 1024
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
 RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
 RAM_PROFILES = ("performance", "work")
@@ -406,6 +407,24 @@ def resource_profile(value) -> str:
     """"performance" or "work": the word of a run config; anything else (none written) is DEFAULT_RESOURCE_PROFILE."""
     w = str(value or "").strip().lower()
     return w if w in RAM_PROFILES else DEFAULT_RESOURCE_PROFILE
+
+
+def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
+                     headless: bool = False, unified: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666): explicit user_mib wins; 'work' holds back
+    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance', headless, and unified hold 0."""
+    if user_mib is not None:
+        try:
+            u = float(user_mib)
+            if u > 0:
+                return int(round(u))
+        except (TypeError, ValueError):
+            pass
+    if resource_profile(profile) != "work" or headless or unified:
+        return 0
+    if vram_gib is not None and float(vram_gib) > 16.5:
+        return VRAM_RESERVE_WORK_LARGE_MIB
+    return VRAM_RESERVE_WORK_MIB
 
 
 def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:

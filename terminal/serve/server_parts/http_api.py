@@ -699,6 +699,11 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)

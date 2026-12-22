@@ -46,6 +46,21 @@ export const nemochonkNotOffered = (size: NemochonkSizeLike | null | undefined):
 export const nemochonkNotOfferedNote = (size: NemochonkSizeLike | null | undefined): string | null =>
   nemochonkNotOffered(size) ? (size?.offered_note || size?.nemochonk?.backend_words || 'NemoChonk-Nano-95B-A7B has no engine for this computer in this release yet.') : null;
 
+/** #10744: when multiple GPUs are enabled for NemoChonk but the planner fell back to single-GPU RAM offload, surface its warning. */
+export function nemochonkPeerFallbackNotice(
+  nemochonk: { warnings?: unknown[]; cards?: number } | null | undefined,
+  activeCardCount: number,
+): string | null {
+  if (!nemochonk || activeCardCount < 2) return null;
+  const warnings = Array.isArray(nemochonk.warnings) ? nemochonk.warnings : [];
+  const hit = warnings.find(w => typeof w === 'string' && /multi-gpu peer mode/i.test(w));
+  if (typeof hit === 'string' && hit.trim()) return hit.trim();
+  if (nemochonk.cards === 1) {
+    return 'Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead.';
+  }
+  return null;
+}
+
 /** The model groups for the setup screen: a NemoChonk size that is not offered is left out (a size already on the disk stays), and a group with no size left goes. */
 export function withoutUnofferedNemochonk<G extends { family: string; sizes: NemochonkSizeLike[] }>(groups: G[]): G[] {
   return groups.flatMap(g => {

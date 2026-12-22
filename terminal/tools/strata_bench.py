@@ -548,11 +548,13 @@ def gpu_info_local() -> dict:
         info["cuda"] = m.group(1)
     if not gpus:
         rocm = run_cmd(["rocm-smi", "--showproductname"])
-        names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
-        info["gpus"] = [{"name": n.strip(), "vram_mib": None, "driver": None} for n in names]
+        raw_names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+        # #10688: rocm-smi on Linux RDNA2 (e.g. RX 6900 XT) frequently reports "N/A"; filter placeholders so fallbacks run.
+        names = [n.strip() for n in raw_names if n.strip() and n.strip().upper() not in ("N/A", "UNKNOWN", "NONE")]
+        info["gpus"] = [{"name": n, "vram_mib": None, "driver": None} for n in names]
         v = run_cmd(["rocm-smi", "--showdriverversion"])
         m2 = re.search(r"Driver version:\s*(\S+)", v)
-        if m2:
+        if m2 and m2.group(1).upper() not in ("N/A", "UNKNOWN"):
             info["rocm_driver"] = m2.group(1)
     if not info["gpus"] and os.name != "nt":
         # ROCm 7 and newer ship `amd-smi` and no `rocm-smi`, so a Radeon wrote the server's vendor stub ("AMD
@@ -572,7 +574,7 @@ def gpu_info_local() -> dict:
         cards = []
         for e in amd_json(["--asic"]):
             name = ((e.get("asic") or {}).get("market_name") or "").strip()
-            if not name:
+            if not name or name.upper() in ("N/A", "UNKNOWN", "NONE"):
                 continue
             d = drv.get(e.get("gpu"), "")
             d = d if d.upper() not in ("", "N/A") else None
@@ -587,6 +589,17 @@ def gpu_info_local() -> dict:
                     pass
             cards.append({"name": name, "vram_mib": vram, "driver": d})
         info["gpus"] = cards
+    if not info["gpus"] and os.name != "nt":
+        # #10688: fallback to KFD topology + amdgpu.ids PCI lookup when rocm-smi/amd-smi return N/A (e.g. RDNA2).
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from strata_control import tune_machine
+            amd = tune_machine._linux_amd_gpus()
+            info["gpus"] = [{"name": g["name"], "vram_mib": g.get("vram_mib"), "driver": info.get("rocm_driver")}
+                            for g in amd if g.get("name") and str(g["name"]).upper() not in ("N/A", "UNKNOWN")]
+        except Exception:   # noqa: BLE001 - a report without the card's name is still a report
+            pass
     if not info["gpus"] and os.name == "nt":
         # #1587: Windows with only an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
         # names the card, its VRAM and its driver (the run was labelled "CPU only" before)

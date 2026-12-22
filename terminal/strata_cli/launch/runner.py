@@ -299,6 +299,29 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     return True
 
 
+def qwen4_ple_changed(cfg: dict, s: S.LaunchSettings) -> bool:
+    """True when the launch explicitly asks for a different Qwen4 word table (`--ple default|bf16|q4|q8`) than the installed run config uses (#10702)."""
+    from strata_control import qwen4_family as q4
+    if s.family != q4.FAMILY or not s.ple:
+        return False
+    build = q4.build_of_config(cfg)
+    if not build:
+        return False
+    if q4.is_gguf_build(build):
+        if not q4.gguf_ple_options(build):
+            return False
+        want = q4.gguf_ple_choice(build, s.ple)
+        have = q4.gguf_ple_choice(build, cfg.get(q4.PLE_CHOICE_KEY))
+        return want != have
+    want_kind = str(s.ple).strip().upper()
+    if want_kind in q4.PLE_KINDS:
+        want_name = q4.PLE_FILES[want_kind].lower()
+        args = [str(x) for x in (cfg.get("args") or [])]
+        cur = next((Path(args[i + 1]).name.lower() for i, x in enumerate(args[:-1]) if x == "--ple-gguf"), None)
+        return cur is not None and cur != want_name
+    return False
+
+
 def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
     """Does this launch name --loop on while the installed run config has no Loop adapter? setup is the only place that fetches the adapter, so a
     launch that skips setup keeps Loop off and says "already installed with these choices" (#10126).  True = run setup again, which fetches the adapter.
@@ -1251,6 +1274,9 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
+    if is_qwen4 and s.vision in ("off", "no"):
+        cfg.pop("vision", None)                             # Serve adds --vision whenever it finds the reader section.
+        a_changes["--vision"] = None                        # Override saved arguments and hand edits for this launch.
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off
@@ -2451,7 +2477,8 @@ class Runner:
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)
-                and not self.qwen4_loop_adapter_needed(path)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
+                and not self.qwen4_loop_adapter_needed(path)
+                and not qwen4_ple_changed(installed, s)):     # (the draft-layer repair and --ple switch run setup again: #10702)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)

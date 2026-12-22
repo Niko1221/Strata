@@ -142,6 +142,12 @@ folders from earlier installs. Use the path shown by the app or `strata models l
 `--data-dir` changes where new downloads go; it does not move existing models unless you add `--move-data`.
 See [model discovery](TERMINAL_LAUNCH.md#models-you-already-have).
 
+## Older CPUs
+
+Prebuilt x86-64 Strata engines require **AVX2, FMA, and F16C** for CPU expert kernels (Intel Haswell / 4th-gen Core 2013 or newer, AMD Excavator / Zen 2017 or newer). Older x86-64 processors (such as Intel Ivy Bridge / Xeon E5 v2, Sandy Bridge, or Nehalem) will exit at engine startup with an ISA error.
+
+Running on older CPUs is **experimental and substantially slower**. If you want to test on a pre-AVX2 CPU, build from a [source checkout](SOURCE_INSTALL.md) and pass `STRATA_ISA_FLOOR` (for example `STRATA_ISA_FLOOR=avx` or `STRATA_ISA_FLOOR=sse41`) so CMake compiles the CPU kernels for your processor's instruction set.
+
 ## More options
 
 - [Docker](DOCKER.md)

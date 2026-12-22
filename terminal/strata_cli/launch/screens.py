@@ -1158,16 +1158,18 @@ class ContextScreen(Base):
         s, cat = self.ctx.settings, self.ctx.catalog
         items = []
         sel = 0
+        trained = S.trained_context(s)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
         sizes = cat.contexts_for(s.family, s.model)
         for i, c in enumerate(sizes):
             kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
-            elif c > max(self.rec * 2, 131072) and c <= 262144:
+            elif c > max(self.rec * 2, 131072) and c <= trained_limit:
                 note, style = "tight on this computer", WARN
-            elif c > 262144:
-                note, style = "experimental: rope scaling", WARN
+            elif c > trained_limit:
+                note, style = ("experimental: rope scaling" if trained is None else "past what the model was trained on"), WARN
             items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
@@ -1223,8 +1225,10 @@ class ContextScreen(Base):
         cur = self.menu().current if self.menu() else None
         out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
                    "The memory shown is only the extra for the conversation itself.", style=MUTE)
-        if cur is not None and isinstance(cur.key, int) and cur.key > 262144:
-            out.append("\nThis is past what the model was trained on; setup adds rope scaling and answers may get less reliable.", style=WARN)
+        trained = S.trained_context(self.ctx.settings)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+        if cur is not None and isinstance(cur.key, int) and cur.key > trained_limit:
+            out.append("\nThis is past what the model was trained on" + ("; setup adds rope scaling and answers may get less reliable." if trained is None else "."), style=WARN)
         return out
 
     def action_memory(self) -> None:
