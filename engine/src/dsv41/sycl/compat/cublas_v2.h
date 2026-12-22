@@ -34,6 +34,7 @@ namespace strata::ds4::sycl_rt {
 cublasStatus_t blas_create(cublasHandle_t* handle) noexcept;
 cublasStatus_t blas_destroy(cublasHandle_t handle) noexcept;
 cublasStatus_t blas_set_stream(cublasHandle_t handle, cudaStream_t stream) noexcept;
+cublasStatus_t blas_get_stream(cublasHandle_t handle, cudaStream_t* stream) noexcept;
 cublasStatus_t blas_set_workspace(cublasHandle_t handle, void* ws, size_t bytes) noexcept;
 cublasStatus_t blas_sgemm(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
                           int m, int n, int k, const float* alpha,
@@ -55,6 +56,9 @@ inline cublasStatus_t cublasDestroy(cublasHandle_t handle) noexcept {
 }
 inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t stream) noexcept {
     return strata::ds4::sycl_rt::blas_set_stream(handle, stream);
+}
+inline cublasStatus_t cublasGetStream(cublasHandle_t handle, cudaStream_t* stream) noexcept {
+    return strata::ds4::sycl_rt::blas_get_stream(handle, stream);
 }
 inline cublasStatus_t cublasSetWorkspace(cublasHandle_t handle, void* ws, size_t bytes) noexcept {
     return strata::ds4::sycl_rt::blas_set_workspace(handle, ws, bytes);

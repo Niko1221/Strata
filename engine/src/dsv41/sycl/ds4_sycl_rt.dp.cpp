@@ -1088,6 +1088,13 @@ cublasStatus_t blas_set_stream(cublasHandle_t handle, cudaStream_t stream) noexc
     return CUBLAS_STATUS_SUCCESS;
 }
 
+cublasStatus_t blas_get_stream(cublasHandle_t handle, cudaStream_t* stream) noexcept {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!stream) return CUBLAS_STATUS_INVALID_VALUE;
+    *stream = static_cast<BlasHandleObj*>(handle)->stream;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 cublasStatus_t blas_set_workspace(cublasHandle_t handle, void* /*ws*/, size_t /*bytes*/) noexcept {
     if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
     return CUBLAS_STATUS_SUCCESS;
