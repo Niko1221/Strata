@@ -97,6 +97,13 @@ int main() {
         check(ok, "random chunks round " + std::to_string(round) + ": every grid point served once");
         if (!ok) break;
     }
+    using strata::core::history_checkpoint_interval;
+    check(history_checkpoint_interval(0, 4200, 16) == 1024, "history grid leaves at least 1024 tokens between saves");
+    check(history_checkpoint_interval(0, 8001, 16) == 1601, "history grid rounds up to bound the count");
+    check(history_checkpoint_interval(10000, 18001, 3) == 4001, "history grid uses the unread range and count budget");
+    check(history_checkpoint_interval(0, 2047, 16) == 0, "history grid skips short reads");
+    check(history_checkpoint_interval(0, 8000, 2) == 0, "history grid leaves room for the two anchors");
+    check(history_checkpoint_interval(100, -1, 16) == 0, "history grid needs a turn ahead of the read");
     std::printf("prompt_checkpoint_grid_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
