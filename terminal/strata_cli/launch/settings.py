@@ -524,6 +524,21 @@ def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
     return None
 
 
+def _cards_unified(cards, vendor: str | None = None) -> bool:
+    """True when the usable cards for `vendor` are unified memory / UMA (e.g., Strix Halo gfx1151, #10561)."""
+    if not cards:
+        return False
+    v = str(vendor or "").lower()
+    matching = [c for c in cards if isinstance(c, dict) and str(c.get("vendor") or "").lower() in ("", v) and c.get("usable", True)]
+    if not matching:
+        matching = [c for c in cards if isinstance(c, dict)]
+    if not matching:
+        return False
+    if any(c.get("unified_gb") or c.get("uma") or c.get("unified_memory") for c in matching):
+        return True
+    return all(bool(c.get("integrated")) for c in matching)
+
+
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
     """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
     another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
@@ -535,8 +550,9 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
+        is_unified = bool(unified or mac or _cards_unified(cards, vendor))
         plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
-        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
                                dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
