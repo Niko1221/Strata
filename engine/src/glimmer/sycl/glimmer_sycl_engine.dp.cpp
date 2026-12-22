@@ -2181,6 +2181,9 @@ struct GlimmerEngine::Impl {
                             resid[static_cast<size_t>(cid)] = std::max(0.0f, resid[static_cast<size_t>(cid)] - cand_q[static_cast<size_t>(i * 16 + c)]);
                         }
                     }
+                } else if (from_suffix && dtok >= 0 && dtok < vocab) {
+                    // Deterministic suffix draft has q(dtok)=1, so residual max(0, p - q) zeroes dtok.
+                    resid[static_cast<size_t>(dtok)] = 0.0f;
                 }
                 for (float v : resid) res_sum += v;
                 if (res_sum > 1e-12) {
