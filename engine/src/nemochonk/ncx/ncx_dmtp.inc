@@ -211,8 +211,17 @@ bool Engine::load_dmtp(const std::string& path) {
         m.ids32k.resize(32768);
         if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
 
+        int req_ctx = 512;
+        if (const char* penv = std::getenv("NCX_MTP_PROXY_CTX")) req_ctx = std::atoi(penv);
+        req_ctx = std::max(512, std::min(65536 - Mtp::PROXY_BASE, ((req_ctx + 31) / 32) * 32));
+        int rep_ring = 128;
+        while ((rep_ring << 1) <= (req_ctx >> 2)) rep_ring <<= 1;
+        m.proxy_ctx = req_ctx;
+        m.proxy_prompt = req_ctx - rep_ring;  // ctx - prompt must be a power of 2 for mtp_note_tokens mask
+        m.proxy_rows = Mtp::PROXY_BASE + m.proxy_ctx;
+        m.proxy_tiles = m.proxy_rows / 32;
         m.in_sub.assign((size_t)VOCAB, 0);
-        m.ctx_ids.assign((size_t)Mtp::PROXY_CTX, -1);
+        m.ctx_ids.assign((size_t)m.proxy_ctx, -1);
         std::vector<int32_t> base_toks;
         base_toks.reserve((size_t)Mtp::PROXY_BASE);
         // Priority 1: all Tekken control/tool/ASCII/code tokens (< 5096) present in draft32k
@@ -231,24 +240,24 @@ bool Engine::load_dmtp(const std::string& path) {
         }
         while ((int)base_toks.size() < Mtp::PROXY_BASE) base_toks.push_back(-1);
 
-        m.d_dvocab = dalloc<int32_t>((size_t)Mtp::PROXY_ROWS, &bytes_trunk);
-        m.d_proxy_codes = dalloc<uint4>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
-        m.d_proxy_scales = dalloc<__half2>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+        m.d_dvocab = dalloc<int32_t>((size_t)m.proxy_rows, &bytes_trunk);
+        m.d_proxy_codes = dalloc<uint4>((size_t)m.proxy_tiles * 48 * 32, &bytes_trunk);
+        m.d_proxy_scales = dalloc<__half2>((size_t)m.proxy_tiles * 48 * 32, &bytes_trunk);
         m.d_proxy_xrot = dalloc<float>((size_t)H);
         m.d_proxy_act = dalloc<ncx::MtpActBlk32>(96);
-        m.d_proxy_tm = dalloc<float>((size_t)Mtp::PROXY_TILES);
-        m.d_proxy_tz = dalloc<float>((size_t)Mtp::PROXY_TILES);
-        m.d_proxy_cval = dalloc<float>((size_t)Mtp::PROXY_TILES * 4);
-        m.d_proxy_crow = dalloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
-        m.d_ctx_rows = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
-        m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
-        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
-        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+        m.d_proxy_tm = dalloc<float>((size_t)m.proxy_tiles);
+        m.d_proxy_tz = dalloc<float>((size_t)m.proxy_tiles);
+        m.d_proxy_cval = dalloc<float>((size_t)m.proxy_tiles * 4);
+        m.d_proxy_crow = dalloc<int32_t>((size_t)m.proxy_tiles * 4);
+        m.d_ctx_rows = dalloc<int32_t>((size_t)m.proxy_ctx);
+        m.d_ctx_toks = dalloc<int32_t>((size_t)m.proxy_ctx);
+        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)m.proxy_ctx * sizeof(int32_t)));
+        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)m.proxy_ctx * sizeof(int32_t)));
         m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
         CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
 
         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
-        CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+        CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)m.proxy_ctx * sizeof(int32_t), st));
         int32_t* d_base_toks = nullptr;
         CK(cudaMalloc(&d_base_toks, (size_t)Mtp::PROXY_BASE * sizeof(int32_t)));
         CK(cudaMemcpyAsync(d_base_toks, base_toks.data(), (size_t)Mtp::PROXY_BASE * sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -297,8 +306,8 @@ bool Engine::load_dmtp(const std::string& path) {
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
     std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy %d+%d (%.1f MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
-                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, Mtp::PROXY_BASE, Mtp::PROXY_CTX,
-                 ((double)Mtp::PROXY_TILES * 48.0 * 32.0 * 20.0) / 1048576.0, m.W_mtp,
+                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, Mtp::PROXY_BASE, m.proxy_ctx,
+                 ((double)m.proxy_tiles * 48.0 * 32.0 * 20.0) / 1048576.0, m.W_mtp,
                  ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, m.n_gdp_commit,
                  (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
@@ -307,7 +316,7 @@ bool Engine::load_dmtp(const std::string& path) {
 void Engine::mtp_begin_request(const int* prompt, int n) {
     Mtp& m = mtp;
     if (!m.loaded) return;
-    for (int i = 0; i < Mtp::PROXY_CTX; ++i) {
+    for (int i = 0; i < m.proxy_ctx; ++i) {
         if (m.ctx_ids[(size_t)i] >= 0) {
             m.in_sub[(size_t)m.ctx_ids[(size_t)i]] = 0;
             m.ctx_ids[(size_t)i] = -1;
@@ -317,9 +326,9 @@ void Engine::mtp_begin_request(const int* prompt, int n) {
     m.ctx_reply_cursor = 0;
     m.pend_rows.clear();
     m.pend_toks.clear();
-    CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
-    // Walk backwards from the end of the prompt to keep the latest <= 384 unique out-of-Tier-0 tokens
-    for (int i = n - 1; i >= 0 && m.ctx_prompt_used < Mtp::PROXY_PROMPT; --i) {
+    CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)m.proxy_ctx * sizeof(int32_t), st));
+    // Walk backwards from the end of the prompt to keep the latest <= proxy_prompt unique out-of-Tier-0 tokens
+    for (int i = n - 1; i >= 0 && m.ctx_prompt_used < m.proxy_prompt; --i) {
         const int tok = prompt[i];
         if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
         const int slot = m.ctx_prompt_used++;
@@ -337,7 +346,7 @@ void Engine::mtp_note_tokens(const int* toks, int n) {
     for (int i = 0; i < n; ++i) {
         const int tok = toks[i];
         if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
-        const int slot = Mtp::PROXY_PROMPT + (m.ctx_reply_cursor++ & (Mtp::PROXY_CTX - Mtp::PROXY_PROMPT - 1));
+        const int slot = m.proxy_prompt + (m.ctx_reply_cursor++ & (m.proxy_ctx - m.proxy_prompt - 1));
         if (m.ctx_ids[(size_t)slot] >= 0) m.in_sub[(size_t)m.ctx_ids[(size_t)slot]] = 0;
         m.in_sub[(size_t)tok] = 2;
         m.ctx_ids[(size_t)slot] = tok;
@@ -349,7 +358,7 @@ void Engine::mtp_note_tokens(const int* toks, int n) {
 void Engine::mtp_flush_ctx() {
     Mtp& m = mtp;
     if (!m.loaded || m.pend_rows.empty()) return;
-    const int n = (int)std::min<size_t>(m.pend_rows.size(), (size_t)Mtp::PROXY_CTX);
+    const int n = (int)std::min<size_t>(m.pend_rows.size(), (size_t)m.proxy_ctx);
     std::memcpy(m.h_ctx_rows, m.pend_rows.data(), (size_t)n * sizeof(int32_t));
     std::memcpy(m.h_ctx_toks, m.pend_toks.data(), (size_t)n * sizeof(int32_t));
     CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -364,7 +373,7 @@ ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
     Mtp& m = mtp;
     mtp_flush_ctx();
     ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
-                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, m.proxy_tiles,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
                                m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
     CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
@@ -431,8 +440,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
                                        m.d_ring_meta, 0, 1, m.W_mtp, st);
     }
     qlin(d.wq, x_attn_ptr, 1, d_dsa_q);
+    const int ring_splits = (m.W_mtp >= 32768) ? 32 : 16;
     ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
-                             m.d_ring_meta, 0, 0, 1, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
+                             m.d_ring_meta, 0, 0, 1, m.W_mtp, ring_splits, d_split_o, d_split_ml, d_dsa_o, st);
     qlin(d.wo, d_dsa_o, 1, d_mixer);
     nc_add_bf16(u0_ptr, d_mixer, m.u1, H, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, 1, H, EPS, st);
@@ -454,7 +464,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
     ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
-                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, m.proxy_tiles,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
                                m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
 }
@@ -484,7 +494,7 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
     }
     m.h_ring_meta->pos = cell_pos;
     m.h_ring_meta->pos_lo = m.mpos_lo;
-    m.h_ring_meta->n_tiles = Mtp::PROXY_TILES;
+    m.h_ring_meta->n_tiles = m.proxy_tiles;
     m.h_ring_meta->pad = 0;
     CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
     if (m.mtp_graphs_on) {
@@ -526,7 +536,8 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_normed, d.wv, d_dsa_v, N, ATT_HD, H);
     ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, N, m.W_mtp, st);
     const int kv_len = std::max(1, std::min(m.W_mtp, (m.mpos + N) - m.mpos_lo));
-    const int n_splits = (kv_len <= 128) ? 1 : std::min(32, (kv_len + 63) / 64);
+    const int max_sp = std::max(1, 256 / std::max(1, N));
+    const int n_splits = (kv_len <= 128) ? 1 : std::min({32, max_sp, (kv_len + 63) / 64});
     ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, m.mpos_lo, N, m.W_mtp,
                              n_splits, d_split_o, d_split_ml, d_dsa_o, st);
     qlin(d.wo, d_dsa_o, N, d_mixer);

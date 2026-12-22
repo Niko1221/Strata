@@ -236,6 +236,23 @@ static int default_mtp_hot_experts(double budget_gib) {
     return (budget_gib >= 22.0) ? NEXP : 64;
 }
 
+static double estimate_mtp_gib_plan(int hot_req) {
+    int req_ctx = 512;
+    if (const char* penv = std::getenv("NCX_MTP_PROXY_CTX")) req_ctx = std::atoi(penv);
+    req_ctx = std::max(512, std::min(32768, ((req_ctx + 31) / 32) * 32));
+    const double proxy_delta_mib = ((double)(req_ctx - 512) / 32.0) * (48.0 * 32.0 * 20.0 + 40.0) / 1048576.0;
+    int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW")) : 8192;
+    w_req = std::max(1024, std::min(32768, w_req));
+    int wp2 = 1024;
+    while ((wp2 << 1) <= w_req) wp2 <<= 1;
+    const double win_delta_mib = ((double)wp2 - 8192.0) * (double)(ATT_HD * 2 + 8) / 1048576.0;
+    if (hot_req <= 0 || hot_req >= NEXP) return (1095.68 + proxy_delta_mib + win_delta_mib) / 1024.0;
+    const int n_mx = std::min(hot_req, 64);
+    const int n_s2 = std::max(0, std::min(hot_req, NEXP) - 64);
+    const double exp_mib = (double)n_mx * 3.19 + (double)n_s2 * 1.641;
+    return (164.48 + exp_mib + proxy_delta_mib + win_delta_mib) / 1024.0;
+}
+
 // Per-layer non-uniform slot priority weights for the 28 MoE layers: layers 0..5 receive ~1.3-1.4x priority
 // during hot-pool seeding and LRU eviction (NCX_LAYER_WEIGHT=0 disables).
 static constexpr float kLayerSlotWeights[28] = {
@@ -1377,15 +1394,15 @@ struct Engine {
         float *ks_f32 = nullptr, *vs_f32 = nullptr;
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
-        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + configurable dynamic context, default 512 = 384 prompt + 128 reply)
         static constexpr int PROXY_BASE = 32768;
-        static constexpr int PROXY_CTX = 512;
-        static constexpr int PROXY_PROMPT = 384;
-        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
-        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 1040
-        int32_t* d_dvocab = nullptr;          // [PROXY_ROWS] global Tekken token IDs (-1 = masked)
-        uint4* d_proxy_codes = nullptr;       // [PROXY_TILES * 48 * 32] packed 2-bit codes (12.375 MiB)
-        __half2* d_proxy_scales = nullptr;    // [PROXY_TILES * 48 * 32] unshrunk FP16 scales (3.094 MiB)
+        int proxy_ctx = 512;
+        int proxy_prompt = 384;
+        int proxy_rows = PROXY_BASE + 512;
+        int proxy_tiles = (PROXY_BASE + 512) / 32;
+        int32_t* d_dvocab = nullptr;          // [proxy_rows] global Tekken token IDs (-1 = masked)
+        uint4* d_proxy_codes = nullptr;       // [proxy_tiles * 48 * 32] packed 2-bit codes
+        __half2* d_proxy_scales = nullptr;    // [proxy_tiles * 48 * 32] unshrunk FP16 scales
         float* d_proxy_xrot = nullptr;        // [H] FWHT-rotated float activation for exact S8_K rescore
         ncx::MtpActBlk32* d_proxy_act = nullptr;  // [96] quantized activation blocks
         float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
@@ -4675,7 +4692,7 @@ int main(int argc, char** argv) {
         if (!dmtp_path.empty()) {
             const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
             const int hot_req = default_mtp_hot_experts(p_bud);
-            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
+            pe.mtp_gib_plan = estimate_mtp_gib_plan(hot_req);  // excludes GDP rollback history (counted in want_hist)
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
@@ -4745,9 +4762,9 @@ int main(int argc, char** argv) {
         ncx_mem_info(&fb_m, &tb_m);
         const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m / 1073741824.0);
         const int hot_req = default_mtp_hot_experts(m_bud);
-        // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
+        // Adaptive MTP: exact mixed-codec expert footprint (<=64 MXFP4 + remaining S2_E8P) plus proxy/window deltas.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+        e.mtp_gib_plan = estimate_mtp_gib_plan(hot_req);
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
