@@ -552,7 +552,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     elif p["tier"] == "nvme":
         out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "It runs, slowly: the Compact build or more RAM or video memory makes it faster."))
     for w in p["warnings"]:
-        if "No graphics card" in w or "biggest" in w:
+        if "No graphics card" in w or "biggest" in w or "Multi-GPU peer mode" in w:
             out.append(Notice("warn", w, ""))
     return out
 

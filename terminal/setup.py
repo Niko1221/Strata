@@ -16807,10 +16807,15 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
         cfg["gpus_asked"] = True
     elif "--peer-device" in args and len(cards) >= 2:
-        peer_idx = int(args[args.index("--peer-device") + 1])
+        pi = args.index("--peer-device") + 1
+        peer_idx = int(args[pi])
         lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
         cfg["gpu"] = [lead_idx, peer_idx]
         cfg["gpus_asked"] = True
+        # #10732: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
+        # even for non-contiguous physical indices like [0, 2].
+        if pack:
+            args[pi] = "1"
     elif gpu.get("count", 1) > 1 or a.gpu is not None or len(cards) > 1:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
