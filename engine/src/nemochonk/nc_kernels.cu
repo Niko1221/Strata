@@ -125,7 +125,7 @@ __device__ __forceinline__ float d_clamped_relu2_fp32(float x, float clamp_scale
 }
 
 __device__ __forceinline__ float d_e8m0_to_f32(uint8_t e) {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;  // e = 255 decodes as Inf (0x7F800000); treat as 0.0f
     return __uint_as_float(static_cast<uint32_t>(e) << 23);
 }
 
@@ -4189,7 +4189,14 @@ __device__ __forceinline__ uint8_t nc_e2m1_to_e4m3_u8(uint32_t nib) {
 }
 #endif
 
-// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16)
+// Clamp to the fp16 finite range before __half conversion in the sm_70/sm_75 WMMA TC branches:
+// map NaN to 0.0f and clamp values beyond +-65504 so Inf cannot poison the accumulator via 0 * Inf = NaN.
+__device__ __forceinline__ float nc_fp16_clamp(float v) {
+    if (isnan(v)) return 0.0f;
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16, sm_70..sm_75 WMMA FP16)
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
     const GpuExpertGroup* __restrict__ groups,
@@ -4258,8 +4265,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 const int rr = tid >> 1;
                 const int half = tid & 1;
                 const int gr = row0 + rr;
-                if (gr < inter_dim) {
-                    if (half == 0) s_W_sc[rr] = __ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk);
+                const uint8_t sc = (gr < inter_dim) ? __ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk) : 0u;
+                if (gr < inter_dim && sc != 0u && sc != 255u) {
+                    if (half == 0) s_W_sc[rr] = sc;
                     const uint8_t* wp = grp.w1_packed + (int64_t)gr * (latent_dim >> 1) + blk * 16 + half * 8;
                     const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
                     const uint32_t ww[2] = {w2.x, w2.y};
@@ -4395,6 +4403,96 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
         }
         __syncthreads();
     }
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    // Volta/Turing (sm_70 / sm_75) fp16 WMMA TC path: fp32 accumulator, in-flight bf16->fp16 A staging
+    // with +-65504 clamping so overflow cannot turn into 0 * Inf = NaN in the tile accumulator.
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;       // 0..63
+    const int wid  = tid >> 5;          // 0..1
+    const int cnt  = grp.count;
+    if (row0 >= inter_dim || cnt <= 0) return;
+
+    __shared__ int32_t s_toks[64];
+    if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+    __syncthreads();
+
+    __shared__ __half s_A[16][32];
+    __shared__ __half s_W[32][32];
+    __shared__ float s_C[16][32];
+
+    const int n_blocks = latent_dim >> 5;
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
+        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            {
+                const int r = tid >> 2;          // 0..15 (token)
+                const int c = (tid & 3) << 3;    // 0,8,16,24
+                if (r < tc) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                        latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
+                    const uint32_t* pw = reinterpret_cast<const uint32_t*>(&v);
+                    __half2* d2 = reinterpret_cast<__half2*>(&s_A[r][c]);
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        d2[u] = __floats2half2_rn(nc_fp16_clamp(__uint_as_float(pw[u] << 16)),
+                                                  nc_fp16_clamp(__uint_as_float(pw[u] & 0xFFFF0000u)));
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            {
+                const int rr = tid >> 1;         // 0..31 (row)
+                const int hp = tid & 1;          // 0 or 1 (16 weights = 8 bytes)
+                const int gr = row0 + rr;
+                if (gr < inter_dim) {
+                    const uint8_t* wp = grp.w1_packed + (int64_t)gr * (latent_dim >> 1) + blk * 16 + hp * 8;
+                    const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk));
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                    const uint32_t ww[2] = {w2.x, w2.y};
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        uint32_t p = ww[u];
+                        #pragma unroll
+                        for (int b = 0; b < 8; ++b) {
+                            s_W[rr][hp * 16 + u * 8 + b] = __float2half(nc_fp16_clamp(d_e2m1_2x_reg(p >> (b * 4)) * sc_half));
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_W[rr][hp * 16]) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&s_W[rr][hp * 16 + 8]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
+            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
+            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
+            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
+            __syncthreads();
+        }
+
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        for (int idx = tid; idx < tc * 32; idx += 64) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (row0 + c < inter_dim) {
+                inter_out[(int64_t)(grp.tok_offset + t0 + r) * inter_dim + row0 + c] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(s_C[r][c], clamp_scale, inv_clamp));
+            }
+        }
+        __syncthreads();
+    }
 #else
     (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
     (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp;
@@ -4474,8 +4572,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 const int rr = tid >> 1;
                 const int half = tid & 1;
                 const int gr = row0 + rr;
-                if (gr < latent_dim) {
-                    if (half == 0) s_W_sc[rr] = __ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk);
+                const uint8_t sc = (gr < latent_dim) ? __ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk) : 0u;
+                if (gr < latent_dim && sc != 0u && sc != 255u) {
+                    if (half == 0) s_W_sc[rr] = sc;
                     const uint8_t* wp = grp.w2_packed + (int64_t)gr * (inter_dim >> 1) + blk * 16 + half * 8;
                     const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
                     const uint32_t ww[2] = {w2.x, w2.y};
@@ -4591,6 +4690,97 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
+            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
+            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
+            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
+            __syncthreads();
+        }
+
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        for (int idx = tid; idx < tc * 32; idx += 64) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            if (row0 + c < latent_dim) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;       // 0..63
+    const int wid  = tid >> 5;          // 0..1
+    const int cnt  = grp.count;
+    if (row0 >= latent_dim || cnt <= 0) return;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ float s_wts[64];
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wts[tid]  = group_weights[grp.tok_offset + tid];
+    }
+    __syncthreads();
+
+    __shared__ __half s_A[16][32];
+    __shared__ __half s_W[32][32];
+    __shared__ float s_C[16][32];
+
+    const int n_blocks = inter_dim >> 5;
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
+        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            {
+                const int r = tid >> 2;
+                const int c = (tid & 3) << 3;
+                if (r < tc) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                        inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
+                    const uint32_t* pw = reinterpret_cast<const uint32_t*>(&v);
+                    __half2* d2 = reinterpret_cast<__half2*>(&s_A[r][c]);
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        d2[u] = __floats2half2_rn(nc_fp16_clamp(__uint_as_float(pw[u] << 16)),
+                                                  nc_fp16_clamp(__uint_as_float(pw[u] & 0xFFFF0000u)));
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            {
+                const int rr = tid >> 1;
+                const int hp = tid & 1;
+                const int gr = row0 + rr;
+                if (gr < latent_dim) {
+                    const uint8_t* wp = grp.w2_packed + (int64_t)gr * (inter_dim >> 1) + blk * 16 + hp * 8;
+                    const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk));
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                    const uint32_t ww[2] = {w2.x, w2.y};
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        uint32_t p = ww[u];
+                        #pragma unroll
+                        for (int b = 0; b < 8; ++b) {
+                            s_W[rr][hp * 16 + u * 8 + b] = __float2half(nc_fp16_clamp(d_e2m1_2x_reg(p >> (b * 4)) * sc_half));
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_W[rr][hp * 16]) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&s_W[rr][hp * 16 + 8]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
