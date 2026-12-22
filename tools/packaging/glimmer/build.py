@@ -42,7 +42,7 @@ PLATFORMS = ("linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64")
 # CUDA architectures matching engine/src/glimmer/CMakeLists.txt + Strata release matrix
 CUDA_ARCHS = {
     "cuda13": "75;80;86;89;90;120a",
-    "cuda12": "70;75;80;86;89;90",
+    "cuda12": "61;70;75;80;86;89;90",
     "spark": "121a",
 }
 MIN_DRIVER = {"cuda13": "580.65", "cuda12": "575.51"}
@@ -230,7 +230,7 @@ def make_plan(
         manifest_archs = manifest_cuda_archs(cmake_archs)
         toolkit = "cuda" + TOOLKIT_MAJOR[variant]
         if variant == "cuda12":
-            notes.append("CUDA 12 Volta/Turing/Ampere/Ada/Hopper package")
+            notes.append("CUDA 12 Pascal/Volta/Turing/Ampere/Ada/Hopper package")
     elif backend == "hip":
         cmake_archs = hip_archs or HIP_VARIANTS.get(variant, HIP_ARCHS)
         manifest_archs = manifest_hip_archs(cmake_archs)

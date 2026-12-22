@@ -214,3 +214,7 @@ def test_packaging_glimmer_dry_run_all_platforms():
         assert pl["program"] == ("strata-glimmer.exe" if plat.startswith("windows") else "strata-glimmer")
         assert "--shape" in pl["package"] and "glimmer" in pl["package"]
         assert B.BUILD_ID_RE.match(pl["build_id"])
+
+    c12 = B.make_plan(backend="cuda", platform="linux-x86_64", variant="cuda12", repo=repo_root, commit="a722845c7e00")
+    assert "-DCMAKE_CUDA_ARCHITECTURES=61;70;75;80;86;89;90" in c12["configure"]  # Pascal sm_61 (GTX 10, P40): no sm_60, the DP4A kernels need sm_61
+    assert c12["manifest_archs"][0] == "sm_61"
