@@ -181,6 +181,23 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
 
 
 class Qwen4Dflash2FetchTests(unittest.TestCase):
+    def test_packs_from_before_and_after_0_2_37_pass_and_a_changed_byte_does_not(self) -> None:
+        """#10718: the packer's index gained a line, so there are two good versions of each pack."""
+        new, old, bad = b"pack-new", b"pack-old", b"pack-bad"
+        hashes = tuple(hashlib.sha256(b).hexdigest() for b in (new, old))
+        for kind, path_of, ok in (("PACK", drafting.qwen4_target_path, drafting.qwen4_pack_ok),
+                                  ("CONVERTED", drafting.qwen4_converted_path, drafting.qwen4_converted_ok)):
+            with mock.patch.multiple(drafting, **{f"QWEN4_{kind}_BYTES": len(new), f"QWEN4_{kind}_SHA256S": hashes}):
+                for content, good in ((new, True), (old, True), (bad, False)):
+                    with self.subTest(kind=kind, content=content), tempfile.TemporaryDirectory() as tmp:
+                        pack = path_of(tmp)
+                        pack.parent.mkdir(parents=True)
+                        pack.write_bytes(content)
+                        self.assertEqual(ok(tmp), good)
+                        if good:   # the marker remembers the version found: the next start does not hash the pack again
+                            with mock.patch.object(drafting, "sha256_of", side_effect=AssertionError("hashed again")):
+                                self.assertTrue(ok(tmp))
+
     def test_ensure_qwen4_packs_synthetic_files_and_coexists_with_flash_next(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"

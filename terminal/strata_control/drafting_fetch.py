@@ -400,11 +400,11 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
     try:
         if not src.is_file():
             return None
-        if src.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(src) != drafting.QWEN4_PACK_SHA256:
+        if src.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(src) not in drafting.QWEN4_PACK_SHA256S:
             return None
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
         _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
-        if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or transfer.sha256_file(tmp) != drafting.QWEN4_CONVERTED_SHA256:
+        if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or transfer.sha256_file(tmp) not in drafting.QWEN4_CONVERTED_SHA256S:
             tmp.unlink(missing_ok=True)
             return None
         os.replace(tmp, out)
