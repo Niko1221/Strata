@@ -395,6 +395,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_gpu_srcs
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
+    hip/glimmer_vision_hip.cu
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
 else()
@@ -439,6 +440,7 @@ target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VER
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1
+    STRATA_VISION_CUDA=1
     $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>
     ${_glimmer_hipblaslt_def}
     $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>

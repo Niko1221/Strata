@@ -1180,7 +1180,10 @@ struct GlimmerEngine::Impl {
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
-            std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
+            const bool vision_gpu = (plan.vision_mode == GlimmerVisionMode::GpuLazy);
+            vision->set_use_gpu(vision_gpu);
+            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
+                         vision_gpu ? "GPU (zero-BLAS BF16 HIP, CPU fallback)" : "CPU/RAM (0 VRAM)",
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
             if (!opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
                 const uint64_t ident = NcImageDiskCache::identity(
@@ -1554,6 +1557,45 @@ struct GlimmerEngine::Impl {
             const size_t swa_row_bytes    = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
 
             if (paged_batch_active) {
+                const uint64_t bytes_per_page_all =
+                    static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
+                    static_cast<uint64_t>(global_row_bytes);
+                int n_swa_layers = 0;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    if (cfg.sw_pattern[l] != 0) ++n_swa_layers;
+                }
+                const uint64_t swa_bytes_per_slot =
+                    static_cast<uint64_t>(n_swa_layers) * 2ull *
+                    static_cast<uint64_t>(batch_swa_cap) * static_cast<uint64_t>(swa_row_bytes);
+                // Windows WDDM shared spill guard: cap parallel_slots & paged_pages strictly below
+                // dedicated DXGI local VRAM budget so high --parallel/--ctx never spills to shared RAM.
+                {
+                    size_t pre_free_b = 0, pre_total_b = 0;
+                    GLIMMER_CUDA_CHECK(cudaMemGetInfo(&pre_free_b, &pre_total_b));
+                    uint64_t wddm_budget = 0, wddm_usage = 0;
+                    if (!w.is_uma && hip_compat::query_wddm_local_vram(pre_total_b, wddm_budget, wddm_usage)) {
+                        const uint64_t wddm_guard = std::max<uint64_t>(
+                            plan.vram_safety_reserve_bytes,
+                            std::max<uint64_t>(2048ull << 20, static_cast<uint64_t>(pre_total_b) / 12u));
+                        const uint64_t wddm_avail =
+                            (wddm_budget > wddm_usage + wddm_guard) ? (wddm_budget - wddm_usage - wddm_guard) : 0ull;
+                        const uint64_t min_per_slot = swa_bytes_per_slot + bytes_per_page_all * 4ull;
+                        if (min_per_slot > 0 && static_cast<uint64_t>(parallel_slots) * min_per_slot > wddm_avail) {
+                            const int capped = std::max(1, static_cast<int>(wddm_avail / min_per_slot));
+                            if (capped < parallel_slots) {
+                                std::fprintf(stderr,
+                                             "[glimmer] WDDM spill guard: capping parallel_slots %d -> %d "
+                                             "(dedicated local budget %.2f GiB, usage %.2f GiB, guard %.2f GiB)\n",
+                                             parallel_slots, capped,
+                                             static_cast<double>(wddm_budget) / (1024.0 * 1024.0 * 1024.0),
+                                             static_cast<double>(wddm_usage) / (1024.0 * 1024.0 * 1024.0),
+                                             static_cast<double>(wddm_guard) / (1024.0 * 1024.0 * 1024.0));
+                                parallel_slots = capped;
+                                batch_slots_state.resize(static_cast<size_t>(parallel_slots));
+                            }
+                        }
+                    }
+                }
                 w.batch_swa_k.assign(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.batch_swa_v.assign(static_cast<size_t>(cfg.n_layers), nullptr);
                 const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
@@ -1576,17 +1618,26 @@ struct GlimmerEngine::Impl {
                 w.d_batch_argmax     = w.alloc<int32_t>(64);
 
                 // Size global physical page pool to fill remaining safe VRAM cleanly
-                // (preserving BitplaneHead + 1.5 GiB headroom when planner enabled it and min shared KV fits).
+                // (strictly capped below Windows WDDM dedicated budget so VidMm never spills to system RAM).
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                const uint64_t bytes_per_page_all =
-                    static_cast<uint64_t>(std::max(1, n_global_layers)) * 2ull * 64ull *
-                    static_cast<uint64_t>(global_row_bytes);
                 uint64_t reserve_b = std::min<uint64_t>(
                     plan.vram_safety_reserve_bytes,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                
-                const uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
+                uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
+                {
+                    uint64_t wddm_budget = 0, wddm_usage = 0;
+                    if (!w.is_uma && hip_compat::query_wddm_local_vram(total_b, wddm_budget, wddm_usage)) {
+                        const uint64_t wddm_guard = std::max<uint64_t>(
+                            plan.vram_safety_reserve_bytes,
+                            std::max<uint64_t>(2048ull << 20, static_cast<uint64_t>(total_b) / 12u));
+                        const uint64_t wddm_avail =
+                            (wddm_budget > wddm_usage + wddm_guard) ? (wddm_budget - wddm_usage - wddm_guard) : 0ull;
+                        if (wddm_avail < avail_for_pages) {
+                            avail_for_pages = wddm_avail;
+                        }
+                    }
+                }
                 const int64_t max_needed_pages =
                     static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
                 const int64_t avail_pages = static_cast<int64_t>(avail_for_pages / bytes_per_page_all);
@@ -1853,10 +1904,26 @@ struct GlimmerEngine::Impl {
                 (void)cudaGetLastError();
                 continue;
             }
-            const size_t reserve = ws[d].is_uma
+            size_t reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
                 : std::max<size_t>(768ull << 20, total_b / 16u);
+#ifdef _WIN32
+            if (!ws[d].is_uma) {
+                // Keep generous dedicated WDDM headroom (especially under paged batching) so IQ repack never spills.
+                const size_t wddm_res = paged_batch_active
+                    ? std::max<size_t>(3072ull << 20, total_b / 8u)
+                    : std::max<size_t>(2048ull << 20, total_b / 10u);
+                reserve = std::max(reserve, wddm_res);
+            }
+#endif
             size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
+            {
+                uint64_t wddm_b = 0, wddm_u = 0;
+                if (!ws[d].is_uma && hip_compat::query_wddm_local_vram(total_b, wddm_b, wddm_u)) {
+                    const uint64_t wddm_avail = (wddm_b > wddm_u + reserve) ? (wddm_b - wddm_u - reserve) : 0ull;
+                    if (wddm_avail < budget) budget = static_cast<size_t>(wddm_avail);
+                }
+            }
 
             for (auto& c : cands) {
                 if (c.device != d) continue;
@@ -4048,6 +4115,16 @@ struct GlimmerEngine::Impl {
         const double t0 = now_sec();
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         if (st.active) batch_cancel_impl(slot);
+        // Windows WDDM pressure guard: auto-evict IQ repack first if local usage approaches DXGI budget.
+        if (!ws[0].is_uma && !repacked_entries.empty()) {
+            uint64_t wddm_b = 0, wddm_u = 0;
+            if (hip_compat::query_wddm_local_vram(0, wddm_b, wddm_u) && wddm_b > 0) {
+                const uint64_t guard = 1536ull << 20;
+                if (wddm_u + guard > wddm_b) {
+                    evict_repacked_for_vram(0, static_cast<size_t>((wddm_u + (2048ull << 20)) - wddm_b));
+                }
+            }
+        }
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
         if (!paged_batch_active) {
