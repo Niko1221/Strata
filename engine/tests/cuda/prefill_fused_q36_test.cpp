@@ -630,7 +630,11 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K", true},
             {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K", true},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K", true},
-            {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "Q5_K / Q5_K", true}};
+            {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "Q5_K / Q5_K", true},
+            // Qwen4-35B-A3B UD-IQ3_XXS (the same expert shape): 24, 8 and 8 layers; only when --only names them (STRATA_PF_FUSED_IQD=1 on gfx12)
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQD IQ3_XXS / IQ3_S"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQD IQ4_XS / Q4_K"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "IQD IQ3_S / IQ4_XS"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         bool timing = true, ref = true;
         std::vector<int> chunks = {2048, 8192};   // --chunks=A,B: the timing part's chunk sizes
@@ -653,7 +657,7 @@ int main(int argc, char** argv) {
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         for (const Pair& p : pairs) {
-            if (only && std::string(p.name).find(only) == std::string::npos) continue;
+            if (only ? std::string(p.name).find(only) == std::string::npos : std::strncmp(p.name, "IQD ", 4) == 0) continue;
             if (!fq::native_supported_ext((int) p.gu, (int) p.d)) {
                 if (p.optional) { std::printf("%s: not covered by this build of the Qwen3.6 kernels (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the Qwen3.6 copy of the kernels");
