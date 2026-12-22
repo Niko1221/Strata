@@ -6098,7 +6098,6 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
 def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
     """The ready-made Windows HIP engine (WIN_HIP_ASSET) in engine/, kept between runs; None when it cannot be had
     (not published for this version, no internet) or has no code for the card."""
-    acquisition.require("the ready-made AMD engine")
     eng = ROOT / "engine"
     info = eng / "BUILD.json"
     if info.exists() and (eng / EXE).exists():
@@ -6111,6 +6110,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
                 gpu["arch"] in arch_names(meta.get("archs")) and not updating:
             ok("ready-made AMD engine already installed")
             return eng
+    acquisition.require("the ready-made AMD engine")   # only fetching one acquires: a current one answers above
     if not url_base:
         return None
     eng.mkdir(exist_ok=True)
@@ -6354,7 +6354,6 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     """Compile the HIP engine for this AMD GPU into engine/ (again only when its source changed: a `git pull`).
     gpu["archs"]: every architecture it needs code for (the cards of a layer split), else gpu["arch"].  vision "cpu"
     (#304): the image encoder too, for the CPU (there is no HIP encoder build yet)."""
-    acquisition.require("an engine build")
     eng = ROOT / "engine"
     eng.mkdir(exist_ok=True)
     stamp = eng / "BUILD.json"
@@ -6370,6 +6369,7 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     if engine_ok and vision_ok:
         ok("engine already built for this PC")
         return eng
+    acquisition.require("an engine build")             # only a compile acquires: an engine already built answers above
     if engine_ok:
         return build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
     vcvars = find_vcvars() if WIN else None
@@ -7005,7 +7005,6 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
     """The ready-made engine in engine/ (kept between runs), or None when there is none for this PC.
     updating: called to replace an installed engine, which starts instead when this fails (no compile).
     toolkit 12: the experimental CUDA 12 engine (CUDA12_ASSET) in engine-cuda12/."""
-    acquisition.require("the ready-made engine")
     eng = engine_dir(toolkit)
     asset = CUDA12_ASSET if int(toolkit) == 12 else PREBUILT_ASSET
     info = eng / "BUILD.json"
@@ -7026,6 +7025,9 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
             return eng
         say(f"  Updating the ready-made engine ({meta.get('version')} -> {'.'.join(map(str, MIN_ENGINE))} or newer) ...")
         info.replace(eng / "BUILD.json.prev")   # kept for the .previous copy
+    # only fetching one acquires: an engine compiled here or a current ready-made one is answered above, so a
+    # no-download refresh (refresh_untouched_config, STRATA_NO_ACQUIRE) of a model on either still runs
+    acquisition.require("the ready-made engine")
     if is_arm64() and sys.platform.startswith("linux"):
         # a DGX Spark: the release has no flat engine zip for it (and the CUDA 12 engine is x86). The signed feed has the linux-aarch64
         # package when the release carries one; without it the caller compiles (spark/build_engine.sh does the same by hand)
@@ -7613,7 +7615,6 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes.
     toolkit 12 (default: 12 for a card older than CUDA 13 supports): the experimental CUDA 12 engine, in
     engine-cuda12/ with its own build folders."""
-    acquisition.require("an engine build")
     if toolkit is None:
         toolkit = 12 if min(int(x) for x in gpu.get("archs", [gpu["arch"]])) < CUDA13_MIN_ARCH else 13
     t12 = int(toolkit) == 12
@@ -7637,6 +7638,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     if engine_ok and vision_ok:
         ok("engine already built for this PC")
         return eng
+    acquisition.require("an engine build")             # only a compile acquires: an engine already built answers above
     if local:
         archs = sorted(built | set(archs))
     nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)

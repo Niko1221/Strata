@@ -269,7 +269,7 @@ class StartNeverAcquiresTests(unittest.TestCase):
             lambda: setup.run([sys.executable, "-m", "pip", "install", "x"]),
             lambda: setup._urlopen(urllib.request.Request("https://example.invalid/")),
             lambda: setup.reachable("https://example.invalid/"),
-            lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none"),
+            lambda: self._in_fixture(lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none")),
             lambda: setup.cmake_build(self.root, self.root / "b", "strata", [], None, ""),
             lambda: setup.pip_cuda_libs(13),
         ]
@@ -282,6 +282,65 @@ class StartNeverAcquiresTests(unittest.TestCase):
                             call()
                         self.assertIn("Run:", str(cm.exception))
         self.assertEqual((rec.network, rec.programs), ([], []))
+
+    def _in_fixture(self, fn):
+        """get_prebuilt reads ROOT/engine: the fixture's out-of-date ready-made engine, never this checkout's own."""
+        with mock.patch.object(setup, "ROOT", self.root):
+            return fn()
+
+    def _engine(self, meta):
+        (self.root / "engine" / "BUILD.json").write_text(json.dumps(meta))
+
+    def test_an_engine_compiled_here_is_no_acquisition(self):
+        """A no-download refresh (refresh_untouched_config) of a model on a compiled engine used to stop at the guard
+        before get_prebuilt saw the engine was local, and `setup --update` warned 'planned by an older Strata' forever."""
+        self._engine({"version": "0.1.90", "source": "local", "archs": [86]})
+        with acquisition.forbidden():
+            self.assertIsNone(self._in_fixture(lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none")))
+
+    def test_a_current_ready_made_engine_is_no_acquisition(self):
+        self._engine({"version": ".".join(map(str, setup.MIN_ENGINE)), "source": "prebuilt", "backend": "cuda", "archs": [86]})
+        with acquisition.forbidden():
+            got = self._in_fixture(lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none"))
+        self.assertEqual(got, self.root / "engine")
+
+    def test_an_engine_already_built_for_this_pc_is_no_acquisition(self):
+        self._engine({"version": "0.1.90", "source": "local", "archs": [86], "src": "S", "isa_floor": ""})
+        with mock.patch.object(setup, "source_hash", lambda parts: "S"), \
+                mock.patch.object(setup, "local_build_archs", lambda archs, found: archs), \
+                mock.patch.object(setup, "gpus", lambda: []), \
+                mock.patch.object(setup, "cpu_floor", lambda avx2: ""), \
+                mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                acquisition.forbidden():
+            got = self._in_fixture(lambda: setup.build_engine({"arch": "86"}, "none", True, None, toolkit=13))
+        self.assertEqual(got, self.root / "engine")
+
+    def test_a_compile_is_still_refused(self):
+        self._engine({"version": "0.1.90", "source": "local", "archs": [86], "src": "OLD", "isa_floor": ""})
+        with mock.patch.object(setup, "source_hash", lambda parts: "NEW"), \
+                mock.patch.object(setup, "local_build_archs", lambda archs, found: archs), \
+                mock.patch.object(setup, "gpus", lambda: []), \
+                mock.patch.object(setup, "cpu_floor", lambda avx2: ""), \
+                mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                acquisition.forbidden(), self.assertRaises(acquisition.AcquisitionRefused):
+            self._in_fixture(lambda: setup.build_engine({"arch": "86"}, "none", True, None, toolkit=13))
+
+    def test_a_current_ready_made_amd_engine_is_no_acquisition(self):
+        self._engine({"version": ".".join(map(str, setup.WIN_HIP_MIN_ENGINE)), "source": "prebuilt", "backend": "hip",
+                      "archs": ["gfx1100"]})
+        with acquisition.forbidden():
+            got = self._in_fixture(lambda: setup.get_prebuilt_hip("https://example.invalid/", {"arch": "gfx1100"}))
+        self.assertEqual(got, self.root / "engine")
+
+    def test_an_amd_engine_already_built_for_this_pc_is_no_acquisition(self):
+        self._engine({"version": "0.1.90", "source": "local", "backend": "hip", "archs": ["gfx1100"], "src": "S",
+                      "isa_floor": ""})
+        with mock.patch.object(setup, "source_hash", lambda parts: "S"), \
+                mock.patch.object(setup, "cpu_floor", lambda avx2: ""), \
+                mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                acquisition.forbidden():
+            got = self._in_fixture(lambda: setup.build_engine_hip({"arch": "gfx1100"}, None))
+        self.assertEqual(got, self.root / "engine")
 
     def test_the_environment_switch_forbids_a_whole_process(self):
         with mock.patch.dict(os.environ, {acquisition.ENV: "1"}):
