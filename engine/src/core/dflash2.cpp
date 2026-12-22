@@ -519,32 +519,66 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
     // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
+    auto reset_streams = [&] {
+        if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
+        if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+    };
     int prio_lo = 0, prio_hi = 0;
+    cudaError_t ce = cudaSuccess;
 #if defined(STRATA_USE_HIP)
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
-    if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+    if (hi_prio && hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != hipSuccess) {
+        (void) hipGetLastError();
+        prio_lo = prio_hi = 0;
+    }
+    const int dprio = hi_prio ? prio_hi : 0;
+    ce = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, dprio);
+    if (ce == cudaSuccess) ce = hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, dprio);
+    if (ce != cudaSuccess) {
+        // #10735: some ROCm drivers/cards (e.g. gfx906) reject hipStreamCreateWithPriority even at priority 0;
+        // fall back cleanly to default non-blocking streams before failing.
+        reset_streams();
+        (void) cudaGetLastError();
+        ce = hipStreamCreateWithFlags(&cs_, hipStreamNonBlocking);
+        if (ce == cudaSuccess) ce = hipStreamCreateWithFlags(&cs2_, hipStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
 #else
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
-    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+    if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prio_lo = prio_hi = 0;
+    }
     const int dprio = hi_prio ? prio_hi : 0;
     bool made_green = false;
     if (green_ != nullptr && green_->active()) {
         if (green_->create_decode_stream(&cs_, dprio) && green_->create_decode_stream(&cs2_, dprio)) {
             made_green = true;
         } else {
-            if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
-            if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+            reset_streams();
         }
     }
-    if (!made_green &&
-        (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio) != cudaSuccess ||
-         cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio) != cudaSuccess)) {
-#endif
-        err = "dflash2: stream";
-        return false;
+    if (!made_green) {
+        ce = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio);
+        if (ce == cudaSuccess) ce = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio);
+        if (ce != cudaSuccess) {
+            // #10735: fall back to default-priority non-blocking streams when priority stream creation fails.
+            reset_streams();
+            (void) cudaGetLastError();
+            ce = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
+            if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking);
+        }
+        if (ce != cudaSuccess) {
+            reset_streams();
+            err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
     }
+#endif
     for (auto& e : ev_hs_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
