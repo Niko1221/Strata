@@ -2749,7 +2749,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             if (raw75[dev] > 0) {
                 static const bool tc75 = [] { const char* v = std::getenv("STRATA_GDN_TC75"); return v != nullptr && std::atoi(v) != 0; }();
                 if (!tc75) return cudaErrorNotSupported;
-                if (split || nm != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only
+                if (split || nm != nullptr || hist != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only; the histogram-conv prep is not wired
                 int smem = 0;
                 if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
                     cudaGetLastError();
@@ -2777,10 +2777,21 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                     std::fprintf(stderr, "prefill: GDN tensor-core scan sm_75 active (STRATA_GDN_TC75=1): %d blocks of %d threads, %zu B shared memory a block\n",
                                  HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>);
                 }
+                if (fqk != nullptr) {
+                    // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_fused_qk_kernel's fused Q/K conv)
+                    gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
+                        fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
+                }
                 for (int64_t t0 = 0; t0 < T; t0 += GSB) {
                     const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-                    gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
+                    if (fqk != nullptr)
+                        gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+                    else
+                        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
                     gdn_tc_scan_sm75_kernel<3, 4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>, s>>>(state, h, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, y, t0, nch, T);
+                }
+                if (fqk != nullptr) {
+                    gdn_conv_hist_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
                 }
                 return cudaSuccess;
             }
