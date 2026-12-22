@@ -35,5 +35,8 @@ experts-in-VRAM and this card reaches 20%. Experts tier VRAM → RAM → NVMe.
   cannot reach (20%). No speculative-decode numbers are claimed.
 - The 32 GB of RAM matters: an earlier attempt to keep qfn and this model resident at the same time
   thrashed memory, so llama-swap's swap (stopping the other engine first) is the only safe path.
+- **These are stock settings.** `STRATA_ATTN_LANECELL` is an AMD attention-layout switch ("one-cell-per-thread
+  attention scores") and is not a default; on the AMD card it is worth ~2× prefill when set to `0`, but it
+  does not apply to this CUDA path, so nothing was tuned here.
 
 Per-request JSON: `results.json`. Harness: `bench_context_sweep.py` (same folder).

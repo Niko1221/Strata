@@ -44,6 +44,13 @@ The 768 reserve holds 7,085 experts (8.12 GiB) instead of 5,375 — that is wher
 the halved TTFT at 64K come from. The launch-generated defaults (2,560 MiB reserve) were the slow case:
 1,538–1,956 tok/s prefill at 32–64K.
 
+**`STRATA_ATTN_LANECELL=0` is not a default — it has to be set explicitly.** The gfx12 default keeps lane
+cells on, and on this card that costs roughly half the prefill: the same pack and reserve measured
+1,538–1,956 tok/s at 32–64K with the defaults, against 4,402 tok/s at 64K with lane cells off. The switch
+is the "one-cell-per-thread attention scores" decode layout documented for the 780M / Strix Halo; note that
+v0.2.34 now drops an old `LANECELL=1` at start for the 780M / 890M, where it is a detriment, while an
+explicit value you set is kept. On gfx1201 the useful value is **0**, not 1.
+
 ## Coding decode
 
 Prompt `beautifulprompts/navier-stokes-prompt.txt` (20 words), temperature 0, `max_tokens` 512, full 512
