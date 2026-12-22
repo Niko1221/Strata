@@ -888,7 +888,7 @@ public:
     bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
-    std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
+    std::vector<int> turn_cuts_, turn_waits_, turn_layer_;   // run_ds / run_segs active cuts, waits, and original indices
     void at_cut(int s) {
         if (run_split_moe_ && run_cut_l_ && !cut_ids_) {
             const int code = (*run_cut_l_)[(size_t) s];
@@ -2610,6 +2610,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         if (build_split_moe_ && cuts_ && waits_ && cut_l_ && cut_gx_gu_ && cut_gx_dn_) {
+            r.p = P(lib_, "moe_route", mtl::Constants().b(24, true), "moe_route#sc");
+            r.args.push_back(mtl::Arg::B(plan_miss_));
             if ((int) cut_gx_gu_->size() <= l) cut_gx_gu_->resize((size_t) l + 1, 0);
             if ((int) cut_gx_dn_->size() <= l) cut_gx_dn_->resize((size_t) l + 1, 0);
             (*cut_gx_gu_)[(size_t) l] = (int) a.gx_gu;
@@ -3303,19 +3305,59 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
 
 double Window::run_ds(Cached& c) {
     if (!stream_) return cx_->run_graph(c.ds);
+    if (st_ && st_->complete()) {
+        st_->note_window();
+        return cx_->run_graph(c.ds);
+    }
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_split_moe_ = c.split_moe;
     run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
     run_cut_gx_dn_ = c.split_moe ? &c.cut_gx_dn : nullptr;
-    const double r = c.split_moe
-        ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
-        : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    double r = 0.0;
+    if (st_ && st_->holding()) {
+        st_->hold();
+        turn_cuts_.clear();
+        turn_waits_.clear();
+        turn_layer_.clear();
+        for (size_t s = 0; s < c.cuts.size(); ++s) {
+            const int l = c.split_moe ? (c.cut_l[s] >> 1)
+                                      : (c.cut_l.empty() ? (int) s : c.cut_l[s]);
+            if (!st_->skip(l)) {
+                turn_cuts_.push_back(c.cuts[s]);
+                if (c.split_moe) turn_waits_.push_back(c.waits[s]);
+                turn_layer_.push_back((int) s);
+            }
+        }
+        if (st_->skip(0)) st_->note_window();
+        if (turn_cuts_.size() < c.cuts.size()) {
+            if (turn_cuts_.empty()) {
+                r = cx_->run_graph(c.ds);
+            } else if (c.split_moe) {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, turn_waits_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            } else {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            }
+        } else {
+            r = c.split_moe
+                ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+                : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+        }
+    } else {
+        r = c.split_moe
+            ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+            : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    }
     run_cut_l_ = nullptr;
     run_split_moe_ = false;
     run_cut_gx_gu_ = nullptr;
     run_cut_gx_dn_ = nullptr;
     return r;
-    return run_segs(c.ds, c.cuts);
 }
 
 // every expert in the arena (complete()): no host turn; otherwise a host turn only at the layers not held whole (cut s

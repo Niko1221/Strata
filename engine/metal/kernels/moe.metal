@@ -230,8 +230,12 @@ static inline void route_tok(device const float* l, device int* ids, device floa
     if (lane < ROUTE_K) w[lane] = selected * inv;
 }
 
+constant bool kSplitClearFc [[function_constant(24)]];
+constant bool kSplitClear = is_function_constant_defined(kSplitClearFc) && kSplitClearFc;
+
 kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
                       device float* w [[buffer(2)]], device int* plan [[buffer(3)]], constant MoeArgs& a [[buffer(4)]],
+                      device int* plan_miss [[buffer(5), function_constant(kSplitClear)]],
                       ushort tid [[thread_position_in_threadgroup]], ushort nth [[threads_per_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup int s_grp[32], s_ent[32];
@@ -252,6 +256,11 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
     threadgroup_barrier(mem_flags::mem_device);
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
 #endif
+    if (kSplitClear && tid == 0) {
+        plan_miss[P_NG] = 0;
+        plan_miss[P_IGU] = int(a.gx_gu); plan_miss[P_IGU + 1] = 0; plan_miss[P_IGU + 2] = 1;
+        plan_miss[P_IDN] = int(a.gx_dn); plan_miss[P_IDN + 1] = 0; plan_miss[P_IDN + 2] = 1;
+    }
 }
 
 // ---- gate + up + SwiGLU -------------------------------------------------------------------------------------------

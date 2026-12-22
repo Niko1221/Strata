@@ -290,6 +290,7 @@ public:
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
+    void note_window() { ++windows_; }
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,
     // unwires the arena and gives its pages back to macOS (MADV_FREE_REUSABLE); refill() reads the profile's ranked pairs
