@@ -355,6 +355,83 @@ class DraftingDefaultNote(unittest.TestCase):
         vram_gib = float(got[got.index("--vram-gib") + 1])
         self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
 
+    def test_dmtp5_kept_for_tesla_pg500_v100_via_compute_cap(self):
+        """#10613: nvidia-smi reports V100 SXM2 as 'Tesla PG500-216'; compute_cap 7.0 classifies it as Volta."""
+        from unittest import mock
+        from strata_control import tune_machine
+        smi_line = "0, Tesla PG500-216, 32768, 128, 580.196.07, 7.0\n"
+        with mock.patch.object(tune_machine.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(tune_machine, "_run", return_value=smi_line), \
+                mock.patch.object(K, "_card_gib", return_value=31.7), \
+                mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+            cards = tune_machine.gpus()
+            self.assertEqual(cards[0]["compute_cap"], "7.0")
+            lead = K._lead_card({"gpu": [0]}, amd=False)
+            self.assertEqual(lead["compute_cap"], "7.0")
+            got = K.engine_args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, announce=False)
+            self.assertIn("--dmtp5", got)
+
+    def test_dmtp5_kept_for_linux_amd_kfd_gfx_and_skips_igpu(self):
+        """#10538 / #10614: Linux AMD without product_name reads KFD gfx arch, skips iGPU beside dGPU, and never strips --dmtp5 on unreadable generic names."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from strata_control import tune_machine
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # KFD node 0 = CPU, node 1 = Ryzen iGPU (512 MiB, gfx1036), node 2 = RX 7800 XT (16 GiB, gfx1101, no product_name)
+            for idx, props in (
+                (0, "cpu_cores_count 12\nsimd_count 0\ngfx_target_version 0\n"),
+                (1, "cpu_cores_count 0\nsimd_count 8\ngfx_target_version 100306\ndrm_render_minor 128\n"),
+                (2, "cpu_cores_count 0\nsimd_count 120\ngfx_target_version 110001\ndrm_render_minor 129\n"),
+            ):
+                p = root / f"class/kfd/kfd/topology/nodes/{idx}/properties"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(props, encoding="utf-8")
+            for minor, total_mb in ((128, 512), (129, 16384)):
+                dev = root / f"class/drm/renderD{minor}/device"
+                dev.mkdir(parents=True, exist_ok=True)
+                (dev / "mem_info_vram_total").write_text(str(total_mb * 1024 * 1024), encoding="utf-8")
+                (dev / "mem_info_vram_used").write_text(str(64 * 1024 * 1024), encoding="utf-8")
+            found = tune_machine._linux_amd_gpus(root, ids_paths=())
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["index"], 0)
+            self.assertEqual(found[0]["name"], "AMD GPU 0")
+            self.assertEqual(found[0]["gfx"], "gfx1101")
+            # Lead card carries gfx1101 -> rdna3 -> keeps --dmtp5
+            with mock.patch.object(tune_machine, "gpus", return_value=found), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                got = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got)
+
+            # RDNA4 gfx1201 with generic name keeps --dmtp5
+            rdna4 = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "gfx": "gfx1201", "arch": "gfx1201", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=rdna4), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                got4 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got4)
+
+            # Unreadable generic name with NO gfx falls back to letting the engine decide (keeps --dmtp5)
+            unreadable = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=unreadable), \
+                    mock.patch("serve.server.hip_gpu_archs", return_value=None), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                self.assertIsNone(K._lead_card({"gpu": [0], "backend": "hip"}, amd=True))
+                got_u = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got_u)
+
+            # Identified RDNA2 gfx1030 still drops --dmtp5
+            rdna2 = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "gfx": "gfx1030", "arch": "gfx1030", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=rdna2), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
+                    mock.patch("builtins.print"):
+                got2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertNotIn("--dmtp5", got2)
+
 
 if __name__ == "__main__":
     unittest.main()

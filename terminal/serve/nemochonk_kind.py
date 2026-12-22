@@ -31,6 +31,7 @@ picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from strata_control import nemochonk_family
@@ -274,15 +275,49 @@ def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False
         return 0.0
 
 
+_GENERIC_GPU_NAME_RE = re.compile(r"^(?:amd|nvidia|intel)\s+gpu(?:\s+\d+)?$", re.IGNORECASE)
+
+
+def _card_identifiable(card: dict | None) -> bool:
+    """True when `card` carries enough identity (compute_cap / gfx / arch, or a non-placeholder product name)
+    for `draft_arch()` to make a reliable negative decision; False lets the engine itself decide (#10538, #10613)."""
+    if not isinstance(card, dict):
+        return False
+    for key in ("compute_cap", "cc", "arch", "gfx", "gpu_arch"):
+        if str(card.get(key) or "").strip():
+            return True
+    name = str(card.get("name") or "").strip()
+    return bool(name) and not _GENERIC_GPU_NAME_RE.fullmatch(name)
+
+
 def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
-    """The lead card of this start as {vendor, name} (strata_control.tune_machine.gpus: nvidia-smi, or the amdgpu files on Linux), for its engine class (nemochonk_family.draft_arch); None when it
-    cannot be read (an AMD card on Windows, no driver tool): then the run config's drafting key is taken as it is."""
+    """The lead card of this start as {vendor, name, ...} (strata_control.tune_machine.gpus: nvidia-smi with compute_cap,
+    or KFD/amdgpu sysfs on Linux), for its engine class (nemochonk_family.draft_arch); None when it cannot be reliably
+    identified (e.g., Windows AMD, no driver tool, or unreadable generic name): then the run config's drafting key is kept."""
     try:
         from strata_control import tune_machine
         want = _gpu_indices(cfg)[0]
         for g in tune_machine.gpus():
             if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
-                return {"vendor": g.get("vendor"), "name": g.get("name")}
+                card: dict = {"vendor": g.get("vendor"), "name": g.get("name")}
+                for k in ("compute_cap", "cc", "arch", "gfx", "gpu_arch", "sm_count"):
+                    if g.get(k) not in (None, ""):
+                        card[k] = g[k]
+                if g.get("vram_total_mib"):
+                    try:
+                        card["vram_gb"] = float(g["vram_total_mib"]) / 1024.0
+                    except (TypeError, ValueError):
+                        pass
+                if amd and not card.get("gfx") and not card.get("arch"):
+                    try:
+                        from serve import server as _srv
+                        archs = _srv.hip_gpu_archs() or {}
+                        if want in archs and archs[want]:
+                            card["gfx"] = archs[want]
+                            card["arch"] = archs[want]
+                    except Exception:  # noqa: BLE001
+                        pass
+                return card if _card_identifiable(card) else None
     except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
         return None
     return None
@@ -360,7 +395,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
     if drafting and "--dmtp5" not in mine:
         card = _lead_card(cfg, amd)
-        if card is not None and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
+        if _card_identifiable(card) and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
