@@ -16453,6 +16453,48 @@ def dsv41_folder(a, fam: dict, tag: str, model: str = "UD-Q8_K_XL") -> Path:
     return Path(a.models_dir) / tag
 
 
+def dsv41_split_layout(folder: Path) -> dict | None:
+    """Detect a splitter-split DeepSeek-V4.1 layout (`dsv41_split_gguf.py`: `dsv41-trunk.gguf` + meta + engram)
+    at `folder` (either the root model folder or its `split/`/`rebuild-src/`/`engram/` child)."""
+    candidates = (folder.parent, folder) if folder.name.lower() in ("split", "rebuild-src", "engram") else (folder, folder.parent)
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        trunk = next((p for p in (cand / "rebuild-src" / "dsv41-trunk.gguf",
+                                  cand / "split" / "dsv41-trunk.gguf",
+                                  cand / "dsv41-trunk.gguf") if p.is_file()), None)
+        if trunk is None:
+            continue
+        meta = next((p for p in (
+            cand / "rebuild-src" / "00001-of-00007.gguf",
+            cand / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+            *sorted(cand.glob("*-00001-of-00007.gguf")),
+        ) if p.is_file()), None)
+        engram_main = next((p for p in (
+            cand / "engram" / "dsv41-engram-main.gguf",
+            cand / "dsv41-engram-main.gguf",
+            cand / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf",
+        ) if p.is_file()), None)
+        engram_small = next((p for p in (
+            cand / "engram" / "dsv41-engram.gguf",
+            cand / "dsv41-engram.gguf",
+        ) if p.is_file()), None)
+        ready_pack = next((c for c in sorted(cand.iterdir())
+                           if c.is_dir() and c.name.lower().startswith(("hakua-ds4", "maya-ds4", "strata-ds4"))
+                           and (c / "ds4.txt").is_file() and (c / "tensors.txt").is_file()
+                           and (c / "tokenizer" / "vocab.json").is_file()), None)
+        return {
+            "root": cand,
+            "src_dir": trunk.parent,
+            "trunk": trunk,
+            "meta": meta,
+            "engram_main": engram_main,
+            "engram_small": engram_small,
+            "ready_pack": ready_pack,
+        }
+    return None
+
+
 def dsv41_pick(folder: Path, name: str) -> Path:
     """`name` in `folder`, or the file it was called in the first release (DSV41_LEGACY_NAMES; the same weights) when only that one is there;
     else `name` (where it will be downloaded to)."""
@@ -16935,12 +16977,21 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     if dsv41_context.note(ctx):
         warn(f"context {dsv41_context.label(ctx)}: {dsv41_context.note(ctx)}")
     folder = dsv41_folder(a, fam, tag, model)
-    layout = dsv41_layout_of(md, lambda n: (folder / n).exists()) if ista else "four"
+    split_set = dsv41_split_layout(folder) if (a.gguf_dir and ista) else None
+    if split_set is not None:
+        all_unsplit_present = all(dsv41_pick(folder, n).is_file() for n in md["shards"])
+        if all_unsplit_present:
+            split_set = None
+    layout = "split" if split_set is not None else (dsv41_layout_of(md, lambda n: (folder / n).exists()) if ista else "four")
     if layout == "six" and not a.gguf_dir and not all((folder / n).exists() for n in md["shards6"]):
         layout = "four"                 # (setup downloads only the pinned four-shard files: a part of the six-shard set in setup's own folder is not used)
     if layout == "six" and any((folder / n).exists() for n in md["shards"]):
         say(f"  {folder} holds both the older four-shard files and the six-shard files ISTA's converter wrote: the six-shard files are used (they carry the current chat template).")
-    shards = [dsv41_pick(folder, n) for n in (md["shards6"] if layout == "six" else md["shards"])]
+    if split_set is not None:
+        shards = [p for p in (split_set["meta"], split_set["trunk"]) if p is not None]
+        say(f"  {split_set['root']} holds a splitter-split DeepSeek-V4.1 set ({split_set['trunk'].name}): using the split files in place.")
+    else:
+        shards = [dsv41_pick(folder, n) for n in (md["shards6"] if layout == "six" else md["shards"])]
     if layout == "six":
         say(f"  {folder} holds ISTA-DASLab's six-shard files of 2026-10-27 ({len(shards)} files and the Engram as the sixth): they are used where they are.")
     shared_dir = dsv41_shared_dir(a, fam)
@@ -17101,6 +17152,9 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             pin = new
             ok(f"{f.name}: the version with ISTA's newer chat template (the same weights); it is used as it is")
         if not pin[1]:                               # a set with no pinned SHA-256 (DSV41_1214): its size is the check
+            if split_set is not None and f.is_file() and f.stat().st_size > 0:
+                ok(f"{f.name}: {f.stat().st_size / 1e9:.1f} GB (splitter-split file)")
+                continue
             if not f.is_file() or f.stat().st_size != pin[0]:
                 fail(f"{f.name} is missing or not the published size ({pin[0]:,} bytes)", "copy the whole file into the folder; nothing was changed")
             ok(f"{f.name}: {pin[0] / 1e9:.1f} GB, checked by size (this set has no pinned SHA-256)")
@@ -17145,9 +17199,23 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         elif state == "engine":
             engine_doubt = reason
     if not have_pack:
-        if ista:
+        if split_set is not None and split_set["ready_pack"] is not None:
+            pack = split_set["ready_pack"]
+            have_pack = True
+            ok(f"reusing ready split pack: {pack}")
+        elif ista:
             if udlow:       # the set's own shard 1 carries the metadata (and the drafter's geometry); shared = [Engram, drafter]
                 run(dsv41_pack_cmd(folder, [f.name for f in shards], shared[0], shards[0], shared[1], pack, mmproj_file))
+            elif split_set is not None:
+                engram_src = split_set["engram_main"] or split_set["engram_small"]
+                meta_src = split_set["meta"] or split_set["trunk"]
+                if engram_src is None:
+                    fail("splitter-split DeepSeek-V4.1 set is missing its Engram GGUF",
+                         f"put dsv41-engram-main.gguf or shard 00003-of-00007.gguf in {split_set['root']}")
+                cmd = dsv41_pack_cmd(split_set["src_dir"], [f.name for f in shards], engram_src, meta_src, None, pack, mmproj_file)
+                if split_set["engram_small"] is not None and split_set["engram_small"] != engram_src:
+                    cmd += ["--engram-extra", str(split_set["engram_small"])]
+                run(cmd)
             elif md.get("recipe") == "atomicchat":      # the 1214 set: its n-gram table and metadata are shards 3 and 1 of the set
                 dspark = next((folder / n for n in md.get("shared") or [] if n == DSV41_1214_DSPARK and (folder / n).is_file()), None)
                 run(dsv41_pack_cmd(folder, [f.name for f in shards], folder / md["engram_shard"], folder / md["meta_shard"], dspark, pack, mmproj_file))

@@ -250,7 +250,18 @@ def main() -> int:
 
     from dsv41.pack_gguf import Gguf  # type: ignore[import-not-found]
 
-    src_kv = Gguf(shards[0]).kv
+    # Prefer a DeepSeek metadata shard (avoid stamping 'dflash' from a sorted DSpark drafter shard).
+    src_kv: dict[str, Any] = {}
+    for sp in shards:
+        kv = Gguf(sp).kv
+        arch = str(kv.get("general.architecture", "")).lower()
+        if arch in ("deepseek41", "deepseek2", "dsv41"):
+            src_kv = kv
+            break
+        if not src_kv and arch != "dflash":
+            src_kv = kv
+    if not src_kv:
+        src_kv = Gguf(shards[0]).kv
     roles = [r.strip().lower() for r in args.roles.split(",") if r.strip()]
     shard_roles: dict[str, set[str]] = {}
     for tensor_role, entries in info["tensors"].items():

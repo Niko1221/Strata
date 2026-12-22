@@ -26,7 +26,7 @@ MAX_TENSORS = 100_000
 STRING_HEADER_BYTES = 8                                   # the least a string array element takes: its u64 length
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
-CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
+CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type", "strata.split_role"}
 PRESENCE_KEYS = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges"}
 Q38_DIMENSIONS = {"block_count", "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size", "nextn_predict_layers", "expert_count"}
 
@@ -299,6 +299,7 @@ def inspect_metadata(path: Path) -> dict:
             if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
             return {"architecture": found.get("general.architecture"),
+                    "split_role": found.get("strata.split_role"),
                     "dense_dimensions": {k.split(".", 1)[1]: v for k, v in found.items()
                                          if k.startswith("qwen35.") or k.startswith("qwen4exp.")},
                     "split": found.get("split", False),

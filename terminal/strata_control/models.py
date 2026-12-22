@@ -1217,6 +1217,159 @@ def muse_glimmer_files(path: Path) -> list[Path]:
     return files
 
 
+def _dsv41_split_root(path: Path, picked: Path | None) -> tuple[Path, Path, Path | None, list[Path]] | None:
+    """Locate a splitter-split DeepSeek-V4.1 layout (`dsv41_split_gguf.py`):
+    returns `(root, trunk, meta, engrams)` when a `dsv41-trunk.gguf` split set is present
+    at `path` (a split file, `split/`/`rebuild-src/`/`engram/`, or the parent model folder)."""
+    base = path.parent if picked is not None else path
+    if base.name.lower() in ("split", "rebuild-src", "engram"):
+        candidates = [base.parent, base]
+    else:
+        candidates = [base, base.parent]
+    seen_roots: list[Path] = []
+    for cand in candidates:
+        if cand in seen_roots or not cand.is_dir():
+            continue
+        seen_roots.append(cand)
+        trunk = next((p for p in (cand / "split" / "dsv41-trunk.gguf",
+                                  cand / "rebuild-src" / "dsv41-trunk.gguf",
+                                  cand / "dsv41-trunk.gguf") if p.is_file()), None)
+        if trunk is None:
+            continue
+        meta = next((p for p in (
+            cand / "rebuild-src" / "00001-of-00007.gguf",
+            cand / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+            *sorted(cand.glob("*-00001-of-00007.gguf")),
+        ) if p.is_file()), None)
+        engram_candidates = [
+            cand / "engram" / "dsv41-engram-main.gguf",
+            cand / "engram" / "dsv41-engram.gguf",
+            cand / "dsv41-engram-main.gguf",
+            cand / "dsv41-engram.gguf",
+            cand / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf",
+        ]
+        engrams: list[Path] = []
+        seen_phys: set[tuple[int, int]] = set()
+        for ep in engram_candidates:
+            if not ep.is_file():
+                continue
+            try:
+                st = ep.stat()
+                phys = (int(st.st_dev), int(st.st_ino))
+            except OSError:
+                continue
+            if phys not in seen_phys:
+                seen_phys.add(phys)
+                engrams.append(ep)
+        if picked is not None:
+            # Verify the picked file belongs to this split set (matching by physical inode for hardlinks).
+            member_files = [trunk, *([meta] if meta else []), *engrams]
+            try:
+                pst = picked.stat()
+                pphys = (int(pst.st_dev), int(pst.st_ino))
+            except OSError:
+                pphys = None
+            matched = False
+            for mf in member_files:
+                try:
+                    mst = mf.stat()
+                    if (int(mst.st_dev), int(mst.st_ino)) == pphys or mf.resolve() == picked.resolve():
+                        matched = True
+                        break
+                except OSError:
+                    continue
+            if not matched:
+                continue
+        return cand, trunk, meta, engrams
+    return None
+
+
+def _dsv41_split_plan(path: Path, details) -> dict | None:
+    """Preview a DeepSeek-V4.1-Flash model set produced by `dsv41_split_gguf.py` (trunk + engram + meta shard)."""
+    from strata_control import dsv41_sets
+    picked = path if stat.S_ISREG(details.st_mode) else None
+    if picked is not None and not picked.name.lower().endswith(".gguf"):
+        return None
+    found = _dsv41_split_root(path, picked)
+    if found is None:
+        return None
+    root, trunk, meta, engrams = found
+    # Verify trunk is a genuine GGUF v3 file (header check only; handles dsv41_split_gguf's dflash arch quirk).
+    try:
+        meta_info = gguf_preflight.inspect_metadata(trunk)
+    except ProfileError:
+        return None
+    if meta_info.get("split_role") not in ("trunk", None) and trunk.name.lower() != "dsv41-trunk.gguf":
+        return None
+    model = "IQ2_XXS-1214"
+    issues: list[str] = []
+    messages: list[str] = []
+    candidate: dict | None = {
+        "family": dsv41_sets.FAMILY,
+        "model": model,
+        "basis": "dsv41_split_gguf",
+        "expected_expert_types": [],
+        "expected_tensor_count": meta_info.get("tensor_count_scanned"),
+        "setup_args_hint": ["--family", dsv41_sets.FAMILY, "--model", model, "--gguf-dir", str(root)],
+    }
+    line = _not_here(model)
+    if line:
+        issues.append("not_on_this_mac" if sys.platform == "darwin" else "not_on_this_spark")
+        candidate = None
+        messages.append(line)
+    else:
+        messages.append(
+            f"This is a splitter-split DeepSeek-V4.1-Flash set ({model}): {trunk.name}"
+            + (f", {len(engrams)} Engram file(s)" if engrams else "")
+            + (f", and metadata shard {meta.name}." if meta else ".")
+        )
+    # Detect an existing ready pack (e.g. hakua-ds4-local-c25) beside the split files.
+    ready_pack = None
+    try:
+        for child in sorted(root.iterdir()):
+            if (child.is_dir() and child.name.lower().startswith(("hakua-ds4", "maya-ds4", "strata-ds4"))
+                    and (child / "ds4.txt").is_file() and (child / "tensors.txt").is_file()):
+                ready_pack = child
+                break
+    except OSError:
+        pass
+    if ready_pack is not None:
+        messages.append(f"Ready pack found beside the split files: {ready_pack.name}.")
+    members = [f for f in (meta, trunk, *engrams) if f is not None]
+    files = [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": 3} for f in members]
+    already = {"data_dir": str(root), "pack": str(ready_pack)} if ready_pack is not None else None
+    return {
+        "source": str(path),
+        "model_dir": str(root),
+        "scope": "local_gguf_candidate",
+        "files": files,
+        "file_count": len(files),
+        "total_bytes": sum(item["bytes"] for item in files),
+        "file_kind": "gguf",
+        "metadata": meta_info,
+        "candidate_selection": candidate,
+        "plain_issues": [plain_issue(i) for i in issues],
+        "observed_expert_types": sorted((meta_info.get("expert_tensor_types") or {}).keys()),
+        "observed_tensor_count": int(meta_info.get("tensor_count_scanned") or 0),
+        "ignored_auxiliary_files": [],
+        "projectors": [],
+        "messages": messages,
+        "already_set_up": already,
+        "reads_pictures": False,
+        "folder_holds": [],
+        "missing_shards": [],
+        "file_set_status": "plausible" if not issues else "invalid_or_incomplete",
+        "issues": issues,
+        "adoption_status": "requires_engine_checks",
+        "execution_compatibility": "unverified",
+        "would_write": False,
+        "notes": [
+            "Recognized from splitter-split DeepSeek-V4.1-Flash layout (dsv41-trunk.gguf + Engram/metadata)",
+            "No model is adopted or copied by this preview",
+        ],
+    }
+
+
 def _dsv41_plan(path: Path, details) -> dict | None:
     """The preview of a folder (or one file) of an official DeepSeek-V4.1-Flash set: the ISTA-DAS 1.75 / 2.00 / 2.25 shards, under their
     official names or the first release's, with or without the n-gram table (Engram). Recognised from the pinned names and sizes
@@ -1241,8 +1394,12 @@ def _dsv41_plan(path: Path, details) -> dict | None:
         except OSError:
             pass
     if not found:
-        return None
+        return _dsv41_split_plan(path, details)
     complete = [(place, row) for place, row in found if row["complete"]]
+    if not complete:
+        split_plan = _dsv41_split_plan(path, details)
+        if split_plan is not None:
+            return split_plan
     issues: list[str] = []
     messages: list[str] = []
     folder_holds: list[dict] = []

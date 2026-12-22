@@ -30,7 +30,7 @@ def worker_environment(env=None):
 PRESET = "dsv41-1214"
 CONTEXT = 8224
 BOS, EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
-_SHARD = re.compile(r"^(?:deepseek[-_. ]?v?4[._]?1[-_. ]?flash[-_. ]?1214|dsv41[-_. ]?1214)(?:[-_. ].*)?\.gguf$", re.I)
+_SHARD = re.compile(r"^(?:deepseek[-_. ]?v?4[._]?1[-_. ]?flash[-_. ]?1214|dsv41[-_. ]?(?:1214|trunk|engram(?:[-_. ]?main)?|mtp))(?:[-_. ].*)?\.gguf$", re.I)
 _GEOMETRY = {"vocab_size": "129280", "hidden_size": "5120", "num_hidden_layers": "40",
              "n_routed_experts": "384", "num_experts_per_tok": "6", "eos_token_id": "1",
              "format": "gguf"}
@@ -74,20 +74,29 @@ def resolve_pack(path, *, required=False):
         return path
     if not shard and not path.is_dir():
         raise ValueError("Select a DeepSeek-V4.1 Flash pack directory, ds4.txt or 1214 GGUF shard")
-    root = path.parent if shard else path
+    roots = [path.parent, path.parent.parent] if shard else [path, path.parent]
     found = []
-    for candidate in root.iterdir():
-        if not candidate.name.lower().startswith(("hakua-ds4", "maya-ds4", "strata-ds4")):
+    seen_dirs = set()
+    for root in roots:
+        if not root.is_dir() or root in seen_dirs:
             continue
-        if not (candidate / "ds4.txt").is_file():
-            continue
-        if shard:
-            try:
-                if not any(f.resolve() == path for f in pack_files(candidate)):
-                    continue
-            except (OSError, ValueError):
+        seen_dirs.add(root)
+        for candidate in root.iterdir():
+            if not candidate.name.lower().startswith(("hakua-ds4", "maya-ds4", "strata-ds4")):
                 continue
-        found.append(candidate)
+            if not (candidate / "ds4.txt").is_file():
+                continue
+            if shard:
+                try:
+                    if not any(f.resolve() == path or (f.exists() and os.path.samefile(f, path))
+                               for f in pack_files(candidate)):
+                        continue
+                except (OSError, ValueError):
+                    continue
+            if candidate not in found:
+                found.append(candidate)
+        if found:
+            break
     if len(found) > 1:
         raise ValueError("Multiple DeepSeek packs found. Select the intended ds4.txt or pack directory.")
     if not found:
@@ -176,16 +185,16 @@ def environment():
     return env
 
 
-def command(engine, pack, selected):
+def command(engine, pack, selected, ctx=CONTEXT):
     ordinals = ",".join(str(card["cuda"]) for card in selected)
-    return [str(engine), "--dsv41", "--pack", str(pack), "--serve", "--max-context", str(CONTEXT),
+    return [str(engine), "--dsv41", "--pack", str(pack), "--serve", "--max-context", str(ctx),
             "--gpus", ordinals, "--vision", "off", "--dspark", "none", "--eos", "1", "--profile-readonly"]
 
 
 @contextmanager
-def session(engine, pack, selected, *, timeout=None):
+def session(engine, pack, selected, *, timeout=None, ctx=CONTEXT):
     """Keep stdin open until DONE. The DeepSeek line reader treats early EOF as cancellation."""
-    proc = subprocess.Popen(command(engine, pack, selected), env=environment(), stdin=subprocess.PIPE,
+    proc = subprocess.Popen(command(engine, pack, selected, ctx=ctx), env=environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     timer = Timer(timeout, proc.kill) if timeout else None
@@ -195,8 +204,8 @@ def session(engine, pack, selected, *, timeout=None):
         for line in proc.stdout:
             if line.startswith(("INFO ", "NOTE ")):
                 continue
-            if line.split() != ["READY", str(CONTEXT), "stop"]:
-                raise RuntimeError("Expected a single DeepSeek-V4.1 worker with 8224 tokens of context")
+            if line.split() != ["READY", str(ctx), "stop"]:
+                raise RuntimeError(f"Expected a single DeepSeek-V4.1 worker with {ctx} tokens of context")
             break
         else:
             raise RuntimeError("DeepSeek-V4.1 did not become ready")
