@@ -24029,7 +24029,6 @@ int main(int argc, char** argv) {
                     for (const BSlot& sl : bs) if (sl.active) { any_left = true; break; }
                     if (!any_left) return true;
                     next_slot = saved_next_slot;
-                    strata::core::progress().busy.store(was_busy);
                     goto retry_batch_df2;
                 }
             }
