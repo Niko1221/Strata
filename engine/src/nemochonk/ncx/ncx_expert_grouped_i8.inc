@@ -316,6 +316,9 @@ static float* g_zs[16] = {};
 static int g_zq_cap[16] = {};
 
 static int g_grouped_i8 = 0;  // 0 = TF32 grouped experts, 1 = int8 activation plane, 2 = two planes (hi * 256 + lo); arch table / NCX_GROUPED_I8
+static int g_override_active_exps = 0;
+static const int8_t* g_override_zq = nullptr;
+static const float* g_override_zs = nullptr;
 
 template <bool X16, int NT>
 static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc,
@@ -331,13 +334,19 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
         cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_i8_w2<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
     }
-    if (g_cur_T > g_zq_cap[dev]) {
-        if (g_zq[dev]) { cudaFree(g_zq[dev]); cudaFree(g_zs[dev]); }
-        g_zq_cap[dev] = std::max(g_cur_T, 1024);
-        if (cudaMalloc(&g_zq[dev], (size_t)g_zq_cap[dev] * 3072) != cudaSuccess || cudaMalloc(&g_zs[dev], (size_t)g_zq_cap[dev] * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
+    const int8_t* zq_ptr = g_override_zq;
+    const float* zs_ptr = g_override_zs;
+    if (!zq_ptr || !zs_ptr) {
+        if (g_cur_T > g_zq_cap[dev]) {
+            if (g_zq[dev]) { cudaFree(g_zq[dev]); cudaFree(g_zs[dev]); }
+            g_zq_cap[dev] = std::max(g_cur_T, 1024);
+            if (cudaMalloc(&g_zq[dev], (size_t)g_zq_cap[dev] * 3072) != cudaSuccess || cudaMalloc(&g_zs[dev], (size_t)g_zq_cap[dev] * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
+        }
+        k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq[dev], g_zs[dev]);
+        zq_ptr = g_zq[dev];
+        zs_ptr = g_zs[dev];
     }
-    k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq[dev], g_zs[dev]);
-    k_i8_w1<X16, NT><<<32 * need2, 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq[dev], g_zs[dev], e8p, K10, clamp_scale, sc.aq, sc.as);
+    k_i8_w1<X16, NT><<<32 * need2, 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, zq_ptr, zs_ptr, e8p, K10, clamp_scale, sc.aq, sc.as);
     if (g_probe) g_probe("x_w1");
     k_i8_w2<X16, NT><<<6 * need2, 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
     if (g_probe) g_probe("x_w2");

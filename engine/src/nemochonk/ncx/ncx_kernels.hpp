@@ -41,6 +41,8 @@ void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
+void set_grouped_prefill_override(int active_experts, const int8_t* pre_zq, const float* pre_zs);
+void prequant_grouped_zq(const __nv_bfloat16* z, int M_tot, int8_t* out_zq, float* out_zs, cudaStream_t st);
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
@@ -95,6 +97,9 @@ void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SM
 bool pp_trunk_init(int max_rows, int max_k, int x16);
 bool pp_trunk_ready(int M, int K);
 int pp_trunk_tile_rows(int M, int K);
+size_t pp_trunk_borrow_bytes(int max_rows, int max_k);
+void pp_trunk_push_borrowed(void* buf, int max_rows, int max_k);
+void pp_trunk_pop_borrowed();
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st);
 // DP4A S8_K prefill (sm_61+). K must be a multiple of 128. Scratch holds the activation planes and scales.
