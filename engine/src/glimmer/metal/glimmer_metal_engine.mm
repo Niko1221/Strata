@@ -2510,7 +2510,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
@@ -2529,7 +2530,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;

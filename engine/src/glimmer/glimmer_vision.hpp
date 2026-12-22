@@ -1,8 +1,9 @@
 #pragma once
-// engine/src/glimmer/glimmer_vision.hpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
-// Supports F32, F16, BF16, Q8_0, Q4_1, Q4_K (and host-dequant fallback for other formats) with 0 GPU VRAM.
+// engine/src/glimmer/glimmer_vision.hpp - Native CPU/RAM & optional GPU vision encoder for Muse-Glimmer 1.5 mmproj GGUF
+// Supports F32, F16, BF16, Q8_0, Q4_1, Q4_K (and host-dequant fallback for all 25 GGUF formats).
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,7 +34,10 @@ public:
     int merge_size() const { return merge_size_; }
 
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
-    bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
+    // Optional `should_cancel` callback is polled periodically; if it returns true, encoding
+    // aborts cleanly with err="cancelled" and returns false.
+    bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err,
+                           const std::function<bool()>& should_cancel = nullptr) const;
 
 private:
     struct Impl;

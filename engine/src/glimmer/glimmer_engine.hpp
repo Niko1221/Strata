@@ -151,7 +151,8 @@ public:
 
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
-                                 const std::function<bool(int done, int total)>& on_chunk = nullptr);
+                                 const std::function<bool(int done, int total)>& on_chunk = nullptr,
+                                 const std::function<bool()>& should_cancel = nullptr);
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
