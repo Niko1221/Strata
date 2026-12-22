@@ -223,6 +223,8 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/lora.hpp"
+#include "strata/artifact/dequant.hpp"
 #endif
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -1537,6 +1539,7 @@ struct Options {
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    std::vector<std::pair<std::string, float>> lora_files;   ///< --lora / --lora-scaled
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
     std::string loop_coda = "universal";   ///< --loop-coda universal|compact: the dual-coda file's coda LoRA set (compact for the Compact tier)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
@@ -1728,6 +1731,8 @@ void usage() {
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on desktop Blackwell cc 12.0 with 15 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
+                 "  --lora FILE / --lora-scaled FILE:SCALE[,...]  a LoRA adapter GGUF (llama.cpp's format) on the\n"
+                 "                       supported projections; in --serve requests switch it (lora=0|1)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -3242,6 +3247,224 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 
 /// 0.1.43: PcieAuto also refines a layer split's shares, each stage by its own probed link.  0.2.10.1: on by default for a discrete CUDA card
 /// (strata/core/pcie_share_rule.hpp), STRATA_PCIE_AUTO_SPLIT=0 restores the fixed probe share; HIP stays opt-in (=1), as does an integrated GPU.
+// --lora / --lora-scaled: llama.cpp's `llama_adapter_lora_init` for the projections the engine adapts (every
+// file's `blk.<l>.{ssm_out,attn_output}.weight.lora_{a,b}` and `output.weight.lora_{a,b}`, B times
+// scale * alpha / rank, several files' ranks stacked), into the tables `lora_upload` takes (one slot per
+// strata::kernels::LoraTarget and layer).  A tensor the engine does not adapt is an error: running part of
+// an adapter would give neither model.  `summary` is what INFO reports; `digest` identifies the uploaded tables.
+bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, std::string& summary, uint64_t& digest,
+                        std::string& err) {
+    const int64_t L = g.n_layers, N = g.n_embd;
+    using strata::kernels::LoraTarget;
+    std::vector<strata::kernels::LoraLayerHost> layers((size_t) (L * (int64_t) LoraTarget::kCount));
+    auto slot_of = [&](LoraTarget t, int64_t l) { return (size_t) ((int64_t) t * L + l); };
+    auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
+        const uint8_t* p = f.tensor_data(t);
+        out.resize((size_t) t.elements());
+        if (t.type == 0) {
+            std::memcpy(out.data(), p, out.size() * sizeof(float));
+        } else if (t.type == 1 || t.type == 30) {   // F16, BF16
+            for (size_t i = 0; i < out.size(); ++i) {
+                uint16_t h;
+                std::memcpy(&h, p + 2 * i, 2);
+                out[i] = t.type == 1 ? strata::fp16_to_fp32(h) : strata::bf16_to_fp32(h);
+            }
+        } else {
+            err = t.name + ": " + t.type_name() + " (f32, f16 or bf16 only)";
+            return false;
+        }
+        return true;
+    };
+    for (const auto& [path, scale] : o.lora_files) {
+        try {
+            strata::GgufFile f(path);
+            const strata::MetaValue* type = f.get("general.type");
+            const strata::MetaValue* atype = f.get("adapter.type");
+            if (type == nullptr || type->s != "adapter" || atype == nullptr || atype->s != "lora") {
+                err = path + ": not a LoRA adapter GGUF (general.type 'adapter', adapter.type 'lora')";
+                return false;
+            }
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (arch != nullptr && arch->s != "qwen4exp") {
+                err = path + ": made for '" + arch->s + "', not qwen4exp";
+                return false;
+            }
+            const strata::MetaValue* am = f.get("adapter.lora.alpha");
+            const double alpha = am != nullptr && am->is_num() ? am->num() : 0.0;
+            std::map<std::string, std::pair<const strata::TensorInfo*, const strata::TensorInfo*>> pairs;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                const bool is_a = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_a") == 0;
+                const bool is_b = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_b") == 0;
+                if (!is_a && !is_b) { err = path + ": unexpected tensor " + t.name; return false; }
+                auto& pr = pairs[t.name.substr(0, t.name.size() - 7)];
+                (is_a ? pr.first : pr.second) = &t;
+            }
+            if (pairs.empty()) { err = path + ": no lora_a / lora_b tensors"; return false; }
+            auto stack_one = [&](LoraTarget target, int64_t l, int64_t n_in, int64_t n_out, int64_t r, float s,
+                                 const std::vector<float>& a, const std::vector<float>& b, const std::string& label) -> bool {
+                strata::kernels::LoraLayerHost& h = layers[slot_of(target, l)];
+                if (!h.stack(n_in, n_out, r, s, a, b)) {
+                    err = label + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
+                    return false;
+                }
+                return true;
+            };
+            auto slice_b_rows = [](const std::vector<float>& b, int64_t r, int64_t row0, int64_t rows) {
+                return std::vector<float>(b.begin() + (size_t) (row0 * r), b.begin() + (size_t) ((row0 + rows) * r));
+            };
+            for (const auto& [base, pr] : pairs) {
+                if (pr.first == nullptr || pr.second == nullptr) { err = path + ": " + base + " lacks lora_a or lora_b"; return false; }
+                const strata::TensorInfo &ta = *pr.first, &tb = *pr.second;
+                if (base == "output.weight" || base == "output_hc_down.weight" || base == "output_hc_up.weight") {
+                    LoraTarget tgt = LoraTarget::kHead;
+                    int64_t n_in = N, n_out = g.n_vocab;
+                    if (base == "output_hc_down.weight") { tgt = LoraTarget::kOutHcDown; n_in = g.hc * N; n_out = g.hc_lr; }
+                    else if (base == "output_hc_up.weight") { tgt = LoraTarget::kOutHcUp; n_in = g.hc_lr; n_out = g.hc * N; }
+                    if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != n_in ||
+                        (int64_t) tb.shape[1] != n_out || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
+                        err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) n_in) + ", r] and lora_b [r, " +
+                              std::to_string((long long) n_out) + "]";
+                        return false;
+                    }
+                    const int64_t r = (int64_t) ta.shape[1];
+                    std::vector<float> a, b;
+                    if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                    const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                    if (!stack_one(tgt, 0, n_in, n_out, r, s, a, b, base)) return false;
+                    continue;
+                }
+                long l = -1;
+                char which[32] = {};
+                if (std::sscanf(base.c_str(), "blk.%ld.%31[a-z_].weight", &l, which) != 2 || l < 0 || l >= L ||
+                    base != "blk." + std::to_string(l) + "." + which + ".weight") {
+                    err = path + ": " + base + ": not a layer of this model";
+                    return false;
+                }
+                const bool qsa = strata::core::is_qsa_layer(g, l);
+                const std::string w = which;
+                const std::string want = qsa ? "attn_output" : "ssm_out";
+                // Fused adapter tensors that split 1:1 into two engine projections:
+                if ((!qsa && w == "attn_qkv_gate") || w == "hc_attn_down_inject" || (!qsa && w == "ssm_beta_alpha")) {
+                    int64_t n_in = N, n_out1 = 0, n_out2 = 0;
+                    LoraTarget t1 = LoraTarget::kGdnQkv, t2 = LoraTarget::kGdnZ;
+                    if (w == "attn_qkv_gate") {
+                        n_in = N; n_out1 = g.ssm_conv_channels; n_out2 = g.ssm_value_dim;
+                        t1 = LoraTarget::kGdnQkv; t2 = LoraTarget::kGdnZ;
+                    } else if (w == "hc_attn_down_inject") {
+                        n_in = g.hc * N; n_out1 = g.hc_lr; n_out2 = g.hc;
+                        t1 = LoraTarget::kHcDown; t2 = LoraTarget::kHcInject;
+                    } else {
+                        n_in = N; n_out1 = g.ssm_v_heads; n_out2 = g.ssm_v_heads;
+                        t1 = LoraTarget::kGdnBeta; t2 = LoraTarget::kGdnAlpha;
+                    }
+                    const int64_t n_out = n_out1 + n_out2;
+                    if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != n_in ||
+                        (int64_t) tb.shape[1] != n_out || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
+                        err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) n_in) + ", r] and lora_b [r, " +
+                              std::to_string((long long) n_out) + "]";
+                        return false;
+                    }
+                    const int64_t r = (int64_t) ta.shape[1];
+                    std::vector<float> a, b;
+                    if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                    const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                    if (!stack_one(t1, l, n_in, n_out1, r, s, a, slice_b_rows(b, r, 0, n_out1), base)) return false;
+                    if (!stack_one(t2, l, n_in, n_out2, r, s, a, slice_b_rows(b, r, n_out1, n_out2), base)) return false;
+                    continue;
+                }
+                // the QSA layers' q / k / v projections read the mixer's output (n_embd); q's rows are the q|gate pairs
+                LoraTarget target = LoraTarget::kMixerOut;
+                int64_t n_in = qsa ? g.n_head * g.head_dim : g.ssm_value_dim, n_out = N;
+                if (qsa && w == "attn_q") {
+                    target = LoraTarget::kAttnQ;
+                    n_in = N;
+                    n_out = g.n_head * 2 * g.head_dim;
+                } else if (qsa && (w == "attn_k" || w == "attn_v")) {
+                    target = w == "attn_k" ? LoraTarget::kAttnK : LoraTarget::kAttnV;
+                    n_in = N;
+                    n_out = g.n_head_kv * g.head_dim;
+                } else if (!qsa && (w == "attn_qkv" || w == "attn_gate")) {   // GDN's input projections
+                    target = w == "attn_qkv" ? LoraTarget::kGdnQkv : LoraTarget::kGdnZ;
+                    n_in = N;
+                    n_out = w == "attn_qkv" ? g.ssm_conv_channels : g.ssm_value_dim;
+                } else if (!qsa && (w == "ssm_beta" || w == "ssm_alpha")) {
+                    target = w == "ssm_beta" ? LoraTarget::kGdnBeta : LoraTarget::kGdnAlpha;
+                    n_in = N;
+                    n_out = g.ssm_v_heads;
+                } else if (w == "hc_attn_down" || w == "hc_attn_inject" || w == "hc_attn_up") {
+                    if (w == "hc_attn_down") { target = LoraTarget::kHcDown; n_in = g.hc * N; n_out = g.hc_lr; }
+                    else if (w == "hc_attn_inject") { target = LoraTarget::kHcInject; n_in = g.hc * N; n_out = g.hc; }
+                    else { target = LoraTarget::kHcUp; n_in = g.hc_lr; n_out = g.hc * N; }
+                } else if (w == "ffn_gate_shexp" || w == "ffn_up_shexp" || w == "ffn_down_shexp") {   // the shared expert
+                    target = w == "ffn_gate_shexp" ? LoraTarget::kShGate : w == "ffn_up_shexp" ? LoraTarget::kShUp : LoraTarget::kShDown;
+                    n_in = w == "ffn_down_shexp" ? g.n_ff_shexp : N;
+                    n_out = w == "ffn_down_shexp" ? N : g.n_ff_shexp;
+                } else if (want != w) {
+                    err = path + ": " + base + ": the engine adapts only blk." + std::to_string(l) + "." + want +
+                          (qsa ? ".weight, attn_q / attn_k / attn_v" : ".weight, attn_qkv / attn_gate / attn_qkv_gate / ssm_{beta,alpha} / ssm_beta_alpha") +
+                          ", hc_attn_{down,inject,up,down_inject}, ffn_{gate,up,down}_shexp and output{,_hc_down,_hc_up}.weight";
+                    return false;
+                }
+                // llama.cpp's shapes: lora_a ne = [n_in, r], lora_b ne = [r, n_out]
+                if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != n_in ||
+                    (int64_t) tb.shape[1] != n_out || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
+                    err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) n_in) + ", r] and lora_b [r, " +
+                          std::to_string((long long) n_out) + "]";
+                    return false;
+                }
+                const int64_t r = (int64_t) ta.shape[1];
+                std::vector<float> a, b;
+                if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                if (!stack_one(target, l, n_in, n_out, r, s, a, b, base)) return false;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+    int covered = 0;
+    for (int64_t l = 0; l < L; ++l)
+        covered += layers[slot_of(LoraTarget::kMixerOut, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnQ, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kAttnK, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnV, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kGdnQkv, l)].rank > 0 || layers[slot_of(LoraTarget::kGdnZ, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kGdnBeta, l)].rank > 0 || layers[slot_of(LoraTarget::kGdnAlpha, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kHcDown, l)].rank > 0 || layers[slot_of(LoraTarget::kHcInject, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kHcUp, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kShGate, l)].rank > 0 || layers[slot_of(LoraTarget::kShUp, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kShDown, l)].rank > 0;
+    const bool head = layers[slot_of(LoraTarget::kHead, 0)].rank > 0;
+    const bool out_hc = layers[slot_of(LoraTarget::kOutHcDown, 0)].rank > 0 ||
+                        layers[slot_of(LoraTarget::kOutHcUp, 0)].rank > 0;
+    {
+        strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
+        for (size_t l = 0; l < layers.size(); ++l) {   // (without a head adapter: the digest the layers alone gave)
+            if (l >= (size_t) L && layers[l].rank == 0) continue;
+            const auto& h = layers[l];
+            b.i64("rank", h.rank);
+            if (h.rank == 0) continue;
+            b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
+            b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
+        }
+        digest = b.digest();
+        if (digest == 0) digest = 1;   // 0 means "none loaded"
+    }
+    const uint64_t bytes = strata::kernels::lora_device_bytes(layers);
+    if (!strata::kernels::lora_upload(layers, L, err)) return false;
+    if (out_hc || std::any_of(layers.begin() + (size_t) ((int64_t) LoraTarget::kHcDown * L),
+                              layers.begin() + (size_t) ((int64_t) LoraTarget::kOutHcUp * L + L),
+                              [](const auto& h) { return h.rank > 0; })) {
+        err = "hyper-connection LoRA targets (hc_*, output_hc_*) are not supported at runtime; merge them offline";
+        return false;
+    }
+    summary = std::to_string(covered + (head ? 1 : 0));
+    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d layers adapted%s%s, %.1f MiB per device\n",
+                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered,
+                 head ? " + the output head" : "", out_hc ? " + final output_hc" : "",
+                 (double) bytes / (1024.0 * 1024.0));
+    return true;
+}
+
 static bool pcie_auto_split_ok() {
     static const bool on = [] {
 #if defined(STRATA_USE_HIP)
@@ -4807,6 +5030,22 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft-conf") { o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0); o.draft_conf_set = true; }
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--lora") { o.lora_files.push_back({next("--lora"), 1.0f}); continue; }
+        else if (a == "--lora-scaled") {
+            std::stringstream list(next("--lora-scaled"));
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "--lora-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.lora_files.push_back({item.substr(0, colon), sc});
+            }
+            continue;
+        }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -7364,6 +7603,15 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    std::string lora_summary = "0";
+    uint64_t lora_digest = 0;
+    if (!o.lora_files.empty()) {
+        std::string le;
+        if (!load_lora_adapters(o, g, lora_summary, lora_digest, le)) {
+            std::fprintf(stderr, "strata generate: lora: %s\n", le.c_str());
+            return 2;
+        }
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -8224,6 +8472,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
+        if (!strata::kernels::lora_replicate(err)) {
+            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
         if (!strata::kernels::cvec_replicate(err)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
@@ -14195,10 +14447,12 @@ int main(int argc, char** argv) {
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
-        if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+        const bool ok = !native_head.loaded() ? strata::core::lm_head(wt, g, ss.block, d_logits, stream, err)
+                                              : strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+                                                    native_head.run(ss.block.mixed, d_logits, stream, err);
+        if (ok) strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kHead), ss.block.mixed, 0, 1,
+                                            d_logits, 0, stream);
+        return ok;
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
