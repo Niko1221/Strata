@@ -11862,6 +11862,7 @@ int main(int argc, char** argv) {
     if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed && cpu_exp_cfg.forced_threads > 0 && o.pool_workers <= 0) {
         o.pool_workers = cpu_exp_cfg.forced_threads;
     } else if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Auto && o.pool_workers <= 0 &&
+               strata::kernels::cpu::pool_cores_setting().empty() &&
                !o.pool_measure && !strata::kernels::cpu::active_numa_split().on) {
         const auto topo_pre = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
         const int cap_w = strata::core::default_auto_cpu_miss_workers((int) topo_pre.worker_cores.size());
