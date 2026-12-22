@@ -129,7 +129,8 @@ def file_grid(path) -> tuple[int, int]:
 
 def expand(ids: list[int], files: list) -> list[int]:
     """The prompt with each picture's single [IMG] (the template's, in picture order) replaced by its whole grid (tokens()).  A ValueError when the prompt's [IMG] count is not the
-    picture count (a control token's text typed in a message is plain text, so every id 10 is the template's; a picture the template does not write, as in a tool message, is a 400)."""
+    picture count (the pinned template emits one [IMG] per rendered picture in conversation order; literal control-token text is encoded as plain text; a count mismatch indicates an
+    incompatible template or an inconsistent message conversion)."""
     grids = [file_grid(p) for p in files]
     if sum(1 for t in ids if t == IMG_ID) != len(grids):
         raise ValueError(f"the prompt and its pictures do not match ({sum(1 for t in ids if t == IMG_ID)} [IMG] for {len(grids)} pictures)")

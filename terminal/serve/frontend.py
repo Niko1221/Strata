@@ -559,7 +559,7 @@ def images_of(messages: list[dict]) -> list[str]:
     """The image sources of the rendered conversation, in prompt order (the template renders one
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+            for item in m["content"] if isinstance(item, dict) and item.get("type") == "image"]
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
