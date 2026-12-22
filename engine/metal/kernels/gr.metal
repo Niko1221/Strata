@@ -78,12 +78,36 @@ kernel void gr_norm2(device float* R [[buffer(0)]], device const float* bo [[buf
     device float* r = R + (t * a.hc + c) * n;
     device const float* b = bo + t * n;
     device const float* w = w_norm + c * n;
+    const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    if (n == 2048u) {
+        device float4* r4 = (device float4*)r;
+        device const float4* b4 = (device const float4*)b;
+        device const float4* w4 = (device const float4*)w;
+        device float4* o4 = (device float4*)(xn + (t * a.hc + c) * n);
+        float4 v0 = r4[tid], v1 = r4[tid + 256u];
+        const float4 w0 = w4[tid], w1 = w4[tid + 256u];
+        if (a.apply) {
+            v0 = fma(b4[tid], float4(g), v0);
+            v1 = fma(b4[tid + 256u], float4(g), v1);
+            r4[tid] = v0;
+            r4[tid + 256u] = v1;
+        }
+        const float4 s4 = fma(v1, v1, v0 * v0);
+        float ss = simd_sum((s4.x + s4.y) + (s4.z + s4.w));
+        if (lane == 0) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float rs = rsqrt(tot * (1.0f / 2048.0f) + a.eps);
+        o4[tid] = v0 * w0 * rs;
+        o4[tid + 256u] = v1 * w1 * rs;
+        return;
+    }
     float rv[NJ], wv[NJ], bv[NJ];
     for (int j = 0; j < NJ; ++j) rv[j] = r[tid + 256 * j];
     if (a.apply)
         for (int j = 0; j < NJ; ++j) bv[j] = b[tid + 256 * j];
     for (int j = 0; j < NJ; ++j) wv[j] = w[tid + 256 * j];
-    const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
     float ss = 0.0f;
     for (int j = 0; j < NJ; ++j) {
         float v = rv[j];
@@ -1168,16 +1192,14 @@ kernel void gr_up_fq8(device const uint2* qw [[buffer(0)]], device const half* s
 // ---- Fast FP16 vectorized Q8_0 HC kernels (STRATA_METAL_F16): 4x packed_ushort4 loads, half2 FMA,
 // lower KS for better work per thread (no barrier when KS == 1), staged half lo_tg in gr_up16_q8,
 // and raw-only Act writes when xh16_raw_only (fc 26) is set.
-static inline void q8_dec_h2(device const uchar* row, int u, thread half2* q, thread float& d) {
+static inline void q8_dec_h4(device const uchar* row, int u, thread half4* q, thread float& d) {
     device const uchar* b = row + u * 34;
     device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
-    for (int v = 0; v < 4; ++v) {
-        const ushort4 w = ushort4(p[v]);
-        for (int k = 0; k < 4; ++k) {
-            const ushort x = w[k];
-            q[4 * v + k] = half2(half(as_type<char>(uchar(x & 255))), half(as_type<char>(uchar(x >> 8))));
-        }
-    }
+    const ushort4 w0 = ushort4(p[0]), w1 = ushort4(p[1]), w2 = ushort4(p[2]), w3 = ushort4(p[3]);
+    q[0] = half4(as_type<char4>(w0.xy)); q[1] = half4(as_type<char4>(w0.zw));
+    q[2] = half4(as_type<char4>(w1.xy)); q[3] = half4(as_type<char4>(w1.zw));
+    q[4] = half4(as_type<char4>(w2.xy)); q[5] = half4(as_type<char4>(w2.zw));
+    q[6] = half4(as_type<char4>(w3.xy)); q[7] = half4(as_type<char4>(w3.zw));
     d = rdh(b);
 }
 
@@ -1201,18 +1223,18 @@ kernel void gr_down16_q8(device const uchar* w_down [[buffer(0)]], device const 
         device const uchar* w = rr < int(a.hc_lr) ? w_down + ulong(rr) * rb : w_inject + ulong(rr - int(a.hc_lr)) * rb;
         const int U = nin / 32, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
         for (int u = u0 + lane; u < u1; u += 32) {
-            half2 q[16];
+            half4 q[8];
             float d;
-            q8_dec_h2(w, u, q, d);
+            q8_dec_h4(w, u, q, d);
             for (int t = 0; t < GR_NTOK; ++t) {
                 device const float4* xp = (device const float4*)(xn + t * nin + 32 * u);
-                half2 s0 = half2(0.0h), s1 = half2(0.0h);
-                for (int k = 0; k < 8; ++k) {
-                    const float4 x = xp[k];
-                    s0 = fma(q[2 * k],     half2(x.xy), s0);
-                    s1 = fma(q[2 * k + 1], half2(x.zw), s1);
-                }
-                acc[t] += d * float((s0.x + s0.y) + (s1.x + s1.y));
+                half4 s0 = q[0] * half4(xp[0]);
+                half4 s1 = q[1] * half4(xp[1]);
+                s0 = fma(q[2], half4(xp[2]), s0); s1 = fma(q[3], half4(xp[3]), s1);
+                s0 = fma(q[4], half4(xp[4]), s0); s1 = fma(q[5], half4(xp[5]), s1);
+                s0 = fma(q[6], half4(xp[6]), s0); s1 = fma(q[7], half4(xp[7]), s1);
+                const half4 s = s0 + s1;
+                acc[t] += d * float((s.x + s.y) + (s.z + s.w));
             }
         }
     } else {
@@ -1272,17 +1294,18 @@ kernel void gr_up16_q8(device const uchar* w_up [[buffer(0)]], device const floa
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
     for (int u = li; u < U; u += 4) {
-        half2 q[16];
+        half4 q[8];
         float sc;
-        q8_dec_h2(w, u, q, sc);
+        q8_dec_h4(w, u, q, sc);
         for (int t = 0; t < GR_NTOK; ++t) {
-            threadgroup const half2* lp = (threadgroup const half2*)(lo_tg[t] + 32 * u);
-            half2 s0 = half2(0.0h), s1 = half2(0.0h);
-            for (int k = 0; k < 8; ++k) {
-                s0 = fma(q[2 * k],     lp[2 * k],     s0);
-                s1 = fma(q[2 * k + 1], lp[2 * k + 1], s1);
-            }
-            acc[t] += sc * float((s0.x + s0.y) + (s1.x + s1.y));
+            threadgroup const half4* lp = (threadgroup const half4*)(lo_tg[t] + 32 * u);
+            half4 s0 = q[0] * lp[0];
+            half4 s1 = q[1] * lp[1];
+            s0 = fma(q[2], lp[2], s0); s1 = fma(q[3], lp[3], s1);
+            s0 = fma(q[4], lp[4], s0); s1 = fma(q[5], lp[5], s1);
+            s0 = fma(q[6], lp[6], s0); s1 = fma(q[7], lp[7], s1);
+            const half4 s = s0 + s1;
+            acc[t] += sc * float((s.x + s.y) + (s.z + s.w));
         }
     }
     for (int t = 0; t < GR_NTOK; ++t) {
@@ -1325,3 +1348,94 @@ kernel void gr_up16_q8(device const uchar* w_up [[buffer(0)]], device const floa
     template [[host_name("gr_down16_q8f_" #S "_" #K)]] kernel decltype(gr_down16_q8<S, K, T_F32>) gr_down16_q8<S, K, T_F32>;
 GRD16(4, 1) GRD16(4, 2) GRD16(4, 4) GRD16(8, 2) GRD16(8, 4) GRD16(8, 8)
 #endif
+
+struct CvecArgs {
+    uint n_embd;
+    uint hc;
+    uint layer;
+    uint mode;    // 0 = project (h -= s * (h . v) * v), 1 = add (h += v)
+    uint write;   // 1 = apply pending bo * 2 * sigmoid(inj / hc) before steering
+};
+
+// Control vector (experimental-speed-projection / llama.cpp cvec) on the residual stream after layer l's FFN write.
+// Grid: (hc, n_tok), threadgroup: 256. When on[0] == 0 and write == 1, performs only the pending residual write
+// with the exact same arithmetic as gr_norm (bit-identical to stock without a vector).
+kernel void cvec_apply(device float* R [[buffer(0)]],
+                       device const float* bo [[buffer(1)]],
+                       device const float* inj [[buffer(2)]],
+                       device const float* dir [[buffer(3)]],
+                       device const float* s_l [[buffer(4)]],
+                       device const int* on [[buffer(5)]],
+                       constant CvecArgs& a [[buffer(6)]],
+                       uint3 tg [[threadgroup_position_in_grid]],
+                       ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint c = tg.x, t = tg.y, n = a.n_embd;
+    const float s = s_l[a.layer];
+    const bool steer = (on[0] != 0) && (s != 0.0f);
+    if (!steer && !a.write) return;
+    device float* r = R + (t * a.hc + c) * n;
+    device const float* v = dir + a.layer * n;
+    const float g = a.write ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    device const float* b = bo + t * n;
+    if (n == 2048u) {
+        device float4* r4 = (device float4*)r;
+        device const float4* b4 = (device const float4*)b;
+        device const float4* v4 = (device const float4*)v;
+        float4 x0 = r4[tid], x1 = r4[tid + 256u];
+        if (a.write) {
+            x0 = fma(b4[tid], float4(g), x0);
+            x1 = fma(b4[tid + 256u], float4(g), x1);
+        }
+        if (steer) {
+            const float4 d0 = v4[tid], d1 = v4[tid + 256u];
+            if (a.mode == 0u) {
+                threadgroup float part[8];
+                const float4 p4 = fma(x1, d1, x0 * d0);
+                float dot = simd_sum((p4.x + p4.y) + (p4.z + p4.w));
+                if (lane == 0) part[sg] = dot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot = 0.0f;
+                for (int i = 0; i < 8; ++i) tot += part[i];
+                const float sc = -tot * s;
+                x0 = fma(float4(sc), d0, x0);
+                x1 = fma(float4(sc), d1, x1);
+            } else {
+                x0 = fma(float4(s), d0, x0);
+                x1 = fma(float4(s), d1, x1);
+            }
+        }
+        r4[tid] = x0;
+        r4[tid + 256u] = x1;
+        return;
+    }
+    float x[GR_NJ];
+    float dot = 0.0f;
+    for (int j = 0; j < GR_NJ; ++j) {
+        const uint d = tid + 256u * uint(j);
+        if (d < n) {
+            float xv = r[d];
+            if (a.write) xv = fma(b[d], g, xv);
+            x[j] = xv;
+            if (steer && a.mode == 0u) dot = fma(xv, v[d], dot);
+        }
+    }
+    if (steer && a.mode == 0u) {
+        threadgroup float part[8];
+        dot = simd_sum(dot);
+        if (lane == 0) part[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        dot = tot * s;
+    }
+    for (int j = 0; j < GR_NJ; ++j) {
+        const uint d = tid + 256u * uint(j);
+        if (d < n) {
+            float xv = x[j];
+            if (steer) xv = (a.mode == 0u) ? fma(-dot, v[d], xv) : fma(s, v[d], xv);
+            r[d] = xv;
+        }
+    }
+}
