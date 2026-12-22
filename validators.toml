@@ -1,0 +1,56 @@
+# Claim-based static and simulation validator manifest for Strata.
+# Each entry checks live Strata repository sources or resource envelopes on CPU
+# using the Python standard library only.
+
+[defaults]
+electricity_usd_per_kwh = 0.15
+default_watts = 45.0
+default_track_id = "strata-engine"
+
+[[validators]]
+id = "cuda-capability-matrix"
+track_id = "strata-engine"
+claim = "Live-parsed CUDA capability matrix satisfies all schema, citation, VMM, DMA, and PLE separation invariants."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Extract CapabilityMatrix_v1 from Strata sources and audit all invariants"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --audit"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/cuda_capability_gate.py",
+  "engine/cmake/backends/cuda.cmake",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/include/strata/core",
+  "engine/src/kernels/cuda/fused_gr.cu",
+  "engine/src/prefill/moe_fp8_mxf_tc.cu",
+  "terminal/setup.py",
+  "terminal/data/settings-register.json",
+]
+
+[[validators]]
+id = "cuda-capability-plan-sm120"
+track_id = "strata-engine"
+claim = "Default sm_120a CUDA 13.2.86 Q4_K exact launch plan has zero toolchain errors, wrong-engine flags, or precision leaks."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["cuda-capability-matrix"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Evaluate baseline sm_120a exact launch plan against live capability matrix"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --check-plan --engine strata --arch 120a-real --cuda 13.2.86 --driver 595.0 --quant q4_k --tier tier1_exact"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/cuda_capability_gate.py",
+  "engine/cmake/backends/cuda.cmake",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/include/strata/core",
+  "terminal/setup.py",
+]
