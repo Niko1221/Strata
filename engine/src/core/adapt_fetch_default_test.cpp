@@ -188,12 +188,12 @@ int main() {
         CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") == nullptr);
         unset_sm120();
         const auto s130 = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(in(s130, "STRATA_DF_PLE") && s130.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(in(s130, "STRATA_DF_PLE") && in(s130, "STRATA_PF_GDN_DOUBLE_STAGE") && s130.size() == kSm120Base + kSm120BigExtra + 4 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "1");
         unset_sm120();
         put("STRATA_DF_PLE", "0");
         const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(!in(s_user, "STRATA_DF_PLE") && in(s_user, "STRATA_PF_GDN_DOUBLE_STAGE") && s_user.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "0");
     }
     unset_sm120();
