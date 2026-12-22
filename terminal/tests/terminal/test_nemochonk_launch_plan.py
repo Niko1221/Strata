@@ -585,6 +585,16 @@ class DraftingFlagAlias(unittest.TestCase):
         ]
         self.assertFalse(S._cards_unified(mixed, "nvidia"))
 
+    def test_trained_context_allows_1m_for_nemochonk_and_qwen4_without_rope_warning(self):
+        # PR #10736: NemoChonk and Qwen4 are trained to 1M context, not 256K rope-scaling.
+        for fam in ("nemochonk", "qwen4-35b-a3b"):
+            s = S.LaunchSettings(family=fam, context=524288)
+            self.assertEqual(S.trained_context(s), 1048576)
+            self.assertEqual(S.check_context(s), [])
+        s_legacy = S.LaunchSettings(family="qwen3.8-flash-next", context=524288)
+        self.assertIsNone(S.trained_context(s_legacy))
+        self.assertTrue(any("rope scaling" in n.next for n in S.check_context(s_legacy)))
+
 
 if __name__ == "__main__":
     unittest.main()

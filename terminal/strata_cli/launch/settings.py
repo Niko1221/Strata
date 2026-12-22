@@ -854,15 +854,39 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     return out
 
 
+def trained_context(s: LaunchSettings) -> int | None:
+    """The context the selected model was trained on: the family module's MAX_CONTEXT when it declares one
+    (NemoChonk and Qwen4 1M; Ling-3.2-Air 256K; Inkling-2-Mini's number lives in inkling_fit.MAX_CONTEXT). None for a family that declares none
+    (the Flash-Next shared table): check_context keeps its 256K rule there, the one setup extends with rope scaling."""
+    try:
+        if s.family == "nemochonk":
+            from strata_control import nemochonk_family
+            return int(nemochonk_family.MAX_CONTEXT)
+        if s.family == "qwen4-35b-a3b":
+            from strata_control import qwen4_family
+            return int(qwen4_family.MAX_CONTEXT)
+        if s.family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return int(ling32_family.MAX_CONTEXT)
+        if s.family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return int(inkling_fit.MAX_CONTEXT)
+    except Exception:                                        # noqa: BLE001 - a family module that is not there stays on the 256K rule
+        return None
+    return None
+
+
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
     if is_hy4_gguf(s):
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
-    if s.context is not None and s.context > 262144:
-        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
-                          "Setup adds rope scaling for it (experimental); answers may get less reliable."))
+    declared = trained_context(s)
+    trained = declared if declared is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+    if s.context is not None and s.context > trained:
+        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on ({context_label(trained)}).",
+                          "" if declared is not None else "Setup adds rope scaling for it (experimental); answers may get less reliable."))
     if max_fit_tokens and s.context and s.context > max_fit_tokens:
         out.append(Notice("warn", f"{context_label(s.context)} is bigger than this computer's memory comfortably holds.",
                           f"{context_label(max_fit_tokens)} is the recommended size."))
