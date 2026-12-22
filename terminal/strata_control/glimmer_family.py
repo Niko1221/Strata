@@ -269,10 +269,10 @@ DEFAULT_DFLASH = True
 
 BACKENDS = ("cuda", "hip", "sycl", "metal")
 SHIPPED_BACKENDS = {
-    "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
-    "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
+    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
-    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": False},
+    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},
 }
 _BACKEND_LABELS = {
     "cuda": "NVIDIA CUDA",
@@ -307,7 +307,7 @@ def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -
 
 def backend_shipped(backend: str | None, platform: str | None = None) -> bool:
     be = str(backend or "cuda").lower()
-    plat = platform or host_platform()
+    plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
     return bool(SHIPPED_BACKENDS.get(plat, {}).get(be, False))
 
 
@@ -490,6 +490,11 @@ def shown(folder: Path | None = None) -> bool:
             if (Path(folder) / fname).is_file():
                 return True
     return False
+
+
+def offered(folder: Path | None = None) -> bool:
+    """True when Meta Muse-Glimmer 1.5 30B is offered in the model list (released in glimmer-sources.json, override, or local files)."""
+    return shown(folder=folder)
 
 
 def sources(build: str) -> list[str]:

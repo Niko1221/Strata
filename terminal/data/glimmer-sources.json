@@ -1,6 +1,6 @@
 {
- "note": "Release gate and download sources for Meta Muse-Glimmer 1.5 30B (strata-glimmer). Official public GSQ-RCO weights live at ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF; flip released -> true when signed engine packages ship.",
- "released": false,
+ "note": "Release gate and download sources for Meta Muse-Glimmer 1.5 30B (strata-glimmer). Official public GSQ-RCO weights live at ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF.",
+ "released": true,
  "gsq_repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
  "gsq_revision": "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
  "gsq_sources": [],

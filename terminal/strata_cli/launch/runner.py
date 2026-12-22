@@ -1677,9 +1677,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+        from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
         if S.is_hy4_gguf(self.s):
             return None
+        if getattr(self.s, "family", None) == glimmer_family.FAMILY:     # Meta Muse-Glimmer 1.5 30B: its engine is strata-glimmer (shape "glimmer")
+            return glimmer_family.SHAPE
         if getattr(self.s, "family", None) == nemochonk_family.FAMILY:   # Mistral 5 NemoChonk-Nano-95B-A7B: its engine is strata-nemochonk (shape "nemochonk")
             return nemochonk_family.SHAPE
         if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)

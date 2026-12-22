@@ -122,10 +122,20 @@ def test_glimmer_images_no_double_wrap():
 def test_sources_release_gate_and_override(monkeypatch):
     monkeypatch.delenv("STRATA_GLIMMER_SHOW", raising=False)
     monkeypatch.delenv("STRATA_GLIMMER_SOURCE", raising=False)
-    assert fam.released() is False
-    assert fam.shown() is False
-    monkeypatch.setenv("STRATA_GLIMMER_SHOW", "1")
+    # Released out of the box with zero env vars!
+    assert fam.released() is True
     assert fam.shown() is True
+    assert fam.offered() is True
+    # All 4 backends ship in 0.2.38
+    assert fam.backend_shipped("cuda", "windows-x86_64") is True
+    assert fam.backend_shipped("hip", "windows-x86_64") is True
+    assert fam.backend_shipped("sycl", "windows-x86_64") is True
+    assert fam.backend_shipped("cuda", "linux-x86_64") is True
+    assert fam.backend_shipped("hip", "linux-x86_64") is True
+    assert fam.backend_shipped("sycl", "linux-x86_64") is True
+    assert fam.backend_shipped("cuda", "linux-aarch64") is True
+    assert fam.backend_shipped("metal", "macos-arm64") is True
+    assert fam.backend_shipped("metal") is True
     monkeypatch.setenv("STRATA_GLIMMER_SOURCE", "https://example.invalid/glimmer")
     assert fam.sources("GSQ-RCO-IQ2_XS") == ["https://example.invalid/glimmer/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"]
     assert fam.sources("2.5") == ["https://example.invalid/glimmer/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"]
@@ -149,7 +159,7 @@ def test_mcp_catalog_pictures_and_cli_integration(tmp_path, monkeypatch):
     from strata_control import pictures
     from strata_cli.launch import settings as LS
 
-    monkeypatch.setenv("STRATA_GLIMMER_SHOW", "1")
+    monkeypatch.delenv("STRATA_GLIMMER_SHOW", raising=False)
     assert pictures.family_of({"arch": "muse-glimmer", "exe": "component:strata-glimmer"}, None) == "glimmer"
     assert LS.max_parallel("glimmer") == 64
     assert "nvfp4" in LS.KV_MODES and "q4_1" in LS.KV_MODES and "q5_0" in LS.KV_MODES
