@@ -29,7 +29,7 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) && !defined(__AVX2__)
+#if defined(__AVX__)   // the AVX path and bf16_dequant_row's AVX2 path both need <immintrin.h> (#10712)
 #include <immintrin.h>
 #endif
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
