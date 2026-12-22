@@ -72,11 +72,11 @@ inline KqpCudaRequest kqp_cuda_resolve(const char* main_v, const char* exact_v, 
 }
 
 inline KqpCudaRequest kqp_cuda_request() {
-    static const KqpCudaRequest r = kqp_cuda_resolve(
+    // Re-read env live (never cached via static const before apply_nv_defaults() populates STRATA_KQP_CUDA/FAST).
+    return kqp_cuda_resolve(
         std::getenv("STRATA_KQP_CUDA"),
         std::getenv("STRATA_KQP_CUDA_EXACT"),
         std::getenv("STRATA_KQP_CUDA_FAST"));
-    return r;
 }
 
 /// Pure per-card capability check: discrete NVIDIA sm_86, sm_89, or sm_120 with sufficient SMs, VRAM, and opt-in SMEM.

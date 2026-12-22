@@ -1,0 +1,13 @@
+# The image needs engine/ (to compile), terminal/ (the server and the GGUF preparation tools) and the start script. Nothing generated.
+*
+!engine/
+!terminal/
+!tools/docker/gfx1103-qwen4-gguf/start.py
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+terminal/engine/
+terminal/engine-*/
+terminal/tests/
+engine/third_party/*.zip
+**/*.log

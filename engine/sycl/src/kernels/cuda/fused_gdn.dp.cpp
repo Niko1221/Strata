@@ -60,18 +60,13 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
     performance if there is no access to global memory.
     */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     const float g = sycl::native::exp(gate[head]);
     float kv = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
     red_kv[rg][col] = kv;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
     const float delta = (v[head * S + col] - g * kv_col) * beta[head];
     float o = 0.0f;
@@ -82,36 +77,20 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(
         base[r * row_stride] = s[r];
     }
     red_o[rg][col] = o;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     float oc = 0.0f, sq_part = 0.0f;
     if (rg == 0) {
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) *
              sycl::rsqrt((float)S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-    /*
-DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked
-sub_group function which may not be supported by all compilers or runtimes. You
-may need to adjust the code.
-*/
 #pragma unroll
     for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sq_part, o2);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
         const float scale = sycl::rsqrt(ss / (float)S + eps);
@@ -160,7 +139,7 @@ may need to adjust the code.
         sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
         better performance if there is no access to global memory.
         */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= sycl::rsqrt(ss + eps);
     }

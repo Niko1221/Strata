@@ -22,10 +22,12 @@ __device__ __forceinline__ int dp4a_rdna1(int a, int b, int c) {
     int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
     // An empty asm on each product keeps the back end from fusing the four products into a dot instruction (gfx1012 would
     // otherwise get one): the byte multiplies stay SDWA multiplies and the sum stays three-input adds.
+#if defined(__HIP_DEVICE_COMPILE__)
     asm("" : "+v"(p0));
     asm("" : "+v"(p1));
     asm("" : "+v"(p2));
     asm("" : "+v"(p3));
+#endif
     // unsigned adds keep the wrap-around defined
     return (int)((uint32_t)c + (uint32_t)p0 + (uint32_t)p1 + (uint32_t)p2 + (uint32_t)p3);
 }

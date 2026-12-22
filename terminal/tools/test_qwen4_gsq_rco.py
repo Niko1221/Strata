@@ -25,8 +25,8 @@ from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_
 UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M")
 UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 and 0.2.30 apps name (UD-Q4_K_M: app 0.2.31, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
-GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
-UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
+GSQ_OLD = GSQ                        # all four GSQ-RCO builds now offered on CUDA/HIP/SYCL; Q2_K_XL hardware-run by a user on CUDA (RTX 5070 Ti); no AMD run yet (was Intel Arc only in Control 0.1.78)
+UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); its Q2_K_XL stays sycl-only (Intel Arc), unlike ISTA's which is now offered on CUDA/HIP too
 UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
 KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")                # ISTA-DASLab's kquants (0.2.32), appended last; never offered while their repo is not public (test_qwen4_kquants.py)
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
@@ -56,12 +56,12 @@ def engine(version):
 
 class Rows(unittest.TestCase):
     def test_the_builds_are_appended_after_the_six_and_nothing_before_them_moved(self):
-        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ)
-        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)
+        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS + KQ + F.ABIRAY_BUILDS)
         self.assertEqual(F.UKIS_BUILDS, UKIS)
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
 
     def test_every_row_is_pinned(self):
@@ -76,7 +76,8 @@ class Rows(unittest.TestCase):
             self.assertEqual(row["remote"], name)
             self.assertIsNone(row["top1"])              # not measured: never invented
             self.assertEqual(row["split_args"], [])      # IQ1_S is read natively; the one-line switch is here
-            self.assertEqual(tuple(row["backends"]), ("sycl",) if b == "GSQ-RCO-Q2_K_XL" else ("cuda", "hip", "sycl"))
+            self.assertEqual(tuple(row["backends"]),
+                             ("cuda", "hip", "sycl", "metal") if b in ("GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S") else ("cuda", "hip", "sycl"))
             self.assertEqual(row["ple"], "Q8_0")
 
     def test_the_abliterated_rows_are_sc117s_files_with_istas_layout(self):
@@ -161,28 +162,29 @@ class Offering(unittest.TestCase):
         for version in (None, "0.1.76", "0.1.76.1", "0.2.0"):
             with engine(version):
                 kq = F.KQ_BUILDS if version in (None, "0.2.0") else ()                     # the kquants (public) need engine 0.1.81
+                ab = F.ABIRAY_BUILDS if version in (None, "0.2.0") else ()                 # Abiray Q4_K_S needs engine 0.1.81 like KQ_BUILDS
                 for be in ("cuda", "hip", None):
-                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL + UKIS_OLD + kq, (version, be))
+                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL + UKIS_OLD + kq + (F.ATOMIC_BUILDS if be != "hip" else ()) + ab, (version, be))
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", be))
 
     def test_the_released_engines_do_not_have_the_kernels_so_the_builds_are_hidden_and_the_rest_is_what_it_was(self):
         for version in ("0.1.74", "0.1.75", "0.1.75.2"):
             with engine(version):
                 for be in ("cuda", "hip"):
-                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (version, be))
+                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + (F.ATOMIC_BUILDS if be != "hip" else ()), (version, be))
                     why = F.gsq_hidden("GSQ-RCO-IQ3_XXS", be)
                     self.assertIn("needs engine 0.1.76", why)
                     self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
 
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
-        # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
-        with engine("0.1.74"):
+        # The Battlemage catalog also lists the .strata tiers after the GGUF builds.
+        with engine("0.1.74"), mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
             self.assertEqual(F.offered_builds("sycl"), UD + F.BUILDS)
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
-        with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.KQ_BUILDS + F.BUILDS)
+        with engine(None), mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.KQ_BUILDS + F.ABIRAY_BUILDS + F.BUILDS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
@@ -204,7 +206,10 @@ class Offering(unittest.TestCase):
                     for b in ABL + UKIS_OLD:
                         for be in ("cuda", "hip", "sycl"):
                             self.assertIsNone(F.gsq_hidden(b, be), (app, b, be))
-                        self.assertIn("not offered on a Mac", F.gsq_hidden(b, "metal"))
+                        if "metal" in F.GGUF_QUANTS[b]["backends"]:
+                            self.assertIsNone(F.gsq_hidden(b, "metal"), (app, b))
+                        else:
+                            self.assertIn("not offered on a Mac", F.gsq_hidden(b, "metal"), (app, b))
                     self.assertTrue(set(ABL + UKIS_OLD) <= set(F.offered_builds("cuda")), app)
 
     def test_the_0_2_28_app_does_not_get_them_the_terminal_and_the_next_app_do(self):
@@ -221,7 +226,9 @@ class Offering(unittest.TestCase):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
                     old = app.strip().startswith(("0.2.29", "0.2.30"))          # the 0.2.29 and 0.2.30 apps' tables name neither UD-Q4_K_M nor the abliterated builds (0.2.31)
-                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL + UKIS_OLD + F.KQ_BUILDS), app)    # the kquants need app 0.2.32
+                    want_q2kxl = app == "" or not app.strip().startswith("0.2.29")   # Q2_K_XL is in the tables from 0.2.30, UD-Q4_K_M and abliterated/Swift builds only from 0.2.31
+                    want_ab = app == "" or app.strip() == "0.3.0"                    # Abiray Q4_K_S is in the app tables from 0.2.37
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + tuple(b for b in GSQ_OLD if want_q2kxl or b != "GSQ-RCO-Q2_K_XL") + (() if old else ABL + UKIS_OLD + F.KQ_BUILDS) + (F.ABIRAY_BUILDS if want_ab else ()), app)    # the kquants need app 0.2.32
             with mock.patch.dict("os.environ", {}):
                 os.environ.pop("STRATA_APP_VERSION", None)
                 self.assertIsNone(F.app_too_old("gsq_rco"))
@@ -466,7 +473,7 @@ class OwnFiles(unittest.TestCase):
         def models(environ, version=None):
             with engine(version), mock.patch.dict("os.environ", environ):
                 return {s["model"] for s in model_scan.build_sets(setup) if s["family"] == F.FAMILY}
-        self.assertTrue(set(GSQ_OLD) <= models({"STRATA_APP_VERSION": "0.2.29"}))
+        self.assertTrue(set(b for b in GSQ_OLD if b != "GSQ-RCO-Q2_K_XL") <= models({"STRATA_APP_VERSION": "0.2.29"}))   # the 0.2.29 app never lists Q2_K_XL (app gate, needs 0.2.30)
         self.assertTrue(set(GSQ_OLD) <= models({}))
         for env, version in (({"STRATA_APP_VERSION": "0.2.28"}, None), ({"STRATA_APP_VERSION": "?"}, None), ({}, "0.1.75.2")):
             got = models(env, version)
@@ -479,7 +486,8 @@ class OwnFiles(unittest.TestCase):
         for be in ("cuda", "hip", "sycl"):
             self.assertLessEqual(need_gu, I.BACKEND_LISTS[be]["gu"])
             self.assertLessEqual(need_down, I.BACKEND_LISTS[be]["down"])
-        self.assertFalse(need_down <= I.BACKEND_LISTS["metal"]["down"])
+        self.assertLessEqual(need_down, I.BACKEND_LISTS["metal"]["down"])
+        self.assertFalse(need_gu <= I.BACKEND_LISTS["metal"]["gu"])
         self.assertEqual(set(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["backends"]), {"cuda", "hip", "sycl"})
 
 
@@ -587,7 +595,7 @@ class RunEnv(unittest.TestCase):
         gguf = text[text.index("def install_qwen4_gguf("):text.index("def install_qwen4(")]
         self.assertIn("run_env = qwen4_family.gguf_run_env(model)", gguf)
         self.assertIn('cfg["env"] = {**(cfg.get("env") or {}), **run_env}', gguf)
-        self.assertLess(gguf.index("run_env = qwen4_family.gguf_run_env(model)"), gguf.index("write_setup_config(cfg_path, cfg"))
+        self.assertLess(gguf.index("run_env = qwen4_family.gguf_run_env(model)"), gguf.index("write_qwen4_setup_config(a, tag, cfg"))
 
     def test_a_setup_run_again_keeps_the_persons_own_value(self):
         new = {"model_name": "qwen4-35b-a3b-gsq-rco-iq2_s", "env": {"STRATA_SPEC_COST": "1"}}

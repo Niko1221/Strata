@@ -16,7 +16,7 @@
 
 #if defined(STRATA_NAT_W11)   // the engine's arch list for the gfx11 matrix-core kernels (moe_fused_iq.cu)
 #define PP890_W11 STRATA_NAT_W11
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define PP890_W11 1
 #else
 #define PP890_W11 0

@@ -4,6 +4,7 @@
 // kernels (the decode path), batched; where a step is a recurrence in time (the GDN conv and state, the PLE conv)
 // the kernel walks the chunk's tokens in order inside one launch.
 #pragma once
+#include "strata/memory/kv_format.hpp"
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -32,6 +33,8 @@ bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_
 bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_norm, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16 = false);
+/// The tests only: STRATA_UC_SWZ's block order off (0) / on (1), -1 = the environment; returns whether the current card takes it now
+bool gr_upmix_swz(int on);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false, bool r16 = false);
@@ -259,7 +262,8 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
-               const strata::kernels::KvHostPools* stage = nullptr, int64_t ld_kv = 0);
+               const strata::kernels::KvHostPools* stage = nullptr, int64_t ld_kv = 0,
+               memory::KvFormat storage=memory::KvFormat::Fp16);
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);

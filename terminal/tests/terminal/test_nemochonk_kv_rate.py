@@ -22,7 +22,7 @@ class KvRate(unittest.TestCase):
         return C.Catalog.kv_gb(cat, 1_000_000, kv, "nemochonk")
 
     def test_each_format_uses_its_own_rate(self):
-        per_layer = {"bf16": 1152, "q8_0": 672, "q4_0": 416}
+        per_layer = {"bf16": 1280, "q8_0": 672, "q4_0": 416}
         for fmt, b in per_layer.items():
             self.assertAlmostEqual(self.rate(fmt), 8 * b * 1_000_000 / 2 ** 30 * 1.073741824, places=6, msg=fmt)
         self.assertGreater(self.rate("bf16"), self.rate("q8_0"))

@@ -69,6 +69,15 @@ inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_
         const float eff = static_cast<float>(reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * K)[static_cast<size_t>(n) * (K >> 6) + (k0 >> 6)]);
 #pragma unroll
         for (int p = 0; p < 8; ++p) o[p] = pack2h(eff * static_cast<float>(wp[2 * p]), eff * static_cast<float>(wp[2 * p + 1]));
+    } else if constexpr (CODE == C_S4R) {
+        const size_t halfK = static_cast<size_t>(K) >> 1;
+        const uint8_t* wp = W + static_cast<size_t>(n) * halfK + (k0 >> 1);
+        const float eff_half = static_cast<float>(reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * halfK)[static_cast<size_t>(n) * (K >> 6) + (k0 >> 6)]);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const uint32_t b = wp[p];
+            o[p] = pack2h(eff_half * static_cast<float>(2 * static_cast<int>(b & 15u) - 15), eff_half * static_cast<float>(2 * static_cast<int>(b >> 4) - 15));
+        }
     } else if constexpr (CODE == C_MXFP4) {
         const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1) + (k0 >> 1);
         const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
@@ -203,6 +212,7 @@ inline bool gemm_xmx(sycl::queue& q, int code, const uint8_t* W, int N, int K, c
         case C_S8K: if (M >= 96) gemm_xmx_launch<C_S8K, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_S8K, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_MXFP4: if (M >= 96) gemm_xmx_launch<C_MXFP4, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_MXFP4, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_S8R: if (M >= 96) gemm_xmx_launch<C_S8R, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_S8R, 4>(q, W, N, K, Xh, Y, M, e8p); break;
+        case C_S4R: if (M >= 96) gemm_xmx_launch<C_S4R, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_S4R, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_BF16: if (M >= 96) gemm_xmx_launch<C_BF16, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_BF16, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         default: return false;
     }

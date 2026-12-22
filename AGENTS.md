@@ -1,8 +1,13 @@
 # AGENTS.md
 
-Version 0.2.35, engine 0.1.85. The public model families are
-Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
-source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
+Version 0.2.37, engine 0.1.89. Shipped public model families include
+NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
+Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
+(Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
+Intel Arc B-Series (Windows and Linux), and Apple Silicon (Metal 4). Read
+**[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs,
+hardware limits and source-backed claims. Articles and videos should use
+**[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
 For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
 compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
@@ -13,7 +18,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.35-windows-x64-setup.exe`, `Strata-0.2.35-linux-x86_64.AppImage`, `Strata-0.2.35-macos-arm64.dmg`.
+  `Strata-0.2.37-windows-x64-setup.exe`, `Strata-0.2.37-linux-x86_64.AppImage`, `Strata-0.2.37-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
@@ -91,15 +96,40 @@ follow it whether a person or an agent writes the text. The short version:
 - Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]` or
   `[Other]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
 - Search the open and closed issues and pull requests first, and add to a thread that already covers your point.
-- Agree the scope in an issue before a large feature, a refactor or a change to a default.
-- One problem per pull request. Lead with the problem and the result, then the approach, then the validation
-  (passed, failed and not run, kept apart) and the limits.
-- A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
-- Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
-- Change a default only where you measured it faster, and show the numbers with what they were measured on.
+- Agree the scope in an issue before a large feature, a refactor, a new backend, or a change to a default. PRs touching
+  more than 15 files or 600 lines without a linked, scope-approved issue will be flagged or closed without review.
+- One problem, one engine or area per pull request (`engine/src/<family>`). Never touch unrelated engines.
+- A new feature is opt-in, and the default path stays unchanged unless approved and proven faster across multi-run ABBA
+  measurements (reporting both decode and prefill).
+- Build every backend a file touches (CUDA, HIP, SYCL, Metal) before asking for review, or keep the PR as Draft and
+  name what was not built or run on hardware.
+- Numerics and quantization changes need full Golden-36 KLD/top-1 and lossless greedy/speculative parity results.
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as
   unconfirmed static analysis.
 - A report from hardware the maintainers do not have is welcome. Follow
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## Rules for Coding Agents Opening Issues or Pull Requests
+
+If you are a coding agent preparing an issue, benchmark report, or pull request in this repository, follow every rule
+below without exception:
+
+- **Check open and closed issues and pull requests first.** Do not open duplicate issues, batch static-analysis dumps,
+  or competing pull requests for work that already exists or was declined.
+- **Read existing engine and control code before editing.** Reuse Strata's existing patterns and single-engine layout
+  (`engine/src/<family>`). Never create helper scripts, CLI tools, compatibility shims, or framework abstractions that
+  nobody asked for.
+- **Fill [.github/pull_request_template.md](.github/pull_request_template.md) verbatim and in order.** Never delete,
+  rename, or replace template headings with a custom AI summary. For sections that truly do not apply, keep the heading
+  and write `n/a — <reason>` (never bare `n/a`).
+- **Sanity-check and flag odd numbers before posting.** Compare reported speeds against the GPU's memory bandwidth and
+  check run-to-run variance. Report outliers, regressions, and decode numbers alongside prefill — never cherry-pick one
+  peak run.
+- **Never claim ABBA, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
+  and candidate commit SHAs, hardware/OS, and exact commands. Keep compilation separate from real-GPU execution, and
+  keep the PR as Draft if any touched backend or target GPU was not run.
+- **Enforce 100% cleanroom and clean git hygiene.** Zero `ggml`, `llama.cpp`, `MMQ`, copied codebooks, or `MITNC-1.0`
+  code (verify with `python tools/check_no_ggml.py --sources` and `python tools/check_no_mmq.py <binary>`). Never edit
+  unrelated engines, and never force-push or rewrite PR history after review begins.

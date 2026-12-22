@@ -9,7 +9,7 @@ body:
 
       Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
-      Write only what you saw. Do not guess at steps, errors, hardware or severity.
+      Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
 
       **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
@@ -24,6 +24,23 @@ body:
         - "[Benchmark]  (measurements and reports)"
         - "[Docs]  (documentation)"
         - "[Other]  (anything else, including setup and installation)"
+    validations:
+      required: true
+  - type: dropdown
+    id: model-family
+    attributes:
+      label: Model / Engine Family
+      description: Select the affected model family or component.
+      options:
+        - NemoChonk-Nano-95B-A7B
+        - Qwen4-35B-A3B
+        - Qwen3.8-Flash-Next
+        - Tencent Hy4-Flash
+        - Inkling 2 Mini
+        - Ling-3.2-Air
+        - Qwen3.6 / Ornith-1.5
+        - Desktop App / TUI
+        - Other
     validations:
       required: true
   - type: dropdown
@@ -56,6 +73,7 @@ body:
     id: reproduction-status
     attributes:
       label: Reproduction status
+      description: Unverified static-analysis batch dumps will be closed. If you did not observe the failure locally, select the second option and explain the exact code path.
       options:
         - Reproduced locally
         - Unconfirmed static analysis (I read code or ran a scanner; I did not see it fail)
@@ -66,7 +84,7 @@ body:
     attributes:
       label: Strata version
       description: "In the app: Settings > About. In the Terminal: `strata --version`. From source: the About tab of the web page, or `engine` in `GET /v1/status`, or the git commit."
-      placeholder: "Strata 0.2.28 · engine 0.1.74"
+      placeholder: "Strata 0.2.36 · engine 0.1.87"
     validations:
       required: true
   - type: input

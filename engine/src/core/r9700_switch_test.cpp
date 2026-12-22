@@ -29,9 +29,9 @@ int main() {
     // --- the request (main engine)
     {
         const sc::R9700Request r = sc::r9700_q4_resolve(nullptr, nullptr);
-        CHECK(r.mode == 1 && !r.explicit_req);                        // unset: exact by default, not a user request
+        CHECK(r.mode == 2 && !r.explicit_req);                        // unset: fast by default on validated R9700, not a user request
         const sc::R9700Request e = sc::r9700_q4_resolve("", "");
-        CHECK(e.mode == 1 && !e.explicit_req);                        // empty = unset
+        CHECK(e.mode == 2 && !e.explicit_req);                        // empty = unset
     }
     CHECK(sc::r9700_q4_resolve("0", nullptr).mode == 0);              // =0: off
     CHECK(sc::r9700_q4_resolve("0", nullptr).explicit_req);
@@ -58,7 +58,7 @@ int main() {
     CHECK(!sc::r9700_card_props_ok(nullptr, 0, 32 * GiB, 64));
 
     // --- what runs (main engine)
-    CHECK(effective(nullptr, nullptr, "gfx1201", 0, 32 * GiB, 64) == 1);   // unset + R9700 + strata: EXACT
+    CHECK(effective(nullptr, nullptr, "gfx1201", 0, 32 * GiB, 64) == 2);   // unset + R9700 + strata: fast default
     CHECK(effective("0", nullptr, "gfx1201", 0, 32 * GiB, 64) == 0);       // =0: stock
     CHECK(effective("1", nullptr, "gfx1201", 0, 32 * GiB, 64) == 2);       // =1: fast
     CHECK(effective("1", "1", "gfx1201", 0, 32 * GiB, 64) == 1);

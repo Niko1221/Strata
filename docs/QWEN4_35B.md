@@ -367,7 +367,12 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
-AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
+On a 32 GB Intel Arc Pro B70, Control uses `strata-q4-lite` by default for Compact, Balanced and Ultra. For new setups on Intel Arc, Control selects the main SYCL engine automatically only if the tier exceeds VRAM, **Read pictures** is off, there is enough system RAM and the package supports `strata_on_main`.
+
+To use the main SYCL engine on the B70, turn off **Read pictures**, set **Concurrent requests** to 1 and set `STRATA_QWEN4_ON_MAIN=1` before starting Control.
+On Battlemage, select DFlash2 with an explicit pack and draft vocabulary in the run config. Leave the width unset to use six positions and confidence 0.35.
+
+AMD (`hip`), Mac (`metal`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
 UI and fall back cleanly to MTP if a config requests it.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
@@ -398,18 +403,20 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
 
-## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S)
+## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S, Q2_K_XL)
 
 [ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) GSQ-RCO GGUFs of Qwen4-35B-A3B (Apache-2.0, IST Austria) are
 ordinary GGUFs that give every tensor its own type: GSQ quantizes each tensor, RCO picks the type per tensor under a size budget.  The files
 are made with GSQ ([arXiv:2604.18556](https://arxiv.org/abs/2604.18556)) and RCO ([arXiv:2605.00649](https://arxiv.org/abs/2605.00649)); the
-model card asks users to cite both.  Strata runs three of the four sizes (the fourth, Q2_K_XL, has not been checked) on NVIDIA (CUDA) and AMD (HIP) cards:
+model card asks users to cite both.  Strata offers all four sizes on NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). IQ2_S, IQ3_XXS and IQ3_S are hardware-checked on NVIDIA and AMD; Q2_K_XL has been
+hardware-run by a user on CUDA (RTX 5070 Ti, Blackwell sm_120, engine 0.1.79) - its routed types are covered by the same source files as the IQ1_S gate/up and IQ2 downs - with no AMD run yet:
 
 | File | bpw | Size | Routed gate/up types (40 layers) | Routed down types (40 layers) |
 | --- | ---: | ---: | --- | --- |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 2.75 | 13.39 GB | IQ1_S 3, IQ1_M 3, IQ2_XXS 15, IQ2_XS 9, IQ2_S 3, IQ3_S 7 | IQ2_XXS 3, IQ2_XS 10, IQ2_S 9, IQ3_XXS 2, IQ3_S 16 |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 3.25 | 15.54 GB | IQ1_M 1, IQ2_XXS 5, IQ2_XS 4, IQ2_S 9, IQ3_XXS 3, IQ3_S 18 | IQ2_XXS 1, IQ2_XS 1, IQ2_S 4, IQ3_XXS 4, IQ3_S 30 |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 3.50 | 16.61 GB | IQ1_M 1, IQ2_XXS 2, IQ2_XS 1, IQ2_S 2, IQ3_XXS 7, IQ3_S 27 | IQ2_S 1, IQ3_XXS 2, IQ3_S 37 |
+| `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf` | 3.00 | 14.46 GB | IQ1_S 1, IQ2_XXS 9, IQ2_XS 8, IQ2_S 11, IQ3_S 10, IQ3_XXS 1, Q4_K 1 | IQ3_S 24, IQ2_XXS 3, IQ2_S 6, IQ3_XXS 3, IQ1_S 1, IQ2_XS 3, Q4_K 1 |
 
 Gate and up always share a type in a layer.  The attention and shared-expert tensors are IQ4_XS / Q4_K / Q5_K / Q6_K / Q8_0, the token embedding is
 BF16.  The file's "second shard" is the n-gram table, which the model card stores once in `ngram/` (BF16 40.96 GB or Q8_0 21.76 GB); the Q8_0
@@ -519,3 +526,27 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+## 16. AtomicChat Uncensored v6 (CUDA, opt-in)
+
+Choose a build explicitly, for example `strata launch --family qwen4-35b-a3b --model AD-Uncensored-IQ3_S`.
+The first file comes from [AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/c2fc3f679f1b67e461fb304a25985f73804dfbf5).
+Strata uses its existing Unsloth word tables. IQ2_XXS, IQ2_XS and IQ3_S use IQ4_NL, IQ4_XS, Q4_K_M and Q5_K_M use Q5_1, and Q6_K and Q8_0 use Q8_0.
+The table differs from the original second file for the first five builds, so generated text can differ. The default recommendation stays the same.
+## 17. Optional four-column projection on Strix Halo (HIP, GGUF)
+
+For a `q4_lite` build with `-DSTRATA_HALO_Q4_BUILD=ON`, set `STRATA_HALO_Q4=1` and
+`STRATA_HALO_Q4_INJECT_EXACT=1` in the engine environment to try a narrower kernel during prefill.
+This second switch defaults to off, independently of `STRATA_HALO_Q4_EXACT`. Unset it or use `0` to return to the usual path.
+
+The kernel follows the three-way reduction order observed with rocBLAS `5.5.0.cd957402` on the integrated
+40-CU Radeon 8060S. Every visible device must be a Strix Halo, even in builds that also include Strix Point (gfx1150).
+The kernel only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
+1–4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
+selections keep their existing paths.
+
+Mode `1` compares all four FP32 outputs per row with the library on first use and whenever the row count or stride
+changes. Mode `2` repeats that check on every eligible call and is for diagnosis. Look for `halo_inject_check`
+in stderr. A bit mismatch disables the kernel for that GEMM instance and reruns the current projection through
+the library. A successful shape check covers only the inputs checked. Both modes leave decoding alone.
+
+For SYCL GGUF tuning, see [Qwen4-35B-A3B GGUF on Battlemage](INTEL.md#qwen4-35b-a3b-gguf-on-battlemage).

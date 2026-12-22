@@ -10,6 +10,8 @@ on:
     paths:
       - .github/workflows/check.yml
       - tools/check
+      - tools/check_no_ggml.py
+      - tools/no_ggml_allowlist.txt
       - tools/release/**
       - requirements*.txt
       - engine/CMakeLists.txt
@@ -36,6 +38,8 @@ on:
     paths:
       - .github/workflows/check.yml
       - tools/check
+      - tools/check_no_ggml.py
+      - tools/no_ggml_allowlist.txt
       - tools/release/**
       - requirements*.txt
       - engine/CMakeLists.txt
@@ -68,6 +72,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  cleanroom:
+    name: Cleanroom / check_no_ggml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: check_no_ggml --sources
+        run: python tools/check_no_ggml.py --sources
+
   linux:
     name: Linux / ${{ matrix.name }}
     runs-on: ubuntu-24.04
