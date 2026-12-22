@@ -668,7 +668,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the

@@ -5738,9 +5738,13 @@ class Service:
             # (a stand-in, a replica set) is taken at the config's word, as before.
             spawn = getattr(self.engine, "spawn", None)
             if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list):
-                flags = ("--vision", "--vision-shard") if isinstance(self.vision, Hy4FlashPictures) else ("--vision",)
-                if not any(flag in spawn[1] for flag in flags):
-                    return False
+                if isinstance(self.vision, ds_pictures.DsPictures):
+                    if not (ds_pictures.vision_wanted(spawn[1]) and any(flag in spawn[1] for flag in ("--mmproj", "--pack"))):
+                        return False
+                else:
+                    flags = ("--vision", "--vision-shard") if isinstance(self.vision, Hy4FlashPictures) else ("--vision",)
+                    if not any(flag in spawn[1] for flag in flags):
+                        return False
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
@@ -6996,7 +7000,7 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            if isinstance(self.vision, Hy4FlashPictures):
+            if isinstance(self.vision, (Hy4FlashPictures, ds_pictures.DsPictures)):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
