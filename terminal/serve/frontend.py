@@ -4120,7 +4120,7 @@ class Ling32OutputParser(OutputParser):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
                          declared_only=declared_only, deferred=deferred)
         from serve import ling32_dialect
-        self._dialect = ling32_dialect.Ling32Dialect()
+        self._dialect = ling32_dialect.Ling32Dialect(thinking=thinking)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
