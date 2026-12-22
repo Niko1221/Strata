@@ -21,6 +21,7 @@
 #include "ink_hip_blaslt.hpp"
 #include "ink_hip_hybrid.hpp"
 #include "ink_hip_r9700_state.hpp"
+#include "ink_hip_mapped_attn.hip.h"
 #include "ink_hip_strixhalo_megakernel.hip.h"
 #include "ink_hip_df2.hip.h"
 #include "strata/core/ink_kv_rule.hpp"
@@ -2650,6 +2651,33 @@ public:
 
         slots_.resize(max_slots_);
 
+        // Opt-in MappedAttention (arXiv:2612.30315 Sec. 3.3) for global decode attention (default OFF -> zero allocs!)
+        {
+            const char* ma_env = std::getenv("STRATA_INK_MAPPED_ATTN");
+            mapped_attn::Config ma_cfg{};
+            std::string ma_warn;
+            if (mapped_attn::parse_config(ma_env, ma_cfg, &ma_warn)) {
+                if (c_.head_dim == 128 && c_.n_kv == 8 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_global_visits > 0) {
+                    auto st = std::make_unique<mapped_attn::State>();
+                    std::string ma_err;
+                    if (st->init(ma_cfg, mem_info_.is_uma, max_slots_, c_.n_global_visits, c_.n_head, c_.n_kv, ma_err)) {
+                        mapped_attn_ = std::move(st);
+                        std::fprintf(stderr, "[ink-hip] MappedAttention (arXiv:2612.30315) ON: mode=%s sink=%d local=%d top_pages=%d (%d remote tok) min_ctx=%d\n",
+                                     ma_cfg.contiguous_pages ? "contiguous" : "semantic",
+                                     ma_cfg.n_sink, ma_cfg.n_local, ma_cfg.top_pages,
+                                     ma_cfg.top_pages * mapped_attn::kBlockToks * mapped_attn::kMaxBlksPerPage, ma_cfg.min_ctx);
+                    } else {
+                        std::fprintf(stderr, "[ink-hip] MappedAttention init skipped: %s\n", ma_err.c_str());
+                    }
+                } else {
+                    std::fprintf(stderr, "[ink-hip] MappedAttention skipped: unsupported geometry (head_dim=%d n_head=%d n_kv=%d n_global=%d)\n",
+                                 c_.head_dim, c_.n_head, c_.n_kv, c_.n_global_visits);
+                }
+            } else if (!ma_warn.empty()) {
+                std::fprintf(stderr, "[ink-hip] warning: %s (keeping MappedAttention OFF)\n", ma_warn.c_str());
+            }
+        }
+
         // Opt-in R9700 post-init setup (ZERO work or allocations when r9700_ == nullptr!)
         if (r9700_) {
             r9700_->pld.resize(max_slots_);
@@ -3173,6 +3201,7 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        if (mapped_attn_) mapped_attn_->reset_slot(slot);
         elastic_trim_kv_and_regrow();
     }
 
@@ -3198,6 +3227,7 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        if (mapped_attn_) mapped_attn_->reset_slot(slot);
         if (elastic_have_evicted()) {
             // experts are off the card for this conversation's K/V: it starts again, so the K/V goes back to its start size and the experts come back
             for (auto& p : glob_pools_) if (p.vmm) p.free_slot_pages(slot);
@@ -3303,6 +3333,7 @@ public:
         if (r9700_ && slot < static_cast<int>(r9700_->pld.size())) {
             r9700_->pld[slot].resize_to(keep_len);
         }
+        if (mapped_attn_) mapped_attn_->truncate_slot(slot, keep_len);
     }
 
     // Prompt checkpoint (save_prompt_checkpoint / restore_prompt_checkpoint in ink_backend.h). The serve saves after
@@ -3505,6 +3536,7 @@ public:
         sl.dspark_had_rollback = false;
         sl.tree_ema_gain = 1.25f;
         sl.tree_cool_rem = 0;
+        if (mapped_attn_) mapped_attn_->reset_slot(slot);
         return true;
     }
 
@@ -8191,7 +8223,32 @@ private:
 
         int max_batch_pos = 0;
         for (int b = 0; b < B; ++b) max_batch_pos = std::max(max_batch_pos, batch.pos[b]);
+
+        // Opt-in MappedAttention (arXiv:2612.30315): admit newly-remote 4-tok blocks BEFORE HIP Graph capture/launch!
+        bool mapped_attn_batch_active = false;
+        int mapped_attn_max_segs = 0;
+        if (mapped_attn_ && all_distinct_slots && rec_slot < 0 && !exact_rows_ && B <= 64 &&
+            max_batch_pos >= mapped_attn_->cfg.min_ctx) {
+            bool ma_grew = false;
+            std::string ma_err;
+            if (mapped_attn_->prepare_batch_admission(batch.slot_ids, batch.pos, glob_pools_, stream_, ma_grew, mapped_attn_max_segs, ma_err)) {
+                if (ma_grew) invalidate_graph();
+                mapped_attn_batch_active = (mapped_attn_max_segs > 0);
+            } else {
+                static bool ma_oom_warned = false;
+                if (!ma_oom_warned) {
+                    std::fprintf(stderr, "[ink-hip] MappedAttention fallback to dense global decode: %s\n", ma_err.c_str());
+                    ma_oom_warned = true;
+                }
+            }
+        }
+
         uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_v2() ? (r9700_attn_tier(max_batch_pos) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
+        if (mapped_attn_) {
+            kv_gen_sum ^= (mapped_attn_batch_active ? (1ULL << 56) : 0ULL) ^
+                          (mapped_attn_->gen * 0x517cc1b727220a95ULL) ^
+                          (static_cast<uint64_t>(mapped_attn_max_segs) << 44);
+        }
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
@@ -8952,8 +9009,9 @@ private:
                  (!r9700_->cfg.exact || B > 512) &&
                  (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn) &&
                  r9700_->ensure_attn_chunk(B, c_.n_head, kv_dim));
+            const bool use_mapped_global = (mapped_attn_batch_active && !is_swa && !exact_rows_);
             const bool use_r9700_gqa4_dec =
-                (!use_r9700_chunk_attn && r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
+                (!use_r9700_chunk_attn && !use_mapped_global && r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
                  c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16 &&
                  ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
                  r9700_->d_r_clip_f16.dev_ptr != nullptr &&
@@ -9714,6 +9772,11 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
+            } else if (use_mapped_global) {
+                mapped_attn_->launch_decode(
+                    kv_slot, q, gatea, rbias, sinks,
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                    kvp, aout, B, c_.rel_extent, mapped_attn_max_segs, stream_);
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
@@ -15144,6 +15207,7 @@ private:
         for (auto& p : swa_pools_) p.release();
         for (auto& p : glob_pools_) p.release();
         swa_pools_.clear(); glob_pools_.clear();
+        mapped_attn_.reset();
         free_gpu_buffer(d_sconv_k_all_); free_gpu_buffer(d_sconv_v_all_);
         free_gpu_buffer(d_sconv_attn_all_); free_gpu_buffer(d_sconv_mlp_all_);
         for (auto& b : trunk_qkvrg_) free_gpu_buffer(b);
@@ -15415,6 +15479,7 @@ private:
 
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
+    std::unique_ptr<mapped_attn::State> mapped_attn_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;

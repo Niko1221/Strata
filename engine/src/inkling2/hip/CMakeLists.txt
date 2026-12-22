@@ -97,6 +97,8 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_fp8.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_spec.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_state.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_mapped_attn_cfg.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_mapped_attn.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_strixhalo_cfg.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_strixhalo_uma.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_strixhalo_prefill.hip.h"
