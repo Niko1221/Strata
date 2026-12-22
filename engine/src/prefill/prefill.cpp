@@ -36,6 +36,7 @@
 #include "strata/prefill/switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/per_device_scratch.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
@@ -4855,19 +4856,31 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                void* stream = nullptr, bool x_f16 = false) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
+    strata::core::PerDeviceScratch<uint16_t>::Lease hc_lease;
     if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
-        if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
-                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
-            }
-            cap = w->elements;
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into a per-device reused scratch on this stream
+        int hc_dev = -1;
+        if (cudaGetDevice(&hc_dev) != cudaSuccess || hc_dev < 0) {
+            (void) cudaGetLastError();
+            err = "prefill: the STRATA_HC_REQ8 device";
+            return false;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
-        wb = scratch;
+        static strata::core::PerDeviceScratch<uint16_t> s_hc_req8;
+        hc_lease = s_hc_req8.ensure(
+            hc_dev, w->elements, w->elements,
+            [&] { (void) cudaStreamSynchronize((cudaStream_t) stream); },
+            [](uint16_t* p) { (void) cudaFree(p); },
+            [](uint16_t** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(uint16_t)) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            });
+        if (hc_lease.ptr == nullptr) {
+            err = "prefill: the STRATA_HC_REQ8 scratch";
+            return false;
+        }
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, hc_lease.ptr, (long long) w->elements, stream);
+        wb = hc_lease.ptr;
     }
     const bool ct = g_cold.begin();
     // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
