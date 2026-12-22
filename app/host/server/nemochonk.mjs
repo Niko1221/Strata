@@ -148,7 +148,8 @@ export const NEMOCHONK_RAM_RESERVE_SYSTEM_MIB = 2048;
 export const NEMOCHONK_RAM_RESERVE_WORK_FRACTION = 0.2;
 export const NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB = 5;
 export const NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB = 8;
-export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 0;
+export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 1536;
+export const NEMOCHONK_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 /** The profile the Models page opens on for this family: Full performance. */
 export const NEMOCHONK_DEFAULT_PROFILE = 'performance';
 /** The GiB of RAM the system keeps while NemoChonk runs: the person's own number first, else 2 GiB (Full performance, also when no choice was made) or 20 % of the RAM (Leave room for my work). */
@@ -159,10 +160,23 @@ export function nemochonkRamKeepGib(profile, ramGib, userGib = null) {
   const ram = Number(ramGib);
   return Math.min(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, Math.max(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, Math.ceil((Number.isFinite(ram) ? ram : 0) * NEMOCHONK_RAM_RESERVE_WORK_FRACTION)));
 }
-/** The MiB of video memory held back: only the person's own number (0 = all of the card, whichever profile). */
-export const nemochonkVramReserveMib = (profile, userMib = null) => {
+/** Display-aware MiB of video memory held back (#10666): explicit user number wins; "Leave room for my work" holds 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal); Full performance holds 0. */
+export const nemochonkVramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
   const user = Number(userMib);
-  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : NEMOCHONK_VRAM_RESERVE_WORK_MIB;
+  if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
+  if (String(profile ?? NEMOCHONK_DEFAULT_PROFILE).toLowerCase() !== 'work') return 0;
+  if (String(config?.backend ?? '').toLowerCase() === 'metal') return 0;
+  const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
+  const raw = config?.gpu;
+  const placement = Array.isArray(raw) ? raw : raw !== undefined && raw !== null ? [raw] : [0];
+  const matched = gpus.filter(g => g && placement.includes(g.index));
+  const placed = matched.length ? matched : gpus.filter(g => g && g.usable !== false);
+  const headless = placed.length > 0 && placed.every(g => g?.drives_display === false);
+  const shared = placed.length > 0 && placed.some(g => g?.uma === true || g?.unified === true || Number(g?.unified_gb) > 0);
+  if (headless || shared) return 0;
+  const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const minVram = mem.length ? Math.min(...mem) : null;
+  return minVram !== null && minVram > 16 ? NEMOCHONK_VRAM_RESERVE_WORK_LARGE_MIB : NEMOCHONK_VRAM_RESERVE_WORK_MIB;
 };
 /** Does the person's own RAM choice stand in this config (a --ram-keep-gib or STRATA_RAM_KEEP_GIB of theirs): then the profile adds nothing. */
 export const nemochonkOwnRamKeep = config => (Array.isArray(config?.args) && config.args.map(String).includes('--ram-keep-gib')) || !!config?.env?.STRATA_RAM_KEEP_GIB;

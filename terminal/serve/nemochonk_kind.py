@@ -401,15 +401,24 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
-    if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
+    work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
+    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
-        lead = nemochonk_family.vram_cap_gib(lead_gib, reserve_mib, hold)
+        eff_reserve = reserve_mib if reserve_mib is not None else (
+            nemochonk_family.vram_reserve_mib(profile, lead_gib) if work_vram and lead_gib else None
+        )
+        lead = nemochonk_family.vram_cap_gib(lead_gib, eff_reserve, hold)
         if lead:
+            # #10660: --vram-gib already reflects the VRAM reserve; strip --vram-reserve-mib so ncx does not subtract it twice.
+            args = _drop(args, "--vram-reserve-mib")
             args = [*args, "--vram-gib", f"{lead:g}"]
             if len(cards) > 1 and "--vram-gib1" not in args:
                 sec_gib = _card_gib(cards[1], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[1], amd)
-                second = nemochonk_family.vram_cap_gib(sec_gib, reserve_mib)
+                sec_reserve = reserve_mib if reserve_mib is not None else (
+                    nemochonk_family.vram_reserve_mib(profile, sec_gib) if work_vram and sec_gib else None
+                )
+                second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
     return args

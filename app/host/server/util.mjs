@@ -123,19 +123,27 @@ export class EventHub {
     });
     res.write(': connected\n\n');
     this.#clients.add(res);
-    const ping = setInterval(() => { if (!res.writableNeedDrain) res.write(': ping\n\n'); }, 15000);
-    ping.unref?.();
-    res.on('close', () => {
+    const cleanup = () => {
       clearInterval(ping);
       this.#clients.delete(res);
-    });
+    };
+    const ping = setInterval(() => {
+      if (res.destroyed || res.writableEnded) { cleanup(); return; }
+      if (!res.writableNeedDrain) {
+        try { res.write(': ping\n\n'); } catch { cleanup(); }
+      }
+    }, 15000);
+    ping.unref?.();
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
   send(event, payload) {
     if (!this.#clients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of this.#clients) {
+    for (const res of [...this.#clients]) {
       try {
+        if (res.destroyed || res.writableEnded) { this.#clients.delete(res); continue; }
         if (res.writableNeedDrain && REPLACEABLE.has(event)) continue;
         if (res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
         res.write(frame);

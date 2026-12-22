@@ -3626,10 +3626,10 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
 RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
 RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
-#: The VIDEO memory "Leave room for my work" keeps free: none (owner rule, 2026-12-17 06:40: the choice is RAM only, on every route; 0.2.28 to 0.2.33 sent 2048, as strata-q4-lite's `--vram-reserve`, which the
-#: main `strata` refuses as an unknown argument).  "Full performance" passes nothing either (the engine's own default); only the person's own "GPU memory for other apps" number is passed, as `--vram-reserve-mib`.
+#: The VIDEO memory "Leave room for my work" keeps free on a display GPU (`<= 16 GB`; 1024 MiB above 16 GB,
+#: 0 on headless / UMA / Metal, #10666 / #10791). Passed via the main `strata` engine's `--vram-reserve-mib`.
 #: server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
-VRAM_RESERVE_WORK_MIB = 0
+VRAM_RESERVE_WORK_MIB = 1536
 RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
