@@ -272,14 +272,12 @@ struct NcxCpuExpertPool::Impl {
             alignas(64) float h[UMAX][P1_BLK];
             if (M == 1) {
                 const int j = mj[0];
-                if (is_gguf_iq_code(j0.c1)) rows_dot_scalar(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
-                else if (use_q) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
                 for (int m = 0; m < M; ++m) outs[m] = h[m];
-                if (is_gguf_iq_code(j0.c1)) rows_dot_m_scalar(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
-                else dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+                dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
             }
             for (int m = 0; m < M; ++m) {
                 float* hm = h[m];
@@ -297,9 +295,7 @@ struct NcxCpuExpertPool::Impl {
         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
         if (M == 1) {
             const int j = mj[0];
-            if (is_gguf_iq_code(j0.c2))
-                rows_dot_scalar(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
-            else if (use_q)
+            if (use_q && !is_gguf_iq_code(j0.c2))
                 qdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
             else
@@ -309,8 +305,7 @@ struct NcxCpuExpertPool::Impl {
         const float* xs[UMAX];
         float* outs[UMAX];
         for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
-        if (is_gguf_iq_code(j0.c2)) rows_dot_m_scalar(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
-        else dotm(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        dotm(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
     }
 
     void do_item(int it) {

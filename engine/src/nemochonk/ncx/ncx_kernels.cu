@@ -67,6 +67,7 @@ __device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
 template <typename OutT> __device__ __forceinline__ OutT cvt_out(float v);
 template <> __device__ __forceinline__ float cvt_out<float>(float v) { return v; }
 template <> __device__ __forceinline__ __nv_bfloat16 cvt_out<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
+template <> __device__ __forceinline__ __half cvt_out<__half>(float v) { return __float2half_rn(v); }
 
 // one block (128 threads) per matrix row; W = decode(code) [ -> FWHT128 along the columns ]
 template <typename OutT>
@@ -241,10 +242,14 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
     for (int k = 0; k < 8; ++k) dst[k] = cvt_out<OutT>(v[k]);
 }
 
+#include "ncx_iq_repack.cuh"
+#include "ncx_iq_trunk.cuh"
+
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                         __nv_bfloat16* out, cudaStream_t st) {
     if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
         const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+        if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__nv_bfloat16>(code, src, n_sb, out, st); return; }
         k_decode_iq_mat<__nv_bfloat16><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
         return;
     }
@@ -254,10 +259,19 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
                        float* out, cudaStream_t st) {
     if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
         const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+        if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<float>(code, src, n_sb, out, st); return; }
         k_decode_iq_mat<float><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
         return;
     }
     k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
+}
+void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
+    const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+    if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }
+    k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+}
+bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
+    return launch_repack_iq_to_r4_impl(src_code, src, dst, total_blocks, st);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -644,7 +658,9 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 
-// Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 routed expert kernels (W1 [4096,768] + W2 [768,4096])
+#include "ncx_iq_experts.cuh"
+
+// Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
@@ -730,6 +746,11 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
     if (g_gguf_iq_experts) {
+        static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+        if (!iq_fp32 && sc.aq != nullptr) {
+            iqexp::launch_iq_experts(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, st);
+            return;
+        }
         if (g_expert_mode != 2) {
             k_expert_iq_w1<<<dim3(4096 / 16, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, sc.h);
         }
@@ -1154,6 +1175,7 @@ void dm_init_slots(cudaStream_t second_st) {
         cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
     }
     sm86q::g_dm_stream1 = second_st;
+    iqtrunk::ensure_slots(second_st);
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
 #endif
@@ -1990,12 +2012,28 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
 
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                          bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+    static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+        iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
+        return;
+    }
     k_gemv_iq<__nv_bfloat16><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, act ? 1 : 0, cs, y);
 }
 
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                         float* y, cudaStream_t st) {
+    static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+        iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
+        return;
+    }
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
+}
+
+void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                       const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
 
 __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
