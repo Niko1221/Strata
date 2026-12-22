@@ -24,7 +24,7 @@
 
 namespace strata::nemochonk {
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIP__)
 __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float scale) {
     const int row = blockIdx.x;
     float* r = scores + (int64_t)row * N;
@@ -417,7 +417,7 @@ public:
                              d_qh + hoff, CUDA_R_32F, hd, &beta,
                              d_scores, CUDA_R_32F, N,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIP__)
                 k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
 #else
                 std::vector<float> h_sc((size_t)N * N);
