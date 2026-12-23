@@ -863,6 +863,38 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     return {};
 }
 
+/// MiniCPM5-15B-A2.5B's guard: the metadata keys its geometry and loader will read.  The architecture is recognised
+/// here before an engine path exists, so a MiniCPM5 file is refused by name instead of as an unknown model.
+inline std::string check_architecture_minicpm5(const GgufFile& g) {
+    static const char* const nums[] = {
+        "minicpm5_moe.block_count", "minicpm5_moe.embedding_length",
+        "minicpm5_moe.attention.head_count", "minicpm5_moe.attention.head_count_kv",
+        "minicpm5_moe.attention.key_length", "minicpm5_moe.attention.value_length",
+        "minicpm5_moe.rope.dimension_count", "minicpm5_moe.expert_count",
+        "minicpm5_moe.expert_used_count", "minicpm5_moe.expert_feed_forward_length",
+        "minicpm5_moe.feed_forward_length",
+        "minicpm5_moe.leading_dense_block_count", "minicpm5_moe.expert_shared_count",
+        "minicpm5_moe.expert_gating_func",
+        "minicpm5_moe.expert_weights_norm", "minicpm5_moe.expert_weights_scale",
+    };
+    for (const char* k : nums) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    const int64_t block_count = (int64_t) g.get("minicpm5_moe.block_count")->u;
+    const int64_t heads = (int64_t) g.get("minicpm5_moe.attention.head_count")->u;
+    const int64_t heads_kv = (int64_t) g.get("minicpm5_moe.attention.head_count_kv")->u;
+    const int64_t used = (int64_t) g.get("minicpm5_moe.expert_used_count")->u;
+    const int64_t experts = (int64_t) g.get("minicpm5_moe.expert_count")->u;
+    const int64_t dense = (int64_t) g.get("minicpm5_moe.leading_dense_block_count")->u;
+    if (block_count <= 0) return "minicpm5_moe.block_count must be positive";
+    if (heads <= 0 || heads_kv <= 0 || heads % heads_kv) return "minicpm5_moe.attention head counts are not usable";
+    if (experts <= 0 || used <= 0 || used > experts) return "minicpm5_moe.expert counts are not usable";
+    if (dense < 0 || dense > block_count) return "minicpm5_moe.leading_dense_block_count is out of range";
+    return {};
+}
+
 /// Require the metadata keys used to construct the hy4-flash geometry.
 inline std::string check_architecture_hy4_flash(const GgufFile& g) {
     static const char* const nums[] = {
@@ -1165,6 +1197,7 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MiniCPM5Moe) return check_architecture_minicpm5(f);
     if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);

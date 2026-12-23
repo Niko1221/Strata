@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.16)
+project(strata_minicpm5 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+option(MC5_ENABLE_HIP "Build strata-minicpm5 with AMD HIP (gfx1200) backend" OFF)
+
+enable_testing()
+
+set(STRUST_ENGINE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+
+if(MC5_ENABLE_HIP)
+    enable_language(HIP)
+    if(NOT CMAKE_HIP_ARCHITECTURES)
+        set(CMAKE_HIP_ARCHITECTURES "gfx1200")
+    endif()
+    add_compile_definitions(MC5_ENABLE_HIP=1)
+    set_source_files_properties(mc5_hip.cu PROPERTIES LANGUAGE HIP)
+    find_package(hip REQUIRED)
+    find_package(hipblas REQUIRED)
+    find_package(hipblaslt REQUIRED)
+    set(MC5_HIP_LIBS hip::host roc::hipblas roc::hipblaslt)
+else()
+    set_source_files_properties(mc5_hip.cu PROPERTIES LANGUAGE CXX)
+    set(MC5_HIP_LIBS "")
+endif()
+
+add_library(mc5_backend STATIC mc5_hip.cu)
+target_include_directories(mc5_backend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${STRUST_ENGINE_INCLUDE})
+if(MC5_ENABLE_HIP)
+    target_include_directories(mc5_backend PRIVATE /opt/rocm/include)
+    target_link_libraries(mc5_backend PUBLIC hip::host roc::hipblas roc::hipblaslt)
+else()
+    set_source_files_properties(mc5_hip.cu PROPERTIES COMPILE_FLAGS "-x c++")
+endif()
+
+add_executable(strata-minicpm5 mc5_main.cpp)
+target_include_directories(strata-minicpm5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRUST_ENGINE_INCLUDE})
+target_link_libraries(strata-minicpm5 PRIVATE mc5_backend pthread)
+
+add_executable(minicpm5_unit_test mc5_unit_test.cpp)
+target_include_directories(minicpm5_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRUST_ENGINE_INCLUDE})
+target_link_libraries(minicpm5_unit_test PRIVATE mc5_backend pthread)
+add_test(NAME minicpm5_unit_test COMMAND minicpm5_unit_test)

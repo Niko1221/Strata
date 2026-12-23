@@ -5,13 +5,13 @@
 //
 //   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys.  For qwen4exp the keys a file does not
 //     carry keep Flash-Next's values (the struct defaults, which every published qwen4exp file matches); for
-//     qwen35moe every key is required (check_architecture_qwen35moe).
+//     qwen35moe and minicpm5_moe every key is required (their architecture guards).
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
 //     are built for (the expert count and top-k are run-time values and are not compared).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
-//     size; and, for a family whose table is complete (qwen35moe), no blk.* tensor the table does not name.
+//     size; and, for a family whose table is complete (qwen35moe and minicpm5_moe), no blk.* tensor the table does not name.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -77,13 +77,36 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         if (!per_err.empty()) { err = per_err; return false; }
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+    } else if (family == strata::ModelFamily::MiniCPM5Moe) {
+        // MiniCPM5 has no GDN layers and no hyper-connections: all layers are gated attention, layer 0 has a dense
+        // FFN, the later layers the 160-expert MoE.  This is the geometry a future engine path reads; no engine path
+        // exists yet, and check_engine_architecture refuses the family by name.
+        num("rope.dimension_count", g.n_rot);
+        int64_t dense = 0;
+        num("leading_dense_block_count", dense);
+        g.n_dense_layers = dense;
+        num("feed_forward_length", g.n_ff_dense);
+        num("expert_shared_count", g.n_expert_shared);
+        num("expert_gating_func", g.expert_gating_func);
+        if (const strata::MetaValue* v = meta.get(p + "expert_weights_norm"))
+            if (v->is_num()) g.expert_weights_norm = v->num() != 0.0;
+        if (const strata::MetaValue* v = meta.get(p + "expert_weights_scale"))
+            if (v->is_num()) g.expert_weights_scale = v->num();
+        g.qsa_interval = 1;                 // every layer is full attention (n_gdn_layers() becomes 0)
+        g.hc = g.hc_lr = 0;
+        g.idx_q_heads = g.idx_key_dim = 0;
+        g.n_mtp_layers = 0;
+        g.n_ff_shexp = g.n_ff * g.n_expert_shared;   // llama.cpp: n_ff_exp * n_expert_shared
+        g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_value_dim = g.ssm_conv_channels = 0;
+        g.n_layers = block_count;
     } else {
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
-    g.n_layers = block_count - g.n_mtp_layers;
+    if (family != strata::ModelFamily::MiniCPM5Moe)
+        g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
@@ -94,6 +117,17 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
+    if (g.family == strata::ModelFamily::MiniCPM5Moe) {
+        if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
+            top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.n_expert_shared <= 0 || g.n_ff_shexp <= 0 ||
+            g.n_ff_dense <= 0 ||
+            g.n_rot <= 0 || g.n_rot > g.head_dim ||
+            g.n_dense_layers < 0 || g.n_dense_layers > g.n_layers || g.qsa_interval != 1)
+            return bad("a geometry key is zero or out of range");
+        if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
+        if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
+        return true;
+    }
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
         top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
         g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
@@ -179,6 +213,33 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
     auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
+    if (g.family == strata::ModelFamily::MiniCPM5Moe) {
+        const int64_t H = g.n_head, HKV = g.n_head_kv, HD = g.head_dim;
+        add("attn_norm.weight", {N});
+        add("ffn_norm.weight", {N});
+        add("attn_q.weight", {N, H * HD});
+        add("attn_k.weight", {N, HKV * HD});
+        add("attn_v.weight", {N, HKV * HD});
+        add("attn_output.weight", {H * HD, N});
+        add("attn_gate.weight", {N, H * HD});
+        if (layer < g.n_dense_layers) {
+            // the leading dense FFN blocks (MiniCPM5 layer 0)
+            add("ffn_gate.weight", {N, g.n_ff_dense});
+            add("ffn_up.weight", {N, g.n_ff_dense});
+            add("ffn_down.weight", {g.n_ff_dense, N});
+        } else {
+            // the routed experts and their shared expert; this family has no separate shared-expert input gate
+            add("ffn_gate_inp.weight", {N, NE});
+            add("exp_probs_b.bias", {NE});
+            add("ffn_gate_exps.weight", {N, FF, NE});
+            add("ffn_up_exps.weight", {N, FF, NE});
+            add("ffn_down_exps.weight", {FF, N, NE});
+            add("ffn_gate_shexp.weight", {N, FS});
+            add("ffn_up_shexp.weight", {N, FS});
+            add("ffn_down_shexp.weight", {FS, N});
+        }
+        return t;
+    }
     // MoE, every layer (the MTP block's too)
     add("ffn_gate_inp.weight", {N, NE});
     add("ffn_gate_inp_shexp.weight", {N});
@@ -265,7 +326,9 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 }
 
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
-inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
+inline bool layout_table_complete(const ModelGeometry& g) {
+    return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::MiniCPM5Moe;
+}
 
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,
