@@ -13,6 +13,7 @@ tests see the same thing. Nothing here prints or reads the keyboard. The steps r
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1359,28 +1360,26 @@ def launch_name_of(s, catalog=None) -> str:
         return S.slug(fixed)
     custom = getattr(s, "custom_id", None)
     context = S.context_label(s.context).lower()
-    name = S.slug(f"{custom or s.model or 'model'}-{context}")
-    if custom or not catalog or not s.family or not s.model:
-        return name
+    stem = custom or s.model or "model"
+    legacy = S.slug(f"{stem}-{context}")
+    if not s.family or not s.model:
+        return legacy
+    model = custom_alias(s) if custom else (catalog or Catalog()).model_name_of(s.family, s.model)
+    if not model:
+        return legacy
 
-    folder = launch_dir(create=False)
-    qualified = S.slug(f"{s.family}-{name}")
+    # Only the original owner may inherit an unqualified launch and its saved settings.
+    try:
+        saved = read_config(launch_dir(create=False) / f"{legacy}.json")
+    except (OSError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("model_name") == model:
+        return legacy
 
-    def owner(key):
-        try:
-            saved = read_config(folder / f"{key}.json")
-        except (OSError, ValueError):
-            return None
-        return saved.get("model_name") if isinstance(saved, dict) else None
-
-    # Keep using the separate launch even if the original file was later removed.
-    existing = owner(name)
-    separate = owner(qualified)
-    if existing or separate:
-        wanted = catalog.model_name_of(s.family, s.model)
-        if wanted and (separate == wanted or (existing and existing != wanted)):
-            return qualified
-    return name
+    identity = f"{s.family}/{custom}" if custom else model
+    digest = hashlib.blake2b(identity.encode(), digest_size=3).hexdigest()
+    suffix = f"-{context}-{digest}"
+    return S.slug(stem)[:48 - len(suffix)].rstrip("-_") + suffix
 
 
 def saved_launch_word(name: str) -> str | None:
@@ -3595,7 +3594,6 @@ class Runner:
 
     def choices(self) -> dict:
         """The choices that make one server different from another (not the bookkeeping, and the key only as a fingerprint)."""
-        import hashlib
         d = {k: v for k, v in self.s.to_dict(with_key=False).items() if k not in self.CHOICE_SKIP}
         d["key"] = hashlib.sha256(("none" if self.s.no_key and not self.s.api_key else self.s.api_key or "").encode("utf-8")).hexdigest()[:16]
         return json.loads(json.dumps(d, sort_keys=True))
