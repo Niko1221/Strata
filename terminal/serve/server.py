@@ -191,6 +191,13 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
+from serve.server_parts.opencc_filter import (  # opt-in Simplified<->Traditional streaming filter
+    OPENCC_PRESETS,
+    OpenCCError,
+    OpenCCStreamFilter,
+    ToolArgDisplayFilter,
+    open_converter,
+)
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
     ByteTokenizer,
     ClientGone,
@@ -5520,6 +5527,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
+        self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
@@ -7694,6 +7702,36 @@ class Service:
                 return r
         return None
 
+    def _run_opencc(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+                    declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
+        """Stream _run() through OpenCCStreamFilter when self.opencc is configured (skipped for raw /v1/completions).
+        Flushes buffered text before switching between reasoning and content, before any non-text event (tool calls,
+        done, ping), and at stream end so nothing is dropped, reordered, or leaked across event kinds."""
+        if self.opencc is None or raw:
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                 **({"raw": True} if raw else {}))
+            return
+        filt = OpenCCStreamFilter(self.opencc)
+        last_kind = None
+        for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            if kind == "event" and payload.kind in ("reasoning", "content") and payload.text:
+                if last_kind is not None and payload.kind != last_kind:
+                    tail = filt.flush()
+                    if tail:
+                        yield "event", Event(last_kind, tail)
+                last_kind = payload.kind
+                out = filt.feed(payload.text)
+                if out:
+                    yield "event", Event(payload.kind, out)
+                continue
+            tail = filt.flush()
+            if tail:
+                yield "event", Event(last_kind or "content", tail)
+            yield kind, payload
+        tail = filt.flush()
+        if tail:
+            yield "event", Event(last_kind or "content", tail)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -7712,8 +7750,8 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             reasoning, content, calls = [], [], []
-            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                  **({"raw": True} if raw else {})):
+            for item in self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                         **({"raw": True} if raw else {})):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
                     (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
@@ -7806,6 +7844,8 @@ class Service:
                                  thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if self.opencc is not None and not raw:
+            parser.display_filter = ToolArgDisplayFilter(self.opencc)
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -8363,6 +8403,8 @@ class Service:
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")
+                                    if self.opencc is not None and not raw:
+                                        parser.display_filter = ToolArgDisplayFilter(self.opencc)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -11782,6 +11824,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
+    ap.add_argument("--opencc", default=None, metavar="CONFIG",
+                    help="opt-in Simplified<->Traditional Chinese streaming output filter via OpenCC: a preset name "
+                         "(s2tw, s2twp, s2t, s2hk, tw2s, ...) or a path to a .json config; also \"opencc\" in the "
+                         "run config, $STRATA_OPENCC, or serve/server_parts/opencc.txt; empty or \"off\" = disabled")
     ap.add_argument("--no-api-key", action="store_true",
                     help="serve on the network without an API key (anyone who can reach the port can use the model; "
                          "also \"api_key\": \"none\" in the config). Warns once, never refuses")
@@ -12120,6 +12166,25 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
+    # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
+    cfg_opencc = cfg.get("opencc")
+    opencc_spec = (
+        (a.opencc if a.opencc is not None else None)
+        or (str(cfg_opencc) if isinstance(cfg_opencc, str) and cfg_opencc.strip() else None)
+        or os.environ.get("STRATA_OPENCC", "")
+        or ""
+    ).strip()
+    if not opencc_spec and cfg_opencc is not False:
+        try:
+            opencc_spec = (ROOT / "serve/server_parts/opencc.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    if opencc_spec and opencc_spec.lower() not in ("off", "none", "false", "0"):
+        try:
+            svc.opencc = open_converter(opencc_spec)
+            print(f"[strata] OpenCC output filter · {opencc_spec}", flush=True)
+        except OpenCCError as exc:
+            print(f"[strata] OpenCC output filter disabled: {exc}", flush=True)
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)

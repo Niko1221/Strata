@@ -2625,6 +2625,10 @@ class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
+    # Optional tool-argument display-field filter (serve.server_parts.opencc_filter.ToolArgDisplayFilter).
+    # Set by the server when OpenCC is active; None (default) leaves every tool call byte-for-byte untouched.
+    display_filter = None
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
         self.state = "reasoning" if thinking else "content"
@@ -3122,7 +3126,7 @@ class OutputParser:
         out = []
         for raw, call in self.pending:
             if call is not None and deliver:
-                out.append(Event("tool_call", call=call))
+                out.append(self._emit_call(call))
                 self.rescued += 1
             elif call is None or not deliver:
                 if call is not None:
@@ -3150,6 +3154,8 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self._sstream = None         # OpenCC stream filter for the current display-field string value (None when inactive)
+        self._sstream_prefix = ""    # leading characters buffered briefly to detect path/URL values before streaming conversion
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -3315,6 +3321,8 @@ class OutputParser:
                         declared = self.sdeclared.get(pname) if pname else None
                         v = coerce_value(inline, declared) if pname else _SKIP
                         if v is not _SKIP and declared == "string":
+                            if self.display_filter is not None:
+                                v = self.display_filter.convert_value(pname, v)
                             args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ":"
                                  + json.dumps(v, ensure_ascii=False))
                             self.sfirst = False
@@ -3329,6 +3337,10 @@ class OutputParser:
                         args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
+                        self._sstream = (self.display_filter.new_stream()
+                                         if self.display_filter is not None and self.display_filter.is_display_field(pname)
+                                         else None)
+                        self._sstream_prefix = ""
                     else:
                         self.ss = "raw"
                 elif stripped.startswith("</function>"):
@@ -3357,7 +3369,11 @@ class OutputParser:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
-                    args(json.dumps(value, ensure_ascii=False)[1:-1] + '"')
+                    if self._sstream is not None:
+                        piece = self._stream_display_finish(value)
+                    else:
+                        piece = value
+                    args(json.dumps(piece, ensure_ascii=False)[1:-1] + '"')
                     self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
@@ -3378,7 +3394,11 @@ class OutputParser:
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
-                    args(json.dumps(rest[:safe], ensure_ascii=False)[1:-1])
+                    chunk = rest[:safe]
+                    if self._sstream is not None:
+                        chunk = self._stream_display_feed(chunk)
+                    if chunk:
+                        args(json.dumps(chunk, ensure_ascii=False)[1:-1])
                     self.sp += safe
                 return out
             elif self.ss == "raw":
@@ -3412,6 +3432,10 @@ class OutputParser:
             return out
         tail = ""
         if self.ss == "str":
+            if self._sstream is not None:
+                flushed = self._stream_display_finish("")
+                if flushed:
+                    tail += json.dumps(flushed, ensure_ascii=False)[1:-1]
             tail += '"'
         elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
             self.sheld.pop(self.sraw_pname, None)
@@ -3423,6 +3447,8 @@ class OutputParser:
         # streamed to the client is the call the final event carries
         held = repair_arguments(held, self.schemas.get(self.scall.name))
         for k, v in held.items():               # #5493: the non-string parameters, each once, the later write
+            if self.display_filter is not None:
+                v = self.display_filter.convert_value(k, v)
             tail += ("" if self.sfirst else ",") + json.dumps(k) + ":" + json.dumps(v, ensure_ascii=False)
             self.sfirst = False
         self.sheld = {}
@@ -3978,7 +4004,7 @@ class OutputParser:
                     self.unread += 1
                     out.append(Event("content", self._track(lead_nl + opener + self.buf[:i + len(CALL_END)])))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[i + len(CALL_END):]
                 self.state, self.lead = "content", call is not None
             elif self.state == "invoke":
@@ -4009,7 +4035,7 @@ class OutputParser:
                 if call is None:
                     out.append(Event("content", self._track(opener + raw + (CALL_END if drop else ""))))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[m.end() + drop:]
                 self.state, self.lead = "content", call is not None
             else:
@@ -4117,7 +4143,7 @@ class OutputParser:
                     if "no readable parameter" in str(e):
                         call = None             # #6032 R5: never run with no arguments (it stays announced, unfinished)
                 if call is not None:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
             elif self.ss == "function_done":
                 out.append(Event("content", self._track(self._call_open + self.buf)))
             self._call_open = CALL_START
@@ -4141,6 +4167,43 @@ class OutputParser:
             if self.state == "rcall":
                 self.state, self.rkind, self.rfc = "reasoning", "", False
         return out
+
+    def _stream_display_feed(self, chunk: str) -> str:
+        """Feed a streamed display-field string chunk through self._sstream, skipping conversion if the value starts
+        like a path or URL (matching ToolArgDisplayFilter._looks_like_path)."""
+        from serve.server_parts.opencc_filter import _looks_like_path
+        if self._sstream_prefix is not None:
+            buf = self._sstream_prefix + chunk
+            # Wait up to 8 ASCII chars to recognize scheme prefixes like `https://` or drive paths like `C:\`.
+            if len(buf) < 8 and buf.isascii() and not _looks_like_path(buf) and " " not in buf:
+                self._sstream_prefix = buf
+                return ""
+            self._sstream_prefix = None
+            if _looks_like_path(buf):
+                self._sstream = None
+                return buf
+            return self._sstream.feed(buf)
+        return self._sstream.feed(chunk)
+
+    def _stream_display_finish(self, tail: str) -> str:
+        """Finish a streamed display-field string value, flushing self._sstream and resetting stream state."""
+        from serve.server_parts.opencc_filter import _looks_like_path
+        filt = self._sstream
+        prefix = self._sstream_prefix
+        self._sstream = None
+        self._sstream_prefix = None
+        if prefix is not None:
+            whole = prefix + tail
+            if _looks_like_path(whole):
+                return whole
+            return filt.feed(whole) + filt.flush()
+        return filt.feed(tail) + filt.flush()
+
+    def _emit_call(self, call: ToolCall) -> Event:
+        """Emit a tool_call event, converting display-field arguments when display_filter is active."""
+        if self.display_filter is not None and call is not None and isinstance(call.arguments, dict):
+            call.arguments = self.display_filter.convert_obj(call.arguments)
+        return Event("tool_call", call=call)
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
@@ -4170,7 +4233,7 @@ class OutputParser:
                 self.missing_required.append({"name": call.name, "missing": missing})
         self._reset_scan()
         self.state, self.lead = "content", True
-        return [Event("tool_call", call=call)]
+        return [self._emit_call(call)]
 
 
 class JsonOutputParser(OutputParser):
@@ -4292,7 +4355,7 @@ class NemochonkOutputParser(JsonOutputParser):
                         if missing:
                             self.missing_required.append({"name": call.name, "missing": missing})
                     self.state, self.lead = "content", True
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 else:
                     out.extend(super().feed(nemochonk_dialect.call_text(raw_name, raw_json)))
             elif kind == "call_abort":
