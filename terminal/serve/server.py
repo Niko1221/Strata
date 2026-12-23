@@ -7447,10 +7447,11 @@ class Service:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
                 sampling = {**(sampling or {}), "loop_passes": 1}
+        want_raw_ids = (sampling or {}).get("return_token_ids") is True
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
-        think_budget = thinking or self.inkling
+        think_budget = (thinking or self.inkling) and not want_raw_ids
         budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
         room_cap = INKLING_ROOM_MIN_CAP if self.inkling else ANSWER_ROOM_MIN_CAP     # Inkling: whatever max_tokens, the answer keeps its share
         if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
@@ -7505,7 +7506,7 @@ class Service:
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
+        hold = ToolMarkupHold(bool(not want_raw_ids and self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -7780,7 +7781,7 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if (not want_raw_ids and self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -7903,7 +7904,7 @@ class Service:
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
-                        if (self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
+                        if (not want_raw_ids and self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
                                 and not repeated and not looped and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and max_new - n > 8):
                             # #6612 / #6620: the reply ended (its stop token) with no text and no call: the model wrote its hidden thinking and
@@ -7934,7 +7935,7 @@ class Service:
                             prompt = prompt + seg
                             finish = "length"
                             continue
-                        if (ban_ids and thinking and finish == "stop" and not was_banned_step
+                        if (not want_raw_ids and ban_ids and thinking and finish == "stop" and not was_banned_step
                                 and think_eos_retries < 16 and not answered and not wrap and not opens
                                 and not repeated and not looped and parser.state == "reasoning"
                                 and not getattr(parser, "pending", None)
@@ -7951,7 +7952,7 @@ class Service:
                             prompt = prompt + seg
                             finish = "length"
                             continue
-                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
+                        if (not want_raw_ids and self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()
@@ -8255,8 +8256,12 @@ class Service:
                                 self.status.pop("tool", None)
         except QueueCancelled:
             finish = "cancel"
-            yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
-                           "reasoning_tokens": 0, "reasoning_recoveries": 0}
+            cancelled_done = {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
+                              "reasoning_tokens": 0, "reasoning_recoveries": 0}
+            if want_raw_ids:
+                cancelled_done["prompt_token_ids"] = list(ids)
+                cancelled_done["token_ids"] = []
+            yield "done", cancelled_done
             return
         except QueueWaitExpired:
             finish = "timeout"
@@ -8339,6 +8344,9 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if want_raw_ids:
+            done["prompt_token_ids"] = list(ids)
+            done["token_ids"] = list(raw_ids)
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -8534,9 +8542,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         opened = True
         return (chunk({"role": "assistant", "content": ""}),)
 
-    lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
+    want_ids = req.get("return_token_ids") is True
+    lp = LogprobEntries(svc, allowed_ids(req), cancel, include_stop=want_ids) if top_logprobs(req) is not None else None
+    raw_lps = []
+
+    def drain_raw_lp():
+        if want_ids and lp is not None:
+            raw_lps.extend(lp.take(svc.engine))
 
     def with_lp(c, key):
+        if want_ids:
+            drain_raw_lp()
+            return c
         got = lp.spell(svc.engine, c["choices"][0]["delta"][key]) if lp is not None else None
         if got:
             c["choices"][0]["logprobs"] = {key: got}
@@ -8569,17 +8586,21 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
                 yield with_lp(chunk({"content": ev.text}), "content")
             elif ev.kind == "tool_start":
+                drain_raw_lp()
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
+                drain_raw_lp()
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
+                drain_raw_lp()
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
+                drain_raw_lp()
                 yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
@@ -8587,6 +8608,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 calls += 1
         else:
             answered_done = True
+            drain_raw_lp()
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             yield from first()                     # an empty answer still opens with the role
             whole = calls and streamed.keys() <= finished
@@ -8604,6 +8626,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 got = getattr(svc.engine, "last", None) or {}
                 if got.get("pred_drafted") and "pred_accepted" in got:       # (drafted 0: the request was sampled, or the engine found nothing to propose: nothing to say)
                     last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=got["pred_accepted"], rejected_prediction_tokens=max(0, got["pred_drafted"] - got["pred_accepted"]))
+            if want_ids:
+                last["prompt_token_ids"] = x.get("prompt_token_ids", list(ids))
+                last["choices"][0]["token_ids"] = x.get("token_ids", [])
+                if raw_lps:
+                    last["choices"][0]["logprobs"] = {"content": raw_lps}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -10070,6 +10097,11 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            rti = req.get("return_token_ids")
+            if rti is not None and not isinstance(rti, bool):
+                raise ValueError("return_token_ids must be a boolean")
+            if rti is True and use_mcp:
+                raise ValueError("return_token_ids is not supported with strata_mcp")
             if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; the ids go to the engine as `predict=` (greedy requests; serve/nemochonk_kind.py)
                 predict = nemochonk_kind.predict_ids(svc.tok, req)
                 if predict:
@@ -10461,6 +10493,11 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            rti = req.get("return_token_ids")
+            if rti is not None and not isinstance(rti, bool):
+                raise ValueError("return_token_ids must be a boolean")
+            if rti is True and use_mcp:
+                raise ValueError("return_token_ids is not supported with strata_mcp")
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
