@@ -3,7 +3,7 @@
 // When --kv-grow is accepted at session init, every QSA pool lives in its own VMM range with physical memory for its
 // first cells only (16,384 by default; layer.cpp). From then on a request may only run once its cells are mapped, so the
 // K/V must be able to grow for the whole run. It grows in two ways: the expert cache gives it the chunks of slots just
-// below the prompt path's loan (the experts there are given up), and when the cache has nothing to give, new VRAM.
+// below the prompt path's loan (the experts there are given up), and free VRAM (used first where supported).
 // The cache can give slots only with a VMM range of its own, a residency table, an expert source to compute the given-up
 // experts from, and a top above its floor; without one of those the K/V still grows, from new VRAM alone. (Before, the
 // whole elastic K/V was switched off in that case while its pools stayed at their first cells, and a longer prompt wrote
@@ -35,6 +35,17 @@ inline KvGrowStart kv_grow_start(bool pools_elastic, bool cache_vmm, bool reside
 /// The cells one grow maps for a request that needs `cells`: whole steps of `step` cells, at most the context.
 inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) {
     return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
+}
+
+/// Whole VMM chunks still needed from the cache after spending spare VRAM. Keep the requested
+/// reserve (at least 960 MiB) and one extra chunk for rounding. A failed memory query passes zero.
+inline int64_t kv_grow_cache_need(int64_t need, uint64_t free_bytes, uint64_t chunk, int64_t reserve_mib) {
+    if (need <= 0) return 0;
+    const uint64_t keep_mib = static_cast<uint64_t>(std::max<int64_t>(960, reserve_mib));
+    if (chunk == 0 || keep_mib > (free_bytes >> 20)) return need;
+    const uint64_t chunks = (free_bytes - (keep_mib << 20)) / chunk;
+    if (chunks <= 1) return need;
+    return need - static_cast<int64_t>(std::min<uint64_t>(chunks - 1, static_cast<uint64_t>(need)));
 }
 
 struct KvColdCandidate {

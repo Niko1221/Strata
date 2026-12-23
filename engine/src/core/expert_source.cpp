@@ -6065,7 +6065,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = -1;
                 } else if (slot >= 0) {
                     kd = 0;
-                    ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                    ptr = ((unsigned long long) d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
@@ -6166,7 +6166,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
                 if (use[e] < use[v] + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                P.dst2[q] = ((unsigned long long) d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
                 if (P.pcie_mode == 0) P.ptr2[q] = P.dst2[q];
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident

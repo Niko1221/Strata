@@ -410,7 +410,7 @@ __global__ void __launch_bounds__(NT) peer_plan_kernel(
         }
         const int grp_idx = tot & 0xffff;
         const int ent_start = tot >> 16;
-        grp_ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        grp_ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         grp_start[grp_idx] = ent_start;
     }
 

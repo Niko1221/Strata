@@ -45,6 +45,19 @@ int main() {
     }
     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
 
+    // Free VRAM first: below the floor, no reading, partial chunk, full fit and larger reserve.
+    constexpr uint64_t mib = 1ULL << 20;
+    CHECK(kv_grow_cache_need(5, 0, 2 * mib, 512) == 5);
+    CHECK(kv_grow_cache_need(5, 959 * mib, 2 * mib, 512) == 5);
+    CHECK(kv_grow_cache_need(5, 964 * mib - 1, 2 * mib, 512) == 5);
+    CHECK(kv_grow_cache_need(5, 964 * mib, 2 * mib, 512) == 4);
+    CHECK(kv_grow_cache_need(5, 972 * mib, 2 * mib, 512) == 0);
+    CHECK(kv_grow_cache_need(5, 8198 * mib, 2 * mib, 8192) == 3);
+    CHECK(kv_grow_cache_need(5, 8198 * mib, 0, 512) == 5);
+    CHECK(kv_grow_cache_need(5, 8198 * mib, 2 * mib, std::numeric_limits<int64_t>::max()) == 5);
+    CHECK(kv_grow_cache_need(0, 8198 * mib, 2 * mib, 0) == 0);
+    CHECK(kv_grow_cache_need(5, 16384 * mib, 2 * mib, -1) == 0);
+
     // kv_ensure_pick_cold_victim: skip smaller-layer cold.back() corks on heterogeneous packs instead of HoL blocking
     {
         std::vector<KvColdCandidate> cold = {

@@ -2974,7 +2974,7 @@ __global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
     if (c) {
         const int slot = res[tid];
-        ptr[g] = (unsigned long long)(cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
+        ptr[g] = ((unsigned long long) cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
         start[g] = off;
     }
     if (tid == 0) {
@@ -3083,7 +3083,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         }
         const int grp_idx = tot & 0xffff;
         const int ent_start = tot >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     if (tid < n && (!AllowPartial || slot >= 0)) {
@@ -3239,7 +3239,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
     if (lane < 8) {
-        ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[lane] = lane;
         dst[lane] = lane;
         tok[lane] = 0;
@@ -3312,7 +3312,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     if (is_first) {
         const int grp_idx = excl & 0xffff;
         const int ent_start = excl >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     if (lane < n) {
@@ -3426,7 +3426,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
             const int grp_idx = excl & 0xffff;
             const int ent_start = excl >> 16;
             s_grp_start[tid] = ent_start;
-            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[grp_idx] = ent_start;
         }
         if (tid == 63) {
@@ -3578,7 +3578,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
         const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
         const int32_t slot = res[tid];
         s_grp_start[tid] = ent_start;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     __syncthreads();
@@ -3730,7 +3730,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w128_kernel(
         const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
         const int32_t slot = res[tid];
         s_grp_start[tid] = ent_start;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     __syncthreads();
@@ -3874,7 +3874,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
         if (active) {
             const int32_t slot = res[eid_s];
             s_grp_start[eid_s] = ent_start;
-            ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            ptr[tid] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[tid] = ent_start;
         }
         if (tid == 255) {
@@ -3931,7 +3931,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     // Fast path for T == 1 (n == k): all k top experts of one token are strictly distinct!
     if (n == k) {
         if (lane < n) {
-            ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[lane] = lane;
             dst[lane] = lane;
             tok[lane] = 0;
@@ -3966,7 +3966,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     if (is_first) {
         const int grp_idx = excl & 0xffff;
         const int ent_start = excl >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     if (lane < n) {
@@ -4238,7 +4238,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                 return;
             }
             if (lane < 8) {
-                ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
                 start[lane] = lane;
                 dst[lane] = lane;
                 tok[lane] = 0;
@@ -4315,7 +4315,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                     const int grp_idx = excl & 0xffff;
                     const int ent_start = excl >> 16;
                     smem.plan.s_grp_start[t] = ent_start;
-                    ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                    ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
                     start[grp_idx] = ent_start;
                 }
                 if (t == 63) {
@@ -4417,7 +4417,7 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         }
         const int grp_idx = tot & 0xffff;
         const int ent_start = tot >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
     if (hit) {
@@ -4539,7 +4539,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
             if (s_first[j] == j) { ++group; gstart += s_size[j]; }
         if (i == first) {
             const int32_t slot = res[e];
-            ptr[group] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            ptr[group] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[group] = gstart;
         }
         dst[gstart + rank] = i;
@@ -4707,7 +4707,7 @@ __global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
             }
             const int grp_idx = tot & 0xffff;
             const int ent_start = tot >> 16;
-            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[grp_idx] = ent_start;
         } else {
             int tot = s_miss_excl[tid];
