@@ -931,5 +931,31 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
                         self.assertIs(type(calls[0]["id"]), type(expected))
                         json.dumps(calls[0], allow_nan=False)
 
+    def test_prose_xml_function_element_is_not_rewritten_as_tool_call_11237(self):
+        """#11237: normal XML <function name="...">prose</function> with no parameters stays untouched text."""
+        cases = (
+            (None, 'The XML is <function name="add">adds two numbers</function> in the docs.'),
+            ([{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}],
+             'In the XML, <function name="get_weather">returns the forecast</function> is the entry.'),
+        )
+        for tools, body in cases:
+            raw = " to=user" + MSG + body + "<|eot|>"
+            for step in (1, 7, len(raw)):
+                with self.subTest(tools=bool(tools), step=step):
+                    p = MuseOutputParser(declared_only=True, tools=tools)
+                    ev = []
+                    for i in range(0, len(raw), step):
+                        ev += p.feed(raw[i:i + step])
+                    ev += p.finish("stop")
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "content"), body)
+                    self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+
+        # Zero-argument empty calls remain valid tool calls.
+        zero_arg_tool = [{"name": "get_time", "parameters": {"type": "object", "properties": {}}}]
+        p = MuseOutputParser(declared_only=True, tools=zero_arg_tool)
+        ev = p.feed(' to=get_time' + MSG + '<function name="get_time"></function><|eot|>') + p.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
+
+
 if __name__ == "__main__":
     unittest.main()
