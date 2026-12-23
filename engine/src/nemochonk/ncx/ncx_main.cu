@@ -3292,7 +3292,17 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     }
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+    const auto fallback = [&](const char* reason) {
+        if (peer_pp_on) {
+            // Keep repeated requests quiet after the first failed plan.
+            static const int reported = std::fprintf(stderr,
+                "[pp-pool] NCX_PEER_PP=1: using regular prefill (%s, tokens=%d T=%d hot_slots=%d)\n",
+                reason, n_tokens, T, tier.nhot_active);
+            (void)reported;
+        }
+        return tmax;
+    };
+    if ((double)(row_need + extra) > frac * (double)hot_span) return fallback("row scratch exceeds NCX_PP_FRAC budget");
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
@@ -3305,6 +3315,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
 
     int super_T = T;
+    int plan_cap = T;
     if (lm_env && n_tokens > T) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
@@ -3312,7 +3323,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
         else if (super_cap > 0) default_cap = std::min(default_cap, std::max(T, super_cap));
         const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : 0.35;
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
-        int cand = std::min(n_tokens, default_cap);
+        plan_cap = std::min(n_tokens, default_cap);
+        int cand = plan_cap;
         while (cand > T) {
             const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
             if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
@@ -3320,13 +3332,11 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
         }
     }
     const bool use_multi = (super_T > T);
-    if (peer_pp_on && (!use_multi || nscr_total < 2)) {
-        // Report the first fallback only, even when serving repeated requests.
-        static const int reported = std::fprintf(stderr,
-            "NCX_PEER_PP=1: falling back to regular prefill (%s, tokens=%d T=%d super_T=%d nscr_total=%d)\n",
-            !use_multi ? "no multi-chunk plan" : "need at least 2 scratch slots", n_tokens, T, super_T, nscr_total);
-        (void)reported;
-        return tmax;
+    if (peer_pp_on) {
+        if (!lm_env) return fallback("NCX_PP_LM disabled");
+        if (plan_cap <= T) return fallback("super-batch cap allows only one chunk");
+        if (!use_multi) return fallback("multi-chunk scratch exceeds NCX_PP_LM_FRAC or NCX_PP_FRAC budget");
+        if (nscr_total < 2) return fallback("need at least 2 scratch slots");
     }
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
     const size_t need = row_need + extra + tab_need + lm_need;
@@ -3334,7 +3344,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
-    if (hot_end - start < need) return tmax;
+    if (hot_end - start < need) return fallback("insufficient contiguous hot slots");
 
     const double t0 = now_s();
     CK(cudaStreamSynchronize(st));
