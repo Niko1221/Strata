@@ -213,6 +213,10 @@ struct SyclDeviceWorkspace {
         operator bool() const noexcept { return v; }
     } q8_1_valid{false, &q8_1_tiles_valid};
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    bool w2_q8k_valid = false;
+    const float* w2_q8k_src = nullptr;
+    int w2_q8k_t = 0;
+    int w2_q8k_k = 0;
 
     // Hybrid CPU+GPU FFN staging
     bool has_hybrid_ffn = false;
@@ -1426,13 +1430,44 @@ struct GlimmerEngine::Impl {
                 sycl_kernels::launch_scale_f32(*w.q, y_f32, static_cast<int64_t>(T) * N, alpha);
             }
         } else {
-            // T > 64 (Prefill): tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM (launch_esimd_fast)
+            // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 Q4_K/Q5_K/Q6_K tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
+            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
+            if (is_soa && (mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14) && alpha == 1.0f &&
+                (K % 256) == 0 && (N % 16) == 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) > 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) <= w.tile_deq_bytes) {
+                bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+                if (!act_ok) {
+                    act_ok = sycl_kernels::launch_w2_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+                    w.w2_q8k_valid = act_ok;
+                    w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+                    w.w2_q8k_t = act_ok ? T : 0;
+                    w.w2_q8k_k = act_ok ? K : 0;
+                }
+                if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    if (time_this) {
+                        w.q->wait();
+                        const double ms = (now_sec() - t0) * 1000.0;
+                        op_stats[prof_op_cat].ms += ms;
+                        op_stats[prof_op_cat].calls += 1;
+                        op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
+                        qtype_stats[mat.qtype].ms += ms;
+                        qtype_stats[mat.qtype].calls += 1;
+                        qtype_stats[mat.qtype].bytes += static_cast<double>(mat.bytes);
+                    }
+                    return;
+                }
+                w.w2_q8k_valid = false;
+            }
+            // Fallback for other qtypes / non-Xe2: tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM
+            w.w2_q8k_valid = false;
             if (!reuse_act || w.x_f16_fmt != ActBufFormat::Bf16) {
                 sycl_kernels::launch_f32_to_bf16(*w.q, x_f32, w.x_f16, static_cast<int64_t>(T) * K);
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
             const size_t row_bytes_bf16 = static_cast<size_t>(K) * sizeof(uint16_t);
             const size_t eff_tile_bytes = (K <= 8192) ? std::min<size_t>(w.tile_deq_bytes, 12ull * 1024ull * 1024ull)
                                                       : w.tile_deq_bytes;

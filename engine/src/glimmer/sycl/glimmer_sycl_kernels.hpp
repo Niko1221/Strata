@@ -187,6 +187,13 @@ bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
 bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81BlockRaw* X_q8_1,
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl);
 
+// Wave-2 native ESIMD INT8 XMX DPAS prefill v2 directly on SOA-16 Q4_K/Q5_K/Q6_K tiles (GRF128, 0 B spill)
+size_t w2_q8k_act2_bytes(int M, int K) noexcept;
+bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
+                            int M, int K);
+bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
+                                    float* Y_f32, int M, int N, int K);
+
 // ---- Pure-ESIMD Xe2 Exact 2-Stage Bitplane LM Head (glimmer_sycl_bitplane_esimd.dp.cpp) ----
 
 class SyclBitplaneHead {

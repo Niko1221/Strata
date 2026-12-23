@@ -12,6 +12,7 @@
 //      exact NT=1/8/16 bit-exact parity, and 0 B AOT register spill.
 
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_w2_prefill.hpp"
 #include "glimmer_sycl_tables.hpp"
 #include "sycl_rt.hpp"
 
@@ -2738,6 +2739,46 @@ bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81Bl
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl) {
     (void)q; (void)qtype; (void)W; (void)X_q8_1; (void)Y_f32; (void)K; (void)N; (void)T; (void)tbl;
     return false;
+}
+
+size_t w2_q8k_act2_bytes(int M, int K) noexcept {
+    if (M <= 0 || K <= 0) return 0;
+    return w2::act2_q8k_bytes(M, K);
+}
+
+bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
+                            int M, int K) {
+    if (!w2::w2_prefill_enabled()) return false;
+    if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
+    if (!x_f32 || !act2_buf || M <= 0 || K <= 0 || (K % 256) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(act2_buf) & 63u) != 0u) return false;
+    if (w2::act2_q8k_bytes(M, K) > act2_cap_bytes) return false;
+    w2::launch_quant_act2_q8k(q, x_f32, static_cast<uint8_t*>(act2_buf), M, K);
+    return true;
+}
+
+bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
+                                    float* Y_f32, int M, int N, int K) {
+    if (!w2::w2_prefill_enabled()) return false;
+    if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
+    if (qtype != 12 && qtype != 13 && qtype != 14) return false;
+    if (!W_soa16 || !act2_buf || !Y_f32 || M <= 0 || N <= 0 || K <= 0) return false;
+    if ((K % 256) != 0 || (N % 16) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W_soa16) & 63u) != 0u ||
+        (reinterpret_cast<uintptr_t>(act2_buf) & 63u) != 0u) return false;
+    const int n_panels = N / 16;
+    const int rows_per_wg = (n_panels >= 64) ? 8 : ((n_panels >= 32) ? 4 : ((n_panels >= 16) ? 2 : 1));
+    if (qtype == 12) {
+        w2::launch_q45k_soa16_prefill_g<4, false>(q, static_cast<const uint8_t*>(W_soa16),
+                                                  static_cast<const uint8_t*>(act2_buf), Y_f32, M, N, K, rows_per_wg);
+    } else if (qtype == 13) {
+        w2::launch_q45k_soa16_prefill_g<4, true>(q, static_cast<const uint8_t*>(W_soa16),
+                                                 static_cast<const uint8_t*>(act2_buf), Y_f32, M, N, K, rows_per_wg);
+    } else {
+        w2::launch_q6k_soa16_prefill_g<4>(q, static_cast<const uint8_t*>(W_soa16),
+                                          static_cast<const uint8_t*>(act2_buf), Y_f32, M, N, K, rows_per_wg);
+    }
+    return true;
 }
 
 } // namespace strata::glimmer::sycl_kernels
