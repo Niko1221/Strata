@@ -50,6 +50,7 @@ struct SpecControllerConfig {
 
 struct DraftContext {
     bool df2_active = false;
+    bool copy_supplied = false;
     int lookup_k = 0;
     int lookup_match = 0;
     int lookup_source = 0; // 0=none, 1=raw, 2=copy, 3=json_shadow, 4=diff_shadow
@@ -70,6 +71,8 @@ struct CandidateSet {
     int avail_k = 0;
     int n_b1 = 0;
     int n_b2 = 0;
+    int room_t = 0;
+    std::uint64_t allowed_mask = 0;
     bool from_lookup = false;
     bool first_window = false;
 };
@@ -168,13 +171,17 @@ public:
             cfg_.draft_copy_enabled && ctx.lookup_source >= 2 &&
             ctx.lookup_match >= 4 && ctx.lookup_k > 0;
         const bool lookup_skip =
-            cfg_.df2_skip_min > 0 && ctx.lookup_k >= cfg_.df2_skip_min;
+            cfg_.df2_skip_min > 0 && ctx.lookup_k > 0 &&
+            ctx.lookup_match >= cfg_.df2_skip_min;
         const bool shadow_skip =
-            cfg_.shadow_skip_min > 0 && ctx.lookup_source >= 3 &&
-            ctx.lookup_match >= cfg_.shadow_skip_min && ctx.lookup_k > 0;
+            ctx.lookup_k > 0 &&
+            ((cfg_.shadow_skip_min > 0 && ctx.lookup_source >= 3 &&
+              ctx.lookup_match >= cfg_.shadow_skip_min) ||
+             (cfg_.shadow_skip_min < 0 && ctx.lookup_source == 3 &&
+              ctx.lookup_match >= -cfg_.shadow_skip_min));
 
         plan.use_draft_copy = use_copy;
-        plan.skip_df2 = ctx.df2_active && (lookup_skip || shadow_skip || use_copy);
+        plan.skip_df2 = ctx.df2_active && (lookup_skip || shadow_skip || (use_copy && ctx.copy_supplied));
 
         // EV-based Block-2 gating without any fixed reach wall.
         if (cfg_.bw_chain_enabled && ctx.df2_active && !plan.skip_df2 &&
@@ -188,9 +195,10 @@ public:
             }
             const double gain_tok = reach * 4.2 * cal_b2_;
             const int b1_t = clamp_int(ctx.b1_count + 1, 1, kMaxTrackedT);
+            const int b2_t = (std::min)(cfg_.max_window_t, 16);
             const double base_rate =
                 (1.0 + 4.0 * acc_ema_) / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
-            const double marg_verify_ms = (std::max)(0.05, cost_of(16) - cost_of(8));
+            const double marg_verify_ms = (std::max)(0.05, cost_of(b2_t) - cost_of(b1_t));
             const double extra_cost = (std::max)(0.01, b2_ms_) + marg_verify_ms;
             plan.chain_block2 =
                 (gain_tok / extra_cost) > (base_rate * cfg_.min_block2_ev_gain);
@@ -201,9 +209,17 @@ public:
 
     WindowDecision choose_window(const CandidateSet& cs) const noexcept {
         WindowDecision dec{};
-        const int cap_t = (std::min)(
+        int cap_t = (std::min)(
             kMaxTrackedT,
             (std::min)((std::max)(1, cfg_.max_window_t), (std::max)(0, cs.avail_k) + 1));
+        if (cs.room_t > 0) {
+            cap_t = (std::min)(cap_t, cs.room_t);
+        }
+        auto is_allowed = [&](int t) noexcept -> bool {
+            if (cs.allowed_mask == 0 || t <= 1) return true;
+            if (t >= 64) return false;
+            return (cs.allowed_mask & (std::uint64_t{1} << t)) != 0;
+        };
 
         const double t1_draft_pen = cs.from_lookup ? 0.0 : (draft_ms_ * 0.25);
         const double base_rate = 1.0 / (std::max)(0.25, cost_of(1) + t1_draft_pen);
@@ -248,7 +264,7 @@ public:
                     : (draft_ms_ + ((k > cs.n_b1 && cs.n_b2 > 0) ? b2_ms_ : 0.0));
             const double rate = exp_tok / (std::max)(0.25, cost_of(t) + round_draft_ms);
             rates[static_cast<std::size_t>(t)] = rate;
-            if (rate > best_rate) {
+            if (is_allowed(t) && rate > best_rate) {
                 best_rate = rate;
                 best_t = t;
             }
@@ -259,10 +275,11 @@ public:
         if (use_bw_ev && best_t >= 9) {
             // Snap to TC-aligned buckets {12, 16, 24, 32} (with 8 as aligned fallback if
             // cap_t < 12 or a cliff makes 8 faster than every wide bucket).
-            int snapped_t = 8;
-            double snapped_rate = rates[8];
+            int snapped_t = is_allowed(8) ? 8 : 1;
+            double snapped_rate = rates[static_cast<std::size_t>(snapped_t)];
             for (int b : {12, 16, 24, 32}) {
                 if (b > eval_cap_t) break;
+                if (!is_allowed(b)) continue;
                 const double r = rates[static_cast<std::size_t>(b)];
                 if (r > snapped_rate) {
                     snapped_rate = r;
@@ -279,55 +296,65 @@ public:
         return dec;
     }
 
-    void observe_round(const RoundOutcome& o) noexcept {
+    void observe_draft(double b1_ms, double b2_ms = 0.0) noexcept {
+        if (std::isfinite(b1_ms) && b1_ms > 0.01 && b1_ms < 50.0) {
+            draft_ms_ = 0.85 * draft_ms_ + 0.15 * b1_ms;
+        }
+        if (std::isfinite(b2_ms) && b2_ms > 0.01 && b2_ms < 50.0) {
+            b2_ms_ = 0.85 * b2_ms_ + 0.15 * b2_ms;
+        }
+    }
+
+    void observe_verify(int chosen_t, double verify_ms, int accepted_tok,
+                        int drafted, int n_b1, int n_b2, bool from_lookup,
+                        double pred_sum_b1 = 0.0, double pred_sum_b2 = 0.0) noexcept {
         ++rounds_;
-        if (o.chosen_t >= 1 && o.chosen_t <= kMaxTrackedT &&
-            std::isfinite(o.verify_ms) && o.verify_ms > 0.05 && o.verify_ms < 500.0) {
-            const std::size_t idx = static_cast<std::size_t>(o.chosen_t);
+        if (chosen_t >= 1 && chosen_t <= kMaxTrackedT &&
+            std::isfinite(verify_ms) && verify_ms > 0.05 && verify_ms < 500.0) {
+            const std::size_t idx = static_cast<std::size_t>(chosen_t);
             if (!seen_[idx]) {
-                cw_[idx] = o.verify_ms;
+                cw_[idx] = verify_ms;
                 seen_[idx] = true;
-                if (o.chosen_t == 1) {
+                if (chosen_t == 1) {
                     for (int i = 2; i <= kMaxTrackedT; ++i) {
                         const std::size_t j = static_cast<std::size_t>(i);
                         if (!seen_[j]) {
-                            cw_[j] = o.verify_ms * (1.0 + 0.048 * static_cast<double>(i - 1));
+                            cw_[j] = verify_ms * (1.0 + 0.048 * static_cast<double>(i - 1));
                         }
                     }
                 }
             } else {
-                cw_[idx] = 0.85 * cw_[idx] + 0.15 * o.verify_ms;
+                cw_[idx] = 0.85 * cw_[idx] + 0.15 * verify_ms;
             }
         }
 
-        if (std::isfinite(o.b1_ms) && o.b1_ms > 0.01 && o.b1_ms < 50.0) {
-            draft_ms_ = 0.85 * draft_ms_ + 0.15 * o.b1_ms;
-        }
-        if (std::isfinite(o.b2_ms) && o.b2_ms > 0.01 && o.b2_ms < 50.0) {
-            b2_ms_ = 0.85 * b2_ms_ + 0.15 * o.b2_ms;
-        }
-
-        if (o.drafted <= 0) return;
+        if (drafted <= 0) return;
         const double rate =
-            clamp_double(static_cast<double>(o.accepted) / static_cast<double>(o.drafted),
+            clamp_double(static_cast<double>(accepted_tok) / static_cast<double>(drafted),
                          0.0, 1.0);
         acc_ema_ = 0.88 * acc_ema_ + 0.12 * rate;
 
-        if (o.from_lookup) {
+        if (from_lookup) {
             cal_look_ = clamp_double(0.85 * cal_look_ + 0.15 * rate, 0.35, 0.99);
             return;
         }
 
-        if (o.b1_n > 0 && o.pred_sum_b1 > 0.25) {
-            const int acc1 = (std::min)(o.accepted, o.b1_n);
-            const double r1 = clamp_double(static_cast<double>(acc1) / o.pred_sum_b1, 0.50, 1.30);
+        if (n_b1 > 0 && pred_sum_b1 > 0.25) {
+            const int acc1 = (std::min)(accepted_tok, n_b1);
+            const double r1 = clamp_double(static_cast<double>(acc1) / pred_sum_b1, 0.50, 1.30);
             cal_b1_ = 0.90 * cal_b1_ + 0.10 * r1;
         }
-        if (o.b2_n > 0 && o.accepted >= o.b1_n && o.pred_sum_b2 > 0.25) {
-            const int acc2 = (std::min)(o.accepted - o.b1_n, o.b2_n);
-            const double r2 = clamp_double(static_cast<double>(acc2) / o.pred_sum_b2, 0.45, 1.25);
+        if (n_b2 > 0 && accepted_tok >= n_b1 && pred_sum_b2 > 0.25) {
+            const int acc2 = (std::min)(accepted_tok - n_b1, n_b2);
+            const double r2 = clamp_double(static_cast<double>(acc2) / pred_sum_b2, 0.45, 1.25);
             cal_b2_ = 0.88 * cal_b2_ + 0.12 * r2;
         }
+    }
+
+    void observe_round(const RoundOutcome& o) noexcept {
+        observe_draft(o.b1_ms, o.b2_ms);
+        observe_verify(o.chosen_t, o.verify_ms, o.accepted, o.drafted,
+                       o.b1_n, o.b2_n, o.from_lookup, o.pred_sum_b1, o.pred_sum_b2);
     }
 
     const SpecControllerConfig& config() const noexcept { return cfg_; }

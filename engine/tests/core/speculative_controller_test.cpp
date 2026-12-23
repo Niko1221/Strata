@@ -36,26 +36,35 @@ void test_draft_skip_and_ev_block2() {
 
     SpeculativeController ctrl(cfg);
 
-    // Raw lookup >= df2_skip_min skips DF2.
+    // Raw lookup >= df2_skip_min compares lookup_match (NOT lookup_k).
     DraftContext ctx{};
     ctx.df2_active = true;
     ctx.lookup_k = 6;
     ctx.lookup_match = 3;
     ctx.lookup_source = 1;
     auto dp = ctrl.plan_draft(ctx);
+    CHECK(!dp.skip_df2);
+
+    ctx.lookup_match = 6;
+    dp = ctrl.plan_draft(ctx);
     CHECK(dp.skip_df2);
     CHECK(!dp.use_draft_copy);
     CHECK(!dp.chain_block2);
 
-    // Copy source with match >= 4 activates draft copy and skips DF2.
+    // Copy source with match >= 4 activates draft copy, only skips DF2 if copy_supplied.
     ctx.lookup_k = 3;
     ctx.lookup_match = 4;
     ctx.lookup_source = 2;
+    ctx.copy_supplied = false;
+    dp = ctrl.plan_draft(ctx);
+    CHECK(dp.use_draft_copy);
+    CHECK(!dp.skip_df2);
+    ctx.copy_supplied = true;
     dp = ctrl.plan_draft(ctx);
     CHECK(dp.use_draft_copy);
     CHECK(dp.skip_df2);
 
-    // Shadow source skip without draft_copy_enabled.
+    // Shadow source skip without draft_copy_enabled (positive and negative shadow_skip_min).
     SpecControllerConfig shadow_cfg = cfg;
     shadow_cfg.draft_copy_enabled = false;
     shadow_cfg.df2_skip_min = 0;
@@ -66,6 +75,15 @@ void test_draft_skip_and_ev_block2() {
     dp = shadow_ctrl.plan_draft(ctx);
     CHECK(dp.skip_df2);
     CHECK(!dp.use_draft_copy);
+
+    shadow_cfg.shadow_skip_min = -5;
+    SpeculativeController neg_shadow_ctrl(shadow_cfg);
+    ctx.lookup_source = 3;
+    ctx.lookup_match = 5;
+    ctx.lookup_k = 4;
+    CHECK(neg_shadow_ctrl.plan_draft(ctx).skip_df2);
+    ctx.lookup_source = 4;
+    CHECK(!neg_shadow_ctrl.plan_draft(ctx).skip_df2);
 
     // EV-based Block-2 gating without reach >= 0.72 wall:
     // 7 tokens at 0.92 -> reach = 0.92^7 ~= 0.558 (< 0.72), yet EV strongly favors chaining.
@@ -249,6 +267,24 @@ void test_observe_round_and_trace_replay() {
     CHECK(ctrl.cal_look() < init_look);
     CHECK(ctrl.rounds() == 14);
     CHECK(std::fabs(ctrl.cost_of(12) - 5.4) < 1e-6);
+
+    // Split observe_draft + observe_verify and room_t / allowed_mask clamping.
+    SpeculativeController split(cfg);
+    split.observe_draft(0.60, 0.30);
+    split.observe_verify(12, 5.1, 8, 11, 7, 4, false, 6.2, 3.8);
+    CHECK(split.rounds() == 1);
+    CHECK(std::fabs(split.cost_of(12) - 5.1) < 1e-6);
+    std::vector<float> hot(23, 0.99f);
+    CandidateSet cs{};
+    cs.dprob = hot.data();
+    cs.avail_k = 23;
+    cs.n_b1 = 7;
+    cs.n_b2 = 7;
+    cs.room_t = 12;
+    CHECK(split.choose_window(cs).chosen_t <= 12);
+    cs.room_t = 24;
+    cs.allowed_mask = (std::uint64_t{1} << 8) | (std::uint64_t{1} << 16);
+    CHECK(split.choose_window(cs).chosen_t == 16);
 }
 
 } // namespace
