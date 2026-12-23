@@ -5116,39 +5116,62 @@ __device__ __forceinline__ double exact_weight_to_double(const ExactWeightSum& a
            static_cast<double>(a.w0) * 0x1p-149;
 }
 
-// Exact GPU top_k/top_p/min_p + Leviathan speculative verify kernel (eliminates 12.9 MB D2H copy).
-// Global deterministic tie-breaking policy across both Top-64 and fallback paths:
-//   - Ranks tokens strictly by (logit desc, token_id asc).
-//   - Strict acceptance test (p_x > 0 && u_acc * q_x < p_x) prevents accepting zero-probability tokens.
-//   - Residual CDF scan always traverses retained candidates in ascending token-ID order.
-// Grid: (count), Block: 256, Dynamic SMEM: 0.
-__global__ void k_verify_leviathan(
+// Per-row parameters for k_sample_batch_gpu (supports mixed greedy + sampled batches in 1 launch).
+struct alignas(8) BatchSampleParam {
+    float inv_temp;   // <= 0.0f => greedy argmax; > 0.0f => 1.0f / temperature
+    float top_p;
+    float min_p;
+    int top_k;
+    uint64_t seed;
+};
+
+struct LeviathanSmem {
+    float s_buf[8];
+    float s_res;
+    int s_ires;
+    double s_dbuf[8];
+    double s_dres;
+    ExactWeightSum s_ewbuf[8];
+    ExactWeightSum s_ewres;
+    double s_acc;
+    int s_ihit[8];
+    int s_ipos[8];
+    int32_t s_hit_id;
+    int32_t s_last_pos;
+    int32_t s_q_id[16];
+    float s_q_val[16];
+    DraftCand s_wtop[8][64];
+    float s_prob[64];
+};
+
+__device__ __forceinline__ void verify_or_sample_leviathan_row(
+    LeviathanSmem& sm,
     const float* __restrict__ logits,       // [count, vocab]
-    const int32_t* __restrict__ draft_ids,  // [count]
+    const int32_t* __restrict__ draft_ids,  // [count] or nullptr
     const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
     const float* __restrict__ cand_q,       // [15, 16] or nullptr
     int32_t* __restrict__ out_ids,          // [count]
-    int32_t* __restrict__ out_accept,       // [count]
+    int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
     uint64_t seed, uint32_t step_idx) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
-    __shared__ float s_buf[8];
-    __shared__ float s_res;
-    __shared__ int s_ires;
-    __shared__ double s_dbuf[8];
-    __shared__ double s_dres;
-    __shared__ ExactWeightSum s_ewbuf[8];
-    __shared__ ExactWeightSum s_ewres;
-    __shared__ double s_acc;
-    __shared__ int s_ihit[8];
-    __shared__ int s_ipos[8];
-    __shared__ int32_t s_hit_id;
-    __shared__ int32_t s_last_pos;
-    __shared__ int32_t s_q_id[16];
-    __shared__ float s_q_val[16];
-    __shared__ DraftCand s_wtop[8][64];
-    __shared__ float s_prob[64];
+    auto& s_buf = sm.s_buf;
+    auto& s_res = sm.s_res;
+    auto& s_ires = sm.s_ires;
+    auto& s_dbuf = sm.s_dbuf;
+    auto& s_dres = sm.s_dres;
+    auto& s_ewbuf = sm.s_ewbuf;
+    auto& s_ewres = sm.s_ewres;
+    auto& s_acc = sm.s_acc;
+    auto& s_ihit = sm.s_ihit;
+    auto& s_ipos = sm.s_ipos;
+    auto& s_hit_id = sm.s_hit_id;
+    auto& s_last_pos = sm.s_last_pos;
+    auto& s_q_id = sm.s_q_id;
+    auto& s_q_val = sm.s_q_val;
+    auto& s_wtop = sm.s_wtop;
+    auto& s_prob = sm.s_prob;
 
     const bool has_draft = (draft_ids != nullptr && cand_ids != nullptr &&
                             cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
@@ -5551,6 +5574,86 @@ __global__ void k_verify_leviathan(
             out_ids[row] = (has_draft && s_q_id[0] >= 0 && s_q_id[0] < vocab) ? s_q_id[0] : 0;
         }
     }
+}
+
+// Exact GPU top_k/top_p/min_p + Leviathan speculative verify kernel (eliminates 12.9 MB D2H copy).
+// Global deterministic tie-breaking policy across both Top-64 and fallback paths:
+//   - Ranks tokens strictly by (logit desc, token_id asc).
+//   - Strict acceptance test (p_x > 0 && u_acc * q_x < p_x) prevents accepting zero-probability tokens.
+//   - Residual CDF scan always traverses retained candidates in ascending token-ID order.
+// Grid: (count), Block: 256, Dynamic SMEM: 0.
+__global__ void k_verify_leviathan(
+    const float* __restrict__ logits,       // [count, vocab]
+    const int32_t* __restrict__ draft_ids,  // [count] or nullptr
+    const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
+    const float* __restrict__ cand_q,       // [15, 16] or nullptr
+    int32_t* __restrict__ out_ids,          // [count]
+    int32_t* __restrict__ out_accept,       // [count] or nullptr
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint32_t step_idx) {
+    __shared__ LeviathanSmem sm;
+    verify_or_sample_leviathan_row(
+        sm, logits, draft_ids, cand_ids, cand_q, out_ids, out_accept,
+        vocab, inv_temp, top_k, top_p, min_p, seed, step_idx);
+}
+
+// Zero-D2H batched GPU sampler supporting heterogeneous per-slot greedy + top_k/top_p/min_p rows.
+// Eliminates B x vocab FP32 logit D2H copies and host sorting on sampled batched decode.
+// Grid: (B_run), Block: 256, Dynamic SMEM: 0.
+__global__ void k_sample_batch_gpu(
+    const float* __restrict__ logits,
+    const BatchSampleParam* __restrict__ params,
+    int32_t* __restrict__ out_ids,
+    int vocab, uint32_t step_idx) {
+    __shared__ LeviathanSmem sm;
+    const int row = blockIdx.x;
+    const BatchSampleParam p = params[row];
+    if (p.inv_temp <= 0.0f) {
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const float* lr = logits + static_cast<size_t>(row) * vocab;
+        float bv = -INFINITY;
+        int bi = vocab;
+        for (int i = tid; i < vocab; i += 256) {
+            const float v = lr[i];
+            if (!isnan(v) && (v > bv || (v == bv && i < bi))) {
+                bv = v;
+                bi = i;
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sm.s_buf[warp] = bv;
+            sm.s_ihit[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = -INFINITY;
+            int fi = vocab;
+            for (int w = 0; w < 8; ++w) {
+                const float wv = sm.s_buf[w];
+                const int wi = sm.s_ihit[w];
+                if (wv > fv || (wv == fv && wi < fi)) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            out_ids[row] = (fi < vocab) ? fi : 0;
+        }
+        return;
+    }
+    verify_or_sample_leviathan_row(
+        sm, logits, nullptr, nullptr, nullptr, out_ids, nullptr,
+        vocab, p.inv_temp, p.top_k, p.top_p, p.min_p, p.seed, step_idx);
 }
 
 // Opt-in Zero-Entropy Speculation (Exponential-Race, arXiv:2612.25280 Eq. 2-3) verify kernel.
