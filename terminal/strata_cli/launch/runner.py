@@ -1927,11 +1927,22 @@ class Runner:
             return False
 
     def _nemochonk_here(self, base: dict | None) -> tuple[str, list, bool, float]:
-        """(backend, the usable cards as dicts, unified, RAM GiB) of this start: the installed engine's backend (the run config's "backend", cuda when it names none; the card's make before an install)."""
+        """(backend, the usable cards as dicts, unified, RAM GiB) of this start: the installed engine's backend (the run config's "backend", cuda when it names none; the card's make before an install).
+        The cards are the ones this start runs on: those named (--gpu, the Cards step), else those the installed config was set to ("gpu"), else every usable card.  The drafting default
+        and "drafts here" are judged by the biggest of them, as setup judges the card it installs for (with an RX 7900 XTX and an RX 6900 XT, `--gpu 1` is the 6900's rule)."""
         comp = self.catalog.computer()
         vendor = str(getattr(comp, "engine_vendor", None) or "").lower()
         backend = str((base or {}).get("backend") or ("cuda" if base else {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda"))).lower()
         gpus = [g for g in (comp.usable_gpus or comp.gpus or []) if isinstance(g, dict)]
+        if self.s.gpus or self.s.gpu_roles:
+            gpus = [g for g in used_cards(comp, self.s) if isinstance(g, dict)] or gpus
+        elif isinstance(base, dict) and base.get("gpu") is not None:
+            saved = base["gpu"] if isinstance(base["gpu"], (list, tuple)) else [base["gpu"]]
+            try:
+                on = {int(x) for x in saved}
+                gpus = [g for g in gpus if int(g.get("index", -1)) in on] or gpus
+            except (TypeError, ValueError):
+                pass
         unified = any((g.get("unified_gb") or g.get("uma")) for g in gpus)
         return backend, gpus, unified, float(getattr(comp, "ram_gb", None) or 0.0)
 
