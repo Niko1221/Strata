@@ -3007,7 +3007,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
-    gr_read(ds, "output_hc", true, XA_, true, Tn);
+    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn);
+    r_live_ = false;
     if (head && use_vhead) {
         vhead_encode(ds, Tn);
     } else if (head) {
