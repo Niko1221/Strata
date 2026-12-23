@@ -545,10 +545,10 @@ public:
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
 #ifdef STRATA_WITH_LOOP
-            if (!same_live(entries_[i], ids, imgs, cvec, loop_key) &&
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #else
-            if (!same_live(entries_[i], ids, imgs, cvec) &&
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #endif
         return out;

@@ -284,11 +284,33 @@ int main() {
 #endif
         check(sp.drop_superseded(next, {}, true).empty() && sp.size() == 1, "agent: without the chain nothing is known");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
-        // #11200: an equal-length snapshot carrying the same checkpoints must not be dropped by rewritten-tail matching either
-        check(sp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})).empty() && sp.size() == 1,
-              "agent: equal-length identical snapshot with checkpoints is kept (#11200)");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
               "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
+        // non-persistent scratch tier: equal-length identical snapshot is still dropped to reclaim SSD space
+        check(sp.put(agent(older, {root, mid}), id, er) && sp.size() == 1, "agent: re-spill on non-persistent tier");
+        check(sp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
+              "agent: non-persistent tier drops equal-length copy when parked in RAM");
+        // #11200: persistent tier keeps an equal-length identical snapshot (even with checkpoints),
+        // while still dropping an equal-length rewritten-tail snapshot whose final IDs changed
+        {
+            const fs::path dp = fs::temp_directory_path() / ("strata-spill-agent-persist-" + std::to_string(std::random_device{}()));
+            size_t adp = 0;
+            ConversationSpill spp;
+            check(spp.open(dp, uint64_t(64) << 20, er, nullptr, &id, &adp), "agent-persist: tier opens");
+            check(spp.put(agent(older, {root, mid}), id, er) && spp.size() == 1, "agent-persist: spilled");
+            check(spp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})).empty() && spp.size() == 1,
+                  "agent-persist: equal-length identical snapshot with checkpoints is kept (#11200)");
+            auto same_len_rewritten = older;
+            for (size_t k = same_len_rewritten.size() - old_tail.size(); k < same_len_rewritten.size(); ++k)
+                same_len_rewritten[k] += 1000;
+            check(same_len_rewritten.size() == older.size() &&
+                  spp.drop_superseded(same_len_rewritten, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) &&
+                  spp.size() == 0,
+                  "agent-persist: equal-length rewritten-tail snapshot is still dropped (#11200)");
+            spp.close();
+            std::error_code ecp;
+            fs::remove_all(dp, ecp);
+        }
         std::error_code ec2;
         fs::remove_all(d, ec2);
     }
