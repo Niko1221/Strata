@@ -749,6 +749,15 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+def cache_session_key(session_id: object) -> str | None:
+    if not isinstance(session_id, str) or not 0 < len(session_id) <= 1024:
+        return None
+    try:
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    except UnicodeEncodeError:
+        return None
+
+
 class ConvCacheLog:
     """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
@@ -1048,6 +1057,7 @@ class StrataEngine:
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+        self.cache_sessions = False
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -1138,6 +1148,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.cache_sessions = "cache_sessions" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -3227,8 +3238,16 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        keys = self.sampling_keys(sampling or {}, hy4=getattr(self, "hy4_engine", False),
+                                  inkling=getattr(self, "inkling_engine", False),
+                                  ling32=getattr(self, "ling32_engine", False),
+                                  nemochonk=getattr(self, "nemochonk_engine", False),
+                                  muse=getattr(self, "muse_engine", False), split=getattr(self, "split_engine", False))
+        if getattr(self, "cache_sessions", False) and not prefill_only:
+            key = cache_session_key((sampling or {}).get("session_id"))
+            if key is not None:
+                keys += f" cache_session={key}"
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3462,7 +3481,9 @@ class StrataEngine:
             return self._session_file(action, path)
 
     def _session_file(self, action: str, path: str) -> dict:
-        """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
+        """Session controls between requests (the caller holds the service FIFO).
+        `CLOSESESSION <key>` drops eviction preferences and returns RAM and SSD counts.
+        Disk sessions: `SAVE <path>` / `RESTORE <path>`.
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
         malformed one, a bare ERR, an answer with negative counts or a non-finite time - means the two sides lost
@@ -3473,16 +3494,18 @@ class StrataEngine:
         a step that blocks in one call (a flush, the device transfer): until the next line the wait is that step's
         explicit allowance (at most SESSION_WAIT_MAX_S) when it is longer than engine_silence_s - no more, so a step
         that never ends is still ended."""
-        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+        commands = {"save": ("SAVE", "SAVED"), "restore": ("RESTORE", "RESTORED"),
+                    "close": ("CLOSESESSION", "CLOSED")}
+        if action not in commands or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        command, want = commands[action]
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.write(f"{command} {path}\n")
             self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
-        want = "SAVED" if action == "save" else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
             self.ended = True                               # not alive from now: the next request restarts it
@@ -3554,6 +3577,8 @@ class StrataEngine:
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
+                if action == "close":
+                    return {"ram_unreferenced": tokens, "spill_unreferenced": size, "ms": ms}
                 return {"tokens": tokens, "bytes": size, "ms": ms}
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
@@ -5634,6 +5659,24 @@ class Service:
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
 
+    def close_cache_session(self, session_id: object) -> tuple[int, dict]:
+        key = cache_session_key(session_id)
+        if key is None:
+            raise ValueError("session_id must be a non-empty Unicode string of at most 1024 characters")
+        if not self.fifo.acquire(blocking=False):
+            raise ModelBusy("the engine is busy; retry closing the cache session")
+        try:
+            if not self.loaded():
+                return 503, {"error": {"message": "the model is not loaded"}}
+            if not getattr(self.engine, "cache_sessions", False):
+                return 501, {"error": {"message": "cache sessions are disabled or unsupported"}}
+            try:
+                return 200, self.engine.session_file("close", key)
+            except SessionRefused as e:
+                return e.status, {"error": {"message": str(e), "kind": e.kind}}
+        finally:
+            self.fifo.release()
+
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
         ValueError for anything else."""
@@ -6552,6 +6595,8 @@ class Service:
             engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.engine, "nemochonk_engine", False) is True:   # NemoChonk-Nano-95B-A7B: the memory tier, experts per tier, tok/s (serve/nemochonk_kind.py)
             engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
+        if getattr(self.engine, "cache_sessions", False):
+            engine["cache_sessions"] = True
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
@@ -9521,6 +9566,8 @@ def make_handler(svc: Service):
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
+            if path == "/close_session" and not self._own_page("cache sessions can be closed"):
+                return
             if path == "/unload":                            # give the GPU back now (between requests)
                 try:
                     wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
@@ -9624,6 +9671,9 @@ def make_handler(svc: Service):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
+                elif path == "/close_session":
+                    code, body = svc.close_cache_session(req.get("session_id"))
+                    self._json(code, body)
                 elif path.startswith("/slots/"):
                     query = parse_qs(self.path.partition("?")[2])
                     try:
@@ -10032,6 +10082,9 @@ def make_handler(svc: Service):
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
+            if getattr(svc.engine, "cache_sessions", False) and "session_id" in req:
+                if cache_session_key(req["session_id"]) is None:
+                    raise ValueError("session_id must be a non-empty Unicode string of at most 1024 characters")
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest

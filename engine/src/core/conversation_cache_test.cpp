@@ -718,6 +718,25 @@ void gdsf_eviction_policy() {
 }
 
 int main() {
+    for (bool gdsf : {false, true}) {
+        ConversationCache cache(1u << 20, 2);
+        cache.set_gdsf(gdsf);
+        auto active = image({10, 11});
+        active.cache_session = "active";
+        auto finished = image({20, 21});
+        finished.cache_session = "finished";
+        check(cache.put(std::move(active)) && cache.put(std::move(finished)), "two active sessions park");
+        const std::vector<int32_t> old_prompt{20, 21, 22};
+        check(cache.close_session("finished") == 1 && cache.close_session("finished") == 0,
+              "close drops the preference once");
+        check(cache.best(old_prompt, {}, true).tokens == 2, "a closed session is still reusable");
+        check(cache.put(image({30, 31})) && cache.best(old_prompt, {}, true).tokens == 0,
+              "pressure evicts the closed session");
+        check(cache.best(std::vector<int32_t>{10, 11, 12}, {}, true).tokens == 2,
+              "the older active session survives");
+        check(cache.evict_oldest() && cache.evict_oldest() && cache.size() == 0,
+              "active sessions still yield when there is no other victim");
+    }
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
     {
