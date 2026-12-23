@@ -6734,6 +6734,10 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        return self._encode_prompt(messages, tools, kwargs, store)[0]
+
+    def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+        """Return prompt IDs and whether the template already closed reasoning."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
@@ -6744,13 +6748,16 @@ class Service:
                     kwargs, changed = {**kwargs, "json_schema": schema}, True
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
+        # Check before restoring literal tags from user text and before tokenization.
+        closed = prompt.rstrip().endswith(THINK_END)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+            return self.prompts.encode(prompt, plain, store), closed
+        ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+        return ids, closed
 
     @staticmethod
     def _fetch_images(images, fetched, cancel):
@@ -6924,21 +6931,13 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids, closed = self._encode_prompt(messages, tools, kwargs)
+        encoded_ids = ids
         thinking = thinking_enabled(kwargs)
         if thinking and not continuation_of(messages):
-            # Some templates finish the reasoning block in the generation prompt.
-            # Decode only the suffix, keeping special tokens visible on HF tokenizers.
-            decode = getattr(getattr(self, "tok", None), "decode", None)
-            if ids and decode is not None:
-                try:
-                    tail = decode(ids[-8:], skip_special_tokens=False)
-                except TypeError:
-                    tail = decode(ids[-8:])
-                if tail.rstrip().endswith(THINK_END):
-                    thinking = False
-            if getattr(self, "parser_cls", None) is JsonOutputParser:
-                source = getattr(getattr(self, "template", None), "source", None)
+            thinking = not closed
+            if self.parser_cls is JsonOutputParser:
+                source = getattr(self.template, "source", None)
                 if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
                     thinking = False
         if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
