@@ -211,11 +211,15 @@ export function mirror(roles: Roles, cards: RoleCard[]): RoleMirror {
   return out;
 }
 
+function gpuNumbers(gpu: unknown): number[] {
+  const items = Array.isArray(gpu) ? gpu : String(gpu ?? '').split(',');
+  return items.filter(i => String(i).trim() !== '').map(Number);
+}
+
 /** Roles of an old "gpu" setting, for display: the LAST card of the engine's order is Main, earlier ones Helpers, unlisted cards Off. */
 export function fromLegacy(gpu: unknown, cards: RoleCard[], gpuOrder?: string | null): Roles {
   const cs = new Map(cards.map(c => [c.index, c]));
-  let items: number[] = Array.isArray(gpu) ? gpu.map(Number) : gpu === null || gpu === undefined || gpu === '' ? [] : String(gpu).split(',').filter(x => x.trim() !== '').map(Number);
-  items = items.filter(i => cs.has(i));
+  let items = gpuNumbers(gpu).filter(i => cs.has(i));
   if (!items.length) return { ...recommend(cards).roles };
   if (items.length > 1 && gpuOrder !== 'as_given') {
     const sp = items.map(i => speed(cs.get(i)!));
@@ -244,6 +248,21 @@ export function savedRoles(saved: Record<string, string> | null | undefined, car
     roles[c.index] = role;
   }
   return cards.filter(c => roles[c.index] === 'main').length === 1 ? normalize(roles, cards) : null;
+}
+
+/** Match strata_control.gpu_roles.saved_roles. Keep the conflict visible even when gpu matches the recommendation. */
+export function savedSelection(saved: Record<string, string> | null | undefined, cards: RoleCard[], gpu?: unknown, gpuOrder?: string | null) {
+  const roles = savedRoles(saved, cards);
+  if (!roles) return null;
+  const ids = gpuNumbers(gpu);
+  if (ids.length) {
+    if (ids.some(i => !(i in roles)) || new Set(ids).size !== ids.length) return null;
+    const active = on(roles);
+    if (active.length !== ids.length || active.some(i => !ids.includes(i)) || roles[ids[ids.length - 1]] !== 'main') {
+      return { roles: fromLegacy(ids, cards, gpuOrder), conflict: true };
+    }
+  }
+  return { roles, conflict: false };
 }
 
 export interface RoleWarning { code: 'igpu_main' | 'cannot_run' | 'low_memory' | 'cpu_only'; card: number | null; text: string; fix: { card: number; role: Role } | null }
