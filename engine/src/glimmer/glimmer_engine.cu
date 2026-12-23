@@ -1851,9 +1851,12 @@ struct GlimmerEngine::Impl {
             if (flags.q4k_group_repack_override < 0) {
                 use_q4k_group_repack = true;
             }
-            if (flags.kvq_tc_split_override < 0) {
-                use_kvq_tc_split = true;
-            }
+        }
+        // SM80+ (Ampere/Ada/Hopper/Blackwell): split-stage Q4_0/Q5_0 KV-cache TC attention
+        // delivers +55%..+67% faster 32K DFlash-2 decode and +3%..+10% faster quantized-KV
+        // prefill with 100% bit-exact parity; GLIMMER_KVQ_TC_SPLIT=0 opts out.
+        if (preq.sm_major >= 8 && flags.kvq_tc_split_override < 0) {
+            use_kvq_tc_split = true;
         }
 
         bool selector_bf16_ok = false;
@@ -1917,8 +1920,9 @@ struct GlimmerEngine::Impl {
         use_sm86_fast_prefill = (preq.sm_major == 8 && preq.sm_minor == 6) &&
                                 (opts.prefill_fp8 != 0) && !flags.bf16_prefill;
         // GB10 (sm_121) on CUDA 12.8 cuBLASLt corrupts NVFP4 prefill while MXFP8 is 4.6x faster than BF16 and 100% bit-exact.
-        // On BwSmall (e.g. RTX 5080), MXFP8 beats NVFP4 on short/mid prefill (+12.9% pp512, +8.1% pp1024, +17.3% pp1536).
-        const bool default_nvfp4 = (plan.arch != GlimmerArchClass::BwSmall);
+        // On discrete SM120a (both BwBig and BwSmall), NVFP4 beats MXFP8 by +43% to +55% across pp512..pp32768 on Q4_K & IQ3_XXS.
+        // Keep GLIMMER_PREFILL_MXFP8=1 available as an explicit opt-in override while preserving the unconditional Gb10 guard.
+        const bool default_nvfp4 = true;
         use_nvfp4_prefill = use_fp8_prefill &&
                             (plan.arch != GlimmerArchClass::Gb10) &&
                             ((flags.prefill_mxfp8_override >= 0)

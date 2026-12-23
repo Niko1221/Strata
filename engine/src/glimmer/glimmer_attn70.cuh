@@ -9,6 +9,7 @@
 // so it reuses launch_gqa_split_reduce unchanged.
 #include <cuda_fp16.h>
 #include <mma.h>
+#include "glimmer_kernels.cuh"
 
 namespace strata::glimmer::kernels {
 
