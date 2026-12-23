@@ -1904,6 +1904,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         gdp_wy_bytes = 0;
         d_gdp_wy = nullptr;
     }
+    if (!ncx::reserve_gdp_halo(std::max(Tmax, pp_max))) {
+        std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
+        std::abort();
+    }
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
