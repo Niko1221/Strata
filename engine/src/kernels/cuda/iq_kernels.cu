@@ -8819,9 +8819,9 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
-    static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
-    // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo)
-    const bool q4_d12_ok = strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt);
+    static const char* const q4_opt_env = std::getenv("STRATA_Q4_OPT");   // q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo; gfx1030 / 1031 / 1032 need only no "0" and no EXACT switch (#9647)
+    const bool q4_d12_ok = (strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || q4_opt_env != nullptr)) || (L.d_type == 12 && !(q4_opt_env != nullptr && q4_opt_env[0] == '0') &&
+                           !strata::core::rdna23_exact() && !strata::core::q4_arch_exact() && gfx_arch_is_gfx103x_i8(i8_device_gcn()));
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif

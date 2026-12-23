@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
+                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, max_tokens_from_config, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
 from types import SimpleNamespace  # noqa: E402
@@ -136,6 +136,244 @@ class MaxTokens(unittest.TestCase):
         s2, _, n_in, _ = self.call("anthropic", "how many tokens is this?", max_tokens=8)
         self.assertEqual(s2, 200)
         self.assertEqual(b["input_tokens"], n_in)
+
+    def test_legacy_completions_raw_prompt_nonstream_echo_and_stream(self):
+        prompt = "raw <|im_start|>user"
+        status, body = self.post("/v1/completions", {"model": "m", "prompt": prompt,
+                                                       "max_tokens": 16, "temperature": 0,
+                                                       "enable_thinking": False})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["object"], "text_completion")
+        self.assertTrue(body["choices"][0]["text"])
+        self.assertEqual(body["usage"]["prompt_tokens"], len(self.svc.tok.encode(prompt, parse_special=True)))
+        status, echoed = self.post("/v1/completions", {"model": "m", "prompt": prompt, "max_tokens": 8,
+                                                        "temperature": 0, "enable_thinking": False,
+                                                        "echo": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(echoed["choices"][0]["text"].startswith(prompt))
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps({
+            "model": "m", "prompt": "stream me", "max_tokens": 8, "temperature": 0,
+            "enable_thinking": False, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            stream = response.read().decode()
+        self.assertIn('"object": "text_completion"', stream)
+        self.assertIn('"usage"', stream)
+        self.assertIn("data: [DONE]", stream)
+
+    def test_legacy_completions_stream_text_matches_nonstream(self):
+        for echo, budget in ((False, 64), (True, 64), (False, 3000), (True, 3000)):
+            with self.subTest(echo=echo, budget=budget):
+                body = {"model": "m", "prompt": "raw prompt", "max_tokens": budget,
+                        "temperature": 0, "enable_thinking": False, "echo": echo}
+                status, reply = self.post("/v1/completions", body)
+                self.assertEqual(status, 200)
+                req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps({
+                    **body, "stream": True}).encode(), headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    raw = response.read().decode()
+                chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                self.assertEqual("".join(c["choices"][0]["text"] for c in chunks), reply["choices"][0]["text"])
+                self.assertEqual(chunks[-1]["choices"][0]["text"], "")
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], reply["choices"][0]["finish_reason"])
+                self.assertEqual(chunks[-1]["usage"], reply["usage"])
+                if echo:
+                    self.assertEqual(chunks[0]["choices"][0]["text"], body["prompt"])
+                self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+
+    def test_legacy_completions_preserves_raw_thinking_text(self):
+        reply = " the units.</think>\n\nThe answer is 42."
+        engine = RecordingEngine(self.svc.tok, reply, max_context=CTX)
+        body = {"model": "m", "prompt": "<|im_start|>assistant\n<think>\nLet me check",
+                "max_tokens": 128, "temperature": 0}
+        with mock.patch.object(self.svc, "engine", engine):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    self.assertEqual(self.raw_completion_text({**body, "stream": stream})[0], reply)
+
+    def test_legacy_completions_does_not_inject_default_thinking_budget(self):
+        reply = "xy" * 700
+        engine = RecordingEngine(self.svc.tok, reply, max_context=CTX)
+        for prompt in ("<|im_start|>assistant\n<think>\nLet me check",
+                       "<|im_start|>assistant\n<think>\nDone.</think>\n\nThe answer is"):
+            with mock.patch.object(self.svc, "engine", engine):
+                for stream in (False, True):
+                    with self.subTest(prompt=prompt, stream=stream):
+                        log = io.StringIO()
+                        with contextlib.redirect_stdout(log):
+                            text, result = self.raw_completion_text({"model": "m", "prompt": prompt,
+                                "max_tokens": 1024, "temperature": 0, "stream": stream})
+                        self.assertNotIn("so it has no answer", log.getvalue())
+                        self.assertEqual(text, reply[:1024])
+                        self.assertEqual(result["choices"][0]["finish_reason"], "length")
+                        self.assertEqual(result["usage"]["completion_tokens"], 1024)
+
+    def test_legacy_completions_disabled_thinking_preserves_partial_prompt(self):
+        prompt = "<|im_start|>assistant\n<think>\nDone.</think>\n\nThe answer is"
+        status, result = self.post("/v1/completions", {"model": "m", "prompt": prompt,
+            "max_tokens": 8, "enable_thinking": False})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.engine.last_prompt, list(self.svc.tok.encode(prompt, parse_special=True)))
+
+    def test_legacy_completions_raw_unicode_stop_echo_and_usage(self):
+        reply = " prefix🙂</think>\n\n<tool_call>literal</tool_call>suffixENDignored"
+        engine = RecordingEngine(self.svc.tok, reply, max_context=CTX)
+        expected = reply.split("END")[0]
+        with mock.patch.object(self.svc, "engine", engine):
+            for stream in (False, True):
+                for echo in (False, True):
+                    with self.subTest(stream=stream, echo=echo):
+                        text, result = self.raw_completion_text({"model": "m", "prompt": "raw🙂",
+                            "max_tokens": 256, "stop": "END", "echo": echo, "stream": stream})
+                        self.assertEqual(text, ("raw🙂" if echo else "") + expected)
+                        self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+                        usage = result["usage"]
+                        self.assertEqual(usage["total_tokens"], usage["prompt_tokens"] + usage["completion_tokens"])
+
+    def test_legacy_completions_explicit_budget_only_wraps_open_thinking(self):
+        from serve.server import REASONING_WRAP_UP
+        engine = RecordingEngine(self.svc.tok, "xy" * 700, max_context=CTX)
+        for opened in (False, True):
+            prompt = "<|im_start|>assistant\n<think>\nWork" + ("" if opened else "</think>\n\nAnswer")
+            with mock.patch.object(self.svc, "engine", engine):
+                for stream in (False, True):
+                    with self.subTest(opened=opened, stream=stream):
+                        text, _ = self.raw_completion_text({"model": "m", "prompt": prompt,
+                            "max_tokens": 1024, "reasoning_budget_tokens": 64, "stream": stream})
+                        if opened:
+                            self.assertEqual(text[:64], "xy" * 32)
+                            self.assertEqual(text[64:64 + len(REASONING_WRAP_UP)], REASONING_WRAP_UP)
+                        else:
+                            self.assertEqual(text, "xy" * 512)
+
+    def test_legacy_completions_does_not_retry_unclosed_thinking(self):
+        reply = "still thinking"
+        engine = RecordingEngine(self.svc.tok, reply, max_context=CTX)
+        with mock.patch.object(self.svc, "engine", engine), \
+                mock.patch.object(self.svc, "reasoning_close_retry", True):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    text, result = self.raw_completion_text({"model": "m", "prompt": "<think>\n",
+                        "max_tokens": 1024, "stream": stream})
+                    self.assertEqual(text, reply)
+                    self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+
+    def test_legacy_completions_ignores_chat_budget_defaults(self):
+        engine = RecordingEngine(self.svc.tok, "xy" * 700, max_context=CTX)
+        for defaults in ({"sampling_defaults": {"reasoning_budget_tokens": 64}},
+                         {"shared": {"reasoning_budget_tokens": 64}},
+                         {"reasoning_budget_tokens": 64}):
+            with self.subTest(defaults=defaults), mock.patch.object(self.svc, "engine", engine), \
+                    mock.patch.multiple(self.svc, **defaults):
+                text, _ = self.raw_completion_text({"model": "m", "prompt": "<think>\n",
+                    "max_tokens": 1024})
+                self.assertEqual(text, "xy" * 512)
+
+    def test_legacy_completions_obeys_admission_and_model_checks(self):
+        body = {"prompt": "raw", "max_tokens": 8}
+        for reserved, expected in ((False, 429), (None, 503)):
+            with self.subTest(reserved=reserved), mock.patch.object(self.svc, "reserve_inference", return_value=reserved):
+                self.assertEqual(self.post("/v1/completions", body)[0], expected)
+        with mock.patch.object(self.svc, "strict_model", True):
+            code, result = self.post("/v1/completions", {**body, "model": "unknown-model"})
+            self.assertEqual(code, 404)
+            self.assertEqual(result["error"]["code"], "model_not_found")
+        self.assertEqual(self.post("/v1/completions", body)[0], 200)
+        self.assertEqual(self.svc.admission_reserved, 0)
+
+    def test_legacy_completions_does_not_invent_an_empty_inkling_answer(self):
+        engine = RecordingEngine(self.svc.tok, "", max_context=CTX)
+        with mock.patch.object(self.svc, "engine", engine), mock.patch.object(self.svc, "inkling", True):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    text, _ = self.raw_completion_text({"prompt": "raw", "max_tokens": 1024, "stream": stream})
+                    self.assertEqual(text, "")
+
+    def raw_completion_text(self, body):
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            raw = response.read().decode()
+        if not body.get("stream"):
+            result = json.loads(raw)
+            return result["choices"][0]["text"], result
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+        return "".join(c["choices"][0]["text"] for c in chunks), chunks[-1]
+
+    def test_legacy_completions_rejects_unsupported_shapes(self):
+        for body in ({"model": "m", "prompt": ["a"]}, {"model": "m", "prompt": "a", "n": 2},
+                     {"model": "m", "prompt": "a", "suffix": "b"}):
+            with self.subTest(body=body):
+                status, _ = self.post("/v1/completions", body)
+                self.assertEqual(status, 400)
+
+    def test_legacy_completions_honors_disabled_thinking(self):
+        cases = ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}},
+                 {"enable_thinking": False}, {"thinking": {"type": "disabled"}})
+        for options in cases:
+            seen = []
+            original = self.svc.run
+
+            def capture(ids, thinking, tools, max_new, sampling, cancel, force=None, **kwargs):
+                seen.append(thinking)
+                yield from original(ids, thinking, tools, max_new, sampling, cancel, force=force, **kwargs)
+
+            with self.subTest(options=options), mock.patch.object(self.svc, "run", side_effect=capture):
+                status, _ = self.post("/v1/completions", {"model": "m", "prompt": "raw", "max_tokens": 8,
+                                                           "temperature": 0, **options})
+                self.assertEqual(status, 200)
+                self.assertEqual(seen, [False])
+
+    def test_legacy_completions_stream_usage_has_its_own_chunk(self):
+        body = {"prompt": "raw", "max_tokens": 8, "stream": True,
+                "stream_options": {"include_usage": True}}
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            raw = response.read().decode()
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 8)
+        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "length")
+        self.assertTrue(all("usage" not in chunk for chunk in chunks[:-1]))
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+
+    def test_legacy_completions_stream_options_accepted_when_asked(self):
+        # include_usage is the only field OpenAI defines for it; the stream's usage chunk is there anyway
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps({
+            "model": "m", "prompt": "hi", "max_tokens": 8, "temperature": 0, "stream": True,
+            "stream_options": {"include_usage": True}}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            stream = response.read().decode()
+        self.assertIn('"usage"', stream)
+        self.assertIn("data: [DONE]", stream)
+        # it belongs to the stream: a non-stream request carrying it, or one carrying a field the
+        # API does not define, stays a 400
+        status, _ = self.post("/v1/completions", {"model": "m", "prompt": "hi", "max_tokens": 8,
+                                                  "temperature": 0, "stream_options": {"include_usage": False}})
+        self.assertEqual(status, 400)
+        status, _ = self.post("/v1/completions", {"model": "m", "prompt": "hi", "max_tokens": 8,
+                                                  "temperature": 0, "stream": True,
+                                                  "stream_options": {"include_thinking": True}})
+        self.assertEqual(status, 400)
+
+    def test_legacy_completions_never_appends_a_template_tail(self):
+        prompts = ("", "hi", "<|im_start|>assistant\n<think>\nWorking",
+                   "<|im_start|>assistant\n<think>\nDone.</think>\n\nThe answer is")
+        options = ({}, {"enable_thinking": False}, {"reasoning_effort": "none"},
+                   {"chat_template_kwargs": {"enable_thinking": False}},
+                   {"thinking": {"type": "disabled"}})
+        for prompt in prompts:
+            for option in options:
+                with self.subTest(prompt=prompt, option=option):
+                    status, result = self.post("/v1/completions", {"model": "m", "prompt": prompt,
+                        "max_tokens": 8, "temperature": 0, **option})
+                    self.assertEqual(status, 200)
+                    ids = list(self.svc.tok.encode(prompt, parse_special=True))
+                    self.assertEqual(self.engine.last_prompt, ids)
+                    self.assertEqual(result["usage"]["prompt_tokens"], len(ids))
 
     def test_tokenize_matches_chat_with_disabled_thinking_and_required_tool(self):
         # The generation route writes the forced Qwen call prefix into the prompt when thinking is off.
@@ -4267,6 +4505,148 @@ class SharedPreserveReasoning(unittest.TestCase):
         self.assertEqual(svc.with_shared({}, "openai")["chat_template_kwargs"], {"preserve_thinking": True})
 
 
+class ConfigMaxTokens(unittest.TestCase):
+    """The config's top-level "max_tokens": the cap a request that asks for none gets, and the /v1/models limit.output.
+    One reader, default_output_cap(), is behind /v1/models, /props and the three request paths: a Chat setting that is
+    a positive number wins over the config's key; a Chat setting of 0, null or a non-number asks for no cap, so the
+    config's applies."""
+
+    def svc(self, cap=None, shared=None):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.config_output_cap = cap
+        svc.shared = shared or {}
+        return svc
+
+    def test_no_cap_changes_nothing(self):
+        req = {"messages": []}
+        self.assertIs(self.svc().with_shared(req, "openai"), req)
+        self.assertIsNone(self.svc().default_output_cap())
+
+    def test_the_cap_fills_a_request_that_asks_for_none(self):
+        for api in ("openai", "anthropic"):
+            self.assertEqual(self.svc(512).with_shared({}, api)["max_tokens"], 512)
+        self.assertEqual(self.svc(512).default_output_cap(), 512)
+
+    def test_a_request_with_its_own_cap_keeps_it(self):
+        self.assertEqual(self.svc(512).with_shared({"max_tokens": 5}, "openai")["max_tokens"], 5)
+        self.assertEqual(self.svc(512).with_shared({"max_completion_tokens": 7}, "openai")["max_completion_tokens"], 7)
+
+    def test_a_positive_chat_setting_wins_over_the_config_even_when_larger(self):
+        self.assertEqual(self.svc(512, {"max_tokens": 77}).with_shared({}, "openai")["max_tokens"], 77)
+        self.assertEqual(self.svc(512, {"max_tokens": 77}).default_output_cap(), 77)
+        self.assertEqual(self.svc(512, {"max_tokens": 4096}).default_output_cap(), 4096)
+
+    def test_a_chat_setting_that_means_no_cap_falls_through_to_the_config(self):
+        for shared in ({"max_tokens": 0}, {"max_tokens": None}, {"max_tokens": "512"}):
+            with self.subTest(shared=shared):
+                self.assertEqual(self.svc(512, shared).default_output_cap(), 512)
+
+    def test_the_value_is_checked(self):
+        for bad in (0, -1, 1.5, True, "512", float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    max_tokens_from_config({"max_tokens": bad})
+        self.assertIsNone(max_tokens_from_config({}))
+        self.assertIsNone(max_tokens_from_config({"max_tokens": None}))
+        self.assertEqual(max_tokens_from_config({"max_tokens": 512}), 512)
+        self.assertEqual(max_tokens_from_config({"max_tokens": 512.0}), 512)
+
+
+class ConfigCapInModelLimit(unittest.TestCase):
+    """The config's "max_tokens" lowers the answer cap /v1/models publishes (upstream #6402 publishes the room)."""
+
+    def svc(self):
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def test_without_a_config_cap_the_room_is_published(self):
+        self.assertEqual(self.svc().output_cap(), CTX - CTX_SLACK)
+
+    def test_the_config_cap_is_the_published_cap(self):
+        svc = self.svc()
+        svc.config_output_cap = 512
+        self.assertEqual(svc.output_cap(), 512)
+
+    def test_a_config_cap_above_the_room_changes_nothing(self):
+        svc = self.svc()
+        svc.config_output_cap = CTX * 4
+        self.assertEqual(svc.output_cap(), CTX - CTX_SLACK)
+
+
+class ConfigCapOnEveryApi(unittest.TestCase):
+    """refs #6402: a request that names no cap gets the config's cap on all three APIs, not only where the Chat
+    settings are read. The Responses API fills `max_output_tokens` and /props reports `n_predict` from the same
+    number, so /v1/models' `limit.output`, /props' `n_predict` and the engine's limit agree."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.engine = RecordingEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc.config_output_cap = 64
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_the_published_number_is_the_applied_one(self):
+        with urllib.request.urlopen(self.base + "/v1/models", timeout=30) as r:
+            self.assertEqual(json.loads(r.read())["data"][0]["limit"]["output"], 64)
+        for api in ("openai", "anthropic", "responses"):
+            with self.subTest(api=api):
+                self.assertEqual(self.request(api), 200)
+                self.assertEqual(self.engine.last_max_new, 64)
+
+    def request(self, api, **budget):
+        """One request that names no cap; -> status. The engine records the cap it was given."""
+        if api == "openai":
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **budget}
+            path = "/v1/chat/completions"
+        elif api == "anthropic":
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **budget}
+            path = "/v1/messages"
+        else:
+            body = {"model": "m", "input": "hi", **budget}
+            path = "/v1/responses"
+        return self.post(path, body)[0]
+
+    def test_props_reports_the_same_cap(self):
+        with urllib.request.urlopen(self.base + "/props", timeout=30) as r:
+            props = json.loads(r.read())
+        self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], 64)
+
+    def test_a_request_with_its_own_cap_keeps_it(self):
+        # the request wins over the config, on the Responses API's name too
+        self.assertEqual(self.request("openai", max_tokens=5), 200)
+        self.assertEqual(self.engine.last_max_new, 5)
+        self.assertEqual(self.request("responses", max_output_tokens=7), 200)
+        self.assertEqual(self.engine.last_max_new, 7)
+
+    def test_the_chat_settings_still_win_over_the_config(self):
+        self.svc.shared = {"max_tokens": 33}
+        try:
+            for api in ("openai", "anthropic", "responses"):
+                with self.subTest(api=api):
+                    self.assertEqual(self.request(api), 200)
+                    self.assertEqual(self.engine.last_max_new, 33)
+        finally:
+            self.svc.shared = {}
+
+
 class LoadSharedSettings(unittest.TestCase):
     """#4933: one unknown key in `.shared-settings.json` used to clear EVERY shared setting, silently.
 
@@ -4540,7 +4920,8 @@ class WebApp(unittest.TestCase):
         self.assertIn("text/html", ctype)
         self.assertIn(b"\"web/app.js\"", body)   # relative since #82 (works behind a path-prefixed proxy)
         for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/tokens.css", "text/css"),
-                           ("/web/components.css", "text/css"), ("/web/sprite.svg", "image/svg+xml")):
+                           ("/web/components.css", "text/css"), ("/web/share.css", "text/css"),
+                           ("/web/share.js", "javascript"), ("/web/sprite.svg", "image/svg+xml")):
             with self.subTest(path=path):
                 code, ctype, _ = self.get(path)
                 self.assertEqual(code, 200)
@@ -5671,6 +6052,22 @@ class ThinkingBudget(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertLess(len(msg["reasoning_content"]), 1024 - 256)
+        self.assertEqual(len(self.engine.prompts), 2)              # the wrap-up continuation
+
+    def test_the_config_cap_is_the_cap_the_answer_room_works_from(self):
+        """A request with thinking on and no cap of its own gets the config's "max_tokens", so the answer room (a
+        quarter of the cap) works from it and not from the whole context."""
+        self.engine.THOUGHT = "Let me think step by step about two plus two. " * 40    # 1,800 reasoning tokens
+        body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}]}      # no cap of its own
+        self.svc.config_output_cap = 1024
+        try:
+            code, b = self.post("/v1/chat/completions", body)
+        finally:
+            self.svc.config_output_cap = None
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertLess(len(msg["reasoning_content"]), 1024 - 256)
         self.assertEqual(len(self.engine.prompts), 2)              # the wrap-up continuation
 

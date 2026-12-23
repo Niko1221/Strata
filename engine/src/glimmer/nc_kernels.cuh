@@ -146,7 +146,10 @@ inline bool nc_device_has_bf16_tc(int dev_id) {
 }
 
 inline bool nc_use_fp32_prefill(int dev_id) {
-    return !nc_device_has_bf16_tc(dev_id);
+    // Volta (sm_70) has FP16 Tensor Cores: use FP16 cuBLAS TC prefill without altering sm_72/sm_75.
+    // Credit: @merbanan (merbanan/project-maya feat/glimmer-volta, 4bc134dd7), @cobra91.
+    const int sm = nc_device_sm_version(dev_id);
+    return sm < 80 && sm != 70;
 }
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
