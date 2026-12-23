@@ -2316,13 +2316,28 @@ inline bool pf_qsa_alias_on() {
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
+bool pf_gdn_double_stage_env_ok() {
+    static const bool eligible = [] {
+        const auto* tc = std::getenv("STRATA_GDN_TC");
+        const auto* mode = std::getenv("STRATA_GDN_CONVL2");
+        const auto* np = std::getenv("STRATA_GDN_TC_NP");
+        return tc && std::atoi(tc) != 0 && mode && std::atoi(mode) == 2 &&
+               (!np || std::atoi(np) == 3) &&
+               !std::getenv("STRATA_GDN_CONV_SERIAL") &&
+               !std::getenv("STRATA_GDN_REC_HEADS");
+    }();
+    return eligible;
+}
+
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     if (pf_gdn_alias_on()) {
         a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
         a.take<float>(T * HV, ok); a.take<float>(T * C, ok);
-        const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
-        a.take<uint8_t>((size_t) ul.total_bytes, ok);
+        const auto zvp = ZV + (pf_pad() ? ZV_PAD : 0);
+        const auto u_old = strata::core::pf_alias_gdn_union(T, C, ZV, zvp);
+        const auto u_ds = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, zvp);
+        a.take<uint8_t>((size_t) std::max<uint64_t>(u_old.union_bytes, u_ds.total_bytes), ok);
         return a.used;
     }
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
@@ -3500,11 +3515,20 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (pf_gdn_alias_on()) {
             m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-            const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
-            uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.total_bytes, ok);
-            m.qkv = reinterpret_cast<float*>(u_gdn);
-            m.y = u_gdn ? reinterpret_cast<float*>(u_gdn + ul.y_off) : nullptr;
-            m.y_h = u_gdn ? reinterpret_cast<uint16_t*>(u_gdn + ul.y_h_off) : nullptr;
+            const auto zvp = ZV + (pf_pad() ? ZV_PAD : 0);
+            if (m.schedule.gdn_inline_double_stage && pf_gdn_double_stage_env_ok()) {
+                const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, zvp);
+                uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.total_bytes, ok);
+                m.qkv = reinterpret_cast<float*>(u_gdn);
+                m.y = u_gdn ? reinterpret_cast<float*>(u_gdn + ul.y_off) : nullptr;
+                m.y_h = u_gdn ? reinterpret_cast<uint16_t*>(u_gdn + ul.y_h_off) : nullptr;
+            } else {
+                const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV, zvp);
+                uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.union_bytes, ok);
+                m.qkv = reinterpret_cast<float*>(u_gdn);
+                m.y = u_gdn ? reinterpret_cast<float*>(u_gdn + ul.y_off) : nullptr;
+                m.y_h = u_gdn ? reinterpret_cast<uint16_t*>(u_gdn + ul.y_h_off) : nullptr;
+            }
         } else {
             m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);

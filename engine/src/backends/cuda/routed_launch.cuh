@@ -29,7 +29,7 @@ bool launch_routed(const PreparedRoutedOp& op, const kernels::NativeExpertLayout
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GPU_METAL)
         if (!is_nvfp4 || L.tail_off == 0 || op.threads != 256 || (grid && grid < cap) || op.streaming) return false;
         if (nvfp4_decode_sm120_available() &&
-            nvfp4_decode_sm120_grouped(L, ptr, start, count, dst, tok, cap, entries, x, scratch, out, stream)) {
+            nvfp4_decode_sm120_grouped(L, ptr, start, count, dst, tok, cap, entries, x, hq, out, stream)) {
             mark(2);
             return true;
         }
