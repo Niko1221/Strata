@@ -19,7 +19,10 @@ inline uint64_t nc_vmm_granularity(int dev_id) {
     size_t g = 0;
     if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0)
         return 0;
-    return (uint64_t)g;
+    // ROCm can report a 4 KiB minimum, yet HIP then counts 2 MiB of used memory for every block. Map 2 MiB blocks, as
+    // core/vmm.cpp does, or the next multiple of the driver's minimum.
+    const uint64_t want = 2ull << 20;
+    return ((uint64_t)g >= want) ? (uint64_t)g : (want + g - 1) / g * g;
 }
 
 inline uint64_t nc_vmm_chunk_new(int dev_id, uint64_t gran) {
