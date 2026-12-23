@@ -4249,6 +4249,18 @@ __global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__
     if (i < total) dst[i] = __float2half_rn(src[i]);
 }
 
+__global__ void k_f16_tile_to_f32_strided(
+    const __half* __restrict__ src, float* __restrict__ dst,
+    int T, int tile_n, int N, int row0) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = T * tile_n;
+    if (idx < total) {
+        const int t = idx / tile_n;
+        const int c = idx - t * tile_n;
+        dst[static_cast<size_t>(t) * static_cast<size_t>(N) + row0 + c] = __half2float(src[idx]);
+    }
+}
+
 __global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) dst[i] = glimmer_f32_to_bf16(src[i]);
