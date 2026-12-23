@@ -487,6 +487,132 @@ def in_hf_cache(path: str | os.PathLike[str], environ=None) -> bool:
         return False
 
 
+def hf_cache_roots(environ=None) -> list[Path]:
+    """Existing Hugging Face Hub cache roots (read-only), in huggingface_hub precedence order."""
+    env = os.environ if environ is None else environ
+    raw: list[Path] = []
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        v = (env.get(name) or "").strip()
+        if v:
+            raw.append(Path(v).expanduser())
+    hf_home = (env.get("HF_HOME") or "").strip()
+    if hf_home:
+        home_p = Path(hf_home).expanduser()
+        raw.append(home_p / "hub")
+        raw.append(home_p)
+    raw.append(Path.home() / ".cache" / "huggingface" / "hub")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw:
+        try:
+            if not root.is_dir():
+                continue
+            key = os.path.normcase(str(root.resolve()))
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def parse_hf_resolve_url(url: str, environ=None) -> tuple[str, str, str] | None:
+    """Parse a Hugging Face file resolve URL into ``(repo_id, revision, relpath)``, or None if not one.
+    Accepts huggingface.co, hf.co, hf-mirror.com and any configured HF_ENDPOINT host; rejects path traversal."""
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    env = os.environ if environ is None else environ
+    ep = (env.get("HF_ENDPOINT") or "").strip()
+    ep_host = (urllib.parse.urlsplit(ep).hostname or "").lower() if ep else ""
+    is_hf = (host == "huggingface.co" or host.endswith(".huggingface.co")
+             or host == "hf.co" or host.endswith(".hf.co")
+             or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")
+             or (bool(ep_host) and host == ep_host))
+    if not is_hf:
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 5 or parts[2] != "resolve":
+        return None
+    org, repo, _resolve, rev = parts[0], parts[1], parts[2], urllib.parse.unquote(parts[3])
+    rel_parts = [urllib.parse.unquote(p) for p in parts[4:]]
+    if not org or not repo or not rev or not rel_parts:
+        return None
+    if any(seg in ("", ".", "..") or "/" in seg or "\\" in seg for seg in (org, repo, rev, *rel_parts)):
+        return None
+    return f"{org}/{repo}", rev, "/".join(rel_parts)
+
+
+def _is_commit_sha(rev: str) -> bool:
+    return len(rev) == 40 and all(c in "0123456789abcdefABCDEF" for c in rev)
+
+
+def _sha256_path(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def find_in_hf_cache(url: str, *, expected_size: int | None = None, expected_sha256: str | None = None,
+                     hash_fn=None, environ=None) -> Path | None:
+    """Locate a verified copy of a Hugging Face file URL in the local HF Hub cache (read-only; never creates or writes).
+    Matches exact size + SHA-256 across snapshots when ``expected_sha256`` is provided, or exact 40-char commit snapshot
+    (with optional exact size check) when no SHA-256 is pinned."""
+    parsed = parse_hf_resolve_url(url, environ=environ)
+    if parsed is None:
+        return None
+    repo_id, rev, relpath = parsed
+    want_sha = expected_sha256.strip().lower() if expected_sha256 else None
+    rel_parts = relpath.split("/")
+    repo_dir_name = "models--" + repo_id.replace("/", "--")
+    for root in hf_cache_roots(environ=environ):
+        snaps_dir = root / repo_dir_name / "snapshots"
+        if not snaps_dir.is_dir():
+            continue
+        snaps: list[Path] = []
+        exact = snaps_dir / rev
+        if exact.is_dir():
+            snaps.append(exact)
+        try:
+            others = [p for p in snaps_dir.iterdir() if p.is_dir() and p != exact]
+            others.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            snaps.extend(others)
+        except OSError:
+            pass
+        for snap in snaps:
+            cand = snap.joinpath(*rel_parts)
+            try:
+                if not cand.is_file():
+                    continue
+                size = cand.stat().st_size
+            except OSError:
+                continue
+            if want_sha:
+                if expected_size is not None and size != expected_size:
+                    continue
+                try:
+                    got = (hash_fn(cand, size) if hash_fn is not None else _sha256_path(cand))
+                except OSError:
+                    continue
+                if str(got or "").strip().lower() == want_sha:
+                    return cand
+            elif snap.name == rev and _is_commit_sha(rev):
+                if expected_size is not None:
+                    if size == expected_size:
+                        return cand
+                elif size > 0:
+                    return cand
+    return None
+
+
 def writable_beside(gguf: Path | None) -> Path | None:
     """The data folder guessed from where the person's own model file sits (`prepared_beside`'s "data_dir": the folder above a `models`
     folder), only when Strata may keep its own files there: it can write to it and neither it nor its models/ is inside a Hugging Face

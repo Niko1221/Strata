@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 sys.path.insert(0, str(TOOLS / "hakua"))
 import nemochonk_split_gguf as SPLIT  # noqa: E402
+import nemochonk_splitter  # noqa: E402
 from dsv41.pack_gguf import Gguf  # noqa: E402  (the reader the splitter uses)
 
 F32, Q8_0, I32 = 0, 8, 26
@@ -378,6 +379,25 @@ class Split(unittest.TestCase):
             self.assertFalse(tmp.exists())
             self.assertFalse(tmp.with_name(tmp.name + ".manifest.json").exists())
             self.assertEqual(target.read_bytes(), (ref / "nemochonk-dense.gguf").read_bytes())
+
+    def test_metadata_kv_prefers_nemochonk_over_dflash(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dflash = root / "DSpark.gguf"
+            trunk = root / "nemochonk-00001.gguf"
+            write_fixture(
+                dflash,
+                [("fc.weight", F32, [4], 16)],
+                {"general.architecture": "dflash", "nemochonk.block_count": 40},
+            )
+            write_fixture(
+                trunk,
+                [("token_embd.weight", F32, [8, 4], 128)],
+                {"general.architecture": "nemochonk", "nemochonk.block_count": 40},
+            )
+            kv = SPLIT.metadata_kv([dflash, trunk])
+            self.assertEqual(kv.get("general.architecture"), "nemochonk")
+            self.assertIs(nemochonk_splitter.main, SPLIT.main)
 
     def test_resume_refuses_when_a_gone_shards_tensor_is_not_in_the_tmp(self):
         with tempfile.TemporaryDirectory() as td:

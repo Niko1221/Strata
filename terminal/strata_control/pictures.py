@@ -134,8 +134,8 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
     if any(n.startswith(("muse-glimmer", "glimmer-")) for n in names):
         return "glimmer"
     from strata_control import retired
-    if arch == "deepseek41" or retired.config_reason(cfg) or any("deepseek" in n for n in names) or "strata-dsv41" in str(cfg.get("exe") or "").lower():
-        return None
+    if retired.config_reason(cfg) or arch.startswith("deepseek") or "strata-dsv41" in str(cfg.get("exe") or "").lower() or any("deepseek" in n for n in names):
+        return None                                  # DeepSeek-V4.1-Flash-1214 uses its own --mmproj vision tower, never Qwen's projector
     if any(n.startswith("qwen3.6") or "qwen3.6-35b" in n or n.startswith("ornith-1.5") for n in names):      # Ornith-1.5-35B-A3B (#7134): the Qwen3.6 engine path, its own picture file in setup
         return None
     if any(n.startswith("swift") for n in names):

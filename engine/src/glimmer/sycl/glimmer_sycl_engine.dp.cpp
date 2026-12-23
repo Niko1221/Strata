@@ -2181,6 +2181,9 @@ struct GlimmerEngine::Impl {
                             resid[static_cast<size_t>(cid)] = std::max(0.0f, resid[static_cast<size_t>(cid)] - cand_q[static_cast<size_t>(i * 16 + c)]);
                         }
                     }
+                } else if (from_suffix && dtok >= 0 && dtok < vocab) {
+                    // Deterministic suffix draft has q(dtok)=1, so residual max(0, p - q) zeroes dtok.
+                    resid[static_cast<size_t>(dtok)] = 0.0f;
                 }
                 for (float v : resid) res_sum += v;
                 if (res_sum > 1e-12) {
@@ -2856,7 +2859,8 @@ void GlimmerEngine::invalidate_cache() { impl_->invalidate_cache(); }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (!impl_->vision || !impl_->vision->loaded()) { err = "no_mmproj"; return false; }
     if (impl_->kv_corrupted && pos0 > 0) {
         throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
@@ -2880,7 +2884,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;

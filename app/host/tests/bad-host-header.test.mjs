@@ -148,3 +148,26 @@ test('malformed JSON on inference routes returns 400 without changing route or k
     assert.deepEqual(await semantic.json(), { error: 'No user message found' });
   }
 });
+
+test('#10675: inference accepts >12 MiB by default (128 MiB limit) and returns HTTP 413 JSON above configured limit', async t => {
+  const { inferenceBodyLimit, DEFAULT_INFERENCE_BODY_MIB } = await import('../server/util.mjs');
+  assert.equal(DEFAULT_INFERENCE_BODY_MIB, 128);
+  assert.equal(inferenceBodyLimit({}), 128 * 1024 * 1024);
+  assert.equal(inferenceBodyLimit({ STRATA_MAX_BODY_MIB: '256' }), 256 * 1024 * 1024);
+  const h = await startHost({ STRATA_MAX_BODY_MIB: '1' });
+  t.after(h.done);
+  const post = (path, body) => fetch(`http://127.0.0.1:${h.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body,
+  });
+  const atLimit = '{}'.padEnd(1024 * 1024);
+  const accepted = await post('/v1/chat/completions', atLimit);
+  assert.equal(accepted.status, 400);
+  assert.deepEqual(await accepted.json(), { error: 'No user message found' });
+  const message = 'Request body too large (limit: 1 MiB)';
+  const chat = await post('/v1/chat/completions', atLimit + ' ');
+  assert.equal(chat.status, 413);
+  assert.deepEqual(await chat.json(), { error: { type: 'invalid_request_error', message, param: null, code: 'request_too_large' } });
+  const messages = await post('/v1/messages', atLimit + ' ');
+  assert.equal(messages.status, 413);
+  assert.deepEqual(await messages.json(), { type: 'error', error: { type: 'request_too_large', message } });
+});

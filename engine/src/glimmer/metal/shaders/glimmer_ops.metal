@@ -513,9 +513,11 @@ kernel void k_flash_attn_prefill(
 
     // Group-wide KV range across the 4 rows in this TG
     const int k_end_max = (a.causal != 0u) ? (a.pos0 + int(min(row0 + 4u, a.T))) : a.pos0;
-    const int k_beg_min = (a.sw_win > 0 && (a.pos0 + int(row0) + 1) > a.sw_win)
-                              ? (a.pos0 + int(row0) + 1 - a.sw_win)
-                              : 0;
+    const int k_beg_min = (a.causal != 0u)
+                              ? ((a.sw_win > 0 && (a.pos0 + int(row0) + 1) > a.sw_win)
+                                     ? (a.pos0 + int(row0) + 1 - a.sw_win)
+                                     : 0)
+                              : ((a.sw_win > 0 && a.pos0 > a.sw_win) ? (a.pos0 - a.sw_win) : 0);
 
     // Load 4 Q heads for this simdgroup's row into registers (16 floats total)
     float4 qv[4];

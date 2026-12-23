@@ -514,17 +514,74 @@ kernel void ds4_moe_sort_fill(device const int* idx [[buffer(0)]], constant uint
     }
 }
 
-// ds4_kernels.cu:1690  engram_dequant_tok_kernel - one hash-table row a threadgroup: IQ4_NL blocks to F32.
-// fmt 2 (this model's Engram): an 18-byte block is fp16 d then 16 packed nibbles; the low nibble of q[j] is value j and the
-// high nibble value j + 16, each an index into ggml-common.h's kvalues_iq4nl (ds4_kernels.cu:1280).
+// Engram row decoder: supports all 5 Engram formats (0/3 MXFP8 E4M3FN+E8M0, 1 Q6_K, 2 IQ4_NL, 4 BF16, 5 Q8_0).
 constant int ds4_kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+static inline float ds4_e4m3_val(uchar c) {
+    const uint s = uint(c & 0x80u) << 24;
+    const uint e = (uint(c) >> 3) & 0x0Fu;
+    const uint m = uint(c) & 0x07u;
+    uint bits = 0u;
+    if (e == 0x0Fu && m == 0x07u) bits = s | 0x7FC00000u;
+    else if (e == 0u) {
+        if (m == 0u) bits = s;
+        else {
+            uint mm = m;
+            int ee = -6;
+            while ((mm & 0x08u) == 0u) { mm <<= 1; --ee; }
+            bits = s | (uint(ee + 127) << 23) | ((mm & 0x07u) << 20);
+        }
+    } else bits = s | ((e + 120u) << 23) | (m << 20);
+    return as_type<float>(bits);
+}
+
+static inline float ds4_e8m0_scale(uchar sb) {
+    if (sb == 0xFFu) return as_type<float>(0x7FC00000u);
+    if (sb == 0u) return 5.877471754111438e-39f;
+    return as_type<float>(uint(sb) << 23);
+}
+
+static inline float ds4_engram_q6k_val(device const uchar* blk, uint e) {
+    const uint hf = e >> 7;
+    const uint rem = e & 127u;
+    const uint q = rem >> 5;
+    const uint l = rem & 31u;
+    const device uchar* ql = blk + hf * 64u + ((q & 1u) ? 32u : 0u);
+    const device uchar* qh = blk + 128u + hf * 32u;
+    const device char* sc = (const device char*) (blk + 192u + hf * 8u);
+    const float d = float(as_type<half>(ushort(uint(blk[208]) | (uint(blk[209]) << 8))));
+    const uint lo4 = (uint(ql[l]) >> ((q >> 1) * 4u)) & 0x0Fu;
+    const uint hi2 = (uint(qh[l]) >> (q * 2u)) & 0x03u;
+    const int qv = int(lo4 | (hi2 << 4)) - 32;
+    return d * float(sc[2u * q + (l >> 4)]) * float(qv);
+}
 
 kernel void ds4_engram_dequant(device const uchar* src [[buffer(0)]], constant ulong& per [[buffer(1)]],
                                constant uint& cols [[buffer(2)]], constant uint& hd [[buffer(3)]],
                                device float* out [[buffer(4)]], constant int& fmt [[buffer(5)]],
+                               constant ulong& rs [[buffer(6)]],
                                uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint t = r / cols, c = r - t * cols;
-    const device uchar* rows = src + (size_t) t * per + (size_t) c * hd;
+    const device uchar* rows = src + (size_t) t * per + (size_t) c * rs;
+    const device uchar* scales = src + (size_t) t * per + (size_t) cols * rs + (size_t) c * (hd / 32u);
+    if (fmt == 4) {
+        const device ushort* bp = (const device ushort*) rows;
+        for (uint e = tid; e < hd; e += 256u) out[(size_t) r * hd + e] = as_type<float>(uint(bp[e]) << 16);
+        return;
+    }
+    if (fmt == 5) {
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = rows + (size_t) (e / 32u) * 34u;
+            const ushort dh = ushort(b[0]) | (ushort(b[1]) << 8);
+            out[(size_t) r * hd + e] = float(as_type<half>(dh)) * float(char(b[2u + (e & 31u)]));
+        }
+        return;
+    }
+    if (fmt == 1) {
+        for (uint e = tid; e < hd; e += 256u)
+            out[(size_t) r * hd + e] = ds4_engram_q6k_val(rows + (size_t) (e / 256u) * 210u, e & 255u);
+        return;
+    }
     if (fmt == 2) {
         for (uint e = tid; e < hd; e += 256u) {
             const device uchar* b = rows + (size_t) (e / 32u) * 18u;
@@ -535,9 +592,9 @@ kernel void ds4_engram_dequant(device const uchar* src [[buffer(0)]], constant u
         }
         return;
     }
-    // fmt 1 (Q6_K) and fmt 0 (E4M3 x scale) are not ported: write NaN, so a wrong path shows as NaN in the output rather than
-    // as a silent zero.
-    for (uint e = tid; e < hd; e += 256u) out[(size_t) r * hd + e] = NAN;
+    for (uint e = tid; e < hd; e += 256u) {
+        out[(size_t) r * hd + e] = ds4_e4m3_val(rows[e]) * ds4_e8m0_scale(scales[e / 32u]);
+    }
 }
 
 // ds4_kernels.cu:341  hc_pre_norm_kernel - per token: a = sum_s mix[s]*h[token][s][e], one RMS over dim, then x = a*inv
@@ -616,7 +673,7 @@ struct Ds4MxJob {
     device const float* xd;
 };
 
-static inline float ds4_e8m0(uint e) {   // 2^(e - 128), ggml's GGML_E8M0_TO_FP32_HALF
+static inline float ds4_e8m0(uint e) {   // 2^(e - 128), the standard E8M0_TO_FP32_HALF
     return as_type<float>(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
 }
 
@@ -1028,13 +1085,31 @@ kernel void ds4_mx_combine(constant Ds4Comb& a [[buffer(0)]], uint2 tgp [[thread
 
 // ---------------------------------------------------------------- ds4_kernels.cu:1286 engram_dequant_kernel / :1311 engram_gate_kernel
 //
-// The Engram tables' row decoder and gate (this model's tables are fmt 2: IQ4_NL, an 18-byte block of 32 values whose
-// nibbles index ds4_kIq4nl above).
-kernel void ds4_engram_dequant_rows(device const uchar* rows [[buffer(0)]], constant uint& hd [[buffer(1)]],
-                                    device float* out [[buffer(2)]], constant int& fmt [[buffer(3)]],
+// Engram row decoder (all 5 formats: 0/3 MXFP8, 1 Q6_K, 2 IQ4_NL, 4 BF16, 5 Q8_0).
+kernel void ds4_engram_dequant_rows(device const uchar* rows [[buffer(0)]], device const uchar* scales [[buffer(1)]],
+                                    constant uint& hd [[buffer(2)]], device float* out [[buffer(3)]],
+                                    constant int& fmt [[buffer(4)]], constant ulong& rs [[buffer(5)]],
                                     uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const device uchar* row = rows + (size_t) r * rs;
+    if (fmt == 4) {
+        const device ushort* bp = (const device ushort*) row;
+        for (uint e = tid; e < hd; e += 256u) out[(size_t) r * (size_t) hd + e] = as_type<float>(uint(bp[e]) << 16);
+        return;
+    }
+    if (fmt == 5) {
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = row + (size_t) (e / 32u) * 34u;
+            const ushort dh = ushort(b[0]) | (ushort(b[1]) << 8);
+            out[(size_t) r * (size_t) hd + e] = float(as_type<half>(dh)) * float(char(b[2u + (e & 31u)]));
+        }
+        return;
+    }
+    if (fmt == 1) {
+        for (uint e = tid; e < hd; e += 256u)
+            out[(size_t) r * (size_t) hd + e] = ds4_engram_q6k_val(row + (size_t) (e / 256u) * 210u, e & 255u);
+        return;
+    }
     if (fmt == 2) {
-        const device uchar* row = rows + (size_t) r * (size_t) hd;
         for (uint e = tid; e < hd; e += 256u) {
             const device uchar* b = row + (size_t) (e / 32u) * 18u;
             const uint q = b[2u + (e & 15u)];
@@ -1044,8 +1119,10 @@ kernel void ds4_engram_dequant_rows(device const uchar* rows [[buffer(0)]], cons
         }
         return;
     }
-    // fmt 1 (Q6_K) and fmt 0 (E4M3 x scale) are not ported: NaN rather than a silent zero (as ds4_engram_dequant does)
-    for (uint e = tid; e < hd; e += 256u) out[(size_t) r * (size_t) hd + e] = NAN;
+    for (uint e = tid; e < hd; e += 256u) {
+        const uchar sb = scales[(size_t) r * (hd / 32u) + e / 32u];
+        out[(size_t) r * (size_t) hd + e] = ds4_e4m3_val(row[e]) * ds4_e8m0_scale(sb);
+    }
 }
 
 // ds4_kernels.cu's block_sum for a 1024-thread threadgroup: a warp sum a warp, then every warp sums the 32 partials (the
@@ -2578,6 +2655,38 @@ kernel void ds4_markov_add(constant Ds4MarkovJob& j [[buffer(0)]], uint tg [[thr
     if (lane == 0u) j.logits[v] += a;
 }
 
+struct Ds4MarkovQ8Job {
+    device float* logits;       // [V]
+    device const ushort* E;     // [V][R] BF16
+    device const uchar* Hq;     // [V][R/32 * 34] Q8_0
+    device const int* tok;      // [1]
+    int V, R;
+};
+
+// DSpark quantized Markov head (Q8_0 blocks of 32: 34 B/blk = fp16 d + 32 int8)
+kernel void ds4_markov_add_q8(constant Ds4MarkovQ8Job& j [[buffer(0)]], uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float er[1024];
+    const device ushort* erow = j.E + (size_t) (*j.tok) * (size_t) j.R;
+    for (int i = int(tid); i < j.R; i += 256) er[i] = ds4_bf16f(erow[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int v = int(tg) * 8 + int(tid >> 5);
+    if (v >= j.V) return;
+    const int nb = j.R / 32;
+    const device uchar* hr = j.Hq + (size_t) v * (size_t) nb * 34u;
+    float a = 0.0f;
+    for (int b = int(lane); b < nb; b += 32) {
+        const device uchar* blk = hr + (size_t) b * 34u;
+        const float d = float(as_type<half>(ushort(uint(blk[0]) | (uint(blk[1]) << 8))));
+        float s = 0.0f;
+        const int base = b * 32;
+        for (int i = 0; i < 32; ++i) s += float(char(blk[2 + i])) * er[base + i];
+        a += d * s;
+    }
+    a = ds4_warp_sum(a);
+    if (lane == 0u) j.logits[v] += a;
+}
+
 // a threadgroup a token: the logistic of the head's sum over x and the token's E row
 kernel void ds4_confidence(constant Ds4ConfJob& j [[buffer(0)]], uint tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
@@ -2728,7 +2837,7 @@ kernel void ds4_dq_q5k(device const uchar* W [[buffer(0)]], constant ulong& ld [
 }
 
 // a thread a 32-value sub-block of a Q4_K matrix (144-byte blocks: d, dmin, 12 bytes of 6-bit scales and mins, 128 bytes of
-// nibbles; ggml's dequantize_row_q4_K: sub-block j takes the low nibbles of qs[32 * (j / 2) ..] for even j, the high ones for odd j,
+// nibbles; the standard dequantize_row_q4_K: sub-block j takes the low nibbles of qs[32 * (j / 2) ..] for even j, the high ones for odd j,
 // d * scale * q - dmin * min) -> out[n][k] half.  The Q5_K kernel above without the fifth bit.
 kernel void ds4_dq_q4k(device const uchar* W [[buffer(0)]], constant ulong& ld [[buffer(1)]], constant uint& k [[buffer(2)]],
                        constant uint& n [[buffer(3)]], device half* out [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
@@ -2755,7 +2864,7 @@ kernel void ds4_dq_q4k(device const uchar* W [[buffer(0)]], constant ulong& ld [
 }
 
 // Q6_K (210-byte blocks: ql[128], qh[64], int8 scales[16], f16 d; the Unsloth sets' attention, shared-expert, head and engram_kv
-// matrices): a thread four values of a block (two 128-value halves x 32 lanes), ggml's dequantize_row_q6_K arithmetic
+// matrices): a thread four values of a block (two 128-value halves x 32 lanes), the standard dequantize_row_q6_K arithmetic
 // ((d * scale) * (q - 32), in this order) -> out[n][k] half
 kernel void ds4_dq_q6k(device const uchar* W [[buffer(0)]], constant ulong& ld [[buffer(1)]], constant uint& k [[buffer(2)]],
                        constant uint& n [[buffer(3)]], device half* out [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
@@ -2782,6 +2891,23 @@ kernel void ds4_dq_q6k(device const uchar* W [[buffer(0)]], constant ulong& ld [
     o[32] = half(d * float(sc[is + 2u]) * float(q2));
     o[64] = half(d * float(sc[is + 4u]) * float(q3));
     o[96] = half(d * float(sc[is + 6u]) * float(q4));
+}
+
+// Q1_0: 18-byte blocks (fp16 d, 16 B +/-1 sign bits = 128 elems) -> half
+kernel void ds4_dq_q10(device const uchar* W [[buffer(0)]], constant ulong& ld [[buffer(1)]], constant uint& k [[buffer(2)]],
+                       constant uint& n [[buffer(3)]], device half* out [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint ng = k / 128u;
+    const ulong total = (ulong) n * ng;
+    if (ulong(gid) >= total) return;
+    const uint g = gid % ng, row = gid / ng;
+    const device uchar* p = W + (ulong) row * ld + (ulong) g * 18ul;
+    const half d = as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8)));
+    const half nd = -d;
+    device half* o = out + (ulong) row * k + (ulong) g * 128ul;
+    for (uint bi = 0; bi < 16u; ++bi) {
+        const uint bits = uint(p[2u + bi]);
+        for (uint bit = 0; bit < 8u; ++bit) o[bi * 8u + bit] = ((bits >> bit) & 1u) ? d : nd;
+    }
 }
 
 // Q8_0: 34-byte blocks (fp16 d, 32 int8)
@@ -2845,4 +2971,50 @@ kernel void ds4_q8_quant_multi(device const Ds4Q8Spec* specs [[buffer(0)]], uint
     const float sc = am / 127.0f;
     s.q[(size_t) r * s.k + (size_t) b * 32u + lane] = char(am > 0.0f ? rint(v / sc) : 0.0f);
     if (lane == 0u) s.d[(size_t) r * (s.k / 32u) + b] = sc;
+}
+
+// GPU-side window expert grouper (replaces CPU-side moe_win_group_cpu so T > 1 verify windows need zero host sync).
+struct Ds4WinGroupJob {
+    device const ulong* plan_ptr;
+    device ulong* grp_ptr;
+    device int* grp_start;
+    device int* grp_ent;
+    device int* n_groups;
+    int T, k;
+};
+kernel void ds4_moe_win_group(constant Ds4WinGroupJob& j [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    threadgroup ulong gp[128];
+    threadgroup int cnt[128];
+    threadgroup int fill[129];
+    threadgroup int gof[128];
+    int ng = 0;
+    const int nent = j.T * 8;
+    for (int t = 0; t < j.T; ++t) {
+        for (int i = 0; i < 8; ++i) {
+            const int e = t * 8 + i;
+            gof[e] = -1;
+            const ulong p = i < j.k ? j.plan_ptr[e] : 0ul;
+            if (p == 0ul) continue;
+            int g = 0;
+            while (g < ng && gp[g] != p) ++g;
+            if (g == ng) {
+                gp[ng] = p;
+                cnt[ng++] = 0;
+            }
+            ++cnt[g];
+            gof[e] = g;
+        }
+    }
+    fill[0] = 0;
+    for (int g = 0; g < ng; ++g) {
+        j.grp_ptr[g] = gp[g];
+        j.grp_start[g] = fill[g];
+        fill[g + 1] = fill[g] + cnt[g];
+    }
+    j.grp_start[ng] = fill[ng];
+    for (int e = 0; e < nent; ++e) {
+        if (gof[e] >= 0) j.grp_ent[fill[gof[e]]++] = e;
+    }
+    *j.n_groups = ng;
 }

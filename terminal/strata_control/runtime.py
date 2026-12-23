@@ -315,7 +315,8 @@ def _child_present(child: dict, written: float | None = None) -> bool:
 
 def _host_lease_active(name: str) -> bool:
     path, _, _ = _paths(name)
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # #10627: open read-write because NFS with local_lock=none translates exclusive flock() to POSIX fcntl write lock (EBADF on O_RDONLY).
+    descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     try:
         if not _lock_file(descriptor, exclusive=True):
             return True
@@ -344,7 +345,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
     if state is None:
         return False
     state_path, socket_path, _ = _paths(name)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)      # #10627: exclusive lock on NFS requires O_RDWR
     descriptor = os.open(state_path, flags)
     try:
         if os.fstat(descriptor).st_ino != state_path.lstat().st_ino:

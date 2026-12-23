@@ -75,6 +75,19 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 ---
 
+## Splitting multi-shard GGUF (NemoChonkSplitter)
+
+To place dense trunk, routed experts, MTP, and DFlash2 drafters on different drives, use **NemoChonkSplitter** in the Hakua tree:
+
+```powershell
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-gguf --inspect-only --json
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-gguf --out-dir D:\nc-split --roles dense,experts,mtp --delete-consumed --json
+```
+
+Outputs are `nemochonk-dense.gguf`, `nemochonk-experts.gguf`, `nemochonk-shared.gguf`, `nemochonk-mtp.gguf`, and `nemochonk-dflash2.gguf`. Tensor names follow the engine layout in `family_layout.hpp`. Details: [tools/hakua/README.md](../tools/hakua/README.md).
+
+---
+
 ## Quick Usage
 
 ### 1. Native GGUF (`Q4_K_M`, 55 GiB) with 2x RTX 3090 Peer-Direct, Elastic VMM, or Pipeline

@@ -422,7 +422,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer")):         # auto-recommend build when only --family is passed
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -711,6 +711,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         cards = comp.usable_gpus
         is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
         s.model = glimmer_fit.recommend(comp.main_vram_gb, comp.ram_gb or 32.0, is_uma=is_uma, gpus=2 if len(cards) >= 2 else 1)
+    if s.family == "deepseek41" and not s.model and not s.model_path:
+        from strata_control import dsv41_fit
+        cards = comp.usable_gpus
+        is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -802,10 +807,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             notices.append(S.Notice("warn", "A new API key was made, because the server is shared beyond this computer.",
                                     "It is saved with the preset; show it with: strata launch --show-key", after_write=True))
     notices += gpu_notices(s, comp)
+    notices += S.check_cpu_isa()
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
-    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.gpus)
+    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=S._cards_unified(comp.gpus, comp.engine_vendor), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_glimmer(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=bool(comp.usable_gpus and (comp.usable_gpus[0].get("unified_gb") or comp.usable_gpus[0].get("uma"))), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
@@ -1337,6 +1343,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 return fail("This Terminal does not carry the model list, so the screens cannot open. Install it again with the one-line installer.", 5)
             from strata_cli.launch import app
             return _tui(app.run_tui, None, catalog=catalog, feed=a.feed, open_page=bool(a.open),
+                        retune=bool(getattr(a, "retune", False)),
                         restart=bool(getattr(a, "restart", False)), guided_extra=s.extra)
         if catalog is None:
             return fail("This Terminal does not carry the model list. Install it again with the one-line installer.", 5)

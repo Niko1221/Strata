@@ -4,6 +4,7 @@
 #include "ncx_cpu_expert.hpp"
 
 #include "ncx_cpu_expert_impl.hpp"
+#include "ncx_iq_codec.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -98,6 +99,12 @@ void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, i
                     blk += kE2M1[byte & 15] * x[b * 32 + 2 * j] + kE2M1[byte >> 4] * x[b * 32 + 2 * j + 1];
                 }
                 acc += blk * T.mx_one[s[b]];
+            }
+        } else if (is_gguf_iq_code(code)) {
+            const int sbb = iq_sb_bytes(code);
+            const uint8_t* rowp = base + (size_t)r * (size_t)(K >> 8) * (size_t)sbb;
+            for (int s = 0; s < (K >> 8); ++s) {
+                acc += iq_dot_sb_host(code, rowp + (size_t)s * (size_t)sbb, x + s * 256);
             }
         } else {
             const int sbb = sb_bytes(code);
@@ -265,7 +272,7 @@ struct NcxCpuExpertPool::Impl {
             alignas(64) float h[UMAX][P1_BLK];
             if (M == 1) {
                 const int j = mj[0];
-                if (use_q) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
@@ -285,19 +292,20 @@ struct NcxCpuExpertPool::Impl {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
         if (M == 1) {
             const int j = mj[0];
-            if (use_q)
-                qdot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
+            if (use_q && !is_gguf_iq_code(j0.c2))
+                qdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
             else
-                dot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
+                dot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
         }
         const float* xs[UMAX];
         float* outs[UMAX];
         for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
-        dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        dotm(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
     }
 
     void do_item(int it) {

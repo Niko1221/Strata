@@ -388,6 +388,21 @@ def write_split_gguf(
     return out_path
 
 
+def metadata_kv(shards: list[Path]) -> dict[str, Any]:
+    """KV metadata for split outputs: prefer a nemochonk trunk shard, not a DFlash-only drafter."""
+    from dsv41.pack_gguf import Gguf  # type: ignore[import-not-found]
+
+    src_kv: dict[str, Any] = {}
+    for sp in shards:
+        kv = Gguf(sp).kv
+        arch = str(kv.get("general.architecture", "")).lower()
+        if arch == "nemochonk":
+            return kv
+        if not src_kv and arch not in _DFLASH2_ARCHS:
+            src_kv = kv
+    return src_kv if src_kv else Gguf(shards[0]).kv
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -404,6 +419,11 @@ def main(argv: list[str] | None = None) -> int:
         "--delete-consumed",
         action="store_true",
         help="Delete each source shard once every tensor in it has been written to a requested role output",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="After inspect or split, print one JSON summary line on stdout (logs stay on stderr)",
     )
     args = parser.parse_args(argv)
 
@@ -429,11 +449,23 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
             LOGGER.info("Wrote manifest %s", manifest)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "tool": "nemochonk_splitter",
+                        "inspect_only": bool(args.inspect_only),
+                        "counts": info["counts"],
+                        "gib": info["gib"],
+                        "shards": info["shards"],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
         return 0
 
-    from dsv41.pack_gguf import Gguf  # type: ignore[import-not-found]
-
-    src_kv = Gguf(shards[0]).kv
+    src_kv = metadata_kv(shards)
     roles = [r.strip().lower() for r in args.roles.split(",") if r.strip()]
     unknown = [r for r in roles if r not in ROLES]
     if unknown:
@@ -465,6 +497,26 @@ def main(argv: list[str] | None = None) -> int:
                 if needed <= written and Path(shard).exists():
                     Path(shard).unlink()
                     LOGGER.info("Deleted consumed shard %s", shard)
+    if args.json:
+        outputs = {
+            role: str(args.out_dir / ("nemochonk-%s.gguf" % role))
+            for role in roles
+            if (args.out_dir / ("nemochonk-%s.gguf" % role)).is_file()
+        }
+        print(
+            json.dumps(
+                {
+                    "tool": "nemochonk_splitter",
+                    "roles": roles,
+                    "written": sorted(written),
+                    "outputs": outputs,
+                    "counts": info["counts"],
+                    "gib": info["gib"],
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
     return 0
 
 

@@ -32,7 +32,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "MUSE_GLIMMER_FAMILIES", "GLIMMER_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -611,6 +611,9 @@ class Catalog:
         if family == "glimmer":
             from strata_control import glimmer_family
             return list(glimmer_family.CONTEXTS)
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            return list(dsv41_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)

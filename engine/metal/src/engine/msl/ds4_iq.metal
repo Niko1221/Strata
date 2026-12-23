@@ -128,7 +128,7 @@ kernel void ds4_iq_mv(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thread
     }
 }
 
-// Q5_K / Q6_K (the dense matrices' K-quants; ggml blocks of 176 / 210 bytes): the same warp a row frame, a lane a
+// Q5_K / Q6_K (the dense matrices' K-quants; quantized blocks of 176 / 210 bytes): the same warp a row frame, a lane a
 // 256-value block, each value's code times its activation's int8.  Q5_K's weight is d*sc*q - dmin*m (both parts of the
 // 32-value group's scales), Q6_K's d*sc*(q - 32).
 static inline void ds4_k_scale(const device uchar* q, int j, thread int& d, thread int& m) {
@@ -257,24 +257,44 @@ struct Ds4IqJob {
 };
 
 // a 32-value sub-block as 32 int8 codes (8 packed ints, values 4 w .. 4 w + 3 in word w) and the two halves' scales
-// (ggml's d (2 s + 1) / 8, the .cu's Sub.d * Sub.s0 in one F32: the codes of the second half are scaled by s1)
+// (the standard d (2 s + 1) / 8, the .cu's Sub.d * Sub.s0 in one F32: the codes of the second half are scaled by s1)
 struct Ds4IqSub {
     int q[8];
     float s0, s1;
 };
 
-// the block bytes of the types these kernels take: 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 22 IQ2_S (ds4_iq.cu's Ty<T>::B)
+// bytes per 256 elements: 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 19 IQ1_S, 22 IQ2_S, 29 IQ1_M, 41 Q1_0 (2 x 18B)
 static inline uint ds4_iq_bs(int type) {
-    return type == 16 ? 66u : type == 17 ? 74u : type == 18 ? 98u : type == 19 ? 50u : type == 29 ? 56u : 82u;
+    return type == 16 ? 66u : type == 17 ? 74u : type == 18 ? 98u : type == 19 ? 50u : type == 29 ? 56u : type == 41 ? 36u : 82u;
 }
 
 // the 1-bit types' sub-block decoders (defined with the multi-column matvec below): 32 codes as 8*grid +- 1 (int8) and the two halves' scales
 static inline void ds4_w32_iq1s(const device uchar* p, uint ib, thread int (&w)[32], thread float& db0, thread float& db1);
 static inline void ds4_w32_iq1m(const device uchar* p, uint ib, thread int (&w)[32], thread float& db0, thread float& db1);
 
-// ds4_iq.cu:139 decode<T>: the block's 8 sub-blocks, kb's is the (kb & 7)'th; the grids are ggml-common.h's
+// ds4_iq.cu decode<T>: the block's 8 sub-blocks, kb's is the (kb & 7)'th
 static inline Ds4IqSub ds4_iq_sub(device const uchar* row, uint bs, int kb, int type) {
     Ds4IqSub s;
+    if (type == 41) {   // Q1_0 (18 B / 128 elems: fp16 d + 16 B +/-1 sign bits; 4 sub-blocks of 32 per 128-elem block)
+        const device uchar* p = row + (size_t) (kb >> 2) * 18u;
+        const float d = float(as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8))));
+        const device uchar* sg = p + 2u + (size_t) (kb & 3) * 4u;
+        for (uint bi = 0; bi < 4u; ++bi) {
+            const uint bits = uint(sg[bi]);
+            int w0 = 0, w1 = 0;
+            for (uint j = 0; j < 4u; ++j) {
+                const int v0 = ((bits >> j) & 1u) ? 1 : -1;
+                const int v1 = ((bits >> (j + 4u)) & 1u) ? 1 : -1;
+                w0 |= (v0 & 0xff) << int(8u * j);
+                w1 |= (v1 & 0xff) << int(8u * j);
+            }
+            s.q[2u * bi] = w0;
+            s.q[2u * bi + 1u] = w1;
+        }
+        s.s0 = d;
+        s.s1 = d;
+        return s;
+    }
     const int ib = kb & 7;
     const device uchar* p = row + (size_t) (kb >> 3) * bs;
     const float d = float(as_type<half>(*(const device ushort*) p));
@@ -312,7 +332,7 @@ static inline Ds4IqSub ds4_iq_sub(device const uchar* row, uint bs, int kb, int 
             s.q[2u * l] = a0;
             s.q[2u * l + 1u] = a1;
         }
-        const float ds = d * (0.5f + float(aux >> 28)) * 0.5f;   // ggml's db: d (0.5 + s) 0.5
+        const float ds = d * (0.5f + float(aux >> 28)) * 0.5f;   // the standard db: d (0.5 + s) 0.5
         s.s0 = ds;
         s.s1 = ds;
         return s;
@@ -416,6 +436,152 @@ static inline bool ds4_iq_group(constant Ds4IqJob& j, uint g, thread ulong& blob
     return true;
 }
 
+// Fast branchless multiply-free Q1_0 32-elem sub-block dot using two 128-bit coalesced loads + short4 SIMD select.
+static inline int ds4_q10_dot32(uint m32, device const uint4* xp16) {
+    const uint4 a = xp16[0], b = xp16[1];
+    const uint4 mask = uint4(1u, 2u, 4u, 8u);
+    short4 acc = short4(0);
+    const short4 x0 = short4(as_type<char4>(a.x)); acc += select(-x0, x0, (m32 & mask) != 0u);
+    const short4 x1 = short4(as_type<char4>(a.y)); acc += select(-x1, x1, ((m32 >> 4) & mask) != 0u);
+    const short4 x2 = short4(as_type<char4>(a.z)); acc += select(-x2, x2, ((m32 >> 8) & mask) != 0u);
+    const short4 x3 = short4(as_type<char4>(a.w)); acc += select(-x3, x3, ((m32 >> 12) & mask) != 0u);
+    const short4 x4 = short4(as_type<char4>(b.x)); acc += select(-x4, x4, ((m32 >> 16) & mask) != 0u);
+    const short4 x5 = short4(as_type<char4>(b.y)); acc += select(-x5, x5, ((m32 >> 20) & mask) != 0u);
+    const short4 x6 = short4(as_type<char4>(b.z)); acc += select(-x6, x6, ((m32 >> 24) & mask) != 0u);
+    const short4 x7 = short4(as_type<char4>(b.w)); acc += select(-x7, x7, ((m32 >> 28) & mask) != 0u);
+    return int(acc.x) + int(acc.y) + int(acc.z) + int(acc.w);
+}
+
+// Dedicated register-lean Q1_0 gate+up kernel (zero IQ codebook/sub-block register spill).
+kernel void ds4_q10_gu(constant Ds4IqJob& j [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    ulong blob;
+    int m0, m1;
+    if (!ds4_iq_group(j, tgp.y, blob, m0, m1)) return;
+    const int row = int(tgp.x) * 8 + int(tid >> 5);
+    if (row >= j.n_ff) return;
+    const uint nsb = uint(j.n_embd) >> 5;
+    const size_t rb = (size_t) (j.n_embd >> 7) * 18u;
+    const device uchar* g = (const device uchar*) blob + (size_t) j.tr0 + (size_t) row * rb;
+    const device uchar* u = (const device uchar*) blob + (size_t) j.tr1 + (size_t) row * rb;
+    if (m1 - m0 == 1) {
+        const int e = j.grp_ptr == nullptr ? m0 : j.grp_ent[m0];
+        const int xr = j.grp_ptr == nullptr ? 0 : (e >> 3);
+        const device char* xbase = j.xq + (size_t) xr * (size_t) j.n_embd;
+        const device float* dbase = j.xd + (size_t) xr * nsb;
+        float ag = 0.0f, au = 0.0f;
+        for (uint kb = uint(lane); kb < nsb; kb += 32u) {
+            const size_t qoff = (size_t) (kb >> 2) * 18u;
+            const uint sb = kb & 3u;
+            const device ushort* pg16 = (const device ushort*) (g + qoff);
+            const device ushort* pu16 = (const device ushort*) (u + qoff);
+            const float dg = float(as_type<half>(pg16[0]));
+            const float du = float(as_type<half>(pu16[0]));
+            const uint mg = uint(pg16[1u + 2u * sb]) | (uint(pg16[2u + 2u * sb]) << 16);
+            const uint mu = uint(pu16[1u + 2u * sb]) | (uint(pu16[2u + 2u * sb]) << 16);
+            const device uint4* xp16 = (const device uint4*) (xbase + (size_t) kb * 32u);
+            const float dx = dbase[kb];
+            ag = fma(dx * dg, float(ds4_q10_dot32(mg, xp16)), ag);
+            au = fma(dx * du, float(ds4_q10_dot32(mu, xp16)), au);
+        }
+        const float gv = ds4_iq_lsum<1>(ag), uv = ds4_iq_lsum<1>(au);
+        if (lane == 0u) j.h[(size_t) e * (size_t) j.n_ff + (size_t) row] = ds4_iq_swiglu(gv, uv, j.limit);
+        return;
+    }
+    for (int mm = m0; mm < m1; mm += 4) {
+        const int ne = min(4, m1 - mm);
+        int es[4], xr[4];
+        for (int i = 0; i < 4; ++i) {
+            if (i < ne) {
+                const int e = j.grp_ptr == nullptr ? (mm + i) : j.grp_ent[mm + i];
+                es[i] = e;
+                xr[i] = j.grp_ptr == nullptr ? 0 : (e >> 3);
+            }
+        }
+        float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f}, au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint kb = uint(lane); kb < nsb; kb += 32u) {
+            const size_t qoff = (size_t) (kb >> 2) * 18u;
+            const uint sb = kb & 3u;
+            const device ushort* pg16 = (const device ushort*) (g + qoff);
+            const device ushort* pu16 = (const device ushort*) (u + qoff);
+            const float dg = float(as_type<half>(pg16[0]));
+            const float du = float(as_type<half>(pu16[0]));
+            const uint mg = uint(pg16[1u + 2u * sb]) | (uint(pg16[2u + 2u * sb]) << 16);
+            const uint mu = uint(pu16[1u + 2u * sb]) | (uint(pu16[2u + 2u * sb]) << 16);
+            for (int i = 0; i < 4; ++i) {
+                if (i < ne) {
+                    const device uint4* xp16 = (const device uint4*) (j.xq + (size_t) xr[i] * (size_t) j.n_embd + (size_t) kb * 32u);
+                    const float dx = j.xd[(size_t) xr[i] * nsb + kb];
+                    ag[i] = fma(dx * dg, float(ds4_q10_dot32(mg, xp16)), ag[i]);
+                    au[i] = fma(dx * du, float(ds4_q10_dot32(mu, xp16)), au[i]);
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (i < ne) {
+                const float gv = ds4_iq_lsum<1>(ag[i]), uv = ds4_iq_lsum<1>(au[i]);
+                if (lane == 0u) j.h[(size_t) es[i] * (size_t) j.n_ff + (size_t) row] = ds4_iq_swiglu(gv, uv, j.limit);
+            }
+        }
+    }
+}
+
+// Dedicated register-lean Q1_0 down kernel (2 rows/warp, 16 lanes/row, zero IQ register spill).
+kernel void ds4_q10_dn(constant Ds4IqJob& j [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    ulong blob;
+    int m0, m1;
+    if (!ds4_iq_group(j, tgp.y, blob, m0, m1)) return;
+    const int row = (int(tgp.x) * 8 + int(tid >> 5)) * 2 + int(lane) / 16;
+    if (row >= j.n_embd) return;
+    const uint kl = uint(lane) & 15u;
+    const uint nsb = uint(j.n_ff) >> 5;
+    const size_t rb = (size_t) (j.n_ff >> 7) * 18u;
+    const device uchar* w = (const device uchar*) blob + (size_t) j.tr2 + (size_t) row * rb;
+    if (m1 - m0 == 1) {
+        const int e = j.grp_ptr == nullptr ? m0 : j.grp_ent[m0];
+        const device char* hbase = j.hq + (size_t) e * (size_t) j.n_ff;
+        const device float* dbase = j.hd + (size_t) e * nsb;
+        float ad = 0.0f;
+        for (uint kb = kl; kb < nsb; kb += 16u) {
+            const device ushort* pw16 = (const device ushort*) (w + (size_t) (kb >> 2) * 18u);
+            const uint sb = kb & 3u;
+            const float dw = float(as_type<half>(pw16[0]));
+            const uint mw = uint(pw16[1u + 2u * sb]) | (uint(pw16[2u + 2u * sb]) << 16);
+            const device uint4* hp16 = (const device uint4*) (hbase + (size_t) kb * 32u);
+            ad = fma(dbase[kb] * dw, float(ds4_q10_dot32(mw, hp16)), ad);
+        }
+        const float v = ds4_iq_lsum<2>(ad);
+        if (kl == 0u) j.part[(size_t) e * (size_t) j.n_embd + (size_t) row] = v;
+        return;
+    }
+    for (int mm = m0; mm < m1; mm += 4) {
+        const int ne = min(4, m1 - mm);
+        int es[4];
+        for (int i = 0; i < 4; ++i)
+            if (i < ne) es[i] = j.grp_ptr == nullptr ? (mm + i) : j.grp_ent[mm + i];
+        float ad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint kb = kl; kb < nsb; kb += 16u) {
+            const device ushort* pw16 = (const device ushort*) (w + (size_t) (kb >> 2) * 18u);
+            const uint sb = kb & 3u;
+            const float dw = float(as_type<half>(pw16[0]));
+            const uint mw = uint(pw16[1u + 2u * sb]) | (uint(pw16[2u + 2u * sb]) << 16);
+            for (int i = 0; i < 4; ++i) {
+                if (i < ne) {
+                    const device uint4* hp16 = (const device uint4*) (j.hq + (size_t) es[i] * (size_t) j.n_ff + (size_t) kb * 32u);
+                    ad[i] = fma(j.hd[(size_t) es[i] * nsb + kb] * dw, float(ds4_q10_dot32(mw, hp16)), ad[i]);
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (i < ne) {
+                const float v = ds4_iq_lsum<2>(ad[i]);
+                if (kl == 0u) j.part[(size_t) es[i] * (size_t) j.n_embd + (size_t) row] = v;
+            }
+        }
+    }
+}
+
 // gate_up_kernel<T, NE> (kGuRW = 1: a warp a row, a lane a sub-block): h = the clamped swiglu of the gate and the up
 kernel void ds4_iq_gu(constant Ds4IqJob& j [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -440,16 +606,39 @@ kernel void ds4_iq_gu(constant Ds4IqJob& j [[buffer(0)]], uint2 tgp [[threadgrou
             }
         }
         float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f}, au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint kb = uint(lane); kb < nsb; kb += 32u) {
-            const Ds4IqSub sg = ds4_iq_sub(g, bs, int(kb), j.type);
-            const Ds4IqSub su = ds4_iq_sub(u, bs, int(kb), j.type);
-            for (int i = 0; i < 4; ++i) {
-                if (i < ne) {
-                    const device int* xp = (const device int*) (j.xq + (size_t) xr[i] * (size_t) j.n_embd +
-                                                               (size_t) kb * 32u);
-                    const float dx = j.xd[(size_t) xr[i] * nsb + kb];
-                    ag[i] += dx * ds4_iq_dot(sg, xp);
-                    au[i] += dx * ds4_iq_dot(su, xp);
+        if (j.type == 41) {
+            for (uint kb = uint(lane); kb < nsb; kb += 32u) {
+                const size_t qoff = (size_t) (kb >> 2) * 18u;
+                const size_t soff = 2u + (size_t) (kb & 3u) * 4u;
+                const device uchar* pg = g + qoff;
+                const device uchar* pu = u + qoff;
+                const float dg = float(as_type<half>(ushort(uint(pg[0]) | (uint(pg[1]) << 8))));
+                const float du = float(as_type<half>(ushort(uint(pu[0]) | (uint(pu[1]) << 8))));
+                const device uchar* sgg = pg + soff;
+                const device uchar* sgu = pu + soff;
+                const uint mg = uint(sgg[0]) | (uint(sgg[1]) << 8) | (uint(sgg[2]) << 16) | (uint(sgg[3]) << 24);
+                const uint mu = uint(sgu[0]) | (uint(sgu[1]) << 8) | (uint(sgu[2]) << 16) | (uint(sgu[3]) << 24);
+                for (int i = 0; i < 4; ++i) {
+                    if (i < ne) {
+                        const device uint4* xp16 = (const device uint4*) (j.xq + (size_t) xr[i] * (size_t) j.n_embd + (size_t) kb * 32u);
+                        const float dx = j.xd[(size_t) xr[i] * nsb + kb];
+                        ag[i] = fma(dx * dg, float(ds4_q10_dot32(mg, xp16)), ag[i]);
+                        au[i] = fma(dx * du, float(ds4_q10_dot32(mu, xp16)), au[i]);
+                    }
+                }
+            }
+        } else {
+            for (uint kb = uint(lane); kb < nsb; kb += 32u) {
+                const Ds4IqSub sg = ds4_iq_sub(g, bs, int(kb), j.type);
+                const Ds4IqSub su = ds4_iq_sub(u, bs, int(kb), j.type);
+                for (int i = 0; i < 4; ++i) {
+                    if (i < ne) {
+                        const device int* xp = (const device int*) (j.xq + (size_t) xr[i] * (size_t) j.n_embd +
+                                                                   (size_t) kb * 32u);
+                        const float dx = j.xd[(size_t) xr[i] * nsb + kb];
+                        ag[i] += dx * ds4_iq_dot(sg, xp);
+                        au[i] += dx * ds4_iq_dot(su, xp);
+                    }
                 }
             }
         }
@@ -481,13 +670,28 @@ kernel void ds4_iq_dn(constant Ds4IqJob& j [[buffer(0)]], uint2 tgp [[threadgrou
         for (int i = 0; i < 4; ++i)
             if (i < ne) es[i] = j.grp_ptr == nullptr ? (mm + i) : j.grp_ent[mm + i];
         float ad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint kb = kl; kb < nsb; kb += 16u) {
-            const Ds4IqSub sd = ds4_iq_sub(w, bs, int(kb), j.type);
-            for (int i = 0; i < 4; ++i) {
-                if (i < ne) {
-                    const device int* hp = (const device int*) (j.hq + (size_t) es[i] * (size_t) j.n_ff +
-                                                               (size_t) kb * 32u);
-                    ad[i] += j.hd[(size_t) es[i] * nsb + kb] * ds4_iq_dot(sd, hp);
+        if (j.type == 41) {
+            for (uint kb = kl; kb < nsb; kb += 16u) {
+                const device uchar* pw = w + (size_t) (kb >> 2) * 18u;
+                const float dw = float(as_type<half>(ushort(uint(pw[0]) | (uint(pw[1]) << 8))));
+                const device uchar* sgw = pw + 2u + (size_t) (kb & 3u) * 4u;
+                const uint mw = uint(sgw[0]) | (uint(sgw[1]) << 8) | (uint(sgw[2]) << 16) | (uint(sgw[3]) << 24);
+                for (int i = 0; i < 4; ++i) {
+                    if (i < ne) {
+                        const device uint4* hp16 = (const device uint4*) (j.hq + (size_t) es[i] * (size_t) j.n_ff + (size_t) kb * 32u);
+                        ad[i] = fma(j.hd[(size_t) es[i] * nsb + kb] * dw, float(ds4_q10_dot32(mw, hp16)), ad[i]);
+                    }
+                }
+            }
+        } else {
+            for (uint kb = kl; kb < nsb; kb += 16u) {
+                const Ds4IqSub sd = ds4_iq_sub(w, bs, int(kb), j.type);
+                for (int i = 0; i < 4; ++i) {
+                    if (i < ne) {
+                        const device int* hp = (const device int*) (j.hq + (size_t) es[i] * (size_t) j.n_ff +
+                                                                   (size_t) kb * 32u);
+                        ad[i] += j.hd[(size_t) es[i] * nsb + kb] * ds4_iq_dot(sd, hp);
+                    }
                 }
             }
         }
@@ -534,7 +738,7 @@ struct Ds4MxJob {
 // the codebook of a nibble, in index order (ds4_init.metal's lut_init: {0,1,2,3,4,6,8,12}, then its negatives)
 constant char ds4_mx_code[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-// 2^(e - 128) (ds4_init.metal:489 ds4_e8m0, ggml's GGML_E8M0_TO_FP32_HALF)
+// 2^(e - 128) (ds4_init.metal:489 ds4_e8m0, the standard E8M0_TO_FP32_HALF)
 static inline float ds4_mx_e8m0(uint e) {
     return as_type<float>(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
 }
@@ -926,28 +1130,36 @@ kernel void ds4_q5k_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thre
         const uint4 qa = qs4[0], qb = qs4[1], ha = qh4[0], hb = qh4[1];
         const uint qsw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
         const uint qhw[8] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
-        uint q0w[8], q1w[8];
+        short4 q0v[8], q1v[8];
         for (uint t = 0; t < 8u; ++t) {
-            q0w[t] = (qsw[t] & 0x0f0f0f0fu) | (((qhw[t] >> (2u * j)) & 0x01010101u) << 4);
-            q1w[t] = ((qsw[t] >> 4) & 0x0f0f0f0fu) | (((qhw[t] >> (2u * j + 1u)) & 0x01010101u) << 4);
+            const uint q0 = (qsw[t] & 0x0f0f0f0fu) | (((qhw[t] >> (2u * j)) & 0x01010101u) << 4);
+            const uint q1 = ((qsw[t] >> 4) & 0x0f0f0f0fu) | (((qhw[t] >> (2u * j + 1u)) & 0x01010101u) << 4);
+            q0v[t] = short4(as_type<uchar4>(q0));
+            q1v[t] = short4(as_type<uchar4>(q1));
         }
+        const float ds0 = d * float(sc0), dm0 = dmin * float(mm0);
+        const float ds1 = d * float(sc1), dm1 = dmin * float(mm1);
         for (uint c = 0; c < NC; ++c) {
+            if (NC > 1 && int(c) >= b.ncol) break;
             const device uint4* xq4 = (const device uint4*) (b.xq + (size_t) c * b.k + (size_t) blk * 256u + 64u * j);
             const uint4 xa = xq4[0], xb = xq4[1], xc = xq4[2], xd4 = xq4[3];
             const uint xlo[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             const uint xhi[8] = {xc.x, xc.y, xc.z, xc.w, xd4.x, xd4.y, xd4.z, xd4.w};
-            int sq0 = 0, sx0 = 0, sq1 = 0, sx1 = 0;
+            short4 vq0 = short4(0), vx0 = short4(0), vq1 = short4(0), vx1 = short4(0);
             for (uint t = 0; t < 8u; ++t) {
-                for (uint i = 0; i < 4u; ++i) {
-                    const int x0 = int(char(xlo[t] >> (8u * i))), x1 = int(char(xhi[t] >> (8u * i)));
-                    sq0 += int((q0w[t] >> (8u * i)) & 0xffu) * x0;
-                    sq1 += int((q1w[t] >> (8u * i)) & 0xffu) * x1;
-                    sx0 += x0;
-                    sx1 += x1;
-                }
+                const short4 x0 = short4(as_type<char4>(xlo[t]));
+                const short4 x1 = short4(as_type<char4>(xhi[t]));
+                vq0 += q0v[t] * x0;
+                vq1 += q1v[t] * x1;
+                vx0 += x0;
+                vx1 += x1;
             }
-            acc[c] = fma(b.xd[(size_t) c * nsb + blk * 8u + 2u * j], d * float(sc0) * float(sq0) - dmin * float(mm0) * float(sx0), acc[c]);
-            acc[c] = fma(b.xd[(size_t) c * nsb + blk * 8u + 2u * j + 1u], d * float(sc1) * float(sq1) - dmin * float(mm1) * float(sx1), acc[c]);
+            const int sq0 = int(vq0.x) + int(vq0.y) + int(vq0.z) + int(vq0.w);
+            const int sx0 = int(vx0.x) + int(vx0.y) + int(vx0.z) + int(vx0.w);
+            const int sq1 = int(vq1.x) + int(vq1.y) + int(vq1.z) + int(vq1.w);
+            const int sx1 = int(vx1.x) + int(vx1.y) + int(vx1.z) + int(vx1.w);
+            acc[c] = fma(b.xd[(size_t) c * nsb + blk * 8u + 2u * j], ds0 * float(sq0) - dm0 * float(sx0), acc[c]);
+            acc[c] = fma(b.xd[(size_t) c * nsb + blk * 8u + 2u * j + 1u], ds1 * float(sq1) - dm1 * float(sx1), acc[c]);
         }
     }
     ds4_mvn_store<NC>(b, row, lane, acc);
@@ -956,7 +1168,7 @@ kernel void ds4_q5k_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thre
 // Q6_K (210-byte blocks; the Unsloth sets' attention, shared-expert, head and engram_kv matrices) for NC activations: four lanes a
 // block, a lane one 128-value half and one of its two quarter pairs (quarters p and p + 2 share the 32 ql bytes at 32 p: the low
 // nibbles are quarter p, the high ones p + 2; quarter q's 2 high bits are qh >> 2 q), eight blocks at once.  The loads go through
-// packed_uchar4: a block starts only 2-byte aligned.  ggml's dequantize_row_q6_K arithmetic: d * scale * (q - 32).
+// packed_uchar4: a block starts only 2-byte aligned.  the standard dequantize_row_q6_K arithmetic: d * scale * (q - 32).
 template <uint NC>
 kernel void ds4_q6k_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -1129,6 +1341,19 @@ static inline void ds4_w32_iq1m(const device uchar* p, uint ib, thread int (&w)[
     }
 }
 
+// Native Q1_0 (GGUF type 41: 18 B / 128 elems = 36 B / 256 elems, fp16 d + 16 B +/-1 sign bits)
+static inline void ds4_w32_q10(const device uchar* p256, uint ib, thread int (&w)[32], thread float& db0, thread float& db1) {
+    const device uchar* p = p256 + (size_t) (ib >> 2) * 18u;
+    const float d = float(as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8))));
+    db0 = d;
+    db1 = d;
+    const device uchar* sg = p + 2u + (size_t) (ib & 3u) * 4u;
+    for (uint bi = 0; bi < 4u; ++bi) {
+        const uint bits = uint(sg[bi]);
+        for (uint j = 0; j < 8u; ++j) w[bi * 8u + j] = ((bits >> j) & 1u) ? 1 : -1;
+    }
+}
+
 // ... and dot them with each column (the sub-block's four 8-value groups: l < 2 use db0, l >= 2 db1)
 template <uint NC, uint TYPE>
 kernel void ds4_iqg_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]],
@@ -1137,7 +1362,7 @@ kernel void ds4_iqg_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thre
     const uint row = tgp.x * 8u + (tid >> 5);
     if (int(row) >= b.n) return;
     const uint nblk = uint(b.k) / 256u, nsb = uint(b.k) / 32u;
-    constexpr uint bs = TYPE == 16 ? 66u : (TYPE == 17 ? 74u : (TYPE == 18 ? 98u : (TYPE == 29 ? 56u : (TYPE == 19 ? 50u : 82u))));
+    constexpr uint bs = TYPE == 16 ? 66u : (TYPE == 17 ? 74u : (TYPE == 18 ? 98u : (TYPE == 29 ? 56u : (TYPE == 19 ? 50u : (TYPE == 41 ? 36u : 82u)))));
     const device uchar* w0p = b.w + (size_t) row * b.ld;
     const uint ib = lane & 7u;
     const uint bsel = lane >> 3;
@@ -1152,6 +1377,7 @@ kernel void ds4_iqg_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thre
         else if (TYPE == 22) ds4_w32_iq2s(p, ib, w, db0, db1);
         else if (TYPE == 29) ds4_w32_iq1m(p, ib, w, db0, db1);
         else if (TYPE == 19) ds4_w32_iq1s(p, ib, w, db0, db1);
+        else if (TYPE == 41) ds4_w32_q10(p, ib, w, db0, db1);
         else { ds4_w32_iq3xxs(p, ib, w, db0); db1 = db0; }
         for (uint c = 0; c < NC; ++c) {
             const device uint4* xq4 = (const device uint4*) (b.xq + (size_t) c * b.k + (size_t) blk * 256u + 32u * ib);
@@ -1177,7 +1403,8 @@ kernel void ds4_iqg_mvn(device const uchar* jobs [[buffer(0)]], uint2 tgp [[thre
     template [[host_name("ds4_iq2s_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 22>(device const uchar*, uint2, uint, ushort);   \
     template [[host_name("ds4_iq3xxs_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 18>(device const uchar*, uint2, uint, ushort); \
     template [[host_name("ds4_iq1m_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 29>(device const uchar*, uint2, uint, ushort);  \
-    template [[host_name("ds4_iq1s_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 19>(device const uchar*, uint2, uint, ushort);
+    template [[host_name("ds4_iq1s_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 19>(device const uchar*, uint2, uint, ushort);  \
+    template [[host_name("ds4_q10_mvn" #NC)]] kernel void ds4_iqg_mvn<NC, 41>(device const uchar*, uint2, uint, ushort);
 DS4_MVN_INST(1)
 DS4_MVN_INST(2)
 DS4_MVN_INST(4)

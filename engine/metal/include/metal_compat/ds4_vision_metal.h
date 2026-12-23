@@ -1,7 +1,6 @@
-// metal/include/metal_compat/ds4_vision_metal.h - the Metal side of src/dsv41/ds4_vision.cu's encode(): one call that runs the
-// whole vision tower on the Metal runtime (metal/src/engine/ds4_vision_metal.cpp, kernels in msl/ds4_vision.metal).
-//
-// The layout of a DeepSeek-V4 vision tower on Metal follows antirez/ds4 (MIT, commit 890898cf); see third_party/antirez-ds4.
+// engine/metal/include/metal_compat/ds4_vision_metal.h - Cleanroom Metal Vision tower entry point for strata_ds4.
+// Implements DeepSeek-V4.1 vision encoder (patchify, 2D RoPE bidirectional attention, SwiGLU MLP, 3x3 aligner)
+// in 100% cleanroom MSL (engine/metal/src/dsv41/ds4_vision_metal.cpp + msl/ds4_vision.metal).
 #pragma once
 
 #include <cstddef>

@@ -4352,18 +4352,24 @@ static void exit_if_gpu_fatal(const std::string& err) {
         }
         if (fire) exit_gpu_fatal("injected (STRATA_INJECT_FATAL): an illegal memory access was encountered");
     }
+    static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+                                       "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+                                       "device-side assert", "device lost"};
+    const auto has_fatal_phrase = [](const std::string& s) {
+        for (const char* w : gone)
+            if (s.find(w) != std::string::npos) return true;
+        return false;
+    };
     const cudaError_t sticky = cudaPeekAtLastError();
     if (sticky != cudaSuccess) {
         // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
         const std::string text = cudaGetErrorString(sticky);
-        static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
-                                           "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
-                                           "device-side assert"};
-        bool context_gone = false;
-        for (const char* w : gone)
-            if (text.find(w) != std::string::npos) context_gone = true;
-        if (context_gone) exit_gpu_fatal(err.empty() ? std::string(cudaGetErrorString(sticky)) : err);
+        if (has_fatal_phrase(text)) exit_gpu_fatal(err.empty() ? text : err);
     }
+    // #10775: even when an upstream error path already consumed the sticky runtime status (e.g. after WDDM VRAM
+    // eviction), a fatal CUDA/WDDM phrase in `err` means the device context is poisoned and must exit cleanly so the
+    // server restarts it rather than hanging half-open.
+    if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
 }
 
 namespace {
@@ -6107,7 +6113,9 @@ int main(int argc, char** argv) {
             set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
             set_rdna23_env("STRATA_B6_MMVQ_ROWS", "1", rdna23_user_env.b6_mmvq_rows);
             set_rdna23_env("STRATA_MTP_HIP_PRIO", "1", rdna23_user_env.mtp_hip_prio);
-            set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
+            // #10746: STRATA_FUSE_WAIT=1 regresses decode ~15% on gfx1100 (RX 7900 XT/GRE); keep it off on Navi 31.
+            if (strata::core::rdna23_is_navi22(card))
+                set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
             set_rdna23_env("STRATA_FUSE_HITS", "1", rdna23_user_env.fuse_hits);
             set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
             set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
@@ -6158,7 +6166,7 @@ int main(int argc, char** argv) {
                     set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
                     set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
                 }
-            } else if (card == strata::core::Rdna23Card::Rx7900Xt) {
+            } else if (strata::core::rdna23_is_navi31(card)) {
                 set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                 if (!strata::core::rdna23_exact()) {
                     set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
@@ -6995,6 +7003,7 @@ int main(int argc, char** argv) {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fflush(stderr);
             return 1;
         }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
@@ -7111,6 +7120,27 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    else {
+        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
+        // --gpu / HIP_VISIBLE_DEVICES index or unsupported Windows/Linux AMD driver fails with a
+        // clear diagnostic instead of "cannot pin 333 MiB: no ROCm-capable device is detected".
+        int n_vis = 0;
+        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
+        if (hip_rc != cudaSuccess || n_vis < 1) {
+            (void) cudaGetLastError();
+            const char* hvd = ::strata::program::RuntimeConfig::value("HIP_VISIBLE_DEVICES");
+            std::fprintf(stderr,
+                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
+                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
+                         "does not select a disabled or removed GPU index (#10603).\n",
+                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
+                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
+                         (hvd && hvd[0]) ? hvd : "");
+            return 2;
+        }
+    }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     // Opt-in STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
     // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
@@ -11608,13 +11638,30 @@ int main(int argc, char** argv) {
 #endif
                     }
                 } else if (df2_solo) {
-                    std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
-                                 err.c_str(), vram_free_note().c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    }
                     return 1;
                 } else {
-                    std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
-                                         "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
-                                         "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
+                                             "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
+                                             "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s. The MTP drafts instead.\n", err.c_str());
+                    }
                 }
             } else if (df2_solo) {
                 std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: DFlash2 is off here: %s; there is no MTP to draft instead, so the start ends here\n", why);
@@ -12476,6 +12523,7 @@ int main(int argc, char** argv) {
     if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed && cpu_exp_cfg.forced_threads > 0 && o.pool_workers <= 0) {
         o.pool_workers = cpu_exp_cfg.forced_threads;
     } else if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Auto && o.pool_workers <= 0 &&
+               strata::kernels::cpu::pool_cores_setting().empty() &&
                !o.pool_measure && !strata::kernels::cpu::active_numa_split().on) {
         const auto topo_pre = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
         const int cap_w = strata::core::default_auto_cpu_miss_workers((int) topo_pre.worker_cores.size());
@@ -12771,10 +12819,20 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // #10791: discrete Linux HIP cards allocate HIP graphs + rocBLAS/hipBLASLt workspaces after the expert cache
+        // (~400-650 MiB on gfx12/RDNA4); pricing at least 512 MiB keeps the requested --vram-reserve-mib honest for Wayland/amdgpu.
+        if (!uma_clamped && !wddm_discrete && spill_discrete_gpu() && !strata::qwen_defaults_026())
+            late_mib = std::max<int64_t>(late_mib, int64_t{512});
+#endif
         // Streamed KV in --batch mode creates per-slot QSA stream_opt graph nodes; reserve modest
         // extra graph-instantiate headroom so tight cards never OOM on verify batch graph capture.
         if (o.kv_resident > 0 && o.batch >= 2)
             late_mib += std::min<int64_t>((int64_t) o.batch * 16, 256);
+        // #10669: leave elastic KV growth headroom in --expert-cache auto so the first decode-time
+        // VMM expansion does not hit 0 MiB free VRAM under WDDM.
+        if (slot_kv_elastic && o.batch >= 2)
+            late_mib += std::min<int64_t>((int64_t) o.batch * 128, 512);
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         g_cache_free_before_sizing_mib.store((int64_t) (free_b >> 20));
@@ -12784,7 +12842,7 @@ int main(int argc, char** argv) {
         const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
-        if (uma_clamped) uma_cache_cap_b = std::max<int64_t>(slots, 0) * blob;   // in the blob the slots were counted in (the mean one on a mixed pack)
+        if (uma_clamped) uma_cache_cap_b = strata::core::uma_auto_cache_cap_bytes(slots, (int64_t) free_b, reserve, post_cache_late_b);   // #10935: actual UMA room after reserves (not slots * floor(avg_blob))
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -13909,7 +13967,9 @@ int main(int argc, char** argv) {
                         const uint64_t phys = strata::platform::total_physical_memory();
                         if (phys > 0) {
                             const uint64_t half = phys / 2ull;
-                            const uint64_t w_cap = half > kWddmTierHeadroom ? (half - kWddmTierHeadroom) : 0;
+                            const uint64_t kv_host_b = strata::core::qsa_kv_host_bytes();
+                            const uint64_t w_used = kv_host_b <= UINT64_MAX - kWddmTierHeadroom ? (kv_host_b + kWddmTierHeadroom) : UINT64_MAX;
+                            const uint64_t w_cap = half > w_used ? (half - w_used) : 0;
                             budget = (std::min)(budget, w_cap);
                         }
                     }
@@ -13918,7 +13978,9 @@ int main(int argc, char** argv) {
                 if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
                     unsigned long long ttm_p = 0;
                     if (std::fscanf(tf, "%llu", &ttm_p) == 1 && ttm_p > 0 && ttm_p < (1ull << 48)) {
-                        const uint64_t ttm_cap = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
+                        const uint64_t ttm_raw = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
+                        const uint64_t kv_host_b = strata::core::qsa_kv_host_bytes();
+                        const uint64_t ttm_cap = ttm_raw > kv_host_b ? (ttm_raw - kv_host_b) : 0;
                         budget = (std::min)(budget, ttm_cap);
                     }
                     std::fclose(tf);
@@ -15941,7 +16003,20 @@ int main(int argc, char** argv) {
     auto kvg_return_from_slot = [&](int64_t& slots_back) -> bool {
         slots_back = 0;
         if (kvg.spare.empty()) return true;
-        if (kvg.from_cache && kvg.lo < kvg.top) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+        const bool can_remap_cache = !hip_keep_kv;
+#else
+        constexpr bool can_remap_cache = true;
+#endif
+        if (can_remap_cache && kvg.from_cache && kvg.lo < kvg.top) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -16182,6 +16257,20 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+#if defined(STRATA_USE_HIP)
+        // #7884 / #10938: on Linux ROCm, unmapping grown K/V chunks and remapping them back into the expert cache
+        // triggers UTCL2 page faults on the next SDMA/shader write (e.g. immediately after conversation-cache park).
+        // Keep grown K/V chunks mapped like q4lite (`STRATA_Q4_ELASTIC_KEEP=0` restores hand-back).
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+        if (hip_keep_kv) return true;
+#endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
@@ -24627,16 +24716,45 @@ int main(int argc, char** argv) {
                 }
             }
             if ((slot_kv_elastic || slot_gdn_elastic) && !in_prompt_read) {
+                bool dropped_any = false;
                 for (int a = 0; a < A; ++a) {
                     const int b = active[a];
-                    if (slot_gdn_elastic && !ensure_slot_gdn(b, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
+                    std::string skv_err;
+                    const bool gdn_fail = slot_gdn_elastic && !ensure_slot_gdn(b, skv_err);
+                    const bool kv_fail = !gdn_fail && slot_kv_elastic && !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, skv_err);
+                    if (gdn_fail || kv_fail) {
+                        // #10669: decode-time elastic KV/GDN expansion OOM must abort only the failing slot
+                        // rather than printing ERR and terminating the engine process.
+                        BSlot& vsl = bs[(size_t) b];
+                        const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
+                        std::fprintf(stderr, "strata batch: %s; ending slot %d (%lld tokens generated) cleanly so the engine keeps serving\n",
+                                     skv_err.c_str(), b, (long long) vsl.produced);
+                        std::printf("BDONE %d %lld length %.1f%s\n", b, (long long) vsl.produced, vms,
+                                    strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
+                        std::fflush(stdout);
+                        if (batch_sfx_on && pending_lookup[(size_t) b].id) {
+                            slot_control[(size_t) b].cancel(pending_lookup[(size_t) b]);
+                            pending_lookup[(size_t) b] = {};
+                        }
+                        vsl.active = false;
+                        vsl.cached = false;
+                        vsl.partial = false;
+                        vsl.commit_pending = false;
+                        vsl.shared_kv_release_pending = false;
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
+                        vsl.checks.clear();
+                        if (slot_kv_elastic) shrink_slot_kv(b, slot_kv_init);
+                        if (slot_gdn_elastic) shrink_slot_gdn(b);
+                        dropped_any = true;
                     }
-                    if (slot_kv_elastic && !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
-                    }
+                }
+                if (dropped_any) {
+                    bool any_left = false;
+                    for (const BSlot& sl : bs) if (sl.active) { any_left = true; break; }
+                    if (!any_left) return true;
+                    next_slot = saved_next_slot;
+                    goto retry_batch_df2;
                 }
             }
             const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
@@ -32387,7 +32505,9 @@ int main(int argc, char** argv) {
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
                 const bool win = !sb_needs_part && windows_ok(at, to);
                 if (win && !refill(err)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -32414,7 +32534,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!win && !lend(scratch_rows, err, plan_lend)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
@@ -32450,13 +32572,14 @@ int main(int argc, char** argv) {
                         break;
                     }
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
+                        exit_if_gpu_fatal(err);
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        std::fflush(stderr);
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                         if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
-                            std::fflush(stderr);
                             std::_Exit(1);
                         }
                         return 1;

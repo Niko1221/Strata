@@ -589,6 +589,32 @@ class DraftingFlagAlias(unittest.TestCase):
             r_off._catalog = cat
             self.assertFalse(r_off.layer_back(cfg_file))
 
+    def test_check_nemochonk_derives_unified_from_strix_halo_uma_cards(self):
+        """#10561: Strix Halo 128 GB UMA (gfx1151) must not emit 'does not fit' or plan nvme tier in check_nemochonk."""
+        s = S.LaunchSettings(family="nemochonk", model="Ultra", context=131072, vision="cpu", mtp="on")
+        strix = [{"index": 0, "name": "AMD Radeon 8060S Graphics", "vendor": "amd", "vram_gb": 124.0, "uma": True, "usable": True}]
+        notices = S.check_nemochonk(s, vram_gb=124.0, ram_gb=115.0, vendor="amd", cards=strix)
+        texts = " ".join(n.line() for n in notices)
+        self.assertNotIn("does not fit", texts)
+        self.assertNotIn("SSD", texts)
+        self.assertTrue(S._cards_unified(strix, "amd"))
+        # Discrete card beside an iGPU is not treated as UMA
+        mixed = [
+            {"index": 0, "name": "Ryzen iGPU", "vendor": "amd", "vram_gb": 0.5, "integrated": True, "usable": False},
+            {"index": 1, "name": "RTX 4090", "vendor": "nvidia", "vram_gb": 24.0, "usable": True},
+        ]
+        self.assertFalse(S._cards_unified(mixed, "nvidia"))
+
+    def test_trained_context_allows_1m_for_nemochonk_and_qwen4_without_rope_warning(self):
+        # PR #10736: NemoChonk and Qwen4 are trained to 1M context, not 256K rope-scaling.
+        for fam in ("nemochonk", "qwen4-35b-a3b"):
+            s = S.LaunchSettings(family=fam, context=524288)
+            self.assertEqual(S.trained_context(s), 1048576)
+            self.assertEqual(S.check_context(s), [])
+        s_legacy = S.LaunchSettings(family="qwen3.8-flash-next", context=524288)
+        self.assertIsNone(S.trained_context(s_legacy))
+        self.assertTrue(any("rope scaling" in n.next for n in S.check_context(s_legacy)))
+
 
 if __name__ == "__main__":
     unittest.main()

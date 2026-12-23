@@ -406,6 +406,7 @@ def conversation_slots(engine) -> int | None:
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
+    clean_parked = {k: v for k, v in parked.items() if not k.startswith("_")}
     mib = info.get("conversation_cache_mib")
     if not (isinstance(mib, int) and mib > 0):
         # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
@@ -415,9 +416,19 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
             slot_mib = 0
         if slot_mib > 0:
             mib = slot_mib
+    if not (isinstance(mib, int) and mib > 0):
+        # #10571: strata-nemochonk logs its budget & slots on stderr even before/without INFO fields.
+        log_mib = parked.get("_log_budget_mib")
+        if isinstance(log_mib, int) and log_mib > 0:
+            mib = log_mib
+    slots = info.get("conversation_cache_slots")
+    if not isinstance(slots, int):
+        log_slots = parked.get("_log_slots")
+        if isinstance(log_slots, int):
+            slots = log_slots
     last = hist[-1] if hist else None
-    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(clean_parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
+            "slots": slots, **clean_parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,

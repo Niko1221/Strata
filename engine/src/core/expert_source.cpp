@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -4450,19 +4451,14 @@ bool FileExpertSource::pin_cache_complement(
         }
 #if defined(_WIN32)
         if (pin) {
-            // #3725: the page-locked complement is charged to the GPU's shared (non-local) WDDM segment on every CUDA device
-            // it is mapped into, a segment of about half the RAM that the commit capacity above does not show.  A 31 GB PC
-            // with two cards pinned 14.8 GiB of 15.5 GiB, and the next tiny cudaMalloc ("prefill: the token id buffer")
-            // failed with out of memory.  Cut the budget to what the tightest GPU has left, less what the engine maps
-            // after the complement (the lend ring, the hand-off and staging buffers: ~1.5 GiB measured on a two-card
-            // split; STRATA_WDDM_SHARED_RESERVE_MIB changes the 2 GiB kept).  Where DXGI cannot tell, nothing changes.
-            // Only with two or more CUDA devices (the reported case: every card maps the whole complement and the ring and
-            // hand-off buffers of the split come on top); a one-card PC keeps the sizing it has always had, so its
-            // resident RAM copy is not cut.
+            // #3725 / #10654: the page-locked complement is charged to the GPU's shared (non-local) WDDM segment on every CUDA device
+            // it is mapped into, a segment of about half the RAM that the commit capacity above does not show.  Cap on single-GPU
+            // Windows hosts as well (devices >= 1; default 1536 MiB reserve on single GPU, 2048 MiB on multi-GPU) so a clean-boot
+            // 32 GB host never over-pins past the ~13 GiB WDDM ceiling and crashes during prefill host buffer allocation.
             uint64_t left = std::numeric_limits<uint64_t>::max();
             int devices = 0;
             if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
-            for (int d = 0; d < devices && devices >= 2; ++d) {
+            for (int d = 0; d < devices; ++d) {
                 cudaDeviceProp prop{};
                 uint64_t seg_budget = 0, seg_usage = 0;
                 std::string seg_why;
@@ -4472,8 +4468,16 @@ bool FileExpertSource::pin_cache_complement(
             }
             (void) cudaGetLastError();
             if (left != std::numeric_limits<uint64_t>::max()) {
-                const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
-                const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 2048ull) << 20;
+                const uint64_t default_mib = devices >= 2 ? 2048ull : 1536ull;
+                uint64_t reserve_mib = default_mib;
+                if (const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB"); r != nullptr && *r != '\0') {
+                    const char* end = r + std::strlen(r);
+                    uint64_t parsed = 0;
+                    const auto res = std::from_chars(r, end, parsed, 10);
+                    if (res.ec == std::errc{} && res.ptr == end && parsed <= (std::numeric_limits<uint64_t>::max() >> 20))
+                        reserve_mib = parsed;
+                }
+                const uint64_t reserve = reserve_mib << 20;
                 const uint64_t cut = detail::clamp_budget_to_shared_segment(budget_bytes, left, reserve);
                 std::fprintf(stderr, "FileExpertSource: WDDM shared segment: %.2f GiB left on the tightest GPU, %.2f GiB kept "
                                      "for the engine's later mapped buffers\n",
@@ -5352,7 +5356,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    if (cudaHostAlloc(&p, total, eligible ? (cudaHostAllocMapped | cudaHostAllocPortable) : cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();

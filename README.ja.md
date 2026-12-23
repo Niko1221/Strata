@@ -157,6 +157,59 @@ $env:STRATA_MUSE_QSA_INDEX = (Resolve-Path .\muse-index\muse.qsa).Path
 
 変換時に配布ファイルのハッシュを検証します。変換後は110,762,504バイト、SHA-256 は `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba` です。
 
+### GGUF ロール分割（Qwen4 / DSV4.1 / NemoChonk）
+
+複数シャードの GGUF を、配置先ごとにストリーミング分割できます。途中から再開でき、`--delete-consumed` で書き終えたソースシャードを削除できます。一覧は [tools/hakua/README.md](tools/hakua/README.md) です。
+
+| ツール | 対象 | 出力 |
+| --- | --- | --- |
+| `tools/evolution/qwen4_split_fast.py` | Qwen4 融合 GGUF | `trunk40`（詳細は [QWEN4_35B.md](docs/QWEN4_35B.md)） |
+| `tools/hakua/dsv41_split_gguf.py` | DeepSeek-V4.1-Flash-1214 | `dsv41-trunk.gguf` / `dsv41-engram.gguf` / `dsv41-mtp.gguf` |
+| `tools/hakua/nemochonk_splitter.py` (**NemoChonkSplitter**) | NemoChonk GGUF | `nemochonk-dense.gguf` / `experts` / `shared` / `mtp` / `dflash2` |
+
+```powershell
+# 事前にサイズだけ確認
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --inspect-only --json
+# dense と experts を別ドライブへ
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --out-dir D:\nc-split --roles dense,experts,mtp --json
+```
+
+### 異種 n-gram 変換（定式化）
+
+n-gram / Engram テーブルは**トークン ID・ハッシュ・挿入層・量子化形式がセット**です。GGUF を別ファミリへそのまま流用することはできません。運用は次の 3 区分に分けます。
+
+| 区分 | 条件 | 手順 |
+| --- | --- | --- |
+| **同種共有** | 同一ベースモデルの量子化違い・Abliterated・n-gram 凍結 FT など、テーブルテンソルが未改変 | 1 本の PLE / Engram ファイルを `--ple` やパック内 `engram/` で全派生が参照（Qwen4-35B 系は [QWEN4_35B.md](docs/QWEN4_35B.md)、DSV4.1 系は `dsv41_split_gguf.py` の `engram` ロール） |
+| **異種（変換なし）** | 別アーキテクチャ・別語彙・継続事前学習で n-gram を更新した派生 | 流用不可。該当ファミリー用のテーブルを別途用意する |
+| **異種（変換あり）** | チャットモデルは A、参照したい n-gram 仕様は B（現状: **Muse-Glimmer → DSV4.1-Flash-1214 DSE1**） | 下記パイプラインで **トークン列の写像** または **凍結テーブル出力のアダプタ** を用意する |
+
+#### Muse ↔ DSV4.1（Q4D4 v2 双トークナイザ写像）
+
+Muse（262,144 語彙）のデコード済みテキストを、DSV4.1 DSE1 が要求する `ctok` 列へ同期するバイナリ `Q4D4`（`muse_to_ds4_q4d4.bin`）を生成します。実行時は C 側 [`d4q4_qwen4_ngram.h`](tools/ds4_to_qwen4_engram/d4q4_qwen4_ngram.h) の `d4q4_map_load` / `d4q4_stream_push` が読みます（高速パス + 境界での厳密再分割）。
+
+```powershell
+# 入力: Muse GGUF（語彙メタ）と DSV4.1 パック（hakua-ds4 等）
+py -3 tools/evolution/build_muse_to_ds4_q4d4.py `
+  --muse-gguf Muse-Glimmer-1.5-30B-Q4_K.gguf `
+  --ds4-pack D:\models\deepseek-v4.1-flash-1214\hakua-ds4 `
+  --out D:\Strata-Distill\muse_to_ds4_q4d4.bin
+```
+
+| 出力 | 消費先 |
+| --- | --- |
+| `muse_to_ds4_q4d4.bin` | `STRATA_MUSE_Q4D4_MAP`、または mHC-Q8 GGUF 内 `mhc_engram.q4d4_map` |
+| `Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf` | `STRATA_MUSE_ENGRAM_CORR_FILE` / `--engram-corr`（`muse_train_dsv41_mhc_q8.py --q4d4-map`） |
+| DSV4.1 `shard3` + 上記マップ | 履歴のみの DSE1 候補（DeepSeek 本体重みなし）: [`muse_dse1.hpp`](engine/src/muse_glimmer/muse_dse1.hpp) + Qwen4 C ハッシュ |
+
+**DSE1 履歴ルックアップのみ**（mHC-Q8 学習なし）: Muse 側トークン履歴に対し DSE1 ハッシュで候補 ID を列挙し、Muse 本体が検証します（README の「DSV4.1-Flash-1214 の n-gram を使った候補生成」）。**完全な異種 Engram 埋め込み**には `muse_train_dsv41_mhc_q8.py` による corrector GGUF が必要です。
+
+研究メモ: [_docs/2026-12-20_cross-model-ngram-adapter-research_source.md](_docs/2026-12-20_cross-model-ngram-adapter-research_source.md)（同種/異種の可否マトリクスとアダプタ設計）。
+
+#### Qwen4 PLE とその他
+
+Qwen4-35B-A3B の PLE（`ngram/*.gguf`）は Qwen4 派生間のみ共有です。Muse・DSV4.1・NemoChonk・Hy4 へは変換スクリプトを流用できません（ハッシュ・次元・挿入層が異なります）。Qwen4 内の仕様は [QWEN4_35B.md](docs/QWEN4_35B.md)、Engram 実験コードは [`tools/ds4_to_qwen4_engram/`](tools/ds4_to_qwen4_engram/)。
+
 ## 以前の Windows 配布物
 
 [0.13.0 インストーラー](https://github.com/zapabob/Strata/releases/tag/v0.13.0) と [0.13.0a CUDA セット](https://github.com/zapabob/Strata/releases/tag/v0.13.0a) は旧版です。インストーラーは[公表済みの SHA-256](docs/data/hakua-v0.13.0.SHA256SUMS) と照合してください。署名はありません。モデル、設定、会話履歴は旧版と別に管理します。

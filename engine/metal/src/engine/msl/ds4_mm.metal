@@ -130,6 +130,24 @@ kernel void ds4_mm_dn(device const uchar* W [[buffer(0)]], device half* YEH [[bu
     }
 }
 
+// Native Q1_0 (GGUF type 41: 18 B / 128 elems = fp16 d + 16 B +/-1 sign bits) for Metal 4 MPP prefill tiles.
+#define T_Q1_0 41
+template <> struct fmt<T_Q1_0> { enum { QK = 128, BB = 18, UNIT = 32, TAB = 1 }; };
+template <> inline void load_tab<T_Q1_0>(threadgroup uint*, ushort, ushort) {}
+template <> struct W8<T_Q1_0> {
+    static inline void run(device const uchar* row, int k, threadgroup const uint*, thread half4& a, thread half4& b) {
+        device const uchar* bl = row + (k >> 7) * 18;
+        const half d = as_type<half>(ushort(uint(bl[0]) | (uint(bl[1]) << 8)));
+        const half nd = -d;
+        const int j = k & 127;
+        const uint ba = uint(bl[2 + (j >> 3)]) >> (j & 7);
+        const int j2 = j + 16;
+        const uint bb = uint(bl[2 + (j2 >> 3)]) >> (j2 & 7);
+        a = half4((ba & 1u) ? d : nd, (ba & 2u) ? d : nd, (ba & 4u) ? d : nd, (ba & 8u) ? d : nd);
+        b = half4((bb & 1u) ? d : nd, (bb & 2u) ? d : nd, (bb & 4u) ? d : nd, (bb & 8u) ? d : nd);
+    }
+};
+
 #define DS4_MM_INST(F, T)                                                                                                          template [[host_name("ds4_mm_gu_" #T)]] kernel decltype(ds4_mm_gu<F, 32, 32, 32, 4>) ds4_mm_gu<F, 32, 32, 32, 4>;               template [[host_name("ds4_mm_dn_" #T)]] kernel decltype(ds4_mm_dn<F, 32, 32, 32, 4>) ds4_mm_dn<F, 32, 32, 32, 4>;
 DS4_MM_INST(T_IQ1_M, 29)
 DS4_MM_INST(T_IQ1_S, 19)
@@ -137,3 +155,4 @@ DS4_MM_INST(T_IQ2_XXS, 16)
 DS4_MM_INST(T_IQ2_XS, 17)
 DS4_MM_INST(T_IQ2_S, 22)
 DS4_MM_INST(T_IQ3_XXS, 18)
+DS4_MM_INST(T_Q1_0, 41)

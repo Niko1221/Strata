@@ -303,32 +303,60 @@ export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, rea
   return [...out, QWEN4_RAM_RESERVE_FLAG, String(mib)];
 }
 
-/** The video memory of the Computer use choice for Qwen4. Owner rule (2026-12-17 06:40): "Leave room for my work" is RAM only (the shared reserve, STRATA_RAM_KEEP_GIB: withRamReserve) and frees
- *  no video memory on any route; "Full performance" keeps the engine's defaults. So the choice adds no VRAM flag. Only the person's own number (the settings field "GPU memory for other apps") is passed,
- *  as the one spelling every Qwen4 route's engine takes: the main `strata`'s `--vram-reserve-mib` (engine/src/program/generate.cpp; a Mac's Metal engine gets none, as before).
- *  strata-q4-lite's `--vram-reserve MB` (0.2.28 to 0.2.33, a .strata tier not yet moved) is taken out of the launch copy: no package has that program in 0.2.34, and the main `strata` ends its start on it
- *  with "unknown argument". Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 0 (the host test parses the Python and pins the number). */
-export const QWEN4_VRAM_RESERVE_WORK_MIB = 0;
+/** Display-aware video memory reserve for Qwen4 (#10666 / #10791):
+ *  - "Leave room for my work" holds back 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal).
+ *  - On <= 16 GB display AMD HIP GPUs (e.g. RX 9070 Wayland, #10791), keep at least 1536 MiB even on default auto-fit unless the user typed their own number.
+ *  - The person's own "GPU memory for other apps" number always wins.
+ *  - Stale strata-q4-lite `--vram-reserve` is always stripped so the main `strata` engine never sees an unknown flag.
+ *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 1536 (the host test pins the two). */
+export const QWEN4_VRAM_RESERVE_WORK_MIB = 1536;
+export const QWEN4_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 export const QWEN4_VRAM_RESERVE_FLAG = '--vram-reserve-mib';
 export const QWEN4_STALE_VRAM_RESERVE_FLAG = '--vram-reserve';
-export const qwen4VramReserveMib = (profile, userMib = null) => {
+function qwen4PlacedGpus(config, hardware) {
+  const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
+  if (!gpus.length) return [];
+  const raw = config?.gpu;
+  const placement = Array.isArray(raw) ? raw : raw !== undefined && raw !== null ? [raw] : [0];
+  const matched = gpus.filter(g => g && placement.includes(g.index));
+  return matched.length ? matched : gpus.filter(g => g && g.usable !== false);
+}
+export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
   const user = Number(userMib);
-  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : 0;
+  if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
+  const backend = String(config?.backend ?? '').toLowerCase();
+  if (backend === 'metal') return 0;
+  const placed = qwen4PlacedGpus(config, hardware);
+  const headless = placed.length > 0 && placed.every(g => g?.drives_display === false);
+  const shared = placed.length > 0 && placed.some(g => g?.uma === true || g?.unified === true || Number(g?.unified_gb) > 0);
+  if (headless || shared) return 0;
+  const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const minVram = mem.length ? Math.min(...mem) : null;
+  if (String(profile ?? '').toLowerCase() === 'work') {
+    return minVram !== null && minVram > 16 ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
+  }
+  if (backend === 'hip' && minVram !== null && minVram <= 16) {
+    return QWEN4_VRAM_RESERVE_WORK_MIB;
+  }
+  return 0;
 };
-/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the person's own number as `--vram-reserve-mib` (it replaces one already there). */
-export function qwen4VramReserveArgs(config, profile, userMib = null) {
+/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the resolved reserve as `--vram-reserve-mib`. */
+export function qwen4VramReserveArgs(config, profile, userMib = null, hardware = null) {
   const list = [];
   const args = (Array.isArray(config?.args) ? config.args : []).map(String);
   for (let i = 0; i < args.length; i++) {
     if (args[i] === QWEN4_STALE_VRAM_RESERVE_FLAG) { if (i + 1 < args.length && !args[i + 1].startsWith('--')) i++; continue; }
     list.push(args[i]);
   }
-  const mib = qwen4VramReserveMib(profile, userMib);
+  const hasUser = userMib !== null && userMib !== undefined && Number.isFinite(Number(userMib)) && Number(userMib) > 0;
+  const mib = qwen4VramReserveMib(profile, userMib, hardware, config);
   if (!(mib > 0) || String(config?.backend ?? '').toLowerCase() === 'metal') return list;
   const at = list.indexOf(QWEN4_VRAM_RESERVE_FLAG);
   if (at >= 0 && at + 1 < list.length && !list[at + 1].startsWith('--')) {
+    const existing = Number(list[at + 1]);
+    const nextVal = hasUser ? mib : (Number.isFinite(existing) && existing >= mib ? Math.round(existing) : mib);
     const out = list.slice();
-    out[at + 1] = String(mib);
+    out[at + 1] = String(nextVal);
     return out;
   }
   return [...(at >= 0 ? list.filter((_, i) => i !== at) : list), QWEN4_VRAM_RESERVE_FLAG, String(mib)];

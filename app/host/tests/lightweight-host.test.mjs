@@ -10,7 +10,7 @@ import { EventHub } from '../server/util.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
 import { NATIVE_FIELDS } from '../server/native-settings.mjs';
 import { createWorkspaceIndexManager } from '../server/workspace-index.mjs';
-import { createCognitiveMemoryStore } from '../server/cognitive-memory.mjs';
+import { createCognitiveMemoryStore, memoryToolResult } from '../server/cognitive-memory.mjs';
 import { createChatStore } from '../server/chat-store.mjs';
 import { sweepIncomingEngines, sweepPreviews } from '../server/artifacts.mjs';
 import { cloneOrCopyFile } from '../server/bundled-engine.mjs';
@@ -429,5 +429,86 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     assert.equal(existsSync(staleVb), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('remember() and memoryToolResult() report truncation correctly on both new and updated memories', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'strata-lw-memtrunc-'));
+  const memStore = createCognitiveMemoryStore({ dataDir });
+  try {
+    const titleFits = memStore.remember({ title: 'A'.repeat(160), content: 'unused test content 1', kind: 'fact' });
+    assert.equal(titleFits.memory.title.length, 160);
+    assert.deepEqual(titleFits.discarded, undefined);
+    assert.equal(memoryToolResult(titleFits).text, `Saved memory [${titleFits.memory.id}] (fact, global): ${'A'.repeat(160)}`);
+
+    const titleOverLimit = memStore.remember({ title: 'B'.repeat(200), content: 'unused test content 2', kind: 'fact' });
+    assert.equal(titleOverLimit.memory.title.length, 160);
+    assert.deepEqual(titleOverLimit.discarded, [{ field: 'title', limit: 160, dropped: 40 }]);
+    assert.equal(memoryToolResult(titleOverLimit).text, `Saved memory [${titleOverLimit.memory.id}] (fact, global): ${'B'.repeat(160)}\nMemory title exceeded char limit (160), 40 chars dropped.`);
+
+    memStore.remember({ title: 'Short title 1', content: 'unchanged body 1', kind: 'fact' });
+    const titleChangeFits = memStore.remember({ title: 'C'.repeat(160), content: 'unchanged body 1', kind: 'fact' });
+    assert.equal(titleChangeFits.memory.title.length, 160);
+    assert.deepEqual(titleChangeFits.discarded, undefined);
+    assert.equal(memoryToolResult(titleChangeFits).text, `Updated memory [${titleChangeFits.memory.id}] (fact, global): ${'C'.repeat(160)}`);
+
+    memStore.remember({ title: 'Short title 2', content: 'unchanged body 2', kind: 'fact' });
+    const titleChangeOverLimit = memStore.remember({ title: 'D'.repeat(200), content: 'unchanged body 2', kind: 'fact' });
+    assert.equal(titleChangeOverLimit.memory.title.length, 160);
+    assert.deepEqual(titleChangeOverLimit.discarded, [{ field: 'title', limit: 160, dropped: 40 }]);
+    assert.equal(memoryToolResult(titleChangeOverLimit).text, `Updated memory [${titleChangeOverLimit.memory.id}] (fact, global): ${'D'.repeat(160)}\nMemory title exceeded char limit (160), 40 chars dropped.`);
+
+    const contentFits = memStore.remember({ title: 'Unused title 1', content: 'A'.repeat(4000), kind: 'fact' });
+    assert.equal(contentFits.memory.content.length, 4000);
+    assert.deepEqual(contentFits.discarded, undefined);
+
+    const contentOverLimit = memStore.remember({ title: 'Unused title 2', content: 'B'.repeat(5000), kind: 'fact' });
+    assert.equal(contentOverLimit.memory.content.length, 4000);
+    assert.deepEqual(contentOverLimit.discarded, [{ field: 'content', limit: 4000, dropped: 1000 }]);
+    assert.equal(memoryToolResult(contentOverLimit).text, `Saved memory [${contentOverLimit.memory.id}] (fact, global): Unused title 2\nMemory content exceeded char limit (4000), 1000 chars dropped.`);
+
+    memStore.remember({ title: 'Unchanged title 2', content: 'Short body 2', kind: 'fact' });
+    const contentChangeOverLimit = memStore.remember({ title: 'Unchanged title 2', content: 'D'.repeat(5000), kind: 'fact' });
+    assert.equal(contentChangeOverLimit.memory.content.length, 4000);
+    assert.deepEqual(contentChangeOverLimit.discarded, [{ field: 'content', limit: 4000, dropped: 1000 }]);
+    assert.equal(memoryToolResult(contentChangeOverLimit).text, `Updated memory [${contentChangeOverLimit.memory.id}] (fact, global): Unchanged title 2\nMemory content exceeded char limit (4000), 1000 chars dropped.`);
+  } finally {
+    memStore.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('remember() refuses to overwrite a different memory when truncation would collide titles or content', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'strata-lw-memcollide-'));
+  const memStore = createCognitiveMemoryStore({ dataDir });
+  try {
+    const A160 = 'A'.repeat(160);
+    memStore.remember({ title: `${A160}X`, content: 'body 1', kind: 'fact' });
+
+    assert.throws(
+      () => memStore.remember({ title: `${A160}Y`, content: 'body 2', kind: 'fact' }),
+      /only after truncating to 160 characters/
+    );
+    const afterTitle = memStore.list({ includeAllWorkspaces: true });
+    assert.equal(afterTitle.length, 1);
+    assert.equal(afterTitle[0].content, 'body 1');
+
+    const sameContent = memStore.remember({ title: `${A160}Y`, content: 'body 1', kind: 'fact' });
+    assert.equal(sameContent.action, 'updated');
+
+    const exactTitle = memStore.remember({ title: A160, content: 'body 3', kind: 'fact' });
+    assert.equal(exactTitle.action, 'updated');
+
+    memStore.remember({ title: 'Content one', content: `${'C'.repeat(4000)}tail-one`, kind: 'fact' });
+    assert.throws(
+      () => memStore.remember({ title: 'Content two', content: `${'C'.repeat(4000)}tail-two`, kind: 'fact' }),
+      /in the first 4000 characters only/
+    );
+    const afterContent = memStore.list({ includeAllWorkspaces: true });
+    assert.equal(afterContent.length, 2);
+    assert.equal(afterContent.find(m => m.title === 'Content one').content, 'C'.repeat(4000));
+  } finally {
+    memStore.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

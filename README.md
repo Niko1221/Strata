@@ -1,11 +1,11 @@
 # Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.6 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.5-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.6-windows-x64-setup.exe` is an unpublished test candidate.
 
 
-### What's New in v0.13.5 (Universal GGUF Runner Oracle Parity + Unified Engine Rebuild)
+### What's New in v0.13.6 (Universal GGUF Runner Oracle Parity + Unified Engine Rebuild)
 - **Pure-Native Universal GGUF Runner (C11 multi-ISA + C++20 + CUDA 13.5)**: Dense/MoE Transformers, QSA, Mamba-2 and **GDN (Gated DeltaNet) hybrid layers**, all 27 GGUF quantization formats (GSQ-RCO mixed I/K-quants, MXFP4, NVFP4, TQ1_0/TQ2_0) with **zero llama.cpp dependencies**. Runtime ISA dispatch across AVX-512 / AVX2+FMA+F16C / scalar, plus `--dump-logits` / `--dump-hidden` oracle tooling.
 - **llama.cpp v1.2.0 Logit-Oracle Parity Achieved**: Qwen3.5-2B hybrid (18 GDN + 6 gated-attention layers, Q8_0) reaches **corr 0.9998 with argmax-identical logits** ("The capital of France is" → " Paris"), Pythia-70m gptneox/Q2_K reaches **corr 1.00000**, and AVX2-vs-scalar ISA parity holds at top-100 Jaccard 1.000 on the same binary.
 - **post_attention_norm Layer-Flow Fix**: the post-attention norm now normalizes the residual sum (the FFN input), matching llama.cpp / Strata-q36 semantics — previously it wrapped the mixer delta, which broke every post-norm architecture (qwen35 family) while post-norm-free ones passed.
@@ -22,9 +22,24 @@
 
 ## Windows and Ubuntu with CUDA
 
-Hakua combines the [Strata v0.2.38 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.38) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
+Hakua combines the [Strata v0.2.40 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
 
 Run `strata.exe --families` on Windows or `./strata --families` on Ubuntu. Pass one of the reported names to `--family`. NemoChonk uses `nemochonk` for GGUF files and `ncx` for its .strata packs. Qwen4 Lite requires a build that reports `q4_lite` for `--geometry`. The Windows distribution does not include model weights.
+
+<details>
+<summary><img src="docs/media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| Provider | Choices |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+Built-in companions: **DSpark-3 MoE drafter** (7.92 GiB, adaptive on by default), **Engram table** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF, or official 1214 MXFP8 safetensors 189.1 GiB), and **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+
+Runs directly from GGUF on **12 GiB+ graphics cards** across NVIDIA, AMD, Intel Arc, and Apple Silicon with automatic RAM overflow and a hot-expert VRAM pool.
+
+[DeepSeek-V4.1-Flash-1214 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
 
 <details>
 <summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
@@ -198,6 +213,56 @@ Use an empty destination on a healthy disk. Keep both numbered GGUF files togeth
 python tools/hakua/muse_moe4_split.py model.gguf shards
 python tools/hakua/muse_moe4_split.py --restore shards/model.split.json restored.gguf
 ```
+
+### Streaming GGUF role split (Qwen4, DSV4.1, NemoChonk)
+
+Multi-shard GGUF sets can be split for tiered placement. Splits resume from `*.gguf.tmp` manifests; `--delete-consumed` removes a source shard once every tensor in it has been written. See [tools/hakua/README.md](tools/hakua/README.md).
+
+| Tool | Model family | Roles |
+| --- | --- | --- |
+| `tools/evolution/qwen4_split_fast.py` | Qwen4 fused GGUF | `trunk40` ([QWEN4_35B.md](docs/QWEN4_35B.md)) |
+| `tools/hakua/dsv41_split_gguf.py` | DeepSeek-V4.1-Flash-1214 | `trunk`, `engram`, `mtp` |
+| `tools/hakua/nemochonk_splitter.py` (**NemoChonkSplitter**) | NemoChonk GGUF | `dense`, `experts`, `shared`, `mtp`, `dflash2` |
+
+```powershell
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --inspect-only --json
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --out-dir D:\nc-split --roles dense,experts,mtp --json
+```
+
+### Cross-model n-gram conversion (formal rules)
+
+An n-gram or Engram table is tied to **token IDs, hash function, injection layers and quantization**. You cannot point one family’s GGUF table at another without a defined bridge. Use three classes:
+
+| Class | When | What to do |
+| --- | --- | --- |
+| **Same-family share** | Same base weights: different quant, Abliterated, or n-gram–frozen fine-tunes with an unchanged table | Keep **one** PLE or Engram file; all derivatives reference it (`--ple`, or the pack `engram/` folder). Qwen4: [QWEN4_35B.md](docs/QWEN4_35B.md). DSV4.1: `engram` role from `dsv41_split_gguf.py`. |
+| **Cross-family (no bridge)** | Different architecture, tokenizer or continued pretraining that retrained the table | **Do not reuse.** Obtain the correct table for that family. |
+| **Cross-family (with bridge)** | Chat model A should use n-gram spec B (supported today: **Muse-Glimmer → DSV4.1-Flash-1214 DSE1**) | Build a **token alignment map** and/or a **frozen-table corrector** below. |
+
+#### Muse ↔ DSV4.1 (Q4D4 v2 dual-tokenizer map)
+
+Maps Muse (262,144 vocab) decoded text to DSV4.1 DSE1 `ctok` IDs. The on-disk file starts with magic `Q4D4`. Runtime: [`d4q4_qwen4_ngram.h`](tools/ds4_to_qwen4_engram/d4q4_qwen4_ngram.h) (`d4q4_map_load`, `d4q4_stream_push`) with a fast path and exact re-segmentation on boundaries.
+
+```powershell
+py -3 tools/evolution/build_muse_to_ds4_q4d4.py `
+  --muse-gguf Muse-Glimmer-1.5-30B-Q4_K.gguf `
+  --ds4-pack D:\models\deepseek-v4.1-flash-1214\hakua-ds4 `
+  --out D:\Strata-Distill\muse_to_ds4_q4d4.bin
+```
+
+| Artifact | Wired via |
+| --- | --- |
+| `muse_to_ds4_q4d4.bin` | `STRATA_MUSE_Q4D4_MAP`, or embedded in mHC-Q8 GGUF as `mhc_engram.q4d4_map` |
+| `Julietta-CMoE-Top2-DSV41-mHC-Q8.gguf` | `STRATA_MUSE_ENGRAM_CORR_FILE` / `--engram-corr` (`muse_train_dsv41_mhc_q8.py --q4d4-map`) |
+| DSV4.1 shard3 + map | **DSE1 history lookup only** (no DeepSeek trunk weights): [`muse_dse1.hpp`](engine/src/muse_glimmer/muse_dse1.hpp) + Qwen4 C hash; Muse verifies candidates |
+
+**Lookup-only speculative n-grams** use Muse token history and DSE1 hashing; see the “DSV4.1-Flash-1214 n-gram proposals” section above. **Full cross-family Engram residuals** need the trained corrector GGUF from `muse_train_dsv41_mhc_q8.py`.
+
+Background: [_docs/2026-12-20_cross-model-ngram-adapter-research_source.md](_docs/2026-12-20_cross-model-ngram-adapter-research_source.md).
+
+#### Qwen4 PLE and other families
+
+Qwen4-35B-A3B PLE (`ngram/*.gguf`) is shared only across Qwen4 derivatives. It does not convert to Muse, DSV4.1, NemoChonk or Hy4 (hash, width and layers differ). See [QWEN4_35B.md](docs/QWEN4_35B.md) and [`tools/ds4_to_qwen4_engram/`](tools/ds4_to_qwen4_engram/) for Qwen4-local tooling.
 
 ### Compare greedy decoding
 

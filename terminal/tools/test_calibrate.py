@@ -612,5 +612,62 @@ class SetupIntegration(unittest.TestCase):
                       "settings", out.getvalue())
 
 
+class ComponentExeResolution(unittest.TestCase):
+    def test_run_resolves_component_references_for_engine_vision_and_args(self):
+        from strata_control import engine_component
+        expanded, started, visions, arg_exes = [], [], [], []
+
+        def fake_expand(ref, cfg=None, **_):
+            expanded.append(ref)
+            return "/resolved/strata-vision" if "vision" in ref else "/resolved/strata"
+
+        class FakeVision:
+            def __init__(self, vcfg, **_):
+                visions.append(vcfg["exe"])
+
+            def shutdown(self):
+                pass
+
+        def fake_engine(exe, args, **_):
+            started.append(exe)
+            return object()
+
+        def fake_engine_args(cfg, exe=None):
+            arg_exes.append(exe)
+            return list(cfg["args"])
+
+        server = type("Server", (), {"StrataEngine": staticmethod(fake_engine), "Vision": FakeVision,
+                                     "child_env": staticmethod(lambda c: {}), "vision_env": staticmethod(lambda c, e: {}),
+                                     "engine_args": staticmethod(fake_engine_args)})
+        tokenizer = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "vocab.json").write_text(json.dumps({"a": 0}))
+            (root / "merges.txt").write_text("")
+            (root / "token_type.json").write_text(json.dumps([1]))
+            cfg = {"exe": "component:strata-engine", "args": list(BASE), "tokenizer": d, "cwd": d,
+                   "vision": {"exe": "component:strata-engine/strata-vision", "model": "m.gguf", "mmproj": "v.gguf", "gpu": True}}
+            with mock.patch.object(engine_component, "expand", side_effect=fake_expand), \
+                    mock.patch.dict(sys.modules, {"serve.server": server, "strata_tokenizer": tokenizer}), \
+                    mock.patch.object(CAL, "measure", lambda args, ids, se, *a, **k: se(args) and {"settings": {}, "report": {}}), \
+                    mock.patch.object(CAL, "host_worker_extras", return_value=[]):
+                CAL.run(cfg)
+        self.assertEqual(expanded, ["component:strata-engine", "component:strata-engine/strata-vision"])
+        self.assertEqual(started, ["/resolved/strata"])
+        self.assertEqual(visions, ["/resolved/strata-vision"])
+        self.assertEqual(arg_exes, ["/resolved/strata"])
+
+    def test_engine_args_resolves_component_reference(self):
+        from strata_control import engine_component
+        from serve import server
+        seen = []
+        cfg = {"args": list(BASE), "exe": "component:strata-engine"}
+        with mock.patch.object(engine_component, "expand", return_value="/resolved/strata") as exp, \
+                mock.patch.object(server, "engine_args", side_effect=lambda c, exe=None: seen.append(exe) or list(c["args"])):
+            CAL.engine_args(cfg)
+        exp.assert_called_once_with("component:strata-engine", cfg)
+        self.assertEqual(seen, ["/resolved/strata"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -77,7 +77,7 @@ import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { requireModelKvCompatible } from './kv-settings.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
+import { BodyTooLargeError, EventHub, InvalidJsonError, badRequest, error, inferenceBodyLimit, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveContext, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
@@ -103,6 +103,7 @@ import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
 import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { isGlimmerInstance, glimmerEffortWord } from './glimmer.mjs';
+import { isDsv41Instance, dsv41EffortWord } from './dsv41.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { withLocalChatDocuments } from './local-chat-documents.mjs';
 import { handleMemoryRoute, getSoulDirective, getRecallContext } from './memory.mjs';
@@ -331,7 +332,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
       citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
       source: 'tool',
     });
-    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+    return memoryToolResult(out);
   }
   if (name === 'memory_recall') {
     const hits = cognitiveMemoryStore.recall({
@@ -3294,9 +3295,12 @@ async function api(req, res, path, method, url) {
             const q4Local = isQwen4Instance(instance);   // Qwen4-35B-A3B: four levels (off, low, high, xhigh), sent as they are
             const nemoLocal = isNemochonkInstance(instance);   // NemoChonk-Nano-95B-A7B: low, high (default), max; Off sends none
             const glimmerLocal = isGlimmerInstance(instance);   // Meta Muse-Glimmer 1.5: low, medium, high, xhigh (default)
+            const dsv41Local = isDsv41Instance(instance);       // DeepSeek-V4.1-Flash-1214: none, low, medium, high (default), max
             const thinkKey = String(body.thinking ?? (glimmerLocal ? 'xhigh' : lingLocal ? 'off' : 'high')).toLowerCase();
             const effortWord = q4Local
               ? qwen4EffortWord(thinkKey)
+              : dsv41Local
+              ? dsv41EffortWord(thinkKey)
               : nemoLocal
               ? nemochonkEffortWord(thinkKey)
               : glimmerLocal
@@ -3442,19 +3446,24 @@ async function openai(req, res, path, method, via) {
   try {
     return await routeInference(req, res, path, method, via);
   } catch (err) {
-    if (!(err instanceof InvalidJsonError)) throw err;
+    const tooLarge = err instanceof BodyTooLargeError;
+    if (!tooLarge && !(err instanceof InvalidJsonError)) throw err;
     if (res.headersSent) return res.end();
-    const message = 'Invalid JSON in request body';
-    const detail = { type: 'invalid_request_error', message };
-    if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail });
-    return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } });
+    const status = tooLarge ? 413 : 400;
+    const limitMib = tooLarge ? Math.round((err.limit / (1024 * 1024)) * 10) / 10 : 0;
+    const message = tooLarge ? `Request body too large (limit: ${limitMib} MiB)` : 'Invalid JSON in request body';
+    if (path === '/v1/messages') {
+      return json(res, status, { type: 'error', error: { type: tooLarge ? 'request_too_large' : 'invalid_request_error', message } });
+    }
+    return json(res, status, { error: { type: 'invalid_request_error', message, param: null, code: tooLarge ? 'request_too_large' : 'invalid_json' } });
   }
 }
 
 async function routeInference(req, res, path, method, via) {
+  const maxBody = inferenceBodyLimit();
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.state().instances)});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,12*1024*1024),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 

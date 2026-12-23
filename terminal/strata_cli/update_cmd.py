@@ -529,14 +529,14 @@ def run(a) -> int:
 
 
 def _show_results(out: dict) -> None:
-    print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}")
+    print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}", flush=True)
     for result in out["results"]:
-        print(_line(result["component"].capitalize(), result))
+        print(_line(result["component"].capitalize(), result), flush=True)
     if any(r.get("presets_marked") for r in out["results"]):
-        print("Saved tuning presets: marked for the short re-check (nothing was deleted).")
+        print("Saved tuning presets: marked for the short re-check (nothing was deleted).", flush=True)
     kept = next((r.get("previous") for r in out["results"] if r.get("status") == "updated" and r["component"] == "engine"), None)
     if kept:                                             # a first install has no earlier engine to keep
-        print("The previous engine version is kept; `strata components rollback` returns to it.")
+        print("The previous engine version is kept; `strata components rollback` returns to it.", flush=True)
 
 
 def _ask_factory(a, machine: bool):

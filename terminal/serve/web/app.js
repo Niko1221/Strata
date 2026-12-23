@@ -99,8 +99,16 @@ for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
-let apiKey = store.get("apikey", "");
-let apiKeyEnteredThisSession = false;
+function normalizeApiKey(raw) {
+  // #10703: strip copy-paste whitespace/newlines, surrounding quotes, and an accidental leading "Bearer " prefix.
+  return String(raw || "")
+    .replace(/[\r\n\t]+/g, "")
+    .trim()
+    .replace(/^bearer\s+/i, "")
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+let apiKey = normalizeApiKey(store.get("apikey", ""));
 function headers(json = false) {
   const h = {};
   if (apiKey) h.Authorization = "Bearer " + apiKey;
@@ -109,24 +117,14 @@ function headers(json = false) {
 }
 $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
-  if (memoryMode && busy) { $("api-key").value = apiKey; return; }
-  const next = $("api-key").value.trim();
-  const changed = next !== apiKey;
-  apiKey = next;                                    // usable even when browser storage is blocked or full
-  apiKeyEnteredThisSession = !!next;
-  if (memoryMode) {
-    if (changed) {
-      $("memory-read").checked = $("memory-store").checked = false;
-      resetMemoryComposer();
-      messages = transcripts.setKey(apiKey);
-      renderChat();
-    }
-    return;                                        // a memory profile key is never the ordinary browser key
-  }
+  apiKey = normalizeApiKey($("api-key").value);        // usable even when browser storage is blocked or full
+  if ($("api-key").value !== apiKey) $("api-key").value = apiKey;
+  if (typeof keyWarned !== "undefined") keyWarned = false;
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
     else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (typeof tab !== "undefined" && tab === "about" && typeof loadConfig === "function") loadConfig();
   }
 }
 $("api-key").oninput = () => saveApiKey();

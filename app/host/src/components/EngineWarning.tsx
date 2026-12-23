@@ -9,6 +9,7 @@ const SHAPE_BY_FAMILY: Record<string, string> = {
   'ling-3.2-air': 'ling32',
   'nemochonk': 'nemochonk',
   'glimmer': 'glimmer',
+  'deepseek41': 'dsv41',
   'qwen4-35b-a3b': 'q4_lite',
 };
 

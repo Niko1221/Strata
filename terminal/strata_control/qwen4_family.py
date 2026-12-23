@@ -931,7 +931,7 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
 
 
 #: EXACT BY DEFAULT for the .strata builds (owner, 2026-12-07): the Control sets the engine's EXACT switches in the engine's environment (serve/qwen4_kind.with_exact_default_env) on the two cards where
-#: they were measured against the released engine: a matched Strix Halo (Radeon 8060S) and a discrete RDNA3 gfx1100 (RX 7900 XT / XTX / GRE).  EXACT = the same greedy answers and golden top-1 / KL
+#: they were measured against the released engine: a matched Strix Halo (Radeon 8060S) and a discrete RDNA3 gfx1100 (RX 7900 XT / XTX; RX 7900 GRE 16 GB mp=40 is excluded by rdna23_match_props, #10593).  EXACT = the same greedy answers and golden top-1 / KL
 #: inside the band as the switch off (see STRATA_HALO_Q4_EXACT / STRATA_RDNA23_EXACT in docs/SETTINGS.md); the engine itself stays opt-in for a bare command line.
 HALO_EXACT_ENV = {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"}
 RDNA23_EXACT_ENV = {"STRATA_RDNA23": "1", "STRATA_RDNA23_EXACT": "1"}
@@ -939,7 +939,7 @@ RDNA3_EXACT_ARCH = "gfx1100"      # gfx1101 / gfx1102 (RX 7800 / 7700 / 7600) an
 
 
 def exact_default_env(backend=None, *, env: dict | None = None, archs=None, components=None) -> dict[str, str]:
-    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a gfx1100,
+    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a supported gfx1100 (RX 7900 XT / XTX, excluding RX 7900 GRE #10593),
     {} everywhere else (CUDA, Metal, SYCL, gfx1101 / gfx1102 / gfx1201 / gfx1031, a mixed set of cards, a card the Control cannot read), and {} without an installed engine >= ENGINE_FEATURE_MIN["exact_defaults"].
     env is the environment the start already has (the process's and the config's): a name of the pair in it, whatever its value (STRATA_HALO_Q4=0 included), is the person's choice and the pair is left alone.
     Never raises."""
@@ -953,7 +953,7 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if all(a == STRIX_HALO_ARCH for a in detected):
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
-            return {} if any(k in have for k in RDNA23_EXACT_ENV) else dict(RDNA23_EXACT_ENV)
+            return {} if any(k in have for k in RDNA23_EXACT_ENV) or not _rdna3_exact_cards_ok() else dict(RDNA23_EXACT_ENV)
         return {}
     except Exception:                                        # noqa: BLE001
         return {}
@@ -1092,6 +1092,35 @@ def _strix_halo_cards_ok() -> bool:
         return bool(cards) and all(c.get("cus") in STRIX_HALO_CARD_CUS for c in cards)
     except Exception:                                        # noqa: BLE001
         return False
+
+
+def _rdna3_exact_cards_ok() -> bool:
+    """#10593: align Control's default STRATA_RDNA23 check with the engine's rdna23_match_props: RX 7900 GRE
+    (gfx1100, 80 CUs / mp=40, 16 GB VRAM) is refused by the engine, so do not claim/set EXACT default on it.
+    Returns True when card details cannot be read (so tests mocking only archs keep working)."""
+    try:
+        from strata_control import engine_component as ec
+        if _on_windows():
+            adapters = [a for a in ec.windows_display_adapters() if a.get("vendor") == "1002"]
+            for a in adapters:
+                name = str(a.get("name") or "").lower()
+                if "7900 gre" in name:
+                    return False
+            return True
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == RDNA3_EXACT_ARCH]
+        if not cards:
+            return True
+        for c in cards:
+            name = str(c.get("name") or "").lower()
+            cus = c.get("cus")
+            vram_gb = c.get("vram_gb")
+            if "7900 gre" in name or cus in (40, 80):
+                return False
+            if isinstance(vram_gb, (int, float)) and 0 < vram_gb < 18.0:
+                return False
+        return True
+    except Exception:                                        # noqa: BLE001
+        return True
 
 
 _HALO_ACTIVE_CACHE: dict = {}
@@ -3579,7 +3608,7 @@ def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cf
     """Is the family in the menus: released, a source set by hand, STRATA_QWEN4_SHOW=1, or at least one model file already in `folder`."""
     if released() or sources(env, cfg) or shown(env):
         return True
-    return bool(folder is not None and any(n in local_files(folder) for n in MODEL_FILES.values()))
+    return bool(folder is not None and (any(n in local_files(folder) for n in MODEL_FILES.values()) or local_gguf_files(folder)))
 
 
 def find_file(name: str, model: str | os.PathLike | None, extra_dirs=(), *, aliases: tuple[str, ...] = ()) -> Path | None:
@@ -3619,6 +3648,27 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
     return found
 
 
+def local_gguf_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The family's GGUF shard 1 files that are already in `folder` at their pinned size."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for build in GGUF_QUANTS:
+        shard1 = gguf_files(build).get("shard1")
+        if not shard1:
+            continue
+        raw_name, size = shard1[0], shard1[1]
+        name = raw_name.rsplit("/", 1)[-1]
+        if not name or size is None:
+            continue
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
 # ---- the RAM the system keeps (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM-reserve setting over both ----
 #: The engines' flag for it, by SOURCE of the build.  strata-q4-lite (the .strata builds on CUDA and HIP): `--ram-reserve-mib N` (ELASTIC, branch f-0226-q4-ramfirst-q4: the pinned-RAM budget for experts is the
 #: physical RAM minus this; `--ram-budget-mib` would override the budget directly and the app never passes it).  The qwen4exp `strata` (the UD GGUF builds and the Mac .strata tier on Metal) has NO reserve
@@ -3626,10 +3676,10 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
 RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
 RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
-#: The VIDEO memory "Leave room for my work" keeps free: none (owner rule, 2026-12-17 06:40: the choice is RAM only, on every route; 0.2.28 to 0.2.33 sent 2048, as strata-q4-lite's `--vram-reserve`, which the
-#: main `strata` refuses as an unknown argument).  "Full performance" passes nothing either (the engine's own default); only the person's own "GPU memory for other apps" number is passed, as `--vram-reserve-mib`.
+#: The VIDEO memory "Leave room for my work" keeps free on a display GPU (`<= 16 GB`; 1024 MiB above 16 GB,
+#: 0 on headless / UMA / Metal, #10666 / #10791). Passed via the main `strata` engine's `--vram-reserve-mib`.
 #: server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
-VRAM_RESERVE_WORK_MIB = 0
+VRAM_RESERVE_WORK_MIB = 1536
 RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).

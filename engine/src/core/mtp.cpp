@@ -1487,7 +1487,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
-                const int64_t prefix_n = strata::core::rdna23_device_card(device_) == strata::core::Rdna23Card::Rx7900Xt
+                const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
                     ? int64_t(49152) : int64_t(32768);
                 const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
                 const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);

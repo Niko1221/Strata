@@ -470,10 +470,16 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: " STRATA_POOL_LIB " cannot quantize an activation for this layer";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
-        (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
-        n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
-        err = "native experts: expert geometry is not whole blocks";
+    const int64_t b_g = tq_g ? kTqBlock : (int64_t) blck_size_of(gu_type);
+    const int64_t b_d = tq_d ? kTqBlock : (int64_t) blck_size_of(d_type);
+    const int64_t b_ag = (int64_t) blck_size_of(vdt_g);
+    const int64_t b_ad = (int64_t) blck_size_of(vdt_d);
+    if (n_embd <= 0 || n_ff <= 0 || b_g <= 0 || b_d <= 0 || b_ag <= 0 || b_ad <= 0 ||
+        (n_embd % b_g) != 0 || (n_ff % b_d) != 0 || (n_embd % b_ag) != 0 || (n_ff % b_ad) != 0) {
+        err = "native experts: expert geometry (" + std::to_string(n_embd) + "x" + std::to_string(n_ff) +
+              ") is not whole blocks for types " + std::to_string(gu_type) + "/" + std::to_string(d_type) +
+              " (block sizes " + std::to_string(b_g) + "/" + std::to_string(b_d) +
+              "; check that the engine binary matches this model family)";
         return false;
     }
     f.gu_type = gu_type;

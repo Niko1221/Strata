@@ -1172,6 +1172,8 @@ def _config_component_id(source) -> str:
         return "strata-ling32"
     if exe_base.startswith("strata-nemochonk"):
         return "strata-nemochonk"
+    if exe_base.startswith("strata-dsv41"):
+        return "strata-dsv41"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1181,12 +1183,16 @@ def _config_component_id(source) -> str:
         return "strata-ling32"
     if arch == "nemochonk":
         return "strata-nemochonk"
+    if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
+        return "strata-dsv41"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
         arg_set = set(arg_list)
+        if "--dspark-gguf" in arg_set:
+            return "strata-dsv41"
         if "--dspark" in arg_set:
             return "strata-inkling"
         if "--engram" in arg_set:

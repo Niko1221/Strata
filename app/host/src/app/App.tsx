@@ -40,11 +40,14 @@ function AppShell() {
     const rail = useStore((s) => s.rail);
     const ready = useStore((s) => s.ready);
     const setup = useStore((s) => s.setup);
-    const nativeVerKey = useNative(n => `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${n?.installed?.engine?.version ?? ''}`);
-    const [nativeAvail, nativeVer, nativeInstalledEngineVer] = nativeVerKey.split('|');
+    const nativeVerKey = useNative(n => {
+        const activeVer = shownEngineVersion(n, undefined) ?? '';
+        return `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${activeVer}`;
+    });
+    const [nativeAvail, nativeVer, nativeShownEngineVer] = nativeVerKey.split('|');
     const engineVersion = shownEngineVersion(
-        nativeAvail === '1' || nativeVer || nativeInstalledEngineVer
-            ? { available: nativeAvail === '1', installed: { engine: { version: nativeInstalledEngineVer || null } } }
+        nativeAvail === '1' || nativeVer || nativeShownEngineVer
+            ? { available: nativeAvail === '1', installed: { engine: { version: nativeShownEngineVer || null } } }
             : null,
         useStore((s) => s.engine?.engine.version),
     );

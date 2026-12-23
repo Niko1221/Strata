@@ -11,6 +11,7 @@
 //   - Batched GDP rollback kernel for lossless speculative verification
 // =============================================================================
 #include "ncsy_kernels.hpp"
+#include "ncsy_iq.hpp"
 
 namespace ncsy {
 
@@ -435,7 +436,7 @@ inline void mtp_proxy_pack_rows_code(sycl::queue& q, const uint8_t* lm_w, int V,
                     amax = sycl::fmax(amax, sycl::fabs(v));
                     norm2 += v * v;
                 }
-            } else {  // C_S4R
+            } else if constexpr (LM_CODE == C_S4R) {
                 const uint8_t* qptr = lm_w + static_cast<size_t>(tok) * 1536 + g * 16;
                 const sycl::half* sc = reinterpret_cast<const sycl::half*>(lm_w + static_cast<size_t>(V) * 1536);
                 const float w_sc = static_cast<float>(sc[static_cast<size_t>(tok) * 48 + (g >> 1)]);
@@ -447,6 +448,14 @@ inline void mtp_proxy_pack_rows_code(sycl::queue& q, const uint8_t* lm_w, int V,
                     w[2 * j] = v0; w[2 * j + 1] = v1;
                     amax = sycl::fmax(amax, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)));
                     norm2 += v0 * v0 + v1 * v1;
+                }
+            } else {  // C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
+                iq_soa16_dec32_lm(LM_CODE, lm_w, 3072, tok, g, w);
+#pragma unroll
+                for (int l = 0; l < 32; ++l) {
+                    const float v = w[l];
+                    amax = sycl::fmax(amax, sycl::fabs(v));
+                    norm2 += v * v;
                 }
             }
 
@@ -504,6 +513,9 @@ inline void mtp_proxy_pack_rows(sycl::queue& q, int lm_code, const uint8_t* lm_w
                                 int32_t* d_dvocab, sycl::vec<uint32_t, 4>* proxy_codes,
                                 sycl::vec<sycl::half, 2>* proxy_scales) {
     if (lm_code == C_S4R) mtp_proxy_pack_rows_code<C_S4R>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
+    else if (lm_code == C_SOA_IQ4_XS) mtp_proxy_pack_rows_code<C_SOA_IQ4_XS>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
+    else if (lm_code == C_SOA_Q4_K) mtp_proxy_pack_rows_code<C_SOA_Q4_K>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
+    else if (lm_code == C_SOA_Q8_0) mtp_proxy_pack_rows_code<C_SOA_Q8_0>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
     else mtp_proxy_pack_rows_code<C_S8R>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
 }
 
@@ -762,7 +774,7 @@ inline void mtp_proxy_rescore_code(sycl::queue& q, const float* x_rot, const uin
                         for (int j = 0; j < 16; ++j) xv[j] = sx[k + j];
                         acc += s8_dot16(wv, xv) * static_cast<float>(sc[k >> 6]);
                     }
-                } else {  // C_S4R
+                } else if constexpr (LM_CODE == C_S4R) {
                     const uint8_t* wq = lm_w + static_cast<size_t>(tok) * 1536;
                     const sycl::half* sc = reinterpret_cast<const sycl::half*>(lm_w + static_cast<size_t>(V) * 1536) + static_cast<size_t>(tok) * 48;
                     for (int s = 0; s < 12; ++s) {
@@ -773,6 +785,11 @@ inline void mtp_proxy_rescore_code(sycl::queue& q, const float* x_rot, const uin
 #pragma unroll
                         for (int j = 0; j < 16; ++j) { xv[j] = sx[k + j]; sumx += xv[j]; }
                         acc += s4_dot16(wv, xv, sumx) * static_cast<float>(sc[k >> 6]);
+                    }
+                } else {  // C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
+                    const float* sx_ptr = sx.get_multi_ptr<sycl::access::decorated::no>().get();
+                    for (int s = 0; s < 12; ++s) {
+                        acc += iq_soa16_lane_dot_sb(LM_CODE, lm_w, 3072, tok, s, l, sx_ptr + (s << 8));
                     }
                 }
                 acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
@@ -825,6 +842,12 @@ inline void mtp_proxy_head(sycl::queue& q, const float* x, bool fwht, int lm_cod
     mtp_proxy_score(q, d_act_blk, d_dvocab, proxy_codes, proxy_scales, n_tiles, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
     if (lm_code == C_S4R)
         mtp_proxy_rescore_code<C_S4R>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+    else if (lm_code == C_SOA_IQ4_XS)
+        mtp_proxy_rescore_code<C_SOA_IQ4_XS>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+    else if (lm_code == C_SOA_Q4_K)
+        mtp_proxy_rescore_code<C_SOA_Q4_K>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+    else if (lm_code == C_SOA_Q8_0)
+        mtp_proxy_rescore_code<C_SOA_Q8_0>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
     else
         mtp_proxy_rescore_code<C_S8R>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
 }
@@ -832,6 +855,33 @@ inline void mtp_proxy_head(sycl::queue& q, const float* x, bool fwht, int lm_cod
 // -----------------------------------------------------------------------------
 // 6. Batched GDP history recording (for T=2..8 verify) + 1-launch GPU rollback
 // -----------------------------------------------------------------------------
+inline void gdp_conv_hist_f32(sycl::queue& q, const float* proj, int proj_stride, float* prev, float* prev_hist,
+                              const float* wc_f32, float* co, int T, int C) {
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(C)), [=](sycl::id<1> id) {
+        const int c = static_cast<int>(id[0]);
+        float p0 = prev[c], p1 = prev[static_cast<size_t>(C) + c], p2 = prev[2 * static_cast<size_t>(C) + c];
+        const float w0 = wc_f32[static_cast<size_t>(c) * 4 + 0];
+        const float w1 = wc_f32[static_cast<size_t>(c) * 4 + 1];
+        const float w2 = wc_f32[static_cast<size_t>(c) * 4 + 2];
+        const float w3 = wc_f32[static_cast<size_t>(c) * 4 + 3];
+        for (int t = 0; t < T; ++t) {
+            const float x = proj[static_cast<size_t>(t) * proj_stride + c];
+            const float acc = p0 * w0 + p1 * w1 + p2 * w2 + x * w3;
+            co[static_cast<size_t>(t) * C + c] = acc / (1.0f + sycl::exp(-acc));
+            p0 = p1; p1 = p2; p2 = x;
+            if (prev_hist) {
+                float* ph = prev_hist + static_cast<size_t>(t) * 3 * C;
+                ph[c] = p0;
+                ph[static_cast<size_t>(C) + c] = p1;
+                ph[2 * static_cast<size_t>(C) + c] = p2;
+            }
+        }
+        prev[c] = p0;
+        prev[static_cast<size_t>(C) + c] = p1;
+        prev[2 * static_cast<size_t>(C) + c] = p2;
+    });
+}
+
 inline void gdp_conv_hist(sycl::queue& q, const float* proj, int proj_stride, float* prev, float* prev_hist,
                           const uint16_t* wc_bf16, float* co, int T, int C) {
     // Runs step-by-step on each channel c so prev_hist[t] records exact post-token-t conv state!
@@ -939,7 +989,7 @@ inline void moe_prep_items_batch(sycl::queue& q, const int32_t* idx, const ExpDe
 inline void moe_prep_items_dedup(sycl::queue& q, const int32_t* idx, const ExpDev* ed,
                                  BatchMultiItem* b1, BatchMultiItem* b2, int32_t* d_nuniq,
                                  float* xin_b, float* h_b, float* eo, uint8_t* f1, uint8_t* f2,
-                                 unsigned long long* cnt, int Tn) {
+                                 unsigned long long* cnt, int Tn, bool by_tok = false) {
     const int n = Tn * 10;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int16_t, 1> e2u(sycl::range<1>(512), h);
@@ -956,10 +1006,11 @@ inline void moe_prep_items_dedup(sycl::queue& q, const int32_t* idx, const ExpDe
                     f1[p] = d.rot1;
                     f2[p] = d.rot2;
                     if (d.vram) ++hits;
+                    const size_t xrow = by_tok ? static_cast<size_t>(p / 10) : static_cast<size_t>(p);
                     const int u = e2u[e];
                     if (u >= 0 && b1[u].cnt < 4) {
                         const int c = b1[u].cnt;
-                        b1[u].x[c] = xin_b + static_cast<size_t>(p) * 768;
+                        b1[u].x[c] = xin_b + xrow * 768;
                         b1[u].y[c] = h_b + static_cast<size_t>(p) * 4096;
                         b1[u].cnt = c + 1;
                         b2[u].x[c] = h_b + static_cast<size_t>(p) * 4096;
@@ -969,7 +1020,7 @@ inline void moe_prep_items_dedup(sycl::queue& q, const int32_t* idx, const ExpDe
                         e2u[e] = static_cast<int16_t>(nu);
                         BatchMultiItem m1{};
                         m1.W = d.ptr;
-                        m1.x[0] = xin_b + static_cast<size_t>(p) * 768;
+                        m1.x[0] = xin_b + xrow * 768;
                         m1.y[0] = h_b + static_cast<size_t>(p) * 4096;
                         m1.code = d.w1_code;
                         m1.cnt = 1;

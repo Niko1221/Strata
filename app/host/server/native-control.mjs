@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { draftingHint, NATIVE_FIELDS, APP_OWNED_FIELDS, withoutDraftLayer, withPromptCacheSpread, withoutPromptCacheSpread, resolveDrafter, validateNativeSettings, validateMcpServers, publicMcpServers, publicNativeEnv, restoreNativeEnv, mergeEnvChanges, speedSwitchRows } from './native-settings.mjs';
 import { validModelPort } from './ports.mjs';
-import { resourceSettings, saferStart, reserveChoice, validRamReserve, withRamReserve, launchBudgetArgs } from './native-resources.mjs';
+import { resourceSettings, saferStart, reserveChoice, validRamReserve, withRamReserve, launchBudgetArgs, engineVersionOfExe } from './native-resources.mjs';
 import { USER_KEY, capture as captureUserArgs, flagValue, merge as mergeUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
 import { resolvePython, venvPython } from './python-resolver.mjs';
 import os from 'node:os';
@@ -818,8 +818,8 @@ function deepSeekPictures(cfg){
   if(still.length)throw new Error(`Some files could not be removed: ${still.slice(0,3).map(p=>basename(p)).join('; ')}`);
 return {summary:result.summary??(customRow?'Removed from Strata. Your model files were left in place.':'Deleted'),removed:result.plan?.gb??null};}
  /* The configuration a load starts the engine with (before its port and key): the saved model config, the user's choices and the resource profile. The tuner measures exactly this, so a saved tuning belongs to the same choices a load makes. */
- /* A DeepSeek run config (Strata 0.2.13 and earlier; strata_control/retired.py): this Strata does not start it, and no app setting ever writes it. */
- const retiredDeepSeek=config=>/^deepseek/i.test(String(config?.arch??''))||/strata-dsv41/i.test(String(config?.exe??''));
+ /* DeepSeek-V4.1-Flash-1214 is active and supported (0.2.39+): never treated as retired. */
+ const retiredDeepSeek=()=>false;
  /* Control's ceiling for one start wait, read from the Control this app actually found rather than guessed from its version. The
     app starts a model with `strata runtime start --wait`, and that wait is checked three times before the engine is reached: by
     management.runtime_action, by the operation record written before the start (journal), and by runtime.start itself. 27cbbfe6
@@ -931,6 +931,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(isNemochonk(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(nemochonkVisionPatch(noReader?'no':args.vision,nemochonkPicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
   if(isGlimmer(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(glimmerVisionPatch(noReader?'no':args.vision,glimmerPicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
   if(isGlimmer(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)&&Array.isArray(cfg.args)){const dev=cfg[GLIMMER_VISION_DEVICE_KEY]||glimmerVisionDevice(glimmerPicturesCard(snapshot.hardware),null);const at=cfg.args.indexOf('--vision-mode');if(at>=0&&at+1<cfg.args.length)cfg.args[at+1]=dev;else if(cfg.args.includes('--mmproj'))cfg.args=[...cfg.args,'--vision-mode',dev];}
+  if(isDsv41(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(dsv41VisionPatch(noReader?'no':args.vision,dsv41PicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
+  if(isDsv41(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)&&Array.isArray(cfg.args)){const dev=cfg[DSV41_VISION_DEVICE_KEY]||dsv41VisionDevice(dsv41PicturesCard(snapshot.hardware),null);const at=cfg.args.indexOf('--vision-mode');if(at>=0&&at+1<cfg.args.length)cfg.args[at+1]=dev;else if(cfg.args.includes('--mmproj'))cfg.args=[...cfg.args,'--vision-mode',dev];}
   if(isNemochonk(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)){Object.assign(cfg,nemochonkVisionSync(cfg,nemochonkPicturesCard(snapshot.hardware)));}   /* a pack reads --vision FILE --vision-mode cpu|gpu, a GGUF --mmproj; the keys say the same (serve rebuilds from them) */
   if(isNemochonk(cfg))Object.assign(cfg,nemochonkNormalized(cfg));   /* reasoning_effort is written max, never xhigh */
   /* Ling-3.2-Air: its draft layer is the MTP sidecar named by "ling32_mtp" in the run config (serve turns it into the engine's flags). The "Draft layer (MTP)" switch off leaves the key out of this start (the saved file keeps it); on, with no key saved, takes the sidecar the installer put beside the model. "drafting": "off" in a Ling file only says there is no Qwen draft pack. */
@@ -969,10 +971,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* NemoChonk: the Computer use choice keeps 2 GiB of RAM free (Full performance, the default) or 20 % (Leave room for my work, 5 to 8 GiB), the person's own RAM reserve over both, as the env STRATA_RAM_KEEP_GIB (the key Qwen4 uses); no video-memory flag: the card is the experts' (nemochonk.mjs). Their own --ram-keep-gib / env stays. */
   const launch=withRamReserve(cfg,ramReserve().gib);
   if(isNemochonk(cfg)&&!nemochonkOwnRamKeep(cfg))Object.assign(launch,withRamReserve(cfg,nemochonkRamKeepGib(args.resourceProfile,snapshot.hardware?.ram_gb,ramReserve().gib)));
+  if(isNemochonk(launch)&&args.resourceProfile==='work'&&!(Number(launch.vram_reserve_mib)>0)){const nemoVram=nemochonkVramReserveMib(args.resourceProfile,null,snapshot.hardware,launch);if(nemoVram>0){launch.vram_reserve_mib=nemoVram;delete launch.ui_reserve_applied;}}
   /* Qwen4 (owner rule, 0.2.26): the RAM the system keeps by the Computer use choice (2 GiB / 20 %), the person's own reserve over both; strata-q4-lite's flag only, and only when its engine takes it (qwen4.mjs). */
   if(isQwen4(launch)&&Array.isArray(launch.args))launch.args=qwen4RamReserveArgs(launch,args.resourceProfile,snapshot.hardware?.ram_gb,ramReserve().gib);
-  /* 0.2.28: the video-memory side of the same choice for Qwen4, and Ling's budgets (its engine has budgets, not reserves); Full performance passes nothing (today's defaults). */
-  if(isQwen4(launch)&&Array.isArray(launch.args))launch.args=qwen4VramReserveArgs(launch,args.resourceProfile,launch.vram_reserve_mib);
+  /* Display-aware VRAM reserve for Qwen4 (#10666 / #10791) and Ling's budgets. */
+  if(isQwen4(launch)&&Array.isArray(launch.args))launch.args=qwen4VramReserveArgs(launch,args.resourceProfile,launch.vram_reserve_mib,snapshot.hardware);
   if(isLing32(launch)&&Array.isArray(launch.args))launch.args=ling32ReserveArgs(launch,args.resourceProfile,snapshot.hardware);
   /* Apply the Work budget only to the launch copy, after the user's shared reserve. */
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
@@ -1183,7 +1186,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return keep;
   }
   if(isNativeStrata(config)){
-   const pictureFamily=isLing32(config)?'ling-3.2-air':isNemochonk(config)?'nemochonk':isGlimmer(config)?'glimmer':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
+   const pictureFamily=isLing32(config)?'ling-3.2-air':isNemochonk(config)?'nemochonk':isGlimmer(config)?'glimmer':isDsv41(config)?'deepseek41':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
    const shard=nativeStrataVisionShard(config),asked=askedPictures(args.vision);
    if(shard&&!missing&&existsSync(resolve(repo(),shard)))return keep;
    /* A Hy4-Flash GGUF: its picture reader (mmproj) came with the download when pictures were on; there is no separate fetch for it, so a missing one means pictures off until the model is set up again. */
@@ -1201,9 +1204,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       else{job.summary=PICTURES_WORDS.download;if(total>0)job.result={install:{download:{file:'picture reader',done_gb:done/1e9,total_gb:total/1e9,remaining_gb:Math.max(0,total-done)/1e9,percent:Math.min(99,Math.floor(100*done/total))}}};}
       emit();}});
     if(job.state!=='running')return keep;
-    const device=isGlimmer(config)?glimmerVisionDevice(glimmerPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config[GLIMMER_VISION_DEVICE_KEY]):isNemochonk(config)?nemochonkVisionDevice(nemochonkPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config.nemochonk_vision_device):null;
-    const nextArgs=isGlimmer(config)?[...withoutNativeStrataVision(config,config.args),...glimmerPictureArgs(got.mmproj,device)]:[...withoutNativeStrataVision(config,config.args),...(isNemochonk(config)?nemochonkPictureArgs(config,got.mmproj,device):['--vision',got.mmproj])];
-    const next={...config,...(isGlimmer(config)?{[GLIMMER_VISION_KEY]:got.mmproj,[GLIMMER_VISION_DEVICE_KEY]:device}:isNemochonk(config)?{nemochonk_vision:got.mmproj,nemochonk_vision_device:device}:{}),args:nextArgs,...(Array.isArray(config.args_written)?{args_written:[...nextArgs]}:{})};
+    const device=isDsv41(config)?dsv41VisionDevice(dsv41PicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config[DSV41_VISION_DEVICE_KEY]):isGlimmer(config)?glimmerVisionDevice(glimmerPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config[GLIMMER_VISION_DEVICE_KEY]):isNemochonk(config)?nemochonkVisionDevice(nemochonkPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config.nemochonk_vision_device):null;
+    const nextArgs=isDsv41(config)?[...withoutNativeStrataVision(config,config.args),...dsv41PictureArgs(got.mmproj,device)]:isGlimmer(config)?[...withoutNativeStrataVision(config,config.args),...glimmerPictureArgs(got.mmproj,device)]:[...withoutNativeStrataVision(config,config.args),...(isNemochonk(config)?nemochonkPictureArgs(config,got.mmproj,device):['--vision',got.mmproj])];
+    const next={...config,...(isDsv41(config)?{[DSV41_VISION_KEY]:got.mmproj,[DSV41_VISION_DEVICE_KEY]:device}:isGlimmer(config)?{[GLIMMER_VISION_KEY]:got.mmproj,[GLIMMER_VISION_DEVICE_KEY]:device}:isNemochonk(config)?{nemochonk_vision:got.mmproj,nemochonk_vision_device:device}:{}),args:nextArgs,...(Array.isArray(config.args_written)?{args_written:[...nextArgs]}:{})};
     writeModelConfig(configFile,next);
     if(got.note)append(args.model,`Picture files: ${got.note}`);
     job.result=null;job.summary=PICTURES_WORDS.loading;job.details=undefined;emit();

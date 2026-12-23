@@ -1,6 +1,6 @@
-"""serve/dsml.py - DeepSeek-V4.1's tool-call text (DSML) for the server.
+"""serve/dsml.py - DeepSeek-V4.1-Flash-1214's tool-call text (DSML) for the server.
 
-DeepSeek-V4.1 writes a tool call as (the model's own chat template, the same bytes as DeepSeek's encoding.py)
+DeepSeek-V4.1 writes parallel or single tool calls as (matching the official 1214 chat_template.jinja / encoding.py):
 
     <｜DSML｜ calls>
     <｜DSML｜ invoke name="get_weather">
@@ -9,14 +9,13 @@ DeepSeek-V4.1 writes a tool call as (the model's own chat template, the same byt
     </｜DSML｜ invoke>
     </｜DSML｜ calls>
 
-`｜DSML｜` is one token (id 128825, a user-defined one, so it is also text when a request is tokenized).  String
+`｜DSML｜` is one token (id 128825, a user-defined one, so it is also text when a request is tokenized). String
 values are written as they are; every other type is JSON (string="false").
 
 The server's OutputParser (serve/frontend.py) reads the Qwen form `<tool_call><function=NAME><parameter=P>...`, with
-its streaming of tool arguments, its calls inside the thinking and its recovery rules.  DsmlTranslator rewrites the
+its streaming of tool arguments, its calls inside the thinking and its recovery rules. DsmlTranslator rewrites the
 DSML text into that form as it streams (holding back only a tag that is still arriving), and DsmlOutputParser is the
-OutputParser behind it.  So the OpenAI and Anthropic paths, tool_choice, streaming arguments and the thinking/answer
-split behave for DeepSeek as they do for the other families, and there is one place that knows the DSML spelling.
+OutputParser behind it.
 """
 from __future__ import annotations
 
@@ -46,10 +45,11 @@ def _could_still_be_a_tag(s: str) -> bool:
 
 
 class DsmlTranslator:
-    """DSML text -> the Qwen tool-call text, a delta at a time.  Text outside a call passes through unchanged.
+    """DSML text -> the Qwen tool-call text, a delta at a time. Text outside a call passes through unchanged.
 
     on_param(tool, name, is_string) is called when a parameter tag is read, before its text is returned, so the parser
-    behind it can treat a string="true" value as the string it is."""
+    behind it can treat a string="true" value as the string it is.
+    """
 
     def __init__(self, on_param=None):
         self.buf = ""
@@ -101,7 +101,7 @@ class DsmlTranslator:
         out.append(text)
 
     def _tag(self, outl: list[str]):
-        """Handle the tag at the start of self.buf.  Returns True (a tag was consumed), "wait" (it may still become
+        """Handle the tag at the start of self.buf. Returns True (a tag was consumed), "wait" (it may still become
         one) or None (it is not one)."""
         s = self.buf
         gt = s.find(">")
@@ -164,14 +164,11 @@ class DsmlTranslator:
 
 
 class DsmlOutputParser(OutputParser):
-    """OutputParser for DeepSeek-V4.1: the model's DSML calls are read as the template-form calls they are."""
+    """OutputParser for DeepSeek-V4.1-Flash-1214: parallel DSML calls are read as template-form calls."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.dsml = DsmlTranslator(self._on_param)
-        # The 2-bit sets often write the whole answer after <think> and stop (EOS) without </think>: everything would be reasoning and
-        # the reply empty (P2003 install test, 4 of 4 prompts).  The reasoning text is kept here; finish() hands it over as the answer
-        # when the turn ended on a stop with no answer and no call.
         self._reasoning: list[str] = []
         self._answered = False
 
@@ -208,8 +205,6 @@ class DsmlOutputParser(OutputParser):
         out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
         if reason in (None, "stop") and text and not self._answered:
-            # no </think> and no answer: the text IS the answer.  A streaming client has already seen it as reasoning and now gets
-            # it as content; the non-streaming collectors (server.py) drop the identical reasoning.
             self._answered = True
             out.append(Event("content", text))
         return out
@@ -224,15 +219,12 @@ FIXTURE_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "deepseek41" /
 
 
 def v41_template_ok(text: str) -> bool:
-    """The V4.1 model writes its call block as `<｜DSML｜ calls>` / `<｜DSML｜ invoke ...` (a space after the DSML token).
-    Packs made from another GGUF ship the V4-Flash template (`<｜DSML｜tool_calls>`, no space): the model then sees one
-    spelling in the prompt and writes another, and only 2 of 11 tool-call tries came back as real calls (P2003 install
-    test; 0 of 4 vs 6 of 6 with this template on the same pack)."""
-    return " calls>" in text
+    """True when the template carries DeepSeek-V4.1's `<｜DSML｜ calls>` spelling and 1214 updates."""
+    return " calls>" in text and 'msg.get("content_blocks")' in text
 
 
 def pick_template(pack_template: Path | None) -> tuple[Path, bool]:
-    """(the template file to render with, True when it replaced a pack template that spells the call block otherwise)."""
+    """(the template file to render with, True when it replaced an older template with the official 1214 fixture)."""
     if pack_template is not None and pack_template.exists():
         try:
             if v41_template_ok(pack_template.read_text(encoding="utf-8")):

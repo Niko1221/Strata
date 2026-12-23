@@ -139,9 +139,7 @@ public:
     uint64_t physical_memory_bytes() const;      // Total host unified memory (hw.memsize)
     uint64_t recommended_working_set() const;
     uint64_t max_buffer_length() const;
-    // Keeps the GPU out of its low-clock idle state while dispatches keep coming (a lone kernel in a quiet GPU runs 2-3x slower:
-    // measured 205 vs 69 us for the same matvec): a spin kernel of one threadgroup on a second queue, stopped 50 ms after the
-    // last dispatch.  DS4_NO_KEEPALIVE=1: off.
+    // Keeps the GPU out of its low-clock idle state while dispatches keep coming (DS4_KEEPALIVE=1).
     void start_keepalive();
     // Opt-in macOS 15+ MTLResidencySet attached to the command queue (zero effect unless called).
     void enable_residency_set();

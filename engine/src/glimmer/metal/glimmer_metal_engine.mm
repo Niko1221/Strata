@@ -907,7 +907,8 @@ struct GlimmerEngine::Impl {
         kv_part_l = ctx.alloc_shared(sp_rows * static_cast<size_t>(cfg.n_head) * kMaxSplits * sizeof(float));
 
         max_logit_rows = std::max(64, n_batch_slots);
-        logits_buf = ctx.alloc_shared(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        // +1 row padding guarantees offset + MPSMatrixDescriptor.matrixBytes <= buffer.length on all chunked r0 > 0 writes.
+        logits_buf = ctx.alloc_shared((static_cast<size_t>(max_logit_rows) + 1u) * static_cast<size_t>(cfg.vocab_size) * sizeof(float));
         argmax_buf = ctx.alloc_shared(static_cast<size_t>(max_logit_rows) * sizeof(int32_t));
 
         batch_slots_buf = ctx.alloc_shared(64u * sizeof(int32_t));
@@ -916,7 +917,7 @@ struct GlimmerEngine::Impl {
         if (df_cfg.enabled) {
             const size_t n_taps = df_cfg.target_layers.size();
             taps_buf     = ctx.alloc_shared(T * n_taps * H * sizeof(float));
-            df_ctx_buf   = ctx.alloc_shared(T * H * sizeof(float));
+            df_ctx_buf   = ctx.alloc_shared((T + 1u) * H * sizeof(float));
             df_x_buf     = ctx.alloc_shared(16u * H * sizeof(float));
             df_norm_buf  = ctx.alloc_shared(16u * H * sizeof(float));
             df_prep_buf  = ctx.alloc_shared(16u * H * sizeof(float));
@@ -2158,17 +2159,86 @@ struct GlimmerEngine::Impl {
         }
         if (!std::isfinite(max_v)) return 0;
 
-        // Gather candidates above min_p / top_k / top_p
+        // Gather candidates above min_p / top_k / top_p without O(V log V) full-vocab sorting.
         const float min_thresh = (opts.min_p > 0.0f && opts.min_p < 1.0f)
                                      ? (max_v + std::log(opts.min_p) / inv_t)
                                      : -std::numeric_limits<float>::infinity();
+        const bool has_top_k = (opts.top_k > 0 && opts.top_k < V);
+        const bool has_top_p = (opts.top_p > 0.0f && opts.top_p < 1.0f);
+
+        // Fast zero-sort O(V) path when neither top_k nor top_p truncation is requested.
+        if (!has_top_k && !has_top_p) {
+            double sum = 0.0;
+            int32_t first_id = 0;
+            bool any = false;
+            for (int v = 0; v < V; ++v) {
+                const float x = lg[v];
+                if (!std::isnan(x) && x >= min_thresh) {
+                    if (!any) { first_id = v; any = true; }
+                    sum += static_cast<double>(std::exp((x - max_v) * inv_t));
+                }
+            }
+            if (!any || sum <= 0.0) return first_id;
+            const double inv_sum = 1.0 / sum;
+            if (use_exp_race) {
+                int32_t best_id = first_id;
+                double best_sc = -1e300;
+                for (int v = 0; v < V; ++v) {
+                    const float x = lg[v];
+                    if (std::isnan(x) || x < min_thresh) continue;
+                    const double p = static_cast<double>(std::exp((x - max_v) * inv_t)) * inv_sum;
+                    if (p <= 0.0) continue;
+                    const double u = exp_race_u(ze_seed, abs_pos, static_cast<uint32_t>(v));
+                    const double sc = std::log(u) / p;
+                    if (sc > best_sc) { best_sc = sc; best_id = v; }
+                }
+                return best_id;
+            }
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            double r = uni(rng);
+            int32_t last_id = first_id;
+            for (int v = 0; v < V; ++v) {
+                const float x = lg[v];
+                if (std::isnan(x) || x < min_thresh) continue;
+                last_id = v;
+                r -= static_cast<double>(std::exp((x - max_v) * inv_t)) * inv_sum;
+                if (r <= 0.0) return v;
+            }
+            return last_id;
+        }
+
+        // Exact two-tier pre-filter: collect tokens within 12.0 scaled logits of max_v (~exp(-12) = 6.1e-6).
+        // Because every excluded token has strictly smaller logit than every included token, sorting the
+        // small head set yields the bit-exact same top_k / top_p prefix whenever mass >= top_p (or count >= top_k).
+        const float fast_thresh = std::max(min_thresh, max_v - 12.0f / inv_t);
         std::vector<std::pair<float, int32_t>> cands;
         cands.reserve(256);
+        double total_sum = 0.0;
+        double fast_sum = 0.0;
         for (int v = 0; v < V; ++v) {
             const float x = lg[v];
-            if (!std::isnan(x) && x >= min_thresh) {
+            if (std::isnan(x) || x < min_thresh) continue;
+            const double pv = (!has_top_k) ? static_cast<double>(std::exp((x - max_v) * inv_t)) : 0.0;
+            total_sum += pv;
+            if (x >= fast_thresh) {
                 cands.emplace_back(x, v);
+                fast_sum += pv;
             }
+        }
+        const bool fast_ok = has_top_k
+                                 ? (static_cast<int>(cands.size()) >= opts.top_k)
+                                 : (total_sum > 0.0 && fast_sum >= std::min(1.0, static_cast<double>(opts.top_p) + 1e-6) * total_sum);
+        bool used_exact_total_sum = (!has_top_k && fast_ok);
+        if (!fast_ok) {
+            cands.clear();
+            cands.reserve(static_cast<size_t>(V));
+            for (int v = 0; v < V; ++v) {
+                const float x = lg[v];
+                if (!std::isnan(x) && x >= min_thresh) {
+                    cands.emplace_back(x, v);
+                }
+            }
+            used_exact_total_sum = false;
         }
         if (cands.empty()) return 0;
 
@@ -2194,11 +2264,12 @@ struct GlimmerEngine::Impl {
             dist.emplace_back(id, p);
             sum += static_cast<double>(p);
         }
-        if (sum <= 0.0) return dist[0].first;
-        const float inv_sum = static_cast<float>(1.0 / sum);
+        const double denom = used_exact_total_sum ? total_sum : sum;
+        if (denom <= 0.0) return dist[0].first;
+        const float inv_sum = static_cast<float>(1.0 / denom);
         for (auto& [id, p] : dist) p *= inv_sum;
 
-        if (opts.top_p > 0.0f && opts.top_p < 1.0f) {
+        if (has_top_p) {
             float cum = 0.0f;
             size_t keep = 0;
             for (; keep < dist.size(); ++keep) {
@@ -2207,11 +2278,11 @@ struct GlimmerEngine::Impl {
             }
             if (keep < dist.size() && keep > 0) {
                 dist.resize(keep);
-                float renorm = 0.0f;
-                for (const auto& [id, p] : dist) renorm += p;
-                if (renorm > 0.0f) {
-                    for (auto& [id, p] : dist) p /= renorm;
-                }
+            }
+            float renorm = 0.0f;
+            for (const auto& [id, p] : dist) renorm += p;
+            if (renorm > 0.0f) {
+                for (auto& [id, p] : dist) p /= renorm;
             }
         }
 
@@ -2439,7 +2510,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
@@ -2458,7 +2530,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;
@@ -2792,9 +2864,11 @@ std::vector<int32_t> GlimmerEngine::generate(
                     if (i > 0 && pen_on) tmp_hist.push_back(draft_ids[static_cast<size_t>(i)]);
                     verified[static_cast<size_t>(i)] = impl_->sample_row_cpu(
                         i, opts, rng, pen_on ? &tmp_hist : nullptr, use_ze, ze_seed, static_cast<uint64_t>(pos + i));
-                }
-                while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
-                    ++accepted;
+                    if (i < W - 1 && verified[static_cast<size_t>(i)] == draft_ids[static_cast<size_t>(i + 1)]) {
+                        ++accepted;
+                    } else {
+                        break;
+                    }
                 }
             }
             if (from_suffix) stats.suffix_accepted += accepted;
@@ -2886,9 +2960,11 @@ std::vector<int32_t> GlimmerEngine::generate(
                     if (i > 0 && pen_on) tmp_hist.push_back(draft_ids[static_cast<size_t>(i)]);
                     verified[static_cast<size_t>(i)] = impl_->sample_row_cpu(
                         i, opts, rng, pen_on ? &tmp_hist : nullptr, use_ze, ze_seed, static_cast<uint64_t>(pos + i));
-                }
-                while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
-                    ++accepted;
+                    if (i < W - 1 && verified[static_cast<size_t>(i)] == draft_ids[static_cast<size_t>(i + 1)]) {
+                        ++accepted;
+                    } else {
+                        break;
+                    }
                 }
             }
             stats.suffix_accepted += accepted;

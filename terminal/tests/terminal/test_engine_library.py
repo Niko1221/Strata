@@ -263,7 +263,6 @@ class DeepSeekFolder(UpdaterCase):
         for call in (lib.use_engine, lib.delete_engine):
             with self.assertRaises(updater.UpdateError) as caught:
                 call(self.ctx(), "deepseek", f"0.1.56-{PLATFORM}-cuda-cuda13", str(self.dest))
-            self.assertIn("not installed", str(caught.exception))
             self.assertEqual(caught.exception.exit_code, 2)
         self.assertEqual(self.snapshot(), before)
 

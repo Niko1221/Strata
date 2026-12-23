@@ -357,3 +357,81 @@ endif()
 # teacher-forced scoring of token lists on the decode window (the Qwen4 exactness gate: tests/qwen4/q4_drift.py reads its .tf.bin files)
 add_executable(q4_tf_probe probe/q4_tf_probe.cpp)
 target_link_libraries(q4_tf_probe PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+
+# ---- DeepSeek-V4.1-Flash-1214 Metal engine (strata_ds4) -----------------------------------------------------------
+# 100% cleanroom: zero ggml, zero llama.cpp, zero MMQ, zero MITNC-1.0, baseline arm64 only (ZERO +i8mm).
+# Compiles its own STRATA_DS4_RUNTIME copies of mtl_rt.mm and gpu/runtime.cpp so Qwen4 (strata) is untouched.
+option(STRATA_BUILD_DS4_METAL "Build the DeepSeek-V4.1-Flash Metal engine (strata_ds4)" ON)
+if(STRATA_BUILD_DS4_METAL AND EXISTS "${STRATA_ROOT}/src/dsv41/ds4_main.cpp")
+  set(DS4 "${STRATA_ROOT}/src/dsv41")
+  set(DS4_METAL "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
+  set(STRATA_DS4_SOURCES
+    ${DS4}/ds4_main.cpp
+    ${DS4}/ds4_model.cu
+    ${DS4}/ds4_gguf.cu
+    ${DS4}/ds4_iq.cu
+    ${DS4}/ds4_kernels.cu
+    ${DS4}/ds4_vision.cu
+    ${DS4}/ds4_direct_gguf.cpp
+    ${DS4}/ds4_gg_cpu.cpp
+    ${DS4}/ds4_gguf_cpu.cpp
+    ${DS4}/ds4_iq_cpu.cpp
+    ${DS4}/ds4_q10_cpu.cpp
+    ${DS4}/ds4_packinfo.cpp
+    ${DS4}/vendor/exl3.cu
+    ${DS4}/vendor/exl3_cpu.cpp
+    ${DS4}/vendor/moe_win.cu
+    ${DS4}/vendor/sampler.cu
+    ${DS4_METAL}/ds4_finish.cpp
+    ${DS4_METAL}/ds4_host.cpp
+    ${DS4_METAL}/ds4_ctx.cpp
+    ${DS4_METAL}/ds4_vision_metal.cpp
+    ${DS4_METAL}/exl3_legacy_stub.cpp
+  )
+  set_source_files_properties(
+    ${DS4}/ds4_model.cu ${DS4}/ds4_gguf.cu ${DS4}/ds4_iq.cu ${DS4}/ds4_kernels.cu ${DS4}/ds4_vision.cu
+    ${DS4}/vendor/exl3.cu ${DS4}/vendor/moe_win.cu ${DS4}/vendor/sampler.cu
+    PROPERTIES LANGUAGE CXX
+  )
+  add_library(ds4_rt_mm OBJECT src/mtl_rt.mm)
+  target_include_directories(ds4_rt_mm PRIVATE src ${STRATA_ROOT}/include)
+  target_compile_options(ds4_rt_mm PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_compile_definitions(ds4_rt_mm PRIVATE
+    STRATA_DS4_RUNTIME=1
+    STRATA_GGML_COMMON_DEFAULT="${GGML_COMMON}"
+    STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+  )
+  add_library(ds4_rt_gpu OBJECT src/gpu/runtime.cpp)
+  target_include_directories(ds4_rt_gpu BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/metal_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${STRATA_ROOT}/include
+  )
+  target_include_directories(ds4_rt_gpu SYSTEM PRIVATE ${METAL_CPP_DIR})
+  target_compile_definitions(ds4_rt_gpu PRIVATE STRATA_DS4_RUNTIME=1 STRATA_GPU_METAL=1)
+
+  add_executable(strata_ds4 ${STRATA_DS4_SOURCES} $<TARGET_OBJECTS:ds4_rt_mm> $<TARGET_OBJECTS:ds4_rt_gpu>)
+  target_include_directories(strata_ds4 BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/metal_compat)
+  target_include_directories(strata_ds4 PRIVATE
+    ${STRATA_ROOT}/include
+    ${DS4}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1)
+  target_compile_options(strata_ds4 PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
+  target_link_libraries(strata_ds4 PRIVATE strata_metal_kernels strata_metal_host strata_quant)
+  if(NOT STRATA_BUILD_ID AND EXISTS "${STRATA_ROOT}/BUILD_ID")
+    file(STRINGS "${STRATA_ROOT}/BUILD_ID" STRATA_BUILD_ID LIMIT_COUNT 1)
+  endif()
+  if(NOT STRATA_BUILD_ID)
+    execute_process(COMMAND git -C "${STRATA_ROOT}" rev-parse --short=9 HEAD
+      OUTPUT_VARIABLE STRATA_BUILD_ID OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  endif()
+  if(NOT STRATA_BUILD_ID)
+    set(STRATA_BUILD_ID "dsv41-metal")
+  endif()
+  set_source_files_properties(${DS4}/ds4_main.cpp PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\"")
+  if(STRATA_DS4_VERSION)
+    set_source_files_properties(${DS4}/ds4_main.cpp PROPERTIES COMPILE_OPTIONS "-USTRATA_VERSION;-DSTRATA_VERSION=\"${STRATA_DS4_VERSION}\"")
+  endif()
+endif()

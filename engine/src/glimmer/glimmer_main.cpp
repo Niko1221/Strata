@@ -923,7 +923,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                     const int cur_total = prior_pp_done + ctotal + rem_after_img;
                                     emit_pp(cur_done, cur_total, 0);
                                     return !control();
-                                })) {
+                                },
+                                control)) {
                             if (cancelled) {
                                 img_cancelled = true;
                                 break;
@@ -976,7 +977,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                 const int cur_total = prior_pp_done + ctotal + rem_fallback;
                                 emit_pp(cur_done, cur_total, 0);
                                 return !control();
-                            })) {
+                            },
+                            control)) {
                         if (cancelled) {
                             finish_img_cancel();
                             img_inv_guard.disarm();

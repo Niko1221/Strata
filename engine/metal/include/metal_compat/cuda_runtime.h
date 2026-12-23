@@ -144,8 +144,7 @@ inline cudaError_t cudaDeviceGetP2PAttribute(int* v, cudaDeviceP2PAttr, int, int
 }
 
 // ---- memory and copies
-// the deferred command buffer mtl_rt batches the port's dispatches into: a copy (or any host read of a device result)
-// has to commit it first, or it reads memory the GPU has not written yet.  Defined in ds4_finish.cpp.
+// Deferred command buffer batched by mtl_rt for strata_ds4: commit before host read/copy.
 extern "C" void ds4_metal_flush();
 extern "C" void ds4_metal_kick();
 

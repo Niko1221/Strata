@@ -141,7 +141,7 @@ test('the Engine tab lists and switches, and has no update; About has the update
 
 test('the engine in use has no Delete button; every other row has Use this (when it can run here) and Delete', () => {
   const page = src('src/components/SettingsEngine.tsx');
-  assert.match(page, /engine\.active \? <span className="engine-row__state">\{tr\("In use"\)\}<\/span> : <>/);
+  assert.match(page, /engine\.active \? <span className="engine-row__state">\{engine\.running \? tr\("In use"\) : tr\("Family default"\)\}<\/span> : <>/);
   assert.match(page, /engine\.can_use \? <Btn[\s\S]*?\{tr\("Use this"\)\}/);
   assert.match(page, /disabled=\{busy \|\| !engine\.can_delete\}/);
   assert.match(page, /run\('remove', del\)/);
