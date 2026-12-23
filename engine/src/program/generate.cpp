@@ -205,6 +205,10 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/bw_deep_spec.hpp"
 #include "strata/spec/draft_copy.hpp"
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#define STRATA_Q4_REPEAT_EDIT 1
+#include "strata/spec/repeated_edit.hpp"
+#endif
 #include "strata/spec/pack_bpe_codec.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
@@ -1481,6 +1485,9 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+#ifdef STRATA_Q4_REPEAT_EDIT
+    bool lookup_edit = false;
+#endif
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     bool mtp_max_t_set = false;
@@ -1691,6 +1698,9 @@ void usage() {
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
+#ifdef STRATA_Q4_REPEAT_EDIT
+                 "  --lookup-edit        experimental repeated edits, single-GPU --serve, greedy DFlash2 only (off)\n"
+#endif
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, not Metal; 0 = off);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
@@ -4762,6 +4772,9 @@ int main(int argc, char** argv) {
         // Third chain segment to stay well below MSVC's 128 nested-block limit (C1061).
         if (!parsed) {
         if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+#ifdef STRATA_Q4_REPEAT_EDIT
+        else if (a == "--lookup-edit") o.lookup_edit = true;
+#endif
         else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_set = true; }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
@@ -6070,6 +6083,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata linear: requires a supported, greedy serving configuration with stop bounds\n");
         return 2;
     }
+#ifdef STRATA_Q4_REPEAT_EDIT
+    if (o.lookup_edit && (!o.serve || o.batch || multi_gpu || peer_on(o) || o.pipeline_windows >= 2 || o.lookup_chain ||
+                          o.suffix_draft < 1 || o.suffix_draft > 8 || o.draft != "dflash2" || o.draft_auto ||
+                          o.draft_fallback == "mtp")) {
+        std::fprintf(stderr, "strata: --lookup-edit requires single-GPU --serve --draft dflash2, no MTP fallback, "
+                             "batch or lookup chain, and --suffix-draft 1..8\n");
+        return 2;
+    }
+#endif
     if (o.lookup_max_t < 0) {
         const char* lme = ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_MAX_T");
         const bool env_off = lme != nullptr && lme[0] == '0';
@@ -33203,6 +33225,18 @@ int main(int argc, char** argv) {
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
+#ifdef STRATA_Q4_REPEAT_EDIT
+            // Separate from the suffix cache: if the policy declines an edit, its
+            // ordinary proposal (and first-token veto) must still be available.
+            std::optional<strata::spec::RepeatedEdit> edit;
+            if (o.lookup_edit && req_df2 && !use_mtp && !o.batch && n_stages == 1 && drive.d.remote_count == 0 &&
+                !sfx.sam_mode() && !serve_ubtree_ready && !o.bw_deep_spec && !linear_on &&
+                req_sp.greedy && hist_n == 0 && req_bias.empty() && req_logprobs < 0 && !req_mask && !req_loop_on &&
+                req_imgs.empty() && !geni && fol == nullptr && !trace_nopick)
+                edit.emplace(ids.size());
+            strata::spec::RepeatedEdit::Draft edit_buf;
+            int edit_k = 0;
+#endif
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
@@ -33226,10 +33260,22 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (df2_skip_min <= 0 && shadow_skip_min == 0) return false;
+                bool enabled = df2_skip_min > 0 || shadow_skip_min != 0;
+#ifdef STRATA_Q4_REPEAT_EDIT
+                enabled = enabled || edit.has_value();
+#endif
+                if (!enabled) return false;
                 const int ks = sfx_propose_once(S_look - 1);
                 if (srv_sam_fast_skip_on && sfx_cached_src == 1) return false;
-                if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) return false;
+                bool defer = strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src);
+#ifdef STRATA_Q4_REPEAT_EDIT
+                // Never displace a structured, numeric or shadow proposal.
+                edit_k = edit && sfx_cached_src <= 1
+                    ? edit->propose(sfx.history(), S_look - 1, edit_buf.data(), sfx_cached_src == 1 ? sfx_cached_match : 0)
+                    : 0;
+                defer = defer || edit_k > 0;
+#endif
+                if (!defer) return false;
                 df2_deferred = true; dfr_sam_fast_skip = false; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
@@ -33991,6 +34037,9 @@ int main(int argc, char** argv) {
                 bool dfr_lookup = false;
                 bool sam_fast_skip_round = false;
                 int dfr_T = 0, dfr_match = 0;
+#ifdef STRATA_Q4_REPEAT_EDIT
+                bool from_edit = false;
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match (or the R9700 SAM fast-skip): the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
@@ -34029,8 +34078,14 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < k0; ++i) sbuf[(size_t) i] = dfr_sam_prop.branches[0].cont_toks[i];
                         }
                     } else {
-                        const int kd = sfx_propose_once(S_look - 1);
-                        const int md = sfx_cached_match;
+                        int kd = sfx_propose_once(S_look - 1);
+                        int md = sfx_cached_match;
+#ifdef STRATA_Q4_REPEAT_EDIT
+                        if (edit_k) {
+                            kd = edit_k;
+                            md = strata::spec::RepeatedEdit::evidence;
+                        }
+#endif
                         const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                         // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
                         // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
@@ -34039,6 +34094,14 @@ int main(int argc, char** argv) {
                         if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
                         if (kd > 0 && pk.lookup && !trace_nopick) {
                             dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+#ifdef STRATA_Q4_REPEAT_EDIT
+                            if (edit_k) {
+                                std::copy_n(edit_buf.begin(), edit_k, sbuf.begin());
+                                from_edit = true;
+                                sfx_cached = false;
+                                sfx_cached_k = edit_k;   // trace the proposal actually verified
+                            }
+#endif
                             if (solo_df2_defer && n_stages == 1) {
                                 if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 const int off0 = (int) (dfr_pos % 2048);
@@ -34941,7 +35004,14 @@ int main(int argc, char** argv) {
                     if (req_mask && mask_stats) mk_take += a + 1;   // 3-4: adopted tokens per mask window
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
-                if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
+                    if (from_sfx && sfx_on) {
+                        const int proposed = std::max(0, T - 1 - sfx_pad);
+#ifdef STRATA_Q4_REPEAT_EDIT
+                        if (from_edit) edit->observe(proposed, a);
+                        else
+#endif
+                            sfx.observe(proposed, a);
+                    }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (sam_fast_skip_round) {
                         tr_sam_skip_acc += a;
@@ -35142,7 +35212,11 @@ int main(int argc, char** argv) {
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
-                if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
+                bool time_only = (sfx_pad > 0 && from_sfx) || win_forced;
+#ifdef STRATA_Q4_REPEAT_EDIT
+                time_only = time_only || from_edit;   // a substitution is not evidence about literal suffix acceptance
+#endif
+                if (timed_round && !eos && chain_n == 0 && time_only)
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 else if (timed_round && !eos && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
@@ -36202,6 +36276,11 @@ int main(int argc, char** argv) {
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             o.draft_adapter.finish(serving_control,o.pipeline_windows>=2?"pipeline":"serial",0);
+#ifdef STRATA_Q4_REPEAT_EDIT
+            if (edit && edit->windows)
+                std::fprintf(stderr, "strata serve: repeated edits: %d windows, %d of %d drafts accepted\n",
+                             edit->windows, edit->accepted, edit->offered);
+#endif
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
