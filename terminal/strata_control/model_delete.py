@@ -20,7 +20,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable
 
-from strata_control import custom_models, discovery, model_reset
+from strata_control import custom_models, discovery, model_reset, qwen4_family
 
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
@@ -128,13 +128,33 @@ def _dsv41_companions(cfg: dict) -> list[Path]:
     return out
 
 
+def _weight_files(cfg: dict, fp: discovery.Footprint) -> list[Path]:
+    """The weight files of one installed model: all shards of a split GGUF, and Qwen4's downloaded shard 1."""
+    args = [str(a) for a in (cfg.get("args") or [])]
+    qwen4 = str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite"
+    # Only Qwen4: Swift names the same shard 1 on --native and --ple-gguf, and its shard 2 is its own.
+    ple = discovery._flag_value(args, "--ple-gguf") if qwen4 else None
+    out: list[Path] = []
+    for w in fp.weights:
+        # A Qwen4 PLE table is named like shard 2 of a build: shard 1 of that name is another model's file.
+        out.extend([w] if ple and w == Path(ple) else _expand_gguf_shards(w))
+    if qwen4:
+        # --native names the trunk view; the download it was cut from sits beside it (or in the person's own folder).
+        native = discovery._flag_value(args, "--native")
+        build = qwen4_family.build_of_gguf_file(native)
+        if build:
+            mapped = (cfg.get("own_gguf_files") or {}).get("shard1")
+            folder = Path(cfg.get("own_gguf_dir") or Path(native).parent)
+            out.append(Path(mapped or folder / qwen4_family.GGUF_QUANTS[build]["shard1"][0]))
+    return out
+
+
 def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
     """Normalized paths of every weight, pack, and vision file referenced by `cfg`."""
     refs: set[str] = set()
     fp = discovery.footprint(cfg, cfg_path)
-    for w in fp.weights:
-        for s in _expand_gguf_shards(w):
-            refs.add(_norm(s))
+    for w in _weight_files(cfg, fp):
+        refs.add(_norm(w))
     if fp.pack is not None:
         refs.add(_norm(fp.pack))
     if fp.mmproj is not None:
@@ -247,9 +267,8 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
                 seen_targets.add(sk)
                 disk_files.append(sc)
 
-    for w in fp.weights:
-        for shard in _expand_gguf_shards(w):
-            _consider_file(shard)
+    for w in _weight_files(cfg, fp):
+        _consider_file(w)
 
     if fp.pack is not None and fp.pack.exists():
         pk = _norm(fp.pack)
