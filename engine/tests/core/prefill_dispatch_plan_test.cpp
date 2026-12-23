@@ -245,6 +245,16 @@ void test_qsa_unified_dispatch_no_shadowing() {
     r.qsa_gated = true;
     CHECK(plan_prefill_dispatch(r).layers[0].qsa_attn_path == QsaAttnPath::int8_staged_gated);
 
+    // q4_opt = false falls through staged to tr / tr_gated with diagnostic.
+    r.q4_opt = false;
+    r.qsa_gated = false;
+    auto p_no_opt = plan_prefill_dispatch(r);
+    CHECK(p_no_opt.layers[0].qsa_attn_path == QsaAttnPath::int8_tr);
+    CHECK(!p_no_opt.diagnostics.empty());
+    r.qsa_gated = true;
+    CHECK(plan_prefill_dispatch(r).layers[0].qsa_attn_path == QsaAttnPath::int8_tr_gated);
+    r.q4_opt = true;
+
     // Insufficient smem falls through staged to tr / tr_gated with diagnostic.
     r.optin_smem_bytes = 32768;
     r.qsa_gated = false;

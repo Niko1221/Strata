@@ -134,7 +134,7 @@ inline QsaAttnPath select_qsa_attn_path(const ChunkDispatchRequest& req) noexcep
     if (req.qsa_p2_mode >= 3) {
         return req.qsa_gated ? QsaAttnPath::int8_v4_gated : QsaAttnPath::int8_v4;
     }
-    if (req.qsa_int8_staged_requested && req.optin_smem_bytes >= 49152 && req.cc >= 80) {
+    if (req.q4_opt && req.qsa_int8_staged_requested && req.optin_smem_bytes >= 49152 && req.cc >= 80) {
         return req.qsa_gated ? QsaAttnPath::int8_staged_gated : QsaAttnPath::int8_staged;
     }
     if (req.qsa_tr_mode > 0 && req.cc >= 80) {
@@ -161,9 +161,9 @@ inline PrefillDispatchPlan plan_prefill_dispatch(const ChunkDispatchRequest& req
     const GdnKernelPath gdn_path = dispatch_detail::select_gdn_path(req);
     const QsaAttnPath qsa_path = dispatch_detail::select_qsa_attn_path(req);
     if (req.kv_is_int8 && !req.qsa_try_union && req.qsa_p2_mode < 3 && req.qsa_int8_staged_requested &&
-        (req.optin_smem_bytes < 49152 || req.cc < 80)) {
+        (!req.q4_opt || req.optin_smem_bytes < 49152 || req.cc < 80)) {
         plan.diagnostics.push_back(
-            {-1, "qsa_staged_ineligible", "qsa int8_staged requires cc >= 80 and optin_smem_bytes >= 49152"});
+            {-1, "qsa_staged_ineligible", "qsa int8_staged requires q4_opt, cc >= 80, and optin_smem_bytes >= 49152"});
     }
 
     const bool mode_allows_dm16 = (req.mode == PrefillExecMode::long_chunk);
