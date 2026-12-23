@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 #include <float.h>
+#include "ncx/ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 namespace strata::nemochonk {
 

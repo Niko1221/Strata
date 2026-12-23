@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 
 namespace ncx {
