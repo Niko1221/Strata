@@ -1,6 +1,8 @@
 """#5605 / #6218: whether a `</think>` right after a quote ends the thinking or is the model quoting its own tag.
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
-  (the answer was kept as reasoning, so it came back empty).
+  (the answer was kept as reasoning, so it came back empty).  The same holds when the answer opens with that quote: Qwen4 ended
+  `KEY = "x"` and answered `"x"`, and closed a code fence right before the tag and opened one after it.  #8084: a backtick that
+  closes the line's inline code (`` `f();` ``) or a fence ends the thinking too.
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
@@ -31,6 +33,23 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check('The user said "Reply with the number only."' + END + "2", 'The user said "Reply with the number only."', "2")
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
+
+    def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
+        self.check('KEY = "_strata_keep_ckpt"' + END + '"_strata_keep_ckpt"', 'KEY = "_strata_keep_ckpt"', '"_strata_keep_ckpt"')
+        self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")
+        code = "```python\ndef f():\n    return 1\n```"
+        self.check(code + END + "```python\ndef f(): pass\n```", code, "```python\ndef f(): pass\n```")
+        self.check("use ``" + END + "`` here\n" + END + "\n\nok", "use ``" + END + "`` here\n", "ok")
+        # the value ends in `:` or `=`, which before a quote would mean an opening one: the line's second quote closes
+        self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"', "`x-billing-header:`")
+        self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
+
+    def test_a_backtick_that_closes_inline_code_or_a_fence_8084(self):
+        self.check("delete `this.sound.tearOff();`" + END + "now `GameEngine`", "delete `this.sound.tearOff();`", "now `GameEngine`")
+        code = "```js\nf();\n```"
+        self.check(code + END + "`onModalAction` gets a branch", code, "`onModalAction` gets a branch")
+        # a stray backtick earlier on the line does not turn the one that quotes the tag into a closing one
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
@@ -161,9 +180,56 @@ class ThinkEndQuotes(unittest.TestCase):
         self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
 
     def test_without_declared_tools_nothing_changes(self):
-        text = "plan `x;`" + END + "<tool_call>"
+        # An opening quote before `</think><tool_call>` without declared tools stays quoted (#10195 gate);
+        # a closed inline code span (`` `x;` ``) before `</think>` ends the thinking (#8249 / #8084).
+        text = "plan `" + END + "<tool_call>"
         for step in (1, 7, 100000):
-            self.assertEqual(split(text, step), {"reasoning": "plan `x;`" + END + "<tool_call>", "content": ""}, step)
+            self.assertEqual(split(text, step), {"reasoning": "plan `" + END + "<tool_call>", "content": ""}, step)
+
+    def test_fenced_code_block_right_after_think_end_never_swallowed_0238(self):
+        """All 4 repro cases from BUG-QWEN4-THINKING-MODE-SWITCH.md: thinking -> fenced code block must close reasoning."""
+        f3 = "`" * 3
+        code = f3 + "python\ndef f(): pass\n" + f3
+        # Case 1: stray odd backtick on prior thinking line + </think> + newline + ```python
+        self.check("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code)
+        # Case 2a: space before closing backtick + </think>```python
+        self.check("Use `foo `" + END + code, "Use `foo `", code)
+        # Case 2b: double-backtick inline code + </think>```python (and prose)
+        self.check("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code)
+        self.check("Use `` `foo` ``" + END + "Answer.", "Use `` `foo` ``", "Answer.")
+        # Case 3: unclosed code fence in thinking + inline backtick ending in ':' + </think>```python
+        self.check(f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code)
+        # Case 4: unclosed quote before </think> followed by ```python code fence
+        self.check('Output: "' + END + code, 'Output: "', code)
+        for text, reasoning, content in (
+            ("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code),
+            ("Use `foo `" + END + code, "Use `foo `", code),
+            ("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code),
+            (f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code),
+            ('Output: "' + END + code, 'Output: "', code),
+        ):
+            with self.subTest(case=text[:25]):
+                self.check_every_split(text, reasoning, content)
+
+    def test_qwen4_special_think_end_token_fast_path_0238(self):
+        """Dedicated special </think> token (Qwen4 248069) closes reasoning immediately via feed_token(is_special=True),
+        while non-special literal quoted text tokens still stay inside reasoning."""
+        p = OutputParser(thinking=True)
+        ev = []
+        # Literal quoted </think> emitted as ordinary text (is_special=False): stays in reasoning
+        ev += p.feed_token('Quote: "', is_special=False)
+        ev += p.feed_token(END, is_special=False)
+        ev += p.feed_token('" and draft `foo', is_special=False)
+        self.assertEqual(p.state, "reasoning")
+        # Real Qwen4 special token 248069 (is_special=True): closes reasoning even right after ` or "
+        ev += p.feed_token(END, is_special=True)
+        self.assertEqual(p.state, "content")
+        ev += p.feed_token("```python\nprint(1)\n```", is_special=False)
+        ev += p.finish()
+        reasoning = "".join(e.text for e in ev if e.kind == "reasoning")
+        content = "".join(e.text for e in ev if e.kind == "content")
+        self.assertEqual(reasoning, 'Quote: "' + END + '" and draft `foo')
+        self.assertEqual(content, "```python\nprint(1)\n```")
 
 
 if __name__ == "__main__":

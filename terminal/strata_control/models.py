@@ -173,6 +173,8 @@ def context_flags(arch) -> tuple[str, ...]:
         return ("--ctx",)
     if arch == "nemochonk":
         return ("--ctx", "--max-context")          # both engines write --ctx (ncx for our packs, the PR #10138 engine for GGUF); --max-context is what an earlier build of this lane wrote
+    if arch == "muse-glimmer":
+        return ("--ctx", "--max-context", "--capacity")
     if arch == "qwen4exp_q4_lite":
         return ("--max-ctx", "--max-context", "--ctx")
     return ("--max-context",)
@@ -307,10 +309,12 @@ def _candidate_selection(shards: list[Path]) -> dict | None:
     except (OSError, UnicodeError, ValueError):
         raise ProfileError("model fingerprint catalog is unavailable", 5) from None
     names = {item.name for item in shards}
+    core = {n for n in names if not _is_ple_table_path(n)}          # a separately published n-gram table is a helper, not part of the set
     for selection in sorted(SUPPORTED_SELECTIONS):
         row = catalog.get(selection) if isinstance(catalog, dict) else None
         expected = row.get("files") if isinstance(row, dict) else None
-        if isinstance(expected, list) and expected and names == {Path(name).name for name in expected}:
+        if isinstance(expected, list) and expected and (names == {Path(name).name for name in expected}
+                                                        or core == {Path(name).name for name in expected}):
             family, model = selection.split("/", 1)
             expected_experts = row.get("expert_bytes")
             return {"family": family, "model": model, "basis": "known_shard_names_only",
@@ -340,6 +344,42 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
                 "expected_expert_types": sorted(expected), "expected_tensor_count": tensors,
                 "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
     return None
+
+
+_QWEN4_HEADERS = {
+    "UD-Q4_K_XL": (912, 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),  # Unsloth 85a51187 / 252c8a4e, both shard headers
+    "UD-IQ4_XS": (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e, both shard headers
+}
+
+
+def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+    """Recognize a pinned Qwen4 pair by its names, sizes and validated header layout, not by checksum."""
+    from strata_control import qwen4_family
+    if len(shards) != 2:
+        return None
+    model = qwen4_family.build_of_gguf_file(shards[0].name)
+    header = _QWEN4_HEADERS.get(model)
+    if header is None or (tensors, payload, frozenset(experts)) != header:
+        return None
+    files = qwen4_family.gguf_files(model)
+    shard1_name, shard1_size = files["shard1"][:2]
+    # files["shard2"][0] is the shared XL PLE name; derive the split shard 2 name from shard 1.
+    shard2_name = shard1_name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
+    try:
+        actual = [(p.name, p.stat().st_size) for p in shards]
+    except OSError:
+        return None
+    # build_of_gguf_file also maps the trunk view to model, so require the exact shard 1 name.
+    if actual != [(shard1_name, shard1_size), (shard2_name, files["shard2"][1])]:
+        return None
+    return {
+        "family": qwen4_family.FAMILY,
+        "model": model,
+        "basis": "header_size_and_tensors",
+        "expected_expert_types": sorted(header[2]),
+        "expected_tensor_count": header[0],
+        "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)],
+    }
 
 
 def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
@@ -913,13 +953,93 @@ def _folders_with_models(root: Path) -> list[Path]:
 
 
 def _split_groups(shards: list[Path]) -> dict:
-    """Model files by set: (name before -0000i-of-0000N, N) -> files. A file with no shard number is a set of its own."""
+    """Model files by set: (name before -0000i-of-0000N, N) -> files. A file with no shard number is a set of its own, except
+    the model's own prepared trunk view (never a set) and a separately published per-layer n-gram table (a helper of the set
+    beside it)."""
     groups: dict = {}
+    helpers: list[Path] = []
     for item in shards:
+        if _is_prepared_view(item):
+            continue                                              # the same model, sliced: never a set of its own
+        if _is_ple_table(item):
+            helpers.append(item)
+            continue
         match = SHARD.fullmatch(item.name)
         key = (match.group(1), int(match.group(3))) if match else (item.name, 1)
         groups.setdefault(key, []).append(item)
+    if helpers and groups:
+        target = max(groups.values(), key=lambda members: sum(q.stat().st_size for q in members if q.exists()))
+        target.extend(sorted(helpers, key=lambda item: item.name))
+    elif helpers:
+        for item in helpers:
+            groups.setdefault((item.name, 1), []).append(item)
     return groups
+
+
+def _is_ple_table(path: Path) -> bool:
+    """True for a GGUF that holds ONLY the per-layer n-gram table: it has per_layer_token_embd.weight and no blk.* layers.
+    Qwen4 publishers ship that table as a file of its own next to shard 1 (Unsloth's engram/ names, ISTA's -ngram-Q8_0),
+    and PLE_TABLE's name rule misses those names, so the content decides. The engine reads the file with --ple-gguf; it is
+    a helper, never a second model."""
+    if not _is_ple_table_path(path.name):                          # cheap name test first: no header read for other models
+        return False
+    try:
+        from strata_control import gguf_preflight
+        names = list(gguf_preflight.tensor_types(path))
+    except Exception:                                             # noqa: BLE001 - an unreadable file is judged by the ordinary checks
+        return False
+    if not names or any(n.startswith("blk.") or n.startswith("block.") for n in names):
+        return False
+    return any(n.startswith("per_layer_token_embd") for n in names)
+
+
+_PINNED_PLE_NAMES: set | None = None
+
+
+def _is_ple_table_path(name: str) -> bool:
+    """The cheap name-only half of _is_ple_table: enough for the name-set comparison, which must not open every file. It accepts
+    the name patterns the publishers use and every PLE file name the builds pin (a build may pin another family's file name
+    for the same table, which is why the pins are part of the test)."""
+    global _PINNED_PLE_NAMES
+    low = name.lower()
+    if PLE_TABLE.fullmatch(low) is not None or "-ngram-" in low or "engram" in low:
+        return True
+    if _PINNED_PLE_NAMES is None:
+        names: set = set()
+        try:
+            from strata_control import qwen4_family as _q4
+            for build in _q4.GGUF_BUILDS:
+                try:
+                    names.update(n.rsplit("/", 1)[-1].lower() for n, _s, _h in _q4.gguf_ple_files_of(build))
+                except Exception:                                 # noqa: BLE001 - a build without ple pins contributes nothing
+                    continue
+        except Exception:                                         # noqa: BLE001
+            names = set()
+        _PINNED_PLE_NAMES = names
+    return low in _PINNED_PLE_NAMES
+
+
+def _shard_slots_covered(total: int, found: set, tables: int) -> set:
+    """Which shard slots a set really covers. A separately published n-gram table stands in for ONE missing slot, and only in
+    the shape every pinned Qwen4 build has: two shards, shard 1 present, shard 2 replaced by the table. Any other gap stays a
+    gap, so an incomplete set is still refused."""
+    if total == 2 and found == {1} and tables >= 1:
+        return {1, 2}
+    return set(found)
+
+
+def _is_prepared_view(path: Path) -> bool:
+    """True for the model's own prepared trunk view, which setup writes INTO the model folder: exactly `trunk40.gguf` or
+    `trunk40-<quant>.gguf` (qwen4_family.gguf_trunk_view). It is the same model, sliced; counted as a file of its own it makes
+    the folder look like it holds two models. Any other file named like it is left alone."""
+    name = path.name.lower()
+    if name == "trunk40.gguf":
+        return True
+    try:
+        from strata_control import qwen4_family as _q4
+        return any(name == _q4.gguf_trunk_view(build).lower() for build in _q4.GGUF_BUILDS)
+    except Exception:                                             # noqa: BLE001 - no family table: only the plain name counts
+        return False
 
 
 def _known(members: list[Path]) -> dict | None:
@@ -1054,23 +1174,52 @@ def plan_import(raw_path: str) -> dict:
             total = int(match.group(3))
             if not 1 <= total <= MAX_IMPORT_SHARDS:
                 raise ProfileError("GGUF shard count must be in 1..128", 5)
-            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
-                      for i in range(1, total + 1)]
+            shards = []
+            missing_slots = []
+            for i in range(1, total + 1):
+                cand = path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
+                if cand.exists():
+                    shards.append(cand)
+                else:
+                    missing_slots.append(cand)
+            if missing_slots:
+                try:
+                    standalone_tables = sorted(
+                        (
+                            c for c in path.parent.iterdir()
+                            if c.is_file() and c.suffix.lower() == ".gguf"
+                            and not SHARD.fullmatch(c.name)
+                            and _is_ple_table(c)
+                        ),
+                        key=lambda item: item.name,
+                    )
+                except OSError:
+                    standalone_tables = []
+                used_tables = standalone_tables[:len(missing_slots)]
+                shards.extend(used_tables)
+                shards.extend(missing_slots[len(used_tables):])
         else:
             shards = [path]
     else:
         raise ProfileError("model import needs a GGUF or .strata file or directory", 5)
     if not shards:
         raise ProfileError("no GGUF files found at the model import path", 5)
-    shards.sort(key=lambda item: item.name)
+
+    def _member_sort_key(item: Path) -> tuple[int, int, str]:
+        m = SHARD.fullmatch(item.name)
+        role_rank = 1 if (item.exists() and _is_ple_table(item)) else 0
+        shard_idx = int(m.group(2)) if m else 0
+        return (role_rank, shard_idx, item.name)
+
+    shards.sort(key=_member_sort_key)
     groups = _split_groups(shards)
     if len(groups) != 1 and "multiple_model_groups" not in issues:
         known_sets = [key for key, members in groups.items() if _known(members)]
         if len(known_sets) == 1:
             # one set in the folder is a model Strata knows: use it and say what else is there
             keep = known_sets[0]
-            others = sorted(sorted(m, key=lambda x: x.name)[0].name for k, m in groups.items() if k != keep)
-            shards = sorted(groups[keep], key=lambda item: item.name)
+            others = sorted(sorted(m, key=_member_sort_key)[0].name for k, m in groups.items() if k != keep)
+            shards = sorted(groups[keep], key=_member_sort_key)
             notes.append("The folder also holds " + ", ".join(others[:6]) + (" and more" if len(others) > 6 else "") +
                          f"; Strata uses {shards[0].name} and leaves the others alone.")
             groups = {keep: shards}
@@ -1079,8 +1228,27 @@ def plan_import(raw_path: str) -> dict:
             folder_holds = _holds([(shards[0].parent, groups)])
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
+        shards = sorted(members, key=_member_sort_key)
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
-        if total > MAX_IMPORT_SHARDS or found != set(range(1, total + 1)):
+        # Reject duplicate physical files occupying multiple shard slots (symlink/hardlink aliasing).
+        seen_phys: dict[tuple[int, int], str] = {}
+        for item in shards:
+            if not item.exists():
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            phys = (int(st.st_dev), int(st.st_ino))
+            if phys in seen_phys and seen_phys[phys] != item.name:
+                issues.append(f"duplicate_physical_shard:{seen_phys[phys]}={item.name}")
+            else:
+                seen_phys[phys] = item.name
+        # A separately published n-gram table stands in for the numbered slot it replaces: shard 1 declares two files,
+        # and the second is the table under a name that carries no -0000i-of-0000N at all.
+        tables = sum(1 for item in members if not SHARD.fullmatch(item.name) and _is_ple_table(item))
+        covered = _shard_slots_covered(total, found, tables)
+        if total > MAX_IMPORT_SHARDS or covered != set(range(1, total + 1)):
             issues.append("incomplete_or_invalid_shard_set")
             sample = next((SHARD.fullmatch(item.name) for item in members if SHARD.fullmatch(item.name)), None)
             if sample and total <= MAX_IMPORT_SHARDS:        # #3478: name the files that are not there
@@ -1185,7 +1353,21 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
-        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            # A file set that is exactly one of the builds the install flow pins, adopted from a folder the person downloaded it
+            # into (shard 1 by name and size): the pins are the source of truth, not a second fingerprint table.
+            try:
+                from strata_control import qwen4_family as _q4
+                build = _q4.build_for_shard1(shards[0].name, shards[0].stat().st_size if shards[0].exists() else None)
+            except Exception:                                         # noqa: BLE001
+                build = None
+            if build and build not in _QWEN4_HEADERS:
+                candidate = {"family": _q4.FAMILY, "model": build, "basis": "published_file_name",
+                             "expected_expert_types": sorted(observed_experts) if observed_experts else None,
+                             "expected_tensor_count": observed_tensor_count}
+        if candidate is None:
+            candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
             if candidate is not None:
@@ -1196,7 +1378,7 @@ def plan_import(raw_path: str) -> dict:
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13", "nemochonk_gguf_unsupported"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
-        expected = set(candidate["expected_expert_types"])
+        expected = set(candidate["expected_expert_types"] or ())
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:

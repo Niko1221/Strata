@@ -824,6 +824,7 @@ public:
     void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
     void warm(int64_t layer, const int64_t* experts, int64_t n) override;
     bool warms() const override { return base_ != nullptr; }
+    uint64_t release(int64_t layer, int64_t expert) override;
 
 private:
     size_t idx_of(int64_t layer, int64_t expert) const;

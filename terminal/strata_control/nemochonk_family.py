@@ -70,6 +70,42 @@ BUILD_ABOUT = {
     "Ultra": "the full-quality build (47.22 GiB): the experts keep their 4.25-bit MXFP4; best quality, needs about 47 GiB of video memory + RAM together for full speed",
     "Compact": "the small build (35.53 GiB): part of the experts are re-coded to 3 and 2 bits; fits a PC with 40 GiB of video memory + RAM together at close to Ultra's quality",
 }
+
+# ---- GSQ-RCO GGUF builds (unified ncx runtime; single URL/SHA drop-in swap table) ----
+#: Flip GSQRCO_RELEASED = True (and/or `"gsqrco_released": true` in data/nemochonk-sources.json) and paste the public base URL + 3 SHA-256 hashes below to publish.
+GSQRCO_RELEASED = False
+GSQRCO_SOURCE_BASE = ""
+GSQRCO_SHOW_ENV = "STRATA_NEMOCHONK_GSQRCO_SHOW"
+GSQRCO_SOURCE_ENV = "STRATA_NEMOCHONK_GSQRCO_SOURCE"
+GSQRCO_BUILDS = ("GSQ-2.75", "GSQ-3.0", "GSQ-3.25")
+GSQRCO_MODEL_FILES = {
+    "GSQ-2.75": "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf",
+    "GSQ-3.0": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf",
+    "GSQ-3.25": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf",
+}
+#: Single URL/SHA drop-in table for GSQ-RCO GGUF builds: filename -> (verified_bytes, sha256_or_empty_until_published)
+GSQRCO_FILES = {
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf": (34_051_706_368, ""),
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf": (37_009_231_360, ""),
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf": (39_965_122_048, ""),
+}
+#: Verified GGUF header memory breakdown (GiB): compact trunk in VRAM, embd in host RAM, routed MoE experts
+GSQRCO_LAYOUT = {
+    "GSQ-2.75": {"trunk_gib": 2.36, "embd_ram_gib": 1.50, "experts_gib": 27.86},
+    "GSQ-3.0": {"trunk_gib": 2.48, "embd_ram_gib": 1.50, "experts_gib": 30.49},
+    "GSQ-3.25": {"trunk_gib": 2.56, "embd_ram_gib": 1.50, "experts_gib": 33.16},
+}
+GSQRCO_BUILD_ABOUT = {
+    "GSQ-2.75": "compact GSQ-RCO 2.75-bit GGUF build (31.71 GiB): compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; fits nearly 100% in VRAM on 32 GB cards",
+    "GSQ-3.0": "balanced GSQ-RCO 3.0-bit GGUF build (34.47 GiB): compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
+    "GSQ-3.25": "high-precision GSQ-RCO 3.25-bit GGUF build (37.22 GiB): compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; near-Ultra quality in a smaller GGUF footprint",
+}
+GSQRCO_VISION_GPU_MIN_GIB = 24.0    # compact ~2.5 GiB trunk saves ~2.5 GiB VRAM: Vision defaults CPU on <20-22 GB discrete cards and GPU on >=24 GB / UMA
+ALL_BUILDS = BUILDS + GSQRCO_BUILDS
+ALL_MODEL_FILES = {**MODEL_FILES, **GSQRCO_MODEL_FILES}
+ALL_FILES = {**FILES, **GSQRCO_FILES}
+ALL_BUILD_ABOUT = {**BUILD_ABOUT, **GSQRCO_BUILD_ABOUT}
+BUILD_ABOUT.update(GSQRCO_BUILD_ABOUT)
 LICENSE_NOTE = "Mistral 5 Ecosystem Open-Weight License (the model card of mistralai/NemoChonk-Nano-95B-A7B-Preview)"
 
 # ---- the model's own numbers ----
@@ -392,7 +428,8 @@ RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5
 RAM_KEEP_MAX_GIB = 8
-VRAM_RESERVE_WORK_MIB = 0
+VRAM_RESERVE_WORK_MIB = 1536
+VRAM_RESERVE_WORK_LARGE_MIB = 1024
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
 RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
 RAM_PROFILES = ("performance", "work")
@@ -406,6 +443,24 @@ def resource_profile(value) -> str:
     """"performance" or "work": the word of a run config; anything else (none written) is DEFAULT_RESOURCE_PROFILE."""
     w = str(value or "").strip().lower()
     return w if w in RAM_PROFILES else DEFAULT_RESOURCE_PROFILE
+
+
+def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
+                     headless: bool = False, unified: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666): explicit user_mib wins; 'work' holds back
+    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance', headless, and unified hold 0."""
+    if user_mib is not None:
+        try:
+            u = float(user_mib)
+            if u > 0:
+                return int(round(u))
+        except (TypeError, ValueError):
+            pass
+    if resource_profile(profile) != "work" or headless or unified:
+        return 0
+    if vram_gib is not None and float(vram_gib) > 16.5:
+        return VRAM_RESERVE_WORK_LARGE_MIB
+    return VRAM_RESERVE_WORK_MIB
 
 
 def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:
@@ -492,27 +547,47 @@ def reasoning_level(value) -> str | None:
     return DEFAULT_REASONING
 
 
+def is_gsqrco_build(build: str | None) -> bool:
+    """True when `build` names one of the GSQ-RCO GGUF builds (GSQ-2.75, GSQ-3.0, GSQ-3.25)."""
+    return build in GSQRCO_BUILDS
+
+
+def is_gsqrco_path(path) -> bool:
+    """True when `path` names one of the GSQ-RCO GGUF builds that run on the unified `ncx` runtime."""
+    name = _base(path)
+    if not name.endswith(".gguf") or name.startswith(("mtp-", "mmproj-")):
+        return False
+    if name in {f.lower() for f in GSQRCO_MODEL_FILES.values()}:
+        return True
+    return name.startswith("nemochonk") and "gsq-rco" in name
+
+
+def is_ncx_model_path(path) -> bool:
+    """True for any NemoChonk model loaded by the unified `ncx` / `strata-nemochonk` pack runtime: `.strata` packs (excluding DMTP5/Vision companions) or GSQ-RCO `.gguf` builds."""
+    return (is_nemochonk_model_path(path) and not is_companion_path(path)) or is_gsqrco_path(path)
+
+
 def build_file(build: str = DEFAULT_BUILD) -> str:
     try:
-        return MODEL_FILES[build]
+        return ALL_MODEL_FILES[build]
     except KeyError:
         raise KeyError(build) from None
 
 
 def files_of(build: str | None = None, vision: bool = True, dmtp5: bool = DEFAULT_DMTP5) -> list[str]:
-    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted (`dmtp5`: the start's drafting, default_dmtp5(backend, card) when nothing is said)."""
+    """The model + companion files one choice needs, in download order: the model (.strata or GSQ-RCO .gguf), the Vision shard and the DMTP5 shard when wanted (`dmtp5`: the start's drafting, default_dmtp5(backend, card) when nothing is said)."""
     b = build or DEFAULT_BUILD
     return [build_file(b)] + ([VISION_FILE] if vision else []) + ([DMTP5_FILE] if dmtp5 else [])
 
 
 def size_of(name: str) -> int | None:
-    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    got = ALL_FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
     return got[0] if got else None
 
 
 def sha256_of(name: str) -> str | None:
-    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
-    return got[1] if got else None
+    got = ALL_FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    return (got[1] or None) if got else None
 
 
 def gib_of(name: str) -> float | None:
@@ -521,25 +596,30 @@ def gib_of(name: str) -> float | None:
 
 
 def model_key(build: str = DEFAULT_BUILD) -> str:
-    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-ultra."""
+    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-ultra; "GSQ-2.75" -> nemochonk-gsq-2.75."""
     return TAG + build.lower()
 
 
 def build_of_model_name(model_name: str | None) -> str | None:
-    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; the bare family name is the default build; None for any other model."""
+    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-gsq-2.75" -> "GSQ-2.75"; the bare family name is the default build; None for any other model."""
     low = str(model_name or "").strip().lower()
     if low in (FAMILY, "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"):
         return DEFAULT_BUILD
-    for b in BUILDS:
-        if low == model_key(b):
+    for b in ALL_BUILDS:
+        bl = b.lower()
+        if low in (model_key(b), f"nemochonk-nano-95b-a7b-{bl}"):
             return b
+        if b in GSQRCO_BUILDS:
+            suffix = bl.removeprefix("gsq-")
+            if low in (f"nemochonk-gsq-rco-{suffix}", f"nemochonk-nano-95b-a7b-gsq-rco-{suffix}"):
+                return b
     return None
 
 
 def build_of_file(path) -> str | None:
-    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"."""
+    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"; "…/NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf" -> "GSQ-2.75"."""
     name = _base(path)
-    for b, f in MODEL_FILES.items():
+    for b, f in ALL_MODEL_FILES.items():
         if name == f.lower():
             return b
     return None
@@ -648,10 +728,10 @@ def urls_for(name: str, source: dict) -> list[str]:
 
 
 def local_files(folder: str | os.PathLike) -> dict[str, Path]:
-    """The pack files already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
+    """The pack and GSQ-RCO model files already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
     found: dict[str, Path] = {}
     base = Path(folder)
-    for name, (size, _sha) in FILES.items():
+    for name, (size, _sha) in ALL_FILES.items():
         p = base / name
         try:
             if p.is_file() and p.stat().st_size == size:
@@ -659,6 +739,78 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
         except OSError:
             continue
     return found
+
+
+def local_gsqrco_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The GSQ-RCO GGUF files already in `folder` matching their verified byte sizes."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for name, (size, _sha) in GSQRCO_FILES.items():
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
+def gsqrco_released(shipped: Path | None = None) -> bool:
+    """Is the GSQ-RCO GGUF set published: True when GSQRCO_RELEASED is True (default sources) or data/nemochonk-sources.json has `"gsqrco_released": true`."""
+    if shipped is None and GSQRCO_RELEASED:
+        return True
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("gsqrco_released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def gsqrco_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """Download sources for GSQ-RCO GGUF builds: config's `nemochonk_gsqrco_source`, env STRATA_NEMOCHONK_GSQRCO_SOURCE,
+    then GSQRCO_SOURCE_BASE / data/nemochonk-sources.json `gsqrco_sources` when `gsqrco_released` is true."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("nemochonk_gsqrco_source"))
+    if env.get(GSQRCO_SOURCE_ENV):
+        out += _normalise(env[GSQRCO_SOURCE_ENV])
+    if gsqrco_released(shipped):
+        if shipped is None and GSQRCO_SOURCE_BASE:
+            out += _normalise(GSQRCO_SOURCE_BASE)
+        try:
+            data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("gsqrco_released") is True:
+                out += _normalise(data.get("gsqrco_sources"))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def gsqrco_shown(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None) -> bool:
+    """Should the GSQ-RCO GGUF builds be offered: released, custom source, STRATA_NEMOCHONK_GSQRCO_SHOW=1, or a local GSQ-RCO GGUF file in `folder`."""
+    env = os.environ if env is None else env
+    if gsqrco_released(shipped) or gsqrco_sources(env, cfg, shipped) or str(env.get(GSQRCO_SHOW_ENV) or "").strip() not in ("", "0"):
+        return True
+    return bool(folder and local_gsqrco_files(folder))
+
+
+def offered_builds(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None) -> tuple[str, ...]:
+    """The builds offered right now: Ultra + Compact, plus GSQ-2.75 / GSQ-3.0 / GSQ-3.25 when `gsqrco_shown` is true."""
+    return ALL_BUILDS if gsqrco_shown(env, cfg, folder, shipped) else BUILDS
+
+
+def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """The download sources for a single file: GSQ-RCO GGUF files use `gsqrco_sources` (plus any custom `nemochonk_source` override); .strata packs and tokenizer files use `sources`."""
+    if name in GSQRCO_FILES or is_gsqrco_path(name):
+        env_map = os.environ if env is None else env
+        out = gsqrco_sources(env_map, cfg, shipped)
+        if not out:
+            # custom manual base URL (config nemochonk_source / STRATA_NEMOCHONK_SOURCE) also works for local mirrors
+            out += _normalise((cfg or {}).get("nemochonk_source"))
+            if env_map.get(SOURCE_ENV):
+                out += _normalise(env_map[SOURCE_ENV])
+        return out
+    return sources(env, cfg, shipped)
 
 
 #: The folder serve reads for a NemoChonk .strata pack: the converted tokenizer (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja) that serve writes at its start
@@ -745,13 +897,16 @@ def community_size(path) -> str | None:
         return None
     if not name.lower().endswith(".gguf"):
         return None
+    gsq = build_of_file(p)
+    if gsq in GSQRCO_BUILDS:
+        return gsq
     up = name.upper()
     m = re.search(r"(UD-(?:IQ\d|Q\d_K)_[A-Z]+|MXFP4_MOE|IQ\d_[A-Z]+|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
     return m.group(1) if m else "GGUF"
 
 
 def local_model_in(folder, build: str | None = None) -> Path | None:
-    """The one model a folder of the person's own holds: an explicit model file (even when Ultra and Compact live together), one of our packs (disambiguated by `build` when both live in one folder), else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+    """The one model a folder of the person's own holds: an explicit model file (even when Ultra, Compact and GSQ-RCO live together), one of our packs or GSQ-RCO builds (disambiguated by `build` when several live in one folder), else a community GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
     d = Path(str(folder))
     try:
         if d.is_file():
@@ -759,12 +914,16 @@ def local_model_in(folder, build: str | None = None) -> Path | None:
                 return d
             return None
         packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
-        if len(packs) == 1:
-            return packs[0]
-        if len(packs) > 1 and build:
-            matched = [q for q in packs if build_of_file(q) == build]
+        gsqs = [q for q in sorted(d.glob("*.gguf")) if is_gsqrco_path(q)]
+        ncx_models = packs + gsqs
+        if build:
+            matched = [q for q in ncx_models if build_of_file(q) == build]
             if len(matched) == 1:
                 return matched[0]
+        if len(ncx_models) == 1:
+            return ncx_models[0]
+        if len(ncx_models) > 1:
+            return None
         ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
         if ggufs:
             firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]
@@ -828,8 +987,8 @@ def build_run_config(
     the DMTP5 and Vision shards that sit beside the pack), for a community GGUF or the original safetensors folder PR #10138's plan_nemochonk as it was."""
     from strata_control import nemochonk_fit
     p = Path(model_path)
-    if is_nemochonk_model_path(p) and not is_companion_path(p):
-        build = build_of_file(p)
+    if is_ncx_model_path(p):
+        build = build_of_file(p) or ("GSQ-3.0" if is_gsqrco_path(p) else DEFAULT_BUILD)
         dm = companion_of(p, DMTP5_FILE) if mtp else None
         vis = companion_of(p, VISION_FILE)
         plan = nemochonk_fit.launch_plan(build, gpus, ram_gb, ctx=ctx, dmtp5=("on" if mtp else "off"), dmtp5_path=str(mtp_gguf or dm) if (mtp_gguf or dm) else None,

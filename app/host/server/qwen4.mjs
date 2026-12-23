@@ -19,9 +19,9 @@ export const QWEN4_MODELS = ['Compact', 'Balanced', 'Ultra'];
 /** Unsloth's GGUF builds (owner, 2026-12-04: "all quants able to be picked"; qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same engine with the same flow for every quant. Never the recommended
  *  build, no PLE file of their own (shard 2 holds the table), the picture reader is mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is
  *  qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs. */
-export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
+export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S', 'AD-Uncensored-IQ2_XXS', 'AD-Uncensored-IQ2_XS', 'AD-Uncensored-IQ3_S', 'AD-Uncensored-IQ4_XS', 'AD-Uncensored-Q4_K_M', 'AD-Uncensored-Q5_K_M', 'AD-Uncensored-Q6_K', 'AD-Uncensored-Q8_0', 'GSQ-RCO-Q4_K_S-abliterated']);
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)', 'GSQ-RCO-Q3_K_XXS': 'GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K': 'GSQ-RCO-Q3_K (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K_XL': 'GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-Q4_K_S': 'GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)' });
+export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)', 'GSQ-RCO-Q3_K_XXS': 'GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K': 'GSQ-RCO-Q3_K (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K_XL': 'GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-Q4_K_S': 'GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)', 'AD-Uncensored-IQ2_XXS': 'AD-Uncensored-IQ2_XXS (AtomicChat GGUF)', 'AD-Uncensored-IQ2_XS': 'AD-Uncensored-IQ2_XS (AtomicChat GGUF)', 'AD-Uncensored-IQ3_S': 'AD-Uncensored-IQ3_S (AtomicChat GGUF)', 'AD-Uncensored-IQ4_XS': 'AD-Uncensored-IQ4_XS (AtomicChat GGUF)', 'AD-Uncensored-Q4_K_M': 'AD-Uncensored-Q4_K_M (AtomicChat GGUF)', 'AD-Uncensored-Q5_K_M': 'AD-Uncensored-Q5_K_M (AtomicChat GGUF)', 'AD-Uncensored-Q6_K': 'AD-Uncensored-Q6_K (AtomicChat GGUF)', 'AD-Uncensored-Q8_0': 'AD-Uncensored-Q8_0 (AtomicChat GGUF)', 'GSQ-RCO-Q4_K_S-abliterated': 'GSQ-RCO-Q4_K_S uncensored (Abiray GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
@@ -52,8 +52,8 @@ export const qwen4LoopCoda = model => /(^|[\\/])Qwen4-35B-A3B-Compact\.strata$/i
 export const QWEN4_LOOP_CHOICES = ['off', 'on'];
 /** THE Loop table (mirrors terminal/strata_control/qwen4_family.py LOOP_READY; src/lib/qwen4.ts mirrors it once more; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a
  *  SOURCE of the model ("strata" = the Compact / Balanced / Ultra .strata builds, "gguf" = UD-Q4_K_XL) on a BACKEND of the engine? Keyed 'source/backend'. False = shown as "coming soon" and disabled, a request for `on` is written
- *  as off (no key, no flags, no download) and a saved key is stripped at the next Load. Loop runs only on the qwen4exp engine: 'gguf/cuda' flips to true when Q4-LOOP merges. */
-export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
+ *  as off (no key, no flags, no download) and a saved key is stripped at the next Load. Loop runs only on the qwen4exp engine: 'gguf/cuda' flipped to true when Q4-LOOP merged, 'gguf/hip' when the main engine's HIP q4_lite build took it. */
+export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': true, 'gguf/metal': true });
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today: mirrors terminal/strata_control/qwen4_family.py STRATA_BUILD_FLAG_READY (mtp, vision, loop); the GGUF build (UD-Q4_K_XL, the qwen4exp engine) has them all.
  *  False = "coming with the engine": the app writes no key, no flag, downloads no file for it. tests/qwen4-family.test.mjs parses the Python dict and pins this and src/lib/qwen4.ts to it. */
 export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop: true, parallel: false });
@@ -97,11 +97,11 @@ export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => {
 };
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|ud-q4_k_m|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s|gsq-rco-iq3_xxs-abliterated|gsq-rco-iq2_s-abliterated|ukisai-gsq-rco-iq2_s|ukisai-gsq-rco-q2_k_xl|ukisai-gsq-rco-iq3_xxs|ukisai-gsq-rco-iq3_s|gsq-rco-q3_k_xxs|gsq-rco-q3_k|gsq-rco-q3_k_xl|gsq-rco-q4_k_s)$/i.exec(String(config?.model_name ?? ''));
+  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|ud-q4_k_m|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s|gsq-rco-iq3_xxs-abliterated|gsq-rco-iq2_s-abliterated|ukisai-gsq-rco-iq2_s|ukisai-gsq-rco-q2_k_xl|ukisai-gsq-rco-iq3_xxs|ukisai-gsq-rco-iq3_s|gsq-rco-q3_k_xxs|gsq-rco-q3_k|gsq-rco-q3_k_xl|gsq-rco-q4_k_s|ad-uncensored-iq2_xxs|ad-uncensored-iq2_xs|ad-uncensored-iq3_s|ad-uncensored-iq4_xs|ad-uncensored-q4_k_m|ad-uncensored-q5_k_m|ad-uncensored-q6_k|ad-uncensored-q8_0|gsq-rco-q4_k_s-abliterated)$/i.exec(String(config?.model_name ?? ''));
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|UD-Q4_K_M|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S|GSQ-RCO-IQ3_XXS-abliterated|GSQ-RCO-IQ2_S-abliterated|UkisAI-GSQ-RCO-IQ2_S|UkisAI-GSQ-RCO-Q2_K_XL|UkisAI-GSQ-RCO-IQ3_XXS|UkisAI-GSQ-RCO-IQ3_S|GSQ-RCO-Q3_K_XXS|GSQ-RCO-Q3_K|GSQ-RCO-Q3_K_XL|GSQ-RCO-Q4_K_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|UD-Q4_K_M|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S|GSQ-RCO-IQ3_XXS-abliterated|GSQ-RCO-IQ2_S-abliterated|UkisAI-GSQ-RCO-IQ2_S|UkisAI-GSQ-RCO-Q2_K_XL|UkisAI-GSQ-RCO-IQ3_XXS|UkisAI-GSQ-RCO-IQ3_S|GSQ-RCO-Q3_K_XXS|GSQ-RCO-Q3_K|GSQ-RCO-Q3_K_XL|GSQ-RCO-Q4_K_S|AD-Uncensored-IQ2_XXS|AD-Uncensored-IQ2_XS|AD-Uncensored-IQ3_S|AD-Uncensored-IQ4_XS|AD-Uncensored-Q4_K_M|AD-Uncensored-Q5_K_M|AD-Uncensored-Q6_K|AD-Uncensored-Q8_0|GSQ-RCO-Q4_K_S-abliterated)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
   return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */
@@ -300,32 +300,60 @@ export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, rea
   return [...out, QWEN4_RAM_RESERVE_FLAG, String(mib)];
 }
 
-/** The video memory of the Computer use choice for Qwen4. Owner rule (2026-12-17 06:40): "Leave room for my work" is RAM only (the shared reserve, STRATA_RAM_KEEP_GIB: withRamReserve) and frees
- *  no video memory on any route; "Full performance" keeps the engine's defaults. So the choice adds no VRAM flag. Only the person's own number (the settings field "GPU memory for other apps") is passed,
- *  as the one spelling every Qwen4 route's engine takes: the main `strata`'s `--vram-reserve-mib` (engine/src/program/generate.cpp; a Mac's Metal engine gets none, as before).
- *  strata-q4-lite's `--vram-reserve MB` (0.2.28 to 0.2.33, a .strata tier not yet moved) is taken out of the launch copy: no package has that program in 0.2.34, and the main `strata` ends its start on it
- *  with "unknown argument". Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 0 (the host test parses the Python and pins the number). */
-export const QWEN4_VRAM_RESERVE_WORK_MIB = 0;
+/** Display-aware video memory reserve for Qwen4 (#10666 / #10791):
+ *  - "Leave room for my work" holds back 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal).
+ *  - On <= 16 GB display AMD HIP GPUs (e.g. RX 9070 Wayland, #10791), keep at least 1536 MiB even on default auto-fit unless the user typed their own number.
+ *  - The person's own "GPU memory for other apps" number always wins.
+ *  - Stale strata-q4-lite `--vram-reserve` is always stripped so the main `strata` engine never sees an unknown flag.
+ *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 1536 (the host test pins the two). */
+export const QWEN4_VRAM_RESERVE_WORK_MIB = 1536;
+export const QWEN4_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 export const QWEN4_VRAM_RESERVE_FLAG = '--vram-reserve-mib';
 export const QWEN4_STALE_VRAM_RESERVE_FLAG = '--vram-reserve';
-export const qwen4VramReserveMib = (profile, userMib = null) => {
+function qwen4PlacedGpus(config, hardware) {
+  const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
+  if (!gpus.length) return [];
+  const raw = config?.gpu;
+  const placement = Array.isArray(raw) ? raw : raw !== undefined && raw !== null ? [raw] : [0];
+  const matched = gpus.filter(g => g && placement.includes(g.index));
+  return matched.length ? matched : gpus.filter(g => g && g.usable !== false);
+}
+export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
   const user = Number(userMib);
-  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : 0;
+  if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
+  const backend = String(config?.backend ?? '').toLowerCase();
+  if (backend === 'metal') return 0;
+  const placed = qwen4PlacedGpus(config, hardware);
+  const headless = placed.length > 0 && placed.every(g => g?.drives_display === false);
+  const shared = placed.length > 0 && placed.some(g => g?.uma === true || g?.unified === true || Number(g?.unified_gb) > 0);
+  if (headless || shared) return 0;
+  const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const minVram = mem.length ? Math.min(...mem) : null;
+  if (String(profile ?? '').toLowerCase() === 'work') {
+    return minVram !== null && minVram > 16 ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
+  }
+  if (backend === 'hip' && minVram !== null && minVram <= 16) {
+    return QWEN4_VRAM_RESERVE_WORK_MIB;
+  }
+  return 0;
 };
-/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the person's own number as `--vram-reserve-mib` (it replaces one already there). */
-export function qwen4VramReserveArgs(config, profile, userMib = null) {
+/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the resolved reserve as `--vram-reserve-mib`. */
+export function qwen4VramReserveArgs(config, profile, userMib = null, hardware = null) {
   const list = [];
   const args = (Array.isArray(config?.args) ? config.args : []).map(String);
   for (let i = 0; i < args.length; i++) {
     if (args[i] === QWEN4_STALE_VRAM_RESERVE_FLAG) { if (i + 1 < args.length && !args[i + 1].startsWith('--')) i++; continue; }
     list.push(args[i]);
   }
-  const mib = qwen4VramReserveMib(profile, userMib);
+  const hasUser = userMib !== null && userMib !== undefined && Number.isFinite(Number(userMib)) && Number(userMib) > 0;
+  const mib = qwen4VramReserveMib(profile, userMib, hardware, config);
   if (!(mib > 0) || String(config?.backend ?? '').toLowerCase() === 'metal') return list;
   const at = list.indexOf(QWEN4_VRAM_RESERVE_FLAG);
   if (at >= 0 && at + 1 < list.length && !list[at + 1].startsWith('--')) {
+    const existing = Number(list[at + 1]);
+    const nextVal = hasUser ? mib : (Number.isFinite(existing) && existing >= mib ? Math.round(existing) : mib);
     const out = list.slice();
-    out[at + 1] = String(mib);
+    out[at + 1] = String(nextVal);
     return out;
   }
   return [...(at >= 0 ? list.filter((_, i) => i !== at) : list), QWEN4_VRAM_RESERVE_FLAG, String(mib)];

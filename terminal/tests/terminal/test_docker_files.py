@@ -189,10 +189,10 @@ class Dockerfiles(unittest.TestCase):
 
     def test_publish_passes_every_shape_engine_the_fetch_script_prints(self):
         text = (DOCKER / "publish.sh").read_text(encoding="utf-8")
-        for shape in ("hy4", "inkling2", "ling32", "q4_lite"):
+        for shape in ("hy4", "inkling2", "ling32", "q4_lite", "nemochonk", "glimmer"):
             self.assertIn(f'--shape-engine "{shape}:', text, shape)
         fetch = (DOCKER / "fetch-engines.py").read_text(encoding="utf-8")
-        for shape in ("hy4", "inkling2", "ling32", "q4_lite"):
+        for shape in ("hy4", "inkling2", "ling32", "q4_lite", "nemochonk", "glimmer"):
             self.assertIn(f'pick_shape(feed, "{shape}"', fetch, shape)
 
     def test_binary_deps_and_package_engine_exist_where_the_dockerfile_copies_them(self):

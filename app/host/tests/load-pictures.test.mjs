@@ -386,12 +386,12 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const { build } = await import('esbuild');
   const built = await build({ stdin: { contents: "export * from './src/lib/native-catalog';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
+  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'glimmer', 'deepseek41', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
   for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, false), false, 'a source checkout has no Control to fetch them');
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, undefined), false);
   assert.equal(fetchesPictures(undefined, true), false);
-  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
+  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'deepseek41', 'glimmer', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
   assert.match(screen, /picturesByLoad, isLingSelected, isQ4Selected, q4Own/, 'the page hands the picture-by-Load fact to the load-or-prepare decision (W1-14: src/lib/load-decision.ts)');
@@ -447,6 +447,30 @@ test('settings_epoch: a Control answer with stale and refresh arrives in the ins
   try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
   f = fixture();                          // no installed list at all
   try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('settings_epoch: direct load auto-refreshes an untouched stale config and leaves a hand-edited one untouched', async () => {
+  // 1. Untouched stale config (refresh: true) -> load triggers strata_install once to re-plan before starting
+  let f = fixture({ epoch: { stale: true, refresh: true, why: 'its engine options were planned by an older Strata' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 1, 'untouched stale config auto-refreshes via strata_install before load');
+    assert.equal(installs[0].arguments.model, 'IQ3_S');
+    assert.equal(f.saved.length, 1, 'model still loads after refresh');
+  } finally { await f.native.close(); f.cleanup(); }
+  // 2. Hand-edited stale config (refresh: false) -> load NEVER runs strata_install behind the user's back
+  f = fixture({ epoch: { stale: true, refresh: false, why: 'changed by hand' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 0, 'hand-edited stale config is never overwritten');
+    assert.equal(f.saved.length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 // A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic

@@ -31,6 +31,7 @@ picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from strata_control import nemochonk_family
@@ -40,9 +41,14 @@ EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
 #: the id that ends a reply: </s> 2
 END_TEXTS = ("</s>",)
-#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact; the long spellings are the model card's)
-MODEL_IDS = ("nemochonk", "nemochonk-ultra", "nemochonk-compact", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
-             "nemochonk-nano-95b-a7b-preview")
+#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact / nemochonk-gsq-2.75 / 3.0 / 3.25; the long spellings are the model card's)
+MODEL_IDS = (
+    "nemochonk", "nemochonk-ultra", "nemochonk-compact",
+    "nemochonk-gsq-2.75", "nemochonk-gsq-3.0", "nemochonk-gsq-3.25",
+    "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+    "nemochonk-nano-95b-a7b-gsq-rco-2.75", "nemochonk-nano-95b-a7b-gsq-rco-3.0", "nemochonk-nano-95b-a7b-gsq-rco-3.25",
+    "nemochonk-nano-95b-a7b-preview",
+)
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent).  min_p is NOT here: the card's own sampling uses it.
 REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B engine",
            "logit_bias": "logit_bias: not supported by the NemoChonk-Nano-95B-A7B engine",
@@ -164,13 +170,18 @@ def _vision_device_cfg(cfg: dict) -> str:
     return str(cfg.get("nemochonk_vision_device") or cfg.get("vision_device") or "").strip().lower()
 
 
+def _is_ncx_model(model: str) -> bool:
+    """True when `model` runs on the unified `ncx` pack runtime (`.strata` packs or GSQ-RCO `.gguf` builds); False for legacy community GGUF / safetensors."""
+    return model.lower().endswith(".strata") or nemochonk_family.is_gsqrco_path(model)
+
+
 def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
-    """For one of our `.strata` packs (the ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
+    """For our `.strata` packs and GSQ-RCO `.gguf` builds (the unified ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
     and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` / `vision_device` = cpu | gpu) and a key that is
-    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A community GGUF
+    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A legacy community GGUF
     (the PR engine) is untouched.  `nemochonk_tier` is not a flag: ncx plans the tiers by itself (nemochonk_fit.PACK_ENGINE_FLAGS), the key is the plan's word for the app and the status."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-    if not model.lower().endswith(".strata"):
+    if not _is_ncx_model(model):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
     if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
@@ -204,12 +215,25 @@ def _ram_now() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def _card_gib(index: int, amd: bool = False) -> float | None:
+def _hip_names_for(cfg: dict, exe: str | None = None) -> list[str] | None:
+    """On Windows with more than one AMD card, return card names in HIP runtime order so ADL2 / VRAM lookup matches
+    HIP device indices (e.g. R9700 as device 0 beside RX 9070 XT). Single-GPU PCs return None immediately (no-op)."""
+    if os.name != "nt" or str(cfg.get("backend") or "").lower() not in ("hip", "rocm"):
+        return None
+    try:
+        from serve.telemetry import windows_amd_cards
+        cards = windows_amd_cards(exe=exe)
+        return [c["name"] for c in cards] if len(cards) > 1 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _card_gib(index: int, amd: bool = False, *, hip_names: list[str] | None = None) -> float | None:
     """The video memory (GiB) of card `index` (NVML; the amdgpu files / the driver's ADL2 for an AMD card), None when it cannot be read."""
     try:
         from serve.telemetry import gpu_reader, monitor_reader
         for make in ((gpu_reader, monitor_reader) if amd else (gpu_reader,)):
-            g = make(index, amd=amd)
+            g = make(index, amd=amd, hip_names=hip_names) if (make is monitor_reader and hip_names is not None) else make(index, amd=amd)
             total = g.read().get("mem_total") if g.ok() else None
             if total:
                 return float(total) / (1 << 30)
@@ -243,12 +267,12 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == flag), None)
 
 
-def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False) -> float:
+def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False, *, hip_names: list[str] | None = None) -> float:
     """The GPU picture reader's room for a start WITHOUT the drafter (nemochonk_fit.plan vision_hold): when the plan keeps 40 % of the experts in VRAM the engine turns its speculative decoding on
     and allocates its state history after READY, and with the pool filling the card the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19).  0 when the card cannot be read."""
     try:
         from strata_control import nemochonk_fit
-        gib = _card_gib(_gpu_indices(cfg)[0], amd)
+        gib = _card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd)
         if not gib:
             return 0.0
         total, avail = _ram_now()
@@ -261,15 +285,49 @@ def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False
         return 0.0
 
 
+_GENERIC_GPU_NAME_RE = re.compile(r"^(?:amd|nvidia|intel)\s+gpu(?:\s+\d+)?$", re.IGNORECASE)
+
+
+def _card_identifiable(card: dict | None) -> bool:
+    """True when `card` carries enough identity (compute_cap / gfx / arch, or a non-placeholder product name)
+    for `draft_arch()` to make a reliable negative decision; False lets the engine itself decide (#10538, #10613)."""
+    if not isinstance(card, dict):
+        return False
+    for key in ("compute_cap", "cc", "arch", "gfx", "gpu_arch"):
+        if str(card.get(key) or "").strip():
+            return True
+    name = str(card.get("name") or "").strip()
+    return bool(name) and not _GENERIC_GPU_NAME_RE.fullmatch(name)
+
+
 def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
-    """The lead card of this start as {vendor, name} (strata_control.tune_machine.gpus: nvidia-smi, or the amdgpu files on Linux), for its engine class (nemochonk_family.draft_arch); None when it
-    cannot be read (an AMD card on Windows, no driver tool): then the run config's drafting key is taken as it is."""
+    """The lead card of this start as {vendor, name, ...} (strata_control.tune_machine.gpus: nvidia-smi with compute_cap,
+    or KFD/amdgpu sysfs on Linux), for its engine class (nemochonk_family.draft_arch); None when it cannot be reliably
+    identified (e.g., Windows AMD, no driver tool, or unreadable generic name): then the run config's drafting key is kept."""
     try:
         from strata_control import tune_machine
         want = _gpu_indices(cfg)[0]
         for g in tune_machine.gpus():
             if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
-                return {"vendor": g.get("vendor"), "name": g.get("name")}
+                card: dict = {"vendor": g.get("vendor"), "name": g.get("name")}
+                for k in ("compute_cap", "cc", "arch", "gfx", "gpu_arch", "sm_count"):
+                    if g.get(k) not in (None, ""):
+                        card[k] = g[k]
+                if g.get("vram_total_mib"):
+                    try:
+                        card["vram_gb"] = float(g["vram_total_mib"]) / 1024.0
+                    except (TypeError, ValueError):
+                        pass
+                if amd and not card.get("gfx") and not card.get("arch"):
+                    try:
+                        from serve import server as _srv
+                        archs = _srv.hip_gpu_archs() or {}
+                        if want in archs and archs[want]:
+                            card["gfx"] = archs[want]
+                            card["arch"] = archs[want]
+                    except Exception:  # noqa: BLE001
+                        pass
+                return card if _card_identifiable(card) else None
     except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
         return None
     return None
@@ -313,7 +371,7 @@ def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
     return n if n > 0 else None
 
 
-def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) -> list[str]:
+def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, exe: str | None = None) -> list[str]:
     """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
     * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
       person's own STRATA_RAM_KEEP_GIB wins over both), at most the experts' size.  Made at every start from the live figure; ncx's own default (the free RAM less 20 GiB) is the conservative rule.
@@ -322,7 +380,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
     `--vram-reserve-gb` is the person's number in GiB, nothing else."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
     reserve_mib = person_vram_reserve_mib(cfg, mine)
-    if not model.lower().endswith(".strata"):
+    if not _is_ncx_model(model):
         if str(cfg.get("backend") or "").lower() != "metal" and reserve_mib and "--vram-reserve-gb" not in args:
             return [*args, ENGINE_FLAGS_GGUF_RESERVE, f"{reserve_mib / 1024.0:g}"]
         return args
@@ -339,26 +397,39 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
+            embd_ram = nemochonk_fit.embd_ram_gib(build)
             gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
-                                                  extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
+                                                  extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
+    hip_names = _hip_names_for(cfg, exe) if amd else None
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
     if drafting and "--dmtp5" not in mine:
         card = _lead_card(cfg, amd)
-        if card is not None and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
+        if _card_identifiable(card) and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
-    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else (_plain_vision_hold(cfg, args, model, amd) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
-    if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
+    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
+    work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
+    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
-        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib, hold)
+        lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
+        eff_reserve = reserve_mib if reserve_mib is not None else (
+            nemochonk_family.vram_reserve_mib(profile, lead_gib) if work_vram and lead_gib else None
+        )
+        lead = nemochonk_family.vram_cap_gib(lead_gib, eff_reserve, hold)
         if lead:
+            # #10660: --vram-gib already reflects the VRAM reserve; strip --vram-reserve-mib so ncx does not subtract it twice.
+            args = _drop(args, "--vram-reserve-mib")
             args = [*args, "--vram-gib", f"{lead:g}"]
             if len(cards) > 1 and "--vram-gib1" not in args:
-                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1], amd), reserve_mib)
+                sec_gib = _card_gib(cards[1], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[1], amd)
+                sec_reserve = reserve_mib if reserve_mib is not None else (
+                    nemochonk_family.vram_reserve_mib(profile, sec_gib) if work_vram and sec_gib else None
+                )
+                second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
     return args
@@ -392,15 +463,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
     if announce:
-        note = drafting_default_note(cfg, out)
+        note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)
     return out
 
 
-def drafting_default_note(cfg: dict, args: list[str]) -> str:
+def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None) -> str:
     """One line for a start (the app's Load, a plain `serve`) of a pack installed by 0.2.35, before drafting was a default (0.2.35.1, nemochonk_family.default_dmtp5): the card would draft but
     no DMTP5 shard is named, so it starts plain and says so.  "" when it drafts, was turned off (the app's mtp false), on a Mac, a community GGUF, or when the card cannot be read."""
     try:
@@ -408,12 +479,13 @@ def drafting_default_note(cfg: dict, args: list[str]) -> str:
         if backend == "metal" or cfg.get("mtp") is False or cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) or "--dmtp5" in args:
             return ""
         model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-        if not model.lower().endswith(".strata"):
+        if not _is_ncx_model(model):
             return ""
         unified = _amd_apu(cfg) or bool(cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma"))
         amd = backend in ("hip", "rocm")
+        hip_names = _hip_names_for(cfg, exe) if (amd and not unified) else None
         card = None if unified else _lead_card(cfg, amd=amd)
-        vram = None if unified else _card_gib(_gpu_indices(cfg)[0], amd)
+        vram = None if unified else (_card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd))
         return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified, vram_gib=vram) else ""
     except Exception:  # noqa: BLE001 - a line, never a reason not to start
         return ""

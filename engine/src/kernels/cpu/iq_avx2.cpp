@@ -253,7 +253,7 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
         sgn = _mm256_set_epi64x((long long) even_signs.v[(w >> 21) & 127], (long long) even_signs.v[(w >> 14) & 127],
                                 (long long) even_signs.v[(w >> 7) & 127], (long long) even_signs.v[w & 127]);
-        sc = sc32(2 * (int) (w >> 28) + 1);
+        sc = scale_vec(scale_vecs.s32[w >> 28]);
     }
 };
 
@@ -275,15 +275,6 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
 };
 
 // ---- the gathered decodes (STRATA_IQ256_GATHER, see the top of the file): each its format's Fmt32 bit for bit
-// The 32 sign bits of a half from the j's 8 sign bytes: one broadcast and one shuffle (sgn_vec: two and an insert).
-inline __m256i sgn_half(const uint8_t* m8, int half) {
-    const __m256i sb = _mm256_shuffle_epi8(
-        _mm256_set1_epi64x((long long) u64(m8)),
-        half ? _mm256_setr_epi8(4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7)
-             : _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
-    const __m256i sel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
-    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, sel), sel), _mm256_set1_epi8(1));
-}
 // The four 7-bit even-sign indices of a u32 (bits 0-6, 7-13, 14-20, 21-27) -> their four masks, one gather.
 inline __m256i even_signs4(uint32_t w) {
     const __m128i idx = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32((int) w), _mm_setr_epi32(0, 7, 14, 21)),
@@ -305,9 +296,9 @@ template <> struct Fmt32<121> {
                                                               _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
                                             _mm256_set1_epi32(0x100));
         g = _mm256_i32gather_epi32((const int*) iq3s_grid, _mm256_or_si256(lo, hb), 4);
-        sgn = sgn_half(b + 74 + 8 * j, half);
+        sgn = sgn_vec_at(b + 74 + 8 * j + 4 * half);
         const uint8_t s = b[106 + j];
-        sc = sc32(half ? 2 * (s >> 4) + 1 : 2 * (s & 15) + 1);
+        sc = scale_vec(scale_vecs.s32[half ? (s >> 4) : (s & 15)]);
     }
 };
 
@@ -321,7 +312,7 @@ template <> struct Fmt32<118> {
         g = _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
         sgn = even_signs4(w);
-        sc = sc32(2 * (int) (w >> 28) + 1);
+        sc = scale_vec(scale_vecs.s32[w >> 28]);
     }
 };
 
@@ -339,9 +330,8 @@ template <> struct Fmt32<122> {
             _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) u32(qs))),
             _mm_and_si128(_mm_sllv_epi32(_mm_set1_epi32((int) h), _mm_setr_epi32(8, 6, 4, 2)), _mm_set1_epi32(0x300)));
         g = _mm256_i32gather_epi64((const long long*) iq2s_grid, idx, 8);
-        sgn = sgn_half(b + 2 + 32 + 8 * j, half);
-        const uint8_t sb = b[74 + 2 * j + half];
-        sc = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
+        sgn = sgn_vec_at(b + 2 + 32 + 8 * j + 4 * half);
+        sc = scale_vec(scale_vecs.s16[b[74 + 2 * j + half]]);
     }
 };
 
@@ -399,9 +389,18 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
     const __m256i mant = _mm256_set1_epi32(0x007fffff), off = _mm256_set1_epi32(0x00400000);
     const __m256i c127 = _mm256_set1_epi32(127);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i one16 = _mm256_set1_epi16(1);
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
-        __m256 m = _mm256_setzero_ps();
-        for (int j = 0; j < QK_K; j += 8) m = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), m);
+        // 4-way unrolled amax breaks the 4-cycle vmaxps dependency chain; running max as second operand preserves NaN skip
+        __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps(), m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 32) {
+            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), m0);
+            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), m1);
+            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
+            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
+        }
+        const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
@@ -413,12 +412,20 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
         }
         float mx = 0.f;
         const __m256 va = _mm256_set1_ps(amax);
-        for (int j = 0; j < QK_K; j += 8) {
-            const int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), va, _CMP_EQ_OQ));
+        for (int j = 0; j < QK_K; j += 32) {
+            const uint32_t m0k = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), va, _CMP_EQ_OQ));
+            const uint32_t m1k = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), va, _CMP_EQ_OQ));
+            const uint32_t m2k = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), va, _CMP_EQ_OQ));
+            const uint32_t m3k = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), va, _CMP_EQ_OQ));
+            const uint32_t msk = m0k | (m1k << 8) | (m2k << 16) | (m3k << 24);
             if (msk) {
-                int b = 0;
-                while (!((msk >> b) & 1)) ++b;
-                mx = x[j + b];
+#if defined(_MSC_VER)
+                unsigned long b = 0;
+                _BitScanForward(&b, msk);
+                mx = x[j + (int) b];
+#else
+                mx = x[j + __builtin_ctz(msk)];
+#endif
                 break;
             }
         }
@@ -439,16 +446,16 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
                 // the same here, so even a degenerate block (iscale overflowing to inf) gives the same bytes
                 v[q] = _mm256_srai_epi32(_mm256_slli_epi32(v[q], 24), 24);
             }
-            for (int q = 0; q < 2; ++q) {   // two 16-value sums
-                const __m256i s = _mm256_add_epi32(v[2 * q], v[2 * q + 1]);
-                __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
-                s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
-                s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
-                y[i].bsums[j / 16 + q] = (int16_t) _mm_cvtsi128_si32(s4);
-            }
             const __m256i p16a = _mm256_packs_epi32(v[0], v[1]), p16b = _mm256_packs_epi32(v[2], v[3]);
             const __m256i p8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), perm);
             _mm256_storeu_si256((__m256i*) (y[i].qs + j), p8);
+            // Two 16-byte sums directly from packed int8 p8 (lo128 -> bsums[0], hi128 -> bsums[1])
+            const __m256i psum16 = _mm256_maddubs_epi16(one8, p8);
+            const __m256i psum32 = _mm256_madd_epi16(psum16, one16);
+            const __m256i h1 = _mm256_hadd_epi32(psum32, psum32);
+            const __m256i h2 = _mm256_hadd_epi32(h1, h1);
+            y[i].bsums[j / 16 + 0] = (int16_t) _mm_cvtsi128_si32(_mm256_castsi256_si128(h2));
+            y[i].bsums[j / 16 + 1] = (int16_t) _mm_cvtsi128_si32(_mm256_extracti128_si256(h2, 1));
         }
         y[i].d = 1 / iscale;
     }
@@ -536,6 +543,21 @@ void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 }
 
 bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29; }
+
+void iq256x_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                    float* const* ff, int r0, int r1) {
+    const int variant = iq256_variant();
+    const bool g = (variant & kIq256Gather) != 0;
+#if STRATA_AVXVNNI
+    if (variant & kIq256Vnni) {
+        if (g) vnni::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+        else vnni::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+        return;
+    }
+#endif
+    if (g) plain::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    else plain::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+}
 
 void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {

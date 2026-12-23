@@ -34,6 +34,11 @@
 
 #include "strata/nemochonk/nemochonk_file.hpp"
 
+namespace iqtab {
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
 #ifndef NEMOCHONK_VERSION
 #define NEMOCHONK_VERSION "0.0.0"
 #endif
@@ -44,10 +49,122 @@ using namespace strata::nemochonk;
 using Clock = std::chrono::steady_clock;
 static double now_s() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
 
+// GGUF & lossless repacked Metal kernel codec IDs (must match nc_kernels.metal)
+enum : uint32_t {
+    MC_IQ1_M      = 32,
+    MC_IQ2_XXS    = 33,
+    MC_IQ2_XS     = 34,
+    MC_IQ2_S      = 35,
+    MC_IQ3_XXS    = 36,
+    MC_IQ3_S      = 37,
+    MC_IQ4_XS     = 38,
+    MC_Q4_K       = 39,
+    MC_Q8_0       = 40,
+    MC_RP_Q2      = 42,
+    MC_RP_Q3      = 43,
+    MC_RP_Q4_3S   = 44,
+    MC_RP_Q4_3XXS = 45,
+    MC_BF16       = 100,
+    MC_F32        = 101,
+};
+
+struct HostDeviceIqTables {
+    uint64_t iq1s_grid[2048];
+    uint64_t iq2s_grid[1024];
+    uint64_t iq2xs_grid[512];
+    uint64_t iq2xxs_grid[256];
+    uint32_t iq3s_grid[512];
+    uint32_t iq3xxs_grid[256];
+    uint8_t  ksigns_iq2xs[128];
+    int8_t   kvalues_iq4nl[16];
+    uint8_t  kmask_iq2xs[8];
+    uint8_t  pad[8];
+};
+static_assert(sizeof(HostDeviceIqTables) == 33952, "HostDeviceIqTables layout mismatch");
+
+static uint32_t gguf_type_to_metal_code(uint32_t gt) {
+    switch (gt) {
+        case 0:  return MC_F32;
+        case 8:  return MC_Q8_0;
+        case 12: return MC_Q4_K;
+        case 16: return MC_IQ2_XXS;
+        case 17: return MC_IQ2_XS;
+        case 18: return MC_IQ3_XXS;
+        case 21: return MC_IQ3_S;
+        case 22: return MC_IQ2_S;
+        case 23: return MC_IQ4_XS;
+        case 29: return MC_IQ1_M;
+        case 30: return MC_BF16;
+        default: return 0;
+    }
+}
+
+static uint32_t metal_code_sbb(uint32_t c) {
+    switch (c) {
+        case MC_IQ1_M:      return 56;
+        case MC_IQ2_XXS:    return 66;
+        case MC_IQ2_XS:     return 74;
+        case MC_IQ2_S:      return 82;
+        case MC_IQ3_XXS:    return 98;
+        case MC_IQ3_S:      return 110;
+        case MC_IQ4_XS:     return 136;
+        case MC_Q4_K:       return 144;
+        case MC_Q8_0:       return 272;
+        case MC_RP_Q2:      return 80;
+        case MC_RP_Q3:      return 108;
+        case MC_RP_Q4_3S:   return 136;
+        case MC_RP_Q4_3XXS: return 136;
+        default:            return 0;
+    }
+}
+
+static uint64_t metal_matrix_bytes(uint32_t c, uint64_t rows, uint64_t cols) {
+    if (c == MC_F32)  return rows * cols * 4ull;
+    if (c == MC_BF16) return rows * cols * 2ull;
+    if (c == MC_Q8_0) return rows * (cols / 32ull) * 34ull;
+    const uint32_t sbb = metal_code_sbb(c);
+    return sbb ? rows * (cols / 256ull) * uint64_t(sbb) : 0ull;
+}
+
+static uint32_t repack_target_code(uint32_t c) {
+    switch (c) {
+        case MC_IQ1_M:   return MC_RP_Q2;
+        case MC_IQ2_XXS:
+        case MC_IQ2_XS:
+        case MC_IQ2_S:   return MC_RP_Q3;
+        case MC_IQ3_S:   return MC_RP_Q4_3S;
+        case MC_IQ3_XXS: return MC_RP_Q4_3XXS;
+        default:         return 0;
+    }
+}
+
+static int repack_priority(uint32_t c) {
+    switch (c) {
+        case MC_IQ1_M:   return 600;
+        case MC_IQ2_XXS: return 500;
+        case MC_IQ2_XS:  return 450;
+        case MC_IQ2_S:   return 400;
+        case MC_IQ3_XXS: return 350;
+        case MC_IQ3_S:   return 300;
+        default:         return 0;
+    }
+}
+
+static bool is_gguf_fast_code(uint32_t c) {
+    return (c >= MC_IQ4_XS && c <= MC_Q8_0) || (c >= MC_RP_Q2 && c <= MC_RP_Q4_3XXS) || c == MC_BF16 || c == MC_F32;
+}
+
+static bool is_rp_exp_code(uint32_t c) {
+    return c >= MC_RP_Q2 && c <= MC_RP_Q4_3XXS;
+}
+
+static uint32_t rd32_le(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rd64_le(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
 struct Tensor {
     uint64_t off = 0;  // within section 1
     uint32_t rows = 0, cols = 0;
-    uint32_t code = 0;  // kernel code (3,4,6,7,8,9, 100 = bf16, 101 = f32)
+    uint32_t code = 0;  // kernel code (3,4,6,7,8,9, 32..45 GGUF/RP, 100 = bf16, 101 = f32)
     bool fwht = false;
     bool ok = false;
 };
@@ -96,15 +213,95 @@ struct Engine {
     std::vector<id<MTLBuffer>> sec4_chunks;
     uint64_t sec1_off = 0;
     std::map<std::string, Tensor> tens;
+    std::vector<uint32_t> moe_w1_code, moe_w2_code;
+    static const char* gguf_exp_fused_k(uint32_t code) {
+        switch (code) {
+            case MC_IQ1_M: return "nc_moe_fused_iq1m";
+            case MC_IQ2_XXS: return "nc_moe_fused_iq2xxs";
+            case MC_IQ2_XS: return "nc_moe_fused_iq2xs";
+            case MC_IQ2_S: return "nc_moe_fused_iq2s";
+            case MC_IQ3_XXS: return "nc_moe_fused_iq3xxs";
+            case MC_IQ3_S: return "nc_moe_fused_iq3s";
+            case MC_IQ4_XS: return "nc_moe_fused_iq4xs";
+            default: return nullptr;
+        }
+    }
+    static const char* gguf_exp_dedup_k(uint32_t code) {
+        switch (code) {
+            case MC_IQ1_M: return "nc_moe_fused_dedup_iq1m";
+            case MC_IQ2_XXS: return "nc_moe_fused_dedup_iq2xxs";
+            case MC_IQ2_XS: return "nc_moe_fused_dedup_iq2xs";
+            case MC_IQ2_S: return "nc_moe_fused_dedup_iq2s";
+            case MC_IQ3_XXS: return "nc_moe_fused_dedup_iq3xxs";
+            case MC_IQ3_S: return "nc_moe_fused_dedup_iq3s";
+            case MC_IQ4_XS: return "nc_moe_fused_dedup_iq4xs";
+            default: return nullptr;
+        }
+    }
+    static const char* gguf_exp_mpp_k(uint32_t code, bool act_out_h, bool half_in) {
+        if (act_out_h) {
+            switch (code) {
+                case MC_IQ1_M: return "nc_expert_gemm_mpp_iq1m_32_acth";
+                case MC_IQ2_XXS: return "nc_expert_gemm_mpp_iq2xxs_32_acth";
+                case MC_IQ2_XS: return "nc_expert_gemm_mpp_iq2xs_32_acth";
+                case MC_IQ2_S: return "nc_expert_gemm_mpp_iq2s_32_acth";
+                case MC_IQ3_XXS: return "nc_expert_gemm_mpp_iq3xxs_32_acth";
+                case MC_IQ3_S: return "nc_expert_gemm_mpp_iq3s_32_acth";
+                case MC_IQ4_XS: return "nc_expert_gemm_mpp_iq4xs_32_acth";
+                default: return nullptr;
+            }
+        }
+        if (half_in) {
+            switch (code) {
+                case MC_IQ1_M: return "nc_expert_gemm_mpp_iq1m_32h";
+                case MC_IQ2_XXS: return "nc_expert_gemm_mpp_iq2xxs_32h";
+                case MC_IQ2_XS: return "nc_expert_gemm_mpp_iq2xs_32h";
+                case MC_IQ2_S: return "nc_expert_gemm_mpp_iq2s_32h";
+                case MC_IQ3_XXS: return "nc_expert_gemm_mpp_iq3xxs_32h";
+                case MC_IQ3_S: return "nc_expert_gemm_mpp_iq3s_32h";
+                case MC_IQ4_XS: return "nc_expert_gemm_mpp_iq4xs_32h";
+                default: return nullptr;
+            }
+        }
+        return nullptr;
+    }
     std::vector<int> lids;
     std::map<int, int> moe_slot;
     uint64_t e8p_off = 0;
     id<MTLResidencySet> resset = nil;
+    bool is_gguf = false;
+    bool all_exp_repacked = false;
+    bool all_trunk_fast = false;
+    id<MTLBuffer> ONES768 = nil;
 
     // scratch
     uint32_t TMAX = getenv("NC_TMAX") ? uint32_t(atoi(getenv("NC_TMAX"))) : 4096u;
     uint32_t maxctx = 32768;
     uint32_t scores_bq = 256u;
+    uint64_t est_base_bytes = 0;
+    bool tight_ws = false;
+
+    uint64_t effective_ws_bytes() const {
+        uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
+        if (const char* v = getenv("NC_MAX_WS_GIB")) {
+            const double g = atof(v);
+            if (g > 0.0) ws = uint64_t(g * double(1ull << 30));
+        }
+        return ws;
+    }
+    static uint64_t est_scratch_bytes(uint32_t T, uint32_t ctx) {
+        const uint64_t t = uint64_t(T);
+        // Dominant per-token scratch buffers in alloc_scratch + alloc_fast (~768 KiB/tok) + SCORES (<=256 MiB) + GDP state (~30 MiB)
+        const uint64_t per_tok = (3ull * 3072 * 2 + 3072 * 5 + 18528 + 16896 + 24 * 128 * 4 + 1536 * 3 + 4096 * 3 + 512 * 3 +
+                                  2048 + 10 * 4096 * 3 + 10 * 768 + 12288 * 2 + 4096 * 2 + 4736 + 1280) * 4ull +
+                                 (10ull * 4096 * 2) * 2ull;
+        const uint64_t max_q = (256ull << 20) / std::max<uint64_t>(1ull, uint64_t(ctx) * 4ull);
+        const uint64_t bq = std::max<uint64_t>(1ull, std::min<uint64_t>({t, 256ull, max_q}));
+        return t * per_tok + bq * uint64_t(ctx) * 4ull + (96ull << 20);
+    }
+    static uint64_t est_kv_bytes(uint32_t ctx) {
+        return uint64_t(ctx) * 8ull * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);  // 8 DSA layers * 1280 B/tok
+    }
     id<MTLBuffer> Sa, Sb, X, XH, XS, PROJ, CO, QN, KN, BETA, DECAY, OG, U, UH, UPD;
     id<MTLBuffer> QB, KB, VB, IKR, QIN, QI, WI, SEL, SCORES, ATT, ATTH;
     id<MTLBuffer> RL, IDX, WGT, ZIN, ZINH, HQ, AQ, AHQ, YQ, ZN, HD, HDH, SH, SHH, XSH, ZNH;
@@ -128,6 +325,571 @@ struct Engine {
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
 
+    void init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
+        if (!E8F) E8F = nb(2048u + sizeof(HostDeviceIqTables));
+        uint8_t* base = (uint8_t*)[E8F contents];
+        if (e8p_src_2048) memcpy(base, e8p_src_2048, 2048);
+        else memset(base, 0, 2048);
+        HostDeviceIqTables htab{};
+        memcpy(htab.iq1s_grid,     iqtab::iq1s_grid,     sizeof(htab.iq1s_grid));
+        memcpy(htab.iq2s_grid,     iqtab::iq2s_grid,     sizeof(htab.iq2s_grid));
+        memcpy(htab.iq2xs_grid,    iqtab::iq2xs_grid,    sizeof(htab.iq2xs_grid));
+        memcpy(htab.iq2xxs_grid,   iqtab::iq2xxs_grid,   sizeof(htab.iq2xxs_grid));
+        memcpy(htab.iq3s_grid,     iqtab::iq3s_grid,     sizeof(htab.iq3s_grid));
+        memcpy(htab.iq3xxs_grid,   iqtab::iq3xxs_grid,   sizeof(htab.iq3xxs_grid));
+        memcpy(htab.ksigns_iq2xs,  iqtab::ksigns_iq2xs,  sizeof(htab.ksigns_iq2xs));
+        memcpy(htab.kvalues_iq4nl, iqtab::kvalues_iq4nl, sizeof(htab.kvalues_iq4nl));
+        memcpy(htab.kmask_iq2xs,   iqtab::kmask_iq2xs,   sizeof(htab.kmask_iq2xs));
+        memcpy(base + 2048u, &htab, sizeof(htab));
+    }
+
+    void init_ones768() {
+        if (!ONES768) {
+            ONES768 = nb(768u * 4u);
+            float* p = (float*)[ONES768 contents];
+            for (int i = 0; i < 768; ++i) p[i] = 1.0f;
+        }
+    }
+
+    bool load_gguf(std::string& err) {
+        is_gguf = true;
+        const double t0 = now_s();
+        uint64_t pos = 0;
+        auto need = [&](uint64_t n) -> bool {
+            if (pos + n > map_len) { err = "gguf truncated"; return false; }
+            return true;
+        };
+        auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32_le(map + pos); pos += 4; return true; };
+        auto r64 = [&](uint64_t& out) -> bool { if (!need(8)) return false; out = rd64_le(map + pos); pos += 8; return true; };
+        auto rstr = [&](std::string& out) -> bool {
+            uint64_t len = 0;
+            if (!r64(len) || !need(len)) return false;
+            out.assign(reinterpret_cast<const char*>(map + pos), size_t(len));
+            pos += len;
+            return true;
+        };
+        std::function<bool(uint32_t)> skip_val = [&](uint32_t vt) -> bool {
+            switch (vt) {
+                case 0: case 1: case 7: return need(1) && ((pos += 1), true);
+                case 2: case 3: return need(2) && ((pos += 2), true);
+                case 4: case 5: case 6: return need(4) && ((pos += 4), true);
+                case 10: case 11: case 12: return need(8) && ((pos += 8), true);
+                case 8: { uint64_t len = 0; if (!r64(len) || !need(len)) return false; pos += len; return true; }
+                case 9: {
+                    uint32_t et = 0; uint64_t cnt = 0;
+                    if (!r32(et) || !r64(cnt)) return false;
+                    if (et == 0 || et == 1 || et == 7) { if (!need(cnt)) return false; pos += cnt; return true; }
+                    if (et == 2 || et == 3) { if (!need(cnt * 2)) return false; pos += cnt * 2; return true; }
+                    if (et == 4 || et == 5 || et == 6) { if (!need(cnt * 4)) return false; pos += cnt * 4; return true; }
+                    if (et == 10 || et == 11 || et == 12) { if (!need(cnt * 8)) return false; pos += cnt * 8; return true; }
+                    for (uint64_t i = 0; i < cnt; ++i) if (!skip_val(et)) return false;
+                    return true;
+                }
+                default: err = "gguf unknown kv type " + std::to_string(vt); return false;
+            }
+        };
+
+        pos = 4;  // past "GGUF"
+        uint32_t ver = 0;
+        uint64_t ntens = 0, nkv = 0;
+        if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
+        if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
+
+        uint64_t alignment = 32;
+        int n_blocks = 40, n_experts = 512;
+        std::string arch;
+        for (uint64_t i = 0; i < nkv; ++i) {
+            std::string k; uint32_t vt = 0;
+            if (!rstr(k) || !r32(vt)) return false;
+            if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+            if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
+            if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = int(v); continue; }
+            if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = int(v); continue; }
+            if (!skip_val(vt)) return false;
+        }
+        if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+
+        struct RawT {
+            std::string name;
+            std::vector<uint64_t> dims;
+            uint32_t gtype = 0, code = 0;
+            uint64_t rel_off = 0, off = 0, bytes = 0;
+        };
+        std::vector<RawT> raws(static_cast<size_t>(ntens));
+        std::unordered_map<std::string, int> rmap;
+        rmap.reserve(size_t(ntens) * 2);
+        for (uint64_t i = 0; i < ntens; ++i) {
+            RawT& t = raws[size_t(i)];
+            uint32_t nd = 0;
+            if (!rstr(t.name) || !r32(nd)) return false;
+            t.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
+            if (!r32(t.gtype) || !r64(t.rel_off)) return false;
+            t.code = gguf_type_to_metal_code(t.gtype);
+            rmap[t.name] = int(i);
+        }
+        const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
+        for (auto& t : raws) {
+            t.off = data_start + t.rel_off;
+            if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+            const uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
+            uint64_t rows = 1;
+            for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
+            t.bytes = metal_matrix_bytes(t.code, rows, cols);
+            if (t.off + t.bytes > map_len) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+        }
+        auto find_raw = [&](const std::string& n) -> const RawT* {
+            auto it = rmap.find(n);
+            return it == rmap.end() ? nullptr : &raws[size_t(it->second)];
+        };
+
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+            rd.initialCapacity = 256;
+            NSError* e2 = nil;
+            resset = [dev newResidencySetWithDescriptor:rd error:&e2];
+        }
+        init_e8f_and_iq_tables(nullptr);
+        init_ones768();
+
+        // NC_REPACK: 0 = raw all, 1 (default) = repack trunk only (+0.2 GiB, faster decode/prefill, zero expert RAM bloat), 2 = repack trunk + experts within UMA budget
+        const int repack_env = getenv("NC_REPACK") ? atoi(getenv("NC_REPACK")) : 1;
+        const bool repack_trunk = (repack_env != 0);
+
+        // Plan all trunk tensors into one 64B-aligned sec1 MTLBuffer
+        struct TrunkItem {
+            std::string dst_name;
+            uint32_t rows = 0, cols = 0;
+            uint32_t src_code = 0, dst_code = 0;
+            uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
+            bool perm_hh = false;
+            int perm_H = 0, perm_nhh = 0, perm_D = 0;
+            std::vector<uint8_t> synth;
+        };
+        std::vector<TrunkItem> titems;
+        titems.reserve(1024);
+        uint64_t sec1_cursor = 0;
+        auto align64 = [](uint64_t v) -> uint64_t { return (v + 63ull) & ~63ull; };
+
+        auto plan_raw = [&](const std::string& dst_name, const RawT* r, bool allow_repack = true,
+                            bool perm_hh = false, int pH = 0, int pnhh = 0, int pD = 0) -> bool {
+            if (!r) { err = "missing gguf tensor for " + dst_name; return false; }
+            TrunkItem it{};
+            it.dst_name = dst_name;
+            it.cols = uint32_t(r->dims.empty() ? 1 : r->dims[0]);
+            it.rows = uint32_t(r->dims.size() >= 2 ? r->dims[1] : 1);
+            it.src_code = r->code;
+            const uint32_t rp = (allow_repack && repack_trunk && (it.cols & 255u) == 0u) ? repack_target_code(r->code) : 0u;
+            it.dst_code = rp ? rp : r->code;
+            it.src_off = r->off;
+            it.src_bytes = r->bytes;
+            it.dst_bytes = rp ? metal_matrix_bytes(rp, it.rows, it.cols) : r->bytes;
+            it.dst_off = sec1_cursor;
+            sec1_cursor = align64(sec1_cursor + it.dst_bytes);
+            it.perm_hh = perm_hh; it.perm_H = pH; it.perm_nhh = pnhh; it.perm_D = pD;
+            titems.push_back(std::move(it));
+            return true;
+        };
+        auto plan_synth = [&](const std::string& dst_name, uint32_t code, uint32_t rows, uint32_t cols, std::vector<uint8_t> data) {
+            TrunkItem it{};
+            it.dst_name = dst_name;
+            it.rows = rows; it.cols = cols;
+            it.src_code = code; it.dst_code = code;
+            it.dst_bytes = data.size();
+            it.dst_off = sec1_cursor;
+            sec1_cursor = align64(sec1_cursor + it.dst_bytes);
+            it.synth = std::move(data);
+            titems.push_back(std::move(it));
+        };
+        auto plan_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
+            if (!r || r->code != MC_F32 || r->bytes < 36) { err = "bad hc_mix for " + dst_name; return false; }
+            std::vector<uint8_t> buf(12);
+            const float* m = reinterpret_cast<const float*>(map + r->off);
+            float d3[3] = {m[0], m[4], m[8]};
+            memcpy(buf.data(), d3, 12);
+            plan_synth(dst_name, MC_F32, 1, 3, std::move(buf));
+            return true;
+        };
+
+        // Global trunk tensors
+        if (!plan_raw("tok_embeddings.weight", find_raw("token_embd.weight"), false)) return false;
+        if (!plan_raw("output.weight", find_raw("output.weight"), true)) return false;
+        if (!plan_raw("norm.weight", find_raw("output_norm.weight"), false)) return false;
+        if (!plan_raw("wide_residual_readout.read_logit", find_raw("hc_head_read.weight"), false)) return false;
+
+        struct MoeLayerRaw {
+            int lid;
+            const RawT* eu;
+            const RawT* ed;
+        };
+        std::vector<MoeLayerRaw> moe_raws;
+        lids.clear();
+        moe_slot.clear();
+        for (int b = 0; b < n_blocks; ++b) {
+            const std::string bp = "blk." + std::to_string(b) + ".";
+            const std::string lp = "layers." + std::to_string(b) + ".";
+            lids.push_back(b);
+
+            if (const RawT* an = find_raw(bp + "attn_norm.weight")) {
+                if (!plan_raw(lp + "attention_norm.weight", an, false)) return false;
+                if (!plan_raw(lp + "attention_connection.reader.read_logit", find_raw(bp + "hc_attn_read.weight"), false)) return false;
+                if (!plan_raw(lp + "attention_connection.writer.write_logit", find_raw(bp + "hc_attn_write.weight"), false)) return false;
+                if (!plan_hc_mix_diag(lp + "attention_connection.writer.discount.retention_logit", find_raw(bp + "hc_attn_mix.weight"))) return false;
+
+                if (const RawT* sa = find_raw(bp + "ssm_a.weight")) {
+                    if (sa->code != MC_F32 || sa->bytes != 24 * 4) { err = "bad ssm_a in " + bp; return false; }
+                    std::vector<uint8_t> alog_buf(24 * 4);
+                    const float* saf = reinterpret_cast<const float*>(map + sa->off);
+                    float* alf = reinterpret_cast<float*>(alog_buf.data());
+                    for (int h = 0; h < 24; ++h) alf[h] = (saf[h] < 0.0f) ? std::log(-saf[h]) : saf[h];
+                    plan_synth(lp + "attention.decay.A_log", MC_F32, 1, 24, std::move(alog_buf));
+                    if (!plan_raw(lp + "attention.decay.dt_bias", find_raw(bp + "ssm_dt.bias"), false)) return false;
+                    if (!plan_raw(lp + "attention.o_norm.weight", find_raw(bp + "ssm_norm.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.wo.weight", find_raw(bp + "attn_output.weight"), true)) return false;
+
+                    // Permute ssm_conv1d [16896, 4] F32: Q untouched, K [3,24,128]->[24,3,128], V [3,24,64]->[24,3,64]
+                    const RawT* cv = find_raw(bp + "ssm_conv1d.weight");
+                    if (!cv || cv->code != MC_F32 || cv->bytes != 16896ull * 4 * 4) { err = "bad ssm_conv1d in " + bp; return false; }
+                    std::vector<uint8_t> cv_buf(cv->bytes);
+                    const uint8_t* cvs = map + cv->off;
+                    constexpr size_t cv_rb = 16;
+                    memcpy(cv_buf.data(), cvs, 3072 * cv_rb);
+                    for (int h = 0; h < 24; ++h) {
+                        for (int hh = 0; hh < 3; ++hh) {
+                            memcpy(cv_buf.data() + (3072 + (h * 3 + hh) * 128) * cv_rb,
+                                   cvs + (3072 + (hh * 24 + h) * 128) * cv_rb, 128 * cv_rb);
+                            memcpy(cv_buf.data() + (12288 + (h * 3 + hh) * 64) * cv_rb,
+                                   cvs + (12288 + (hh * 24 + h) * 64) * cv_rb, 64 * cv_rb);
+                        }
+                    }
+                    plan_synth(lp + "attention.w_conv1d.weight", MC_F32, 16896, 4, std::move(cv_buf));
+                    if (!plan_raw(lp + "attention.wq.weight", find_raw(bp + "attn_q.weight"), true)) return false;
+                    if (!plan_raw(lp + "attention.wk.weight", find_raw(bp + "attn_k.weight"), true, true, 24, 3, 128)) return false;
+                    if (!plan_raw(lp + "attention.wv.weight", find_raw(bp + "attn_v.weight"), true, true, 24, 3, 64)) return false;
+                    if (!plan_raw(lp + "attention.wgate.weight", find_raw(bp + "attn_gate.weight"), true)) return false;
+                    if (!plan_raw(lp + "attention.wdecay.weight", find_raw(bp + "ssm_alpha.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.wbeta.weight", find_raw(bp + "ssm_beta.weight"), false, true, 24, 3, 1)) return false;
+                } else {
+                    if (!plan_raw(lp + "attention.wq.weight", find_raw(bp + "attn_q.weight"), true)) return false;
+                    if (!plan_raw(lp + "attention.wk.weight", find_raw(bp + "attn_k.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.wv.weight", find_raw(bp + "attn_v.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.wo.weight", find_raw(bp + "attn_output.weight"), true)) return false;
+                    if (!plan_raw(lp + "attention.indexer.q_input_norm.weight", find_raw(bp + "indexer.q_norm.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.q_input_norm.bias", find_raw(bp + "indexer.q_norm.bias"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.wq_b.weight", find_raw(bp + "indexer.attn_q_b.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.wk.weight", find_raw(bp + "indexer.attn_k.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.k_norm.weight", find_raw(bp + "indexer.k_norm.weight"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.k_norm.bias", find_raw(bp + "indexer.k_norm.bias"), false)) return false;
+                    if (!plan_raw(lp + "attention.indexer.weights_proj.weight", find_raw(bp + "indexer.proj.weight"), false)) return false;
+                }
+            }
+
+            if (const RawT* fn = find_raw(bp + "ffn_norm.weight")) {
+                if (!plan_raw(lp + "ffn_norm.weight", fn, false)) return false;
+                if (!plan_raw(lp + "ffn_connection.reader.read_logit", find_raw(bp + "hc_ffn_read.weight"), false)) return false;
+                if (!plan_raw(lp + "ffn_connection.writer.write_logit", find_raw(bp + "hc_ffn_write.weight"), false)) return false;
+                if (!plan_hc_mix_diag(lp + "ffn_connection.writer.discount.retention_logit", find_raw(bp + "hc_ffn_mix.weight"))) return false;
+
+                if (const RawT* du = find_raw(bp + "ffn_up.weight")) {
+                    if (!plan_raw(lp + "ffn.ffn.w1.weight", du, true)) return false;
+                    if (!plan_raw(lp + "ffn.ffn.w2.weight", find_raw(bp + "ffn_down.weight"), true)) return false;
+                } else if (const RawT* eu = find_raw(bp + "ffn_up_exps.weight")) {
+                    const RawT* ed = find_raw(bp + "ffn_down_exps.weight");
+                    if (!ed) { err = "missing ffn_down_exps in " + bp; return false; }
+                    moe_slot[b] = int(moe_raws.size());
+                    moe_raws.push_back({b, eu, ed});
+                    if (!plan_raw(lp + "shortcut_moe_reader.read_logit", find_raw(bp + "hc_moe_read.weight"), false)) return false;
+                    if (!plan_raw(lp + "shortcut_moe_pre_norm.weight", find_raw(bp + "ffn_pre_exp_norm.weight"), false)) return false;
+                    if (!plan_raw(lp + "gate.weight", find_raw(bp + "ffn_gate_inp.weight"), false)) return false;
+                    if (!plan_raw(lp + "router_biases", find_raw(bp + "exp_probs_b.bias"), false)) return false;
+                    if (!plan_raw(lp + "routed_expert_down_proj.weight", find_raw(bp + "ffn_latent_down.weight"), true)) return false;
+                    if (!plan_raw(lp + "routed_expert_up_proj.weight", find_raw(bp + "ffn_latent_up.weight"), true)) return false;
+                    if (const RawT* rn = find_raw(bp + "ffn_routed_norm.weight")) {
+                        if (!plan_raw(lp + "routed_expert_norm.weight", rn, false)) return false;
+                    }
+                    if (!plan_raw(lp + "shared_experts.w1.weight", find_raw(bp + "ffn_up_shexp.weight"), true)) return false;
+                    if (!plan_raw(lp + "shared_experts.w2.weight", find_raw(bp + "ffn_down_shexp.weight"), true)) return false;
+                }
+            }
+        }
+
+        // Allocate sec1 MTLBuffer and populate trunk (CPU copy/permute + batched GPU lossless repack!)
+        sec1 = nb(size_t(sec1_cursor));
+        if (!sec1) { err = "failed to allocate GGUF trunk buffer (" + std::to_string(sec1_cursor >> 20) + " MiB)"; return false; }
+        uint8_t* sec1_ptr = (uint8_t*)[sec1 contents];
+
+        struct RepackJob {
+            id<MTLBuffer> src_buf;
+            uint64_t src_off;
+            id<MTLBuffer> dst_buf;
+            uint64_t dst_off;
+            uint32_t nsb;
+            uint32_t src_code;
+        };
+        std::vector<RepackJob> trunk_rp_jobs;
+        uint64_t rp_stage_bytes = 0;
+        for (const auto& it : titems) {
+            if (it.dst_code != it.src_code) rp_stage_bytes = align64(rp_stage_bytes + it.src_bytes);
+        }
+        id<MTLBuffer> rp_stage = rp_stage_bytes ? [dev newBufferWithLength:size_t(rp_stage_bytes) options:MTLResourceStorageModeShared] : nil;
+        uint8_t* stage_ptr = rp_stage ? (uint8_t*)[rp_stage contents] : nullptr;
+        uint64_t stage_cur = 0;
+
+        all_trunk_fast = true;
+        uint32_t n_trunk_repacked = 0;
+        for (const auto& it : titems) {
+            Tensor x{};
+            x.off = it.dst_off; x.rows = it.rows; x.cols = it.cols; x.code = it.dst_code;
+            x.fwht = false; x.ok = true;
+            tens[it.dst_name] = x;
+            if (!is_gguf_fast_code(x.code)) all_trunk_fast = false;
+
+            if (!it.synth.empty()) {
+                memcpy(sec1_ptr + it.dst_off, it.synth.data(), it.synth.size());
+                continue;
+            }
+            const bool need_rp = (it.dst_code != it.src_code);
+            uint8_t* copy_dst = need_rp ? (stage_ptr + stage_cur) : (sec1_ptr + it.dst_off);
+            const uint8_t* src = map + it.src_off;
+            if (it.perm_hh) {
+                const size_t rb = size_t(metal_matrix_bytes(it.src_code, 1, it.cols));
+                for (int h = 0; h < it.perm_H; ++h) {
+                    for (int hh = 0; hh < it.perm_nhh; ++hh) {
+                        const size_t sr0 = size_t(hh * it.perm_H + h) * size_t(it.perm_D);
+                        const size_t dr0 = size_t(h * it.perm_nhh + hh) * size_t(it.perm_D);
+                        memcpy(copy_dst + dr0 * rb, src + sr0 * rb, size_t(it.perm_D) * rb);
+                    }
+                }
+            } else {
+                memcpy(copy_dst, src, size_t(it.src_bytes));
+            }
+            if (need_rp) {
+                trunk_rp_jobs.push_back({rp_stage, stage_cur, sec1, it.dst_off,
+                                         uint32_t((uint64_t(it.rows) * uint64_t(it.cols)) >> 8), it.src_code});
+                stage_cur = align64(stage_cur + it.src_bytes);
+                ++n_trunk_repacked;
+            }
+        }
+        if (!trunk_rp_jobs.empty()) {
+            struct RepackIqPH { uint32_t nsb, src_code, pad0, pad1; };
+            run_cb([&]() {
+                PSO_SET("nc_repack_iq");
+                [E setBuffer:E8F offset:0 atIndex:2];
+                for (const auto& j : trunk_rp_jobs) {
+                    RepackIqPH rp{j.nsb, j.src_code, 0u, 0u};
+                    [E setBuffer:j.src_buf offset:j.src_off atIndex:0];
+                    [E setBuffer:j.dst_buf offset:j.dst_off atIndex:1];
+                    [E setBytes:&rp length:sizeof(rp) atIndex:3];
+                    [E dispatchThreads:MTLSizeMake(j.nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            });
+        }
+        rp_stage = nil;
+
+        // Build MoE expert directory & chunks (with automatic UMA-headroom lossless GPU repacking!)
+        const uint64_t page = uint64_t(getpagesize());
+        const uint64_t dev_max = uint64_t([dev maxBufferLength]);
+        const uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
+        auto align_up_page = [&](uint64_t v) -> uint64_t { return ((v + page - 1) / page) * page; };
+        const uint64_t map_aligned_end = align_up_page(map_len);
+
+        struct ExpTensorPlan {
+            int slot;
+            bool is_w1;
+            const RawT* raw;
+            uint32_t dst_code;
+            uint64_t per_exp_raw;
+            uint64_t per_exp_dst;
+            uint64_t dst_total;
+            int prio;
+            bool do_repack;
+            int chunk_id;
+            uint64_t chunk_off;
+        };
+        std::vector<ExpTensorPlan> eplans;
+        eplans.reserve(moe_raws.size() * 2);
+        uint64_t tot_raw_exp = 0, tot_rp_exp = 0;
+        for (size_t s = 0; s < moe_raws.size(); ++s) {
+            for (int w = 0; w < 2; ++w) {
+                const RawT* r = (w == 0) ? moe_raws[s].eu : moe_raws[s].ed;
+                const uint64_t rows = (w == 0) ? 4096ull : 768ull;
+                const uint64_t cols = (w == 0) ? 768ull : 4096ull;
+                const uint32_t rpc = repack_target_code(r->code);
+                const uint64_t pe_raw = metal_matrix_bytes(r->code, rows, cols);
+                const uint64_t pe_rp = rpc ? metal_matrix_bytes(rpc, rows, cols) : pe_raw;
+                ExpTensorPlan ep{};
+                ep.slot = int(s); ep.is_w1 = (w == 0); ep.raw = r;
+                ep.dst_code = r->code;
+                ep.per_exp_raw = pe_raw; ep.per_exp_dst = pe_raw;
+                ep.dst_total = pe_raw * uint64_t(n_experts);
+                ep.prio = repack_priority(r->code);
+                ep.do_repack = false; ep.chunk_id = -1; ep.chunk_off = 0;
+                tot_raw_exp += pe_raw * uint64_t(n_experts);
+                tot_rp_exp += pe_rp * uint64_t(n_experts);
+                eplans.push_back(ep);
+            }
+        }
+
+        // Decide which expert tensors to repack within UMA working-set budget
+        // Note: repacked tensors drop their raw file mmap pages via MADV_DONTNEED, so net RSS is sum(dst_total) + sec1 + scratch (~6 GiB)
+        const uint64_t reserve_bytes = sec1_cursor + (8ull << 30);
+        const uint64_t exp_budget = (ws > reserve_bytes) ? (ws - reserve_bytes) : 0ull;
+        if (repack_env >= 2) {
+            std::vector<size_t> order(eplans.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return eplans[a].prio > eplans[b].prio; });
+            uint64_t cur_exp_rss = tot_raw_exp;
+            for (size_t idx : order) {
+                auto& ep = eplans[idx];
+                const uint32_t rpc = repack_target_code(ep.raw->code);
+                if (!rpc) continue;
+                const uint64_t rows = ep.is_w1 ? 4096ull : 768ull;
+                const uint64_t cols = ep.is_w1 ? 768ull : 4096ull;
+                const uint64_t pe_rp = metal_matrix_bytes(rpc, rows, cols);
+                const uint64_t rp_tot = pe_rp * uint64_t(n_experts);
+                const uint64_t raw_tot = ep.per_exp_raw * uint64_t(n_experts);
+                const uint64_t new_rss = cur_exp_rss - raw_tot + rp_tot;
+                if (repack_env >= 3 || new_rss <= exp_budget) {
+                    ep.do_repack = true;
+                    ep.dst_code = rpc;
+                    ep.per_exp_dst = pe_rp;
+                    ep.dst_total = rp_tot;
+                    cur_exp_rss = new_rss;
+                }
+            }
+        }
+
+        sec4_chunks.clear();
+        const uint64_t rp_chunk_cap = (std::min<uint64_t>(dev_max, 8ull << 30) / page) * page;
+        const uint64_t raw_chunk_cap = (std::min<uint64_t>(dev_max, 16ull << 30) / page) * page;
+
+        // 1) Allocate & GPU-repack repacked expert tensors in <=8 GiB chunks
+        struct RpChunkBuild {
+            std::vector<size_t> plan_idxs;
+            uint64_t total_bytes = 0;
+        };
+        std::vector<RpChunkBuild> rp_chunks;
+        for (size_t i = 0; i < eplans.size(); ++i) {
+            if (!eplans[i].do_repack) continue;
+            const uint64_t need_b = align64(eplans[i].dst_total);
+            if (rp_chunks.empty() || rp_chunks.back().total_bytes + need_b > rp_chunk_cap) {
+                rp_chunks.push_back({});
+            }
+            eplans[i].chunk_off = rp_chunks.back().total_bytes;
+            rp_chunks.back().total_bytes += need_b;
+            rp_chunks.back().plan_idxs.push_back(i);
+        }
+        uint64_t repacked_exp_bytes = 0;
+        size_t n_exp_tensors_repacked = 0;
+        struct RepackIqPH { uint32_t nsb, src_code, pad0, pad1; };
+        for (const auto& rc : rp_chunks) {
+            id<MTLBuffer> dst_buf = nb(size_t(rc.total_bytes));
+            if (!dst_buf) { err = "failed to allocate repacked expert chunk"; return false; }
+            const int cid = int(sec4_chunks.size());
+            sec4_chunks.push_back(dst_buf);
+            // GPU-repack each tensor in this chunk from zero-copy mmap, then MADV_DONTNEED raw mmap pages
+            for (size_t pi : rc.plan_idxs) {
+                auto& ep = eplans[pi];
+                ep.chunk_id = cid;
+                const uint64_t p_beg = (ep.raw->off / page) * page;
+                const uint64_t p_end = std::min(map_aligned_end, align_up_page(ep.raw->off + ep.raw->bytes));
+                const uint64_t rel = ep.raw->off - p_beg;
+                id<MTLBuffer> src_wrap = [dev newBufferWithBytesNoCopy:map + p_beg length:size_t(p_end - p_beg)
+                                                               options:MTLResourceStorageModeShared deallocator:nil];
+                if (!src_wrap) { err = "newBufferWithBytesNoCopy failed during GGUF expert repack"; return false; }
+                const uint32_t nsb = uint32_t((uint64_t(n_experts) * 4096ull * 768ull) >> 8);
+                RepackIqPH rp{nsb, ep.raw->code, 0u, 0u};
+                run_cb([&]() {
+                    PSO_SET("nc_repack_iq");
+                    [E setBuffer:src_wrap offset:rel atIndex:0];
+                    [E setBuffer:dst_buf offset:ep.chunk_off atIndex:1];
+                    [E setBuffer:E8F offset:0 atIndex:2];
+                    [E setBytes:&rp length:sizeof(rp) atIndex:3];
+                    [E dispatchThreads:MTLSizeMake(nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                src_wrap = nil;
+                madvise(map + p_beg, size_t(p_end - p_beg), MADV_DONTNEED);
+                repacked_exp_bytes += ep.dst_total;
+                ++n_exp_tensors_repacked;
+            }
+        }
+
+        // 2) Zero-copy mmap any remaining non-repacked expert tensors into page-aligned chunks
+        std::vector<size_t> raw_idxs;
+        for (size_t i = 0; i < eplans.size(); ++i) if (!eplans[i].do_repack) raw_idxs.push_back(i);
+        std::sort(raw_idxs.begin(), raw_idxs.end(), [&](size_t a, size_t b) { return eplans[a].raw->off < eplans[b].raw->off; });
+        size_t rpos = 0;
+        while (rpos < raw_idxs.size()) {
+            const uint64_t c_start = (eplans[raw_idxs[rpos]].raw->off / page) * page;
+            uint64_t c_end = std::min(map_aligned_end, align_up_page(eplans[raw_idxs[rpos]].raw->off + eplans[raw_idxs[rpos]].raw->bytes));
+            const int cid = int(sec4_chunks.size());
+            size_t r0 = rpos++;
+            while (rpos < raw_idxs.size()) {
+                const RawT* r = eplans[raw_idxs[rpos]].raw;
+                const uint64_t need_end = std::min(map_aligned_end, align_up_page(r->off + r->bytes));
+                const uint64_t cand_end = std::max(c_end, need_end);
+                if (cand_end - c_start > raw_chunk_cap) break;
+                c_end = cand_end;
+                ++rpos;
+            }
+            id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:map + c_start length:size_t(c_end - c_start)
+                                                      options:MTLResourceStorageModeShared deallocator:nil];
+            if (!buf) { err = "newBufferWithBytesNoCopy failed for GGUF raw expert chunk"; return false; }
+            sec4_chunks.push_back(buf);
+            if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:buf]; }
+            for (size_t k = r0; k < rpos; ++k) {
+                auto& ep = eplans[raw_idxs[k]];
+                ep.chunk_id = cid;
+                ep.chunk_off = ep.raw->off - c_start;
+            }
+        }
+
+        // Populate GPU expert directory (sec3)
+        const size_t total_exps = moe_raws.size() * size_t(n_experts);
+        sec3 = nb(total_exps * sizeof(ExpertGpuDesc));
+        if (!sec3) { err = "failed to allocate GGUF expert directory"; return false; }
+        ExpertGpuDesc* edst = (ExpertGpuDesc*)[sec3 contents];
+        memset(edst, 0, total_exps * sizeof(ExpertGpuDesc));
+        moe_w1_code.assign(moe_raws.size(), 0u);
+        moe_w2_code.assign(moe_raws.size(), 0u);
+        all_exp_repacked = !eplans.empty();
+        for (const auto& ep : eplans) {
+            if (!is_rp_exp_code(ep.dst_code)) all_exp_repacked = false;
+            if (ep.is_w1) moe_w1_code[size_t(ep.slot)] = ep.dst_code;
+            else moe_w2_code[size_t(ep.slot)] = ep.dst_code;
+            const uint64_t base_addr = [sec4_chunks[size_t(ep.chunk_id)] gpuAddress] + ep.chunk_off;
+            for (int e = 0; e < n_experts; ++e) {
+                ExpertGpuDesc& d = edst[size_t(ep.slot) * size_t(n_experts) + size_t(e)];
+                if (ep.is_w1) {
+                    d.w1_addr = base_addr + uint64_t(e) * ep.per_exp_dst;
+                    d.w1_code = ep.dst_code;
+                } else {
+                    d.w2_addr = base_addr + uint64_t(e) * ep.per_exp_dst;
+                    d.w2_code = ep.dst_code;
+                }
+                d.flags = 0u;
+                d.pad = 0u;
+            }
+        }
+
+        fprintf(stderr, "[metal] GGUF loaded: %d blocks (%zu MoE x %d experts), trunk %.2f GiB (%u repacked, fast=%d), "
+                        "experts %zu/%zu repacked (%.2f GiB rp / %.2f GiB raw, all_rp=%d, ws=%.1f GiB) across %zu chunks in %.2fs\n",
+                n_blocks, moe_raws.size(), n_experts, double(sec1_cursor) / double(1ull << 30), n_trunk_repacked,
+                all_trunk_fast ? 1 : 0, n_exp_tensors_repacked, eplans.size(),
+                double(repacked_exp_bytes) / double(1ull << 30), double(tot_raw_exp) / double(1ull << 30),
+                all_exp_repacked ? 1 : 0, double(ws) / double(1ull << 30), sec4_chunks.size(), now_s() - t0);
+
+        if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
+        if (!alloc_scratch(err)) return false;
+        alloc_fast();
+        if (resset) {
+            [resset commit];
+            [resset requestResidency];
+            [q addResidencySet:resset];
+        }
+        return true;
+    }
+
     bool load(const std::string& path, const std::string& metallib, uint32_t ctx, std::string& err) {
         maxctx = ctx;
         @autoreleasepool {
@@ -138,8 +900,6 @@ struct Engine {
             lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]] error:&ne];
             if (!lib) { err = std::string("metallib: ") + (ne ? [[ne localizedDescription] UTF8String] : "?"); return false; }
         }
-        if (!reader.open(path, err, /*metadata_only=*/true)) return false;
-        const auto& h = reader.header();
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) { err = "cannot open pack"; return false; }
         struct stat st {};
@@ -149,6 +909,11 @@ struct Engine {
         ::close(fd);
         if (p == MAP_FAILED) { err = "mmap failed"; return false; }
         map = (uint8_t*)p;
+        if (map_len >= 32 && memcmp(map, "GGUF", 4) == 0) {
+            return load_gguf(err);
+        }
+        if (!reader.open(path, err, /*metadata_only=*/true)) return false;
+        const auto& h = reader.header();
         auto wrap = [&](int sid, id<MTLBuffer> __strong& out) -> bool {
             const auto& s = h.sections[sid];
             if (s.byte_length == 0) return true;
@@ -159,15 +924,57 @@ struct Engine {
         };
         if (!wrap(1, sec1)) return false;
         if (!wrap(2, sec2)) return false;
-        // residency (create early so build_chunked_sec4 and nb() register all allocations)
-        if (@available(macOS 15.0, *)) {
-            MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-            rd.initialCapacity = 256;
-            NSError* e2 = nil;
-            resset = [dev newResidencySetWithDescriptor:rd error:&e2];
-            if (resset) {
-                [resset addAllocation:sec1];
-                if (sec2) [resset addAllocation:sec2];
+        // Respect macOS recommendedMaxWorkingSetSize (#10564): on 48 GB Macs (~36 GiB working set),
+        // default TMAX=4096 scratch (~3.6 GiB) + large ctx KV + residency-set pinning exceeds the working set
+        // and triggers kIOGPUCommandBufferCallbackErrorOutOfMemory. Step down TMAX / maxctx gracefully first.
+        {
+            const uint64_t ws = effective_ws_bytes();
+            const uint64_t pack_bytes = uint64_t(h.sections[1].byte_length) + uint64_t(h.sections[2].byte_length) + uint64_t(h.sections[4].byte_length);
+            const bool tmax_env = getenv("NC_TMAX") != nullptr;
+            uint64_t need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+            if (ws > 0 && !tmax_env && need > (ws * 90ull) / 100ull) {
+                const uint32_t old_t = TMAX;
+                const uint32_t steps[] = {1024u, 512u, 256u};
+                for (uint32_t cand : steps) {
+                    if (cand >= TMAX) continue;
+                    TMAX = cand;
+                    need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+                    if (need <= (ws * 90ull) / 100ull) break;
+                }
+                if (TMAX < old_t) {
+                    fprintf(stderr, "[metal] working set %.2f GiB (model %.2f GiB): stepping down prefill chunk TMAX %u -> %u to fit memory\n",
+                            double(ws) / double(1ull << 30), double(pack_bytes) / double(1ull << 30), old_t, TMAX);
+                }
+            }
+            if (ws > 0 && need > (ws * 96ull) / 100ull && maxctx > 8192u) {
+                const uint32_t old_ctx = maxctx;
+                while (maxctx > 8192u && need > (ws * 96ull) / 100ull) {
+                    maxctx = std::max<uint32_t>(8192u, maxctx / 2u);
+                    need = pack_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+                }
+                if (maxctx < old_ctx) {
+                    fprintf(stderr, "[metal] working set %.2f GiB: stepping down context %u -> %u to avoid Metal OOM\n",
+                            double(ws) / double(1ull << 30), old_ctx, maxctx);
+                }
+            }
+            est_base_bytes = need;
+            tight_ws = (ws > 0 && need > (ws * 90ull) / 100ull);
+            if (tight_ws) {
+                fprintf(stderr, "[metal] tight working set (est %.2f GiB vs %.2f GiB recommended): skipping eager residency-set pinning\n",
+                        double(need) / double(1ull << 30), double(ws) / double(1ull << 30));
+            }
+        }
+        // residency (create early so build_chunked_sec4 and nb() register all allocations; skipped when tight_ws so macOS can page shared buffers cleanly)
+        if (!tight_ws) {
+            if (@available(macOS 15.0, *)) {
+                MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+                rd.initialCapacity = 256;
+                NSError* e2 = nil;
+                resset = [dev newResidencySetWithDescriptor:rd error:&e2];
+                if (resset) {
+                    [resset addAllocation:sec1];
+                    if (sec2) [resset addAllocation:sec2];
+                }
             }
         }
         if (!build_chunked_sec4(map, h, reader.experts(), sec3, sec4_chunks, "main", err)) return false;
@@ -187,6 +994,7 @@ struct Engine {
         }
         if (!tens.count("sq.e8p_tables")) { err = "pack has no sq.e8p_tables"; return false; }
         e8p_off = tens["sq.e8p_tables"].off;
+        init_ones768();
         const auto& m = reader.manifest_json();
         (void)m;
         // block lids from manifest
@@ -194,6 +1002,7 @@ struct Engine {
                 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 69, 70, 71};
         const int ml[28] = {5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66};
         for (int i = 0; i < 28; ++i) moe_slot[ml[i]] = i;
+        if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
         alloc_fast();
         if (resset) {
@@ -330,7 +1139,7 @@ struct Engine {
         IDS = nb(T * 4); LOGITS = nb(size_t(8) * 262144 * 4); PV = nb(512 * 4); PI = nb(512 * 4); OUTTOK = nb(64);
         for (int lid : lids) {
             const std::string pf = attn_pf(lid);
-            if (tens.count(pf + "w_gdp_in.weight")) {
+            if (tens.count(pf + "w_gdp_in.weight") || tens.count(pf + "wgate.weight")) {
                 gdp_idx[lid] = int(gdp_idx.size());
             } else if (tens.count(pf + "wq.weight")) {
                 kc[lid] = nb(size_t(maxctx) * 256 * 2);
@@ -349,6 +1158,8 @@ struct Engine {
     }
 
     void reset() {
+        tok_slot = 0;
+        chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
     }
@@ -469,12 +1280,12 @@ struct Engine {
     id<MTLBuffer> XHH = nil, WHH = nil;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
 
-    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M, bool acc) {
+    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
         if (!XHH) {
             XHH = nb(size_t(TMAX) * 12288 * 2);
             WHH = nb(size_t(58) * 1000 * 1000 * 2);
         }
-        GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
+        GemvP p{w.rows, w.cols, ldx, ldy, M, 0u, w.code, 0};
         PSO_SET("nc_f2h");
         [E setBuffer:x offset:0 atIndex:0];
         [E setBuffer:XHH offset:0 atIndex:1];
@@ -484,7 +1295,7 @@ struct Engine {
         [E setBuffer:sec1 offset:w.off atIndex:0];
         [E setBuffer:WHH offset:0 atIndex:1];
         [E setBytes:&p length:sizeof(p) atIndex:2];
-        [E setBuffer:sec1 offset:e8p_off atIndex:3];
+        [E setBuffer:E8F offset:0 atIndex:3];
         [E dispatchThreads:MTLSizeMake(size_t(w.rows) * (w.cols / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [E endEncoding];
         const uint64_t key = (uint64_t(M) << 40) ^ (uint64_t(w.rows) << 20) ^ uint64_t(w.cols) ^ (acc ? (1ull << 62) : 0ull);
@@ -498,11 +1309,11 @@ struct Engine {
                                                                        dataType:MPSDataTypeFloat16];
         MPSMatrixDescriptor* db = [MPSMatrixDescriptor matrixDescriptorWithRows:w.rows columns:w.cols rowBytes:size_t(w.cols) * 2
                                                                        dataType:MPSDataTypeFloat16];
-        MPSMatrixDescriptor* dc = [MPSMatrixDescriptor matrixDescriptorWithRows:M columns:w.rows rowBytes:size_t(w.rows) * 4
+        MPSMatrixDescriptor* dc = [MPSMatrixDescriptor matrixDescriptorWithRows:M columns:w.rows rowBytes:size_t(ldy) * 4
                                                                        dataType:MPSDataTypeFloat32];
         MPSMatrix* mA = [[MPSMatrix alloc] initWithBuffer:XHH descriptor:da];
         MPSMatrix* mB = [[MPSMatrix alloc] initWithBuffer:WHH descriptor:db];
-        MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
+        MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y offset:yoff descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
     }
@@ -515,7 +1326,7 @@ struct Engine {
         [E setBuffer:sec1 offset:w.off atIndex:0];
         [E setBuffer:WHF offset:0 atIndex:1];
         [E setBytes:&p length:sizeof(p) atIndex:2];
-        [E setBuffer:sec1 offset:e8p_off atIndex:3];
+        [E setBuffer:E8F offset:0 atIndex:3];
         [E dispatchThreads:MTLSizeMake(size_t(w.rows) * (w.cols / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [E endEncoding];
         const uint64_t key = (1ull << 63) ^ (uint64_t(M) << 40) ^ (uint64_t(w.rows) << 20) ^ uint64_t(w.cols);
@@ -542,7 +1353,7 @@ struct Engine {
             mps_gemm_f32(w, x, ldx, y, M);
             return;
         }
-        if (use_dense_mpp && use_mpp && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
+        if (use_dense_mpp && use_mpp && !is_gguf && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
             const uint32_t bm = (M >= 64) ? 64u : 32u;
             PSO_SET(bm == 64u ? "nc_dense_gemm_mpp_64" : "nc_dense_gemm_mpp_32");
             [E setBuffer:sec1 offset:w.off atIndex:0];
@@ -550,34 +1361,48 @@ struct Engine {
             [E setBuffer:y offset:yoff atIndex:2];
             GemvP gp{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
             [E setBytes:&gp length:sizeof(gp) atIndex:3];
-            [E setBuffer:sec1 offset:e8p_off atIndex:4];
+            [E setBuffer:E8F offset:0 atIndex:4];
             [E dispatchThreadgroups:MTLSizeMake((w.rows + rb_mpp - 1) / rb_mpp, (M + bm - 1) / bm, 1)
                  threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2, 1, 1)];
             return;
         }
-        if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
-            (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
-            mps_gemm(w, x, ldx, y, M, acc);
+        if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && (yoff & 255u) == 0u && w.code != 0 &&
+            w.rows >= 64u && (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
+            mps_gemm(w, x, ldx, y, yoff, ldy, M, acc);
             return;
         }
         if (!exact && M >= gemm_min_m && w.code != 0) {
             const bool big = force_bm ? (force_bm == 64) : (M >= 64);
+            if ((w.code == MC_F32 || w.code == MC_BF16) && big) {
+                PSO_SET("nc_gemm_f32_64");
+                [E setBuffer:sec1 offset:w.off atIndex:0];
+                [E setBuffer:x offset:xoff atIndex:1];
+                [E setBuffer:y offset:yoff atIndex:2];
+                GemvP gp{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
+                [E setBytes:&gp length:sizeof(gp) atIndex:3];
+                [E dispatchThreadgroups:MTLSizeMake((w.rows + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             PSO_SET(big ? "nc_gemm_64" : "nc_gemm_32");
             [E setBuffer:sec1 offset:w.off atIndex:0];
             [E setBuffer:x offset:xoff atIndex:1];
             [E setBuffer:y offset:yoff atIndex:2];
             GemvP gp{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
             [E setBytes:&gp length:sizeof(gp) atIndex:3];
-            [E setBuffer:sec1 offset:e8p_off atIndex:4];
+            [E setBuffer:E8F offset:0 atIndex:4];
             const uint32_t bm = big ? 64 : 32;
             [E dispatchThreadgroups:MTLSizeMake((w.rows + 63) / 64, (M + bm - 1) / bm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
         const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
-        if ((w.code == 4u || w.code == 8u) && nt <= 4u && (w.rows & 1u) == 0u && M == nt) {
-            const char* nm = (w.code == 4u)
-                ? ((nt == 1) ? "nc_gemv_s4_1" : (nt == 2) ? "nc_gemv_s4_2" : (nt == 3) ? "nc_gemv_s4_3" : "nc_gemv_s4_4")
-                : ((nt == 1) ? "nc_gemv_s8_1" : (nt == 2) ? "nc_gemv_s8_2" : (nt == 3) ? "nc_gemv_s8_3" : "nc_gemv_s8_4");
+        if ((w.code == 4u || w.code == 8u || w.code == MC_IQ4_XS || w.code == MC_Q8_0 || w.code == MC_RP_Q4_3S) &&
+            nt <= 4u && (w.rows & 1u) == 0u && M == nt) {
+            const char* nm = nullptr;
+            if (w.code == 4u) nm = (nt == 1) ? "nc_gemv_s4_1" : (nt == 2) ? "nc_gemv_s4_2" : (nt == 3) ? "nc_gemv_s4_3" : "nc_gemv_s4_4";
+            else if (w.code == 8u) nm = (nt == 1) ? "nc_gemv_s8_1" : (nt == 2) ? "nc_gemv_s8_2" : (nt == 3) ? "nc_gemv_s8_3" : "nc_gemv_s8_4";
+            else if (w.code == MC_IQ4_XS) nm = (nt == 1) ? "nc_gemv_iq4xs_1" : (nt == 2) ? "nc_gemv_iq4xs_2" : (nt == 3) ? "nc_gemv_iq4xs_3" : "nc_gemv_iq4xs_4";
+            else if (w.code == MC_Q8_0) nm = (nt == 1) ? "nc_gemv_q8_0_1" : (nt == 2) ? "nc_gemv_q8_0_2" : (nt == 3) ? "nc_gemv_q8_0_3" : "nc_gemv_q8_0_4";
+            else nm = (nt == 1) ? "nc_gemv_rp_q4_3s_1" : (nt == 2) ? "nc_gemv_rp_q4_3s_2" : (nt == 3) ? "nc_gemv_rp_q4_3s_3" : "nc_gemv_rp_q4_3s_4";
             PSO_SET(nm);
             [E setBuffer:sec1 offset:w.off atIndex:0];
             [E setBuffer:x offset:xoff atIndex:1];
@@ -587,7 +1412,15 @@ struct Engine {
             [E dispatchThreadgroups:MTLSizeMake((w.rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
-        const char* nm = (nt == 1) ? "nc_gemv_1" : (nt == 2) ? "nc_gemv_2" : (nt == 3) ? "nc_gemv_3" : (nt == 4) ? "nc_gemv_4" : "nc_gemv_8";
+        const char* nm = nullptr;
+        if (is_gguf) {
+            if (is_gguf_fast_code(w.code))
+                nm = (nt == 1) ? "nc_gemv_gguf_1" : (nt == 2) ? "nc_gemv_gguf_2" : (nt == 3) ? "nc_gemv_gguf_3" : (nt == 4) ? "nc_gemv_gguf_4" : "nc_gemv_gguf_8";
+            else
+                nm = (nt == 1) ? "nc_gemv_iq_1" : (nt == 2) ? "nc_gemv_iq_2" : (nt == 3) ? "nc_gemv_iq_3" : (nt == 4) ? "nc_gemv_iq_4" : "nc_gemv_iq_8";
+        } else {
+            nm = (nt == 1) ? "nc_gemv_1" : (nt == 2) ? "nc_gemv_2" : (nt == 3) ? "nc_gemv_3" : (nt == 4) ? "nc_gemv_4" : "nc_gemv_8";
+        }
         PSO_SET(nm);
         [E setBuffer:sec1 offset:w.off atIndex:0];
         [E setBuffer:x offset:xoff atIndex:1];
@@ -622,6 +1455,7 @@ struct Engine {
         [E setBuffer:out offset:outoff atIndex:3];
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:4];
+        set_u32(is_gguf ? 1u : 0u, 5);
         [E dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -633,8 +1467,16 @@ struct Engine {
         [E setBuffer:sec1 offset:T_(wl).off atIndex:2];
         [E setBuffer:sec1 offset:T_(rt).off atIndex:3];
         [E setBuffer:out offset:0 atIndex:4];
+        set_u32(is_gguf ? 1u : 0u, 5);
         const uint32_t n4 = M * 3 * 768;
         [E dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void relu2_inplace(id<MTLBuffer> buf, uint32_t n) {
+        PSO_SET("nc_relu2");
+        [E setBuffer:buf offset:0 atIndex:0];
+        [E setBuffer:buf offset:0 atIndex:1];
+        [E dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     void set_u32(uint32_t v, int idx) { [E setBytes:&v length:4 atIndex:idx]; }
@@ -648,7 +1490,7 @@ struct Engine {
             [E setBuffer:sec1 offset:te.off atIndex:0];
             [E setBuffer:IDS offset:0 atIndex:1];
             [E setBuffer:Sa offset:0 atIndex:2];
-            [E setBuffer:sec1 offset:e8p_off atIndex:3];
+            [E setBuffer:E8F offset:0 atIndex:3];
             set_u32(te.code, 4);
             set_u32(te.fwht ? 1 : 0, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
@@ -669,10 +1511,10 @@ struct Engine {
             if (has(pf + "attention_norm.weight")) {
                 if (!x_ready) {
                     wide_read_rms(a, 0, pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight", X, 0, T);
-                    fwht(X, XH, 3072, T, false);
+                    if (!is_gguf) fwht(X, XH, 3072, T, false);
                 }
                 x_ready = false;
-                if (has(pf + "attention.w_gdp_in.weight")) { if (!skip_g) encode_gdp(lid, T); }
+                if (has(pf + "attention.w_gdp_in.weight") || has(pf + "attention.wgate.weight")) { if (!skip_g) encode_gdp(lid, T); }
                 else { if (!skip_a) encode_dsa(lid, T, pos0); }
                 if (has_ffn && (fuse_wr & 1)) {
                     // attention write + the ffn read of the new stream (+ its rotation) in one pass
@@ -688,13 +1530,20 @@ struct Engine {
             if (has_ffn) {
                 if (!x_ready) {
                     wide_read_rms(cur, 0, pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", X, 0, T);
-                    fwht(X, XH, 3072, T, false);
+                    if (!is_gguf) fwht(X, XH, 3072, T, false);
                 }
                 x_ready = false;
                 if (has(pf + "ffn.ffn.w1.weight")) {
-                    gemv_t(T_(pf + "ffn.ffn.w1.weight"), X, XH, 3072, HD, 12288, T, false);
-                    fwht(HD, HDH, 12288, T, true);
-                    gemv_t(T_(pf + "ffn.ffn.w2.weight"), HDH, HDH, 12288, UPD, 3072, T, false);
+                    const Tensor& dw1 = T_(pf + "ffn.ffn.w1.weight");
+                    const Tensor& dw2 = T_(pf + "ffn.ffn.w2.weight");
+                    gemv_t(dw1, X, XH, 3072, HD, 12288, T, false);
+                    if (dw2.fwht) {
+                        fwht(HD, HDH, 12288, T, true);
+                        gemv_t(dw2, HDH, HDH, 12288, UPD, 3072, T, false);
+                    } else {
+                        relu2_inplace(HD, T * 12288u);
+                        gemv(dw2, HD, 0, 12288, UPD, 0, 3072, T, false);
+                    }
                 } else {
                     encode_moe(lid, T, a);
                 }
@@ -723,8 +1572,8 @@ struct Engine {
         }
         if (nlog == 0) return;
         wide_read_rms(a, size_t(lrow0) * 3 * 3072 * 4, "wide_residual_readout.read_logit", "norm.weight", X, 0, nlog);
-        fwht(X, XH, 3072, nlog, false);
         const Tensor& lm = T_("output.weight");
+        if (lm.fwht) fwht(X, XH, 3072, nlog, false);
         gemv(lm, lm.fwht ? XH : X, 0, 3072, LOGITS, 0, 262144, nlog, false);
         if (want_argmax) {
             PSO_SET("nc_argmax1");
@@ -745,13 +1594,23 @@ struct Engine {
 
     void encode_gdp(int lid, uint32_t T) {
         const std::string pf = attn_pf(lid);
-        gemv_t(T_(pf + "w_gdp_in.weight"), X, XH, 3072, PROJ, 18528, T, false);
+        if (has(pf + "w_gdp_in.weight")) {
+            gemv_t(T_(pf + "w_gdp_in.weight"), X, XH, 3072, PROJ, 18528, T, false);
+        } else {
+            static const char* kParts[6] = {"wq.weight", "wk.weight", "wv.weight", "wgate.weight", "wdecay.weight", "wbeta.weight"};
+            static const uint32_t kOffs[6] = {0u, 3072u, 12288u, 16896u, 18432u, 18456u};
+            for (int p = 0; p < 6; ++p) {
+                const Tensor& w = T_(pf + kParts[p]);
+                gemv(w, w.fwht ? XH : X, 0, 3072, PROJ, size_t(kOffs[p]) * 4u, 18528, T, false);
+            }
+        }
         PSO_SET("nc_gdp_conv");
         [E setBuffer:PROJ offset:0 atIndex:0];
         [E setBuffer:sec1 offset:T_(pf + "w_conv1d.weight").off atIndex:1];
         [E setBuffer:CONVALL offset:size_t(gdp_idx[lid]) * 16896 * 3 * 4 atIndex:2];
         [E setBuffer:CO offset:0 atIndex:3];
         set_u32(T, 4);
+        set_u32(is_gguf ? 1u : 0u, 5);
         [E dispatchThreads:MTLSizeMake(16896, (T + 127) / 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         PSO_SET("nc_gdp_prep");
         [E setBuffer:CO offset:0 atIndex:0];
@@ -780,8 +1639,9 @@ struct Engine {
         [E setBuffer:sec1 offset:T_(pf + "o_norm.weight").off atIndex:2];
         [E setBuffer:U offset:0 atIndex:3];
         [E dispatchThreadgroups:MTLSizeMake(T, 24, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        fwht(U, UH, 1536, T, false);
-        gemv_t(T_(pf + "wo.weight"), U, UH, 1536, UPD, 3072, T, false);
+        const Tensor& gwo = T_(pf + "wo.weight");
+        if (gwo.fwht) fwht(U, UH, 1536, T, false);
+        gemv_t(gwo, U, UH, 1536, UPD, 3072, T, false);
     }
 
     void encode_dsa(int lid, uint32_t T, uint32_t pos0) {
@@ -846,8 +1706,9 @@ struct Engine {
         [E setBuffer:ATT offset:0 atIndex:4];
         set_u32(pos0, 5);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-        fwht(ATT, ATTH, 4096, T, false);
-        gemv_t(T_(pf + "wo.weight"), ATT, ATTH, 4096, UPD, 3072, T, false);
+        const Tensor& dwo = T_(pf + "wo.weight");
+        if (dwo.fwht) fwht(ATT, ATTH, 4096, T, false);
+        gemv_t(dwo, ATT, ATTH, 4096, UPD, 3072, T, false);
     }
 
     void encode_moe(int lid, uint32_t T, id<MTLBuffer> pre) {
@@ -874,9 +1735,9 @@ struct Engine {
             if (dn.fwht) fwht(XS, XSH, 3072, T, false);
             gemv_t(dn, XS, XSH, 3072, ZIN, 768, T, false);
         }
-        fwht(ZIN, ZINH, 768, T, false);
+        if (!is_gguf) fwht(ZIN, ZINH, 768, T, false);
         auto expert_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y) {
-            PSO_SET("nc_expert_gemv");
+            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:xr offset:0 atIndex:3];
@@ -893,8 +1754,27 @@ struct Engine {
         const uint32_t avg_tok = T * 10 / 512;
         uint32_t ts = use_mpp ? 32u : (tile128 ? 64u : 32u);
         if (force_ts) ts = force_ts;
-        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y, bool half_in = false) {
-            PSO_SET(use_mpp ? (half_in ? "nc_expert_gemm_mpp_32h" : ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : ts == 16 ? "nc_expert_gemm_mpp_16" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
+        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y, bool half_in = false, bool act_out_h = false) {
+            const char* kname = nullptr;
+            if (is_gguf && use_mpp) {
+                if (all_exp_repacked) {
+                    kname = act_out_h ? "nc_expert_gemm_mpp_rp_32_acth"
+                          : half_in   ? "nc_expert_gemm_mpp_rp_32h"
+                                      : (ts == 64 ? "nc_expert_gemm_mpp_rp_64" : "nc_expert_gemm_mpp_rp_32");
+                } else {
+                    const uint32_t ecode = (stage == 1u) ? moe_w1_code[size_t(slot)] : moe_w2_code[size_t(slot)];
+                    kname = gguf_exp_mpp_k(ecode, act_out_h, half_in);
+                    if (!kname) {
+                        kname = act_out_h ? "nc_expert_gemm_mpp_iq_32_acth"
+                              : half_in   ? "nc_expert_gemm_mpp_iq_32h"
+                                          : "nc_expert_gemm_mpp_iq_32";
+                    }
+                }
+            } else {
+                kname = use_mpp ? (half_in ? "nc_expert_gemm_mpp_32h" : ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : ts == 16 ? "nc_expert_gemm_mpp_16" : "nc_expert_gemm_mpp_32")
+                                : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32");
+            }
+            PSO_SET(kname);
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:MTILES offset:0 atIndex:2];
             [E setBuffer:MMETA offset:0 atIndex:3];
@@ -904,12 +1784,14 @@ struct Engine {
             [E setBuffer:y offset:0 atIndex:7];
             ExpertP p{stage, uint32_t(slot), T * 10, 0};
             [E setBytes:&p length:sizeof(p) atIndex:8];
-            [E setBuffer:sec1 offset:e8p_off atIndex:9];
+            [E setBuffer:E8F offset:0 atIndex:9];
             const uint32_t rows = (stage == 1) ? 4096 : 768;
             const uint32_t maxtiles = std::min<uint32_t>(512, T * 10) + (T * 10 + ts - 1) / ts;
             const uint32_t rbh = use_mpp ? rb_mpp : 64u;  // row block of the tensor-op expert GEMM (must match the metallib NC_RB)
             [E dispatchThreadgroups:MTLSizeMake((rows + rbh - 1) / rbh, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbh * 2, 1, 1)];
         };
+        const bool act_half = grouped && use_mpp && ts == 32 && half_act;  // half activations into the tensor-op stage 2 (it converts to half anyway)
+        const bool fuse_gguf_acth = is_gguf && act_half;
         if (grouped) {
             const uint32_t n = T * 10;
             PSO_SET("nc_moe_clear");
@@ -935,16 +1817,27 @@ struct Engine {
             [E setBuffer:MORD offset:0 atIndex:3];
             set_u32(n, 4);
             [E dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (!skip_e) grouped_stage(1, ZIN, ZINH, HQ);
+            if (!skip_e) {
+                if (fuse_gguf_acth) grouped_stage(1, ZIN, ZINH, AQH, false, true);
+                else grouped_stage(1, ZIN, ZINH, HQ);
+            }
         } else {
             expert_stage(1, ZIN, ZINH, HQ);
         }
-        const bool act_half = grouped && use_mpp && ts == 32 && half_act;  // half activations into the tensor-op stage 2 (it converts to half anyway)
-        PSO_SET(act_half ? "nc_expert_act_h" : "nc_expert_act");
-        [E setBuffer:HQ offset:0 atIndex:0];
-        [E setBuffer:(act_half ? AQH : AQ) offset:0 atIndex:1];
-        [E setBuffer:(act_half ? AHQH : AHQ) offset:0 atIndex:2];
-        [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (!fuse_gguf_acth) {
+            if (is_gguf && act_half) {
+                PSO_SET("nc_expert_act_h_norot");
+                [E setBuffer:HQ offset:0 atIndex:0];
+                [E setBuffer:AQH offset:0 atIndex:1];
+                [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                PSO_SET(act_half ? "nc_expert_act_h" : "nc_expert_act");
+                [E setBuffer:HQ offset:0 atIndex:0];
+                [E setBuffer:(act_half ? AQH : AQ) offset:0 atIndex:1];
+                [E setBuffer:(act_half ? AHQH : AHQ) offset:0 atIndex:2];
+                [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
         if (grouped) { if (!skip_e) { if (act_half) grouped_stage(2, AQH, AHQH, YQ, true); else grouped_stage(2, AQ, AHQ, YQ); } }
         else expert_stage(2, AQ, AHQ, YQ);
         PSO_SET("nc_moe_combine");
@@ -953,39 +1846,43 @@ struct Engine {
         [E setBuffer:ZN offset:0 atIndex:2];
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:3];
+        if (has(pf + "routed_expert_norm.weight")) [E setBuffer:sec1 offset:T_(pf + "routed_expert_norm.weight").off atIndex:4];
+        else [E setBuffer:ONES768 offset:0 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
-        if (has(pf + "routed_expert_norm.weight")) {
-            fprintf(stderr, "routed_expert_norm present: not supported by this build\n");
-            exit(4);
-        }
         {
             const Tensor& up = T_(pf + "routed_expert_up_proj.weight");
             if (up.fwht) fwht(ZN, ZNH, 768, T, false);
             gemv_t(up, ZN, ZNH, 768, UPD, 3072, T, false);
         }
         // shared expert on the post-mixer (X / XH hold ffn_norm output)
-        gemv_t(T_(pf + "shared_experts.w1.weight"), X, XH, 3072, SH, 4096, T, false);
-        fwht(SH, SHH, 4096, T, true);
-        gemv_t(T_(pf + "shared_experts.w2.weight"), SHH, SHH, 4096, UPD, 3072, T, true);
+        const Tensor& sw1 = T_(pf + "shared_experts.w1.weight");
+        const Tensor& sw2 = T_(pf + "shared_experts.w2.weight");
+        gemv_t(sw1, X, XH, 3072, SH, 4096, T, false);
+        if (sw2.fwht) {
+            fwht(SH, SHH, 4096, T, true);
+            gemv_t(sw2, SHH, SHH, 4096, UPD, 3072, T, true);
+        } else {
+            relu2_inplace(SH, T * 4096u);
+            gemv(sw2, SH, 0, 4096, UPD, 0, 3072, T, true);
+        }
     }
 
     // ================= fused decode / small-batch path (T <= fuse_max_t) =================
     uint32_t fuse_max_t = 8;
     id<MTLBuffer> QKV = nil, MOEF = nil, QIW = nil, PACC = nil, PML = nil, SMGRP = nil, SMMETA = nil;
 
-    // E8P decode tables for the decode kernels: [256][8] float magnitudes, then [256][8] uint sign masks (bit 31 where the sign bit is set)
+    // E8P + DeviceIqTables buffer (2048 B E8P at +0, 33952 B DeviceIqTables at +2048)
     id<MTLBuffer> E8F = nil;
     void build_e8f() {
-        E8F = nb(4096);
-        memcpy([E8F contents], (const uint8_t*)[sec1 contents] + e8p_off, 2048);
+        if (!is_gguf) init_e8f_and_iq_tables((const uint8_t*)[sec1 contents] + e8p_off);
     }
 
     struct FastLayer {
         int lid = 0, gdp_i = -1, mslot = -1;
-        bool has_mix = false, is_gdp = false, has_ffn = false, is_dense_ffn = false;
+        bool has_mix = false, is_gdp = false, gdp_split = false, has_ffn = false, is_dense_ffn = false;
         id<MTLBuffer> kc_b = nil, vc_b = nil, ikc_b = nil;
         // mixer
-        Tensor w_gdp_in, wo;
+        Tensor w_gdp_in, gdp_parts[6], wo;
         uint64_t conv_off = 0, alog_off = 0, dtb_off = 0, onorm_off = 0;
         Tensor wq, wk, wv, idx_wk, idx_wqb, idx_wp;
         uint64_t idx_kn_w = 0, idx_kn_b = 0, idx_qn_w = 0, idx_qn_b = 0;
@@ -994,6 +1891,8 @@ struct Engine {
         Tensor ffn_w1, ffn_w2;
         Tensor gate, down, up, sh_w1, sh_w2;
         uint64_t rbias_off = 0, sc_rl = 0, sc_nw = 0;
+        bool has_lnorm = false;
+        uint64_t lnorm_off = 0;
         uint64_t ffn_wl = 0, ffn_rt = 0, ffn_nx_rl = 0, ffn_nx_nw = 0;
         bool pre_xs = false;
         uint64_t pre_xs_rl = 0, pre_xs_nw = 0;
@@ -1028,11 +1927,22 @@ struct Engine {
             fl.has_mix = has(pf + "attention_norm.weight");
             fl.has_ffn = has(pf + "ffn_norm.weight");
             if (fl.has_mix) {
-                fl.is_gdp = has(ap + "w_gdp_in.weight");
+                fl.is_gdp = has(ap + "w_gdp_in.weight") || has(ap + "wgate.weight");
                 fl.wo = T_(ap + "wo.weight");
                 if (fl.is_gdp) {
                     fl.gdp_i = gdp_idx[lid];
-                    fl.w_gdp_in = T_(ap + "w_gdp_in.weight");
+                    if (has(ap + "w_gdp_in.weight")) {
+                        fl.gdp_split = false;
+                        fl.w_gdp_in = T_(ap + "w_gdp_in.weight");
+                    } else {
+                        fl.gdp_split = true;
+                        fl.gdp_parts[0] = T_(ap + "wq.weight");
+                        fl.gdp_parts[1] = T_(ap + "wk.weight");
+                        fl.gdp_parts[2] = T_(ap + "wv.weight");
+                        fl.gdp_parts[3] = T_(ap + "wgate.weight");
+                        fl.gdp_parts[4] = T_(ap + "wdecay.weight");
+                        fl.gdp_parts[5] = T_(ap + "wbeta.weight");
+                    }
                     fl.conv_off = T_(ap + "w_conv1d.weight").off;
                     fl.alog_off = T_(ap + "decay.A_log").off;
                     fl.dtb_off = T_(ap + "decay.dt_bias").off;
@@ -1068,6 +1978,8 @@ struct Engine {
                     fl.rbias_off = T_(pf + "router_biases").off;
                     fl.down = T_(pf + "routed_expert_down_proj.weight");
                     fl.up = T_(pf + "routed_expert_up_proj.weight");
+                    fl.has_lnorm = has(pf + "routed_expert_norm.weight");
+                    if (fl.has_lnorm) fl.lnorm_off = T_(pf + "routed_expert_norm.weight").off;
                     fl.sh_w1 = T_(pf + "shared_experts.w1.weight");
                     fl.sh_w2 = T_(pf + "shared_experts.w2.weight");
                 }
@@ -1112,7 +2024,8 @@ struct Engine {
         [E setBuffer:(outh ? outh : out) offset:0 atIndex:4];
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:5];
-        set_u32(want_h ? 1 : 0, 6);
+        set_u32((want_h && !is_gguf) ? 1u : 0u, 6);
+        set_u32(is_gguf ? 1u : 0u, 7);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -1142,6 +2055,7 @@ struct Engine {
         [E setBuffer:(has_rl3 ? sec1 : X) offset:(has_rl3 ? nw3_off : 0) atIndex:13];
         [E setBuffer:(has_rl3 ? XS : X) offset:0 atIndex:14];
         set_u32(has_rl3 ? 1 : 0, 15);
+        set_u32(is_gguf ? 1u : 0u, 16);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -1155,6 +2069,7 @@ struct Engine {
         const Tensor* w;
         int xsel;
         uint32_t y_off, ldy;
+        uint32_t act = 0u;
     };
     struct MJobH {
         uint32_t w_lo, w_hi, rows, K, code, xsel, y_off, ldy, tile0, pad0, pad1, pad2;
@@ -1163,9 +2078,48 @@ struct Engine {
         uint32_t njobs, M, ldx0, ldx1;
         MJobH jobs[4];
     };
+    struct MultiP6H {
+        uint32_t njobs, M, ldx0, ldx1;
+        MJobH jobs[6];
+    };
 
     void multi_gemv_arr(const FJob* jobs, uint32_t njobs, id<MTLBuffer> x0, size_t x0off, uint32_t ldx0, id<MTLBuffer> x1, uint32_t ldx1,
                         id<MTLBuffer> y, size_t yoff, uint32_t M) {
+        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
+        if (is_gguf || njobs > 4u) {
+            MultiP6H p{};
+            p.njobs = njobs; p.M = M; p.ldx0 = ldx0; p.ldx1 = ldx1;
+            uint32_t tiles = 0;
+            bool fast = true;
+            for (uint32_t i = 0; i < njobs; ++i) {
+                MJobH& j = p.jobs[i];
+                const uint64_t off = jobs[i].w->off;
+                j.w_lo = uint32_t(off & 0xFFFFFFFFu);
+                j.w_hi = uint32_t(off >> 32);
+                j.rows = jobs[i].w->rows;
+                j.K = jobs[i].w->cols;
+                j.code = jobs[i].w->code;
+                if (!is_gguf_fast_code(j.code)) fast = false;
+                j.xsel = uint32_t(jobs[i].xsel);
+                j.y_off = jobs[i].y_off;
+                j.ldy = jobs[i].ldy;
+                j.tile0 = tiles;
+                j.pad0 = jobs[i].act;
+                tiles += (j.rows + 7) / 8;
+            }
+            const char* nm = fast
+                ? ((nt == 1) ? "nc_multi_gemv6_gguf_1" : (nt == 2) ? "nc_multi_gemv6_gguf_2" : (nt == 3) ? "nc_multi_gemv6_gguf_3" : (nt == 4) ? "nc_multi_gemv6_gguf_4" : "nc_multi_gemv6_gguf_8")
+                : ((nt == 1) ? "nc_multi_gemv6_iq_1" : (nt == 2) ? "nc_multi_gemv6_iq_2" : (nt == 3) ? "nc_multi_gemv6_iq_3" : (nt == 4) ? "nc_multi_gemv6_iq_4" : "nc_multi_gemv6_iq_8");
+            PSO_SET(nm);
+            [E setBuffer:sec1 offset:0 atIndex:0];
+            [E setBuffer:x0 offset:x0off atIndex:1];
+            [E setBuffer:x1 offset:0 atIndex:2];
+            [E setBuffer:y offset:yoff atIndex:3];
+            [E setBytes:&p length:sizeof(p) atIndex:4];
+            [E setBuffer:E8F offset:0 atIndex:5];
+            [E dispatchThreadgroups:MTLSizeMake(tiles, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         MultiPH p{};
         p.njobs = njobs;
         p.M = M;
@@ -1186,7 +2140,6 @@ struct Engine {
             j.tile0 = tiles;
             tiles += (j.rows + 7) / 8;
         }
-        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
         const char* nm = (nt == 1) ? "nc_multi_gemv_1" : (nt == 2) ? "nc_multi_gemv_2" : (nt == 3) ? "nc_multi_gemv_3" : (nt == 4) ? "nc_multi_gemv_4" : "nc_multi_gemv_8";
         PSO_SET(nm);
         [E setBuffer:sec1 offset:0 atIndex:0];
@@ -1244,7 +2197,19 @@ struct Engine {
     }
 
     void fast_gdp(const FastLayer& fl, uint32_t T) {
-        gemv_t(fl.w_gdp_in, X, XH, 3072, PROJ, 18528, T, false);
+        if (!fl.gdp_split) {
+            gemv_t(fl.w_gdp_in, X, XH, 3072, PROJ, 18528, T, false);
+        } else {
+            const FJob j6[6] = {
+                {&fl.gdp_parts[0], fl.gdp_parts[0].fwht ? 1 : 0, 0u,     18528u},
+                {&fl.gdp_parts[1], fl.gdp_parts[1].fwht ? 1 : 0, 3072u,  18528u},
+                {&fl.gdp_parts[2], fl.gdp_parts[2].fwht ? 1 : 0, 12288u, 18528u},
+                {&fl.gdp_parts[3], fl.gdp_parts[3].fwht ? 1 : 0, 16896u, 18528u},
+                {&fl.gdp_parts[4], fl.gdp_parts[4].fwht ? 1 : 0, 18432u, 18528u},
+                {&fl.gdp_parts[5], fl.gdp_parts[5].fwht ? 1 : 0, 18456u, 18528u},
+            };
+            multi_gemv_arr(j6, 6, X, 0, 3072, XH, 3072, PROJ, 0, T);
+        }
         PSO_SET("nc_gdp_step");
         [E setBuffer:PROJ offset:0 atIndex:0];
         [E setBuffer:sec1 offset:fl.conv_off atIndex:1];
@@ -1259,8 +2224,9 @@ struct Engine {
         [E setBuffer:(hist_on ? CHIST : X) offset:0 atIndex:10];
         set_u32(hist_on ? 1 : 0, 11);
         set_u32(uint32_t(fl.gdp_i), 12);
+        set_u32(is_gguf ? 1u : 0u, 13);
         [E dispatchThreadgroups:MTLSizeMake(24, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-        fwht(U, UH, 1536, T, false);
+        if (fl.wo.fwht) fwht(U, UH, 1536, T, false);
         gemv_t(fl.wo, U, UH, 1536, UPD, 3072, T, false);
     }
 
@@ -1311,6 +2277,7 @@ struct Engine {
         [E setBuffer:ATT offset:0 atIndex:2];
         [E setBuffer:ATTH offset:0 atIndex:3];
         set_u32(nsplit, 4);
+        set_u32(fl.wo.fwht ? 1u : 0u, 5);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         gemv_t(fl.wo, ATT, ATTH, 4096, UPD, 3072, T, false);
     }
@@ -1321,14 +2288,14 @@ struct Engine {
         else read2_off(pre, fl.sc_rl, fl.sc_nw, T, false, XS, nil);
         const Tensor &gate = fl.gate, &down = fl.down;
         const Tensor &sw1 = fl.sh_w1, &sw2 = fl.sh_w2;
-        const bool mv3 = (T <= 2 && fused_moe && !skm && mv3_on);
+        const bool mv3 = (!is_gguf && T <= 2 && fused_moe && !skm && mv3_on);
         id<MTLBuffer> LG = mv3 ? HQ : MOEF;
         const size_t lgoff = mv3 ? size_t(T) * 11 * 4096 * 4 : 0;
         if (mv3) {
-            const FJob j3[3] = {{&gate, 0, T * 4096, 512}, {&down, 0, T * 4096 + T * 512, 768}, {&sw1, 1, 0, 4096}};
+            const FJob j3[3] = {{&gate, 0, T * 4096, 512, 0u}, {&down, 0, T * 4096 + T * 512, 768, 0u}, {&sw1, 1, 0, 4096, 0u}};
             multi_gemv_arr(j3, 3, XS, 0, 3072, (sw1.fwht ? XH : X), 3072, HQ, size_t(T) * 10 * 4096 * 4, T);
         } else if (!(skm & 1)) {
-            const FJob j2[2] = {{&gate, 0, 0, 512}, {&down, 0, T * 512, 768}};
+            const FJob j2[2] = {{&gate, 0, 0, 512, 0u}, {&down, 0, T * 512, 768, 0u}};
             multi_gemv_arr(j2, 2, XS, 0, 3072, XS, 3072, MOEF, 0, T);
         }
         const bool dedup_small = (T >= 2 && T <= 4 && fused_moe && !skm);
@@ -1346,7 +2313,18 @@ struct Engine {
             [E setBuffer:SMGRP offset:0 atIndex:8];
             [E setBuffer:SMMETA offset:0 atIndex:9];
             set_u32(T, 10);
+            set_u32(is_gguf ? 0u : 1u, 11);
             [E dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (is_gguf) {
+            PSO_SET("nc_route2_norot");
+            [E setBuffer:LG offset:lgoff atIndex:0];
+            [E setBuffer:sec1 offset:fl.rbias_off atIndex:1];
+            [E setBuffer:IDX offset:0 atIndex:2];
+            [E setBuffer:WGT offset:0 atIndex:3];
+            float rs = 3.16f;
+            [E setBytes:&rs length:4 atIndex:4];
+            set_u32(fix_exp, 5);
+            [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
             PSO_SET("nc_route2");
             [E setBuffer:LG offset:lgoff atIndex:0];
@@ -1363,15 +2341,21 @@ struct Engine {
         if (T <= 4 && fused_moe && !skm) {
             struct FusedPH { uint32_t stage, moe_slot, nrouted, T, sh_rows, sh_K, sh_code, R; };
             const size_t shoff = size_t(T) * 10 * 4096 * 4;
+            id<MTLBuffer> s1_out = is_gguf ? AQ : HQ;
             if (T == 1) {
                 for (uint32_t st = 1; st <= 2; ++st) {
                     const Tensor& sw = (st == 1) ? sw1 : sw2;
-                    PSO_SET("nc_moe_fused");
+                    const uint32_t ecode = is_gguf ? ((st == 1) ? moe_w1_code[size_t(slot)] : moe_w2_code[size_t(slot)]) : 0u;
+                    const char* spec_k = (is_gguf && !all_exp_repacked) ? gguf_exp_fused_k(ecode) : nullptr;
+                    const char* fk = !is_gguf ? "nc_moe_fused"
+                        : spec_k ? spec_k
+                        : ((all_exp_repacked && is_gguf_fast_code(sw.code)) ? "nc_moe_fused_rp" : "nc_moe_fused_iq");
+                    PSO_SET(fk);
                     [E setBuffer:sec3 offset:0 atIndex:1];
                     [E setBuffer:IDX offset:0 atIndex:2];
                     [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:3];
                     [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
-                    [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
+                    [E setBuffer:(st == 1 ? s1_out : YQ) offset:0 atIndex:5];
                     const uint32_t fr = (st == 1) ? fr1 : fr2;
                     const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / (4u * fr);
                     const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
@@ -1380,10 +2364,11 @@ struct Engine {
                     [E setBuffer:E8F offset:0 atIndex:7];
                     [E setBuffer:sec1 offset:sw.off atIndex:8];
                     if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:9];
-                    else [E setBuffer:AHQ offset:shoff atIndex:9];
-                    [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
-                    [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    if (st == 1) {
+                    else [E setBuffer:(sw.fwht ? AHQ : AQ) offset:shoff atIndex:9];
+                    [E setBuffer:(st == 1 ? s1_out : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
+                    const uint32_t sh_tgs = spec_k ? ((shr + 7u) / 8u) : ((shr + 3u) / 4u);
+                    [E dispatchThreadgroups:MTLSizeMake(nrouted + sh_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (st == 1 && !is_gguf) {
                         PSO_SET("nc_expert_act");
                         [E setBuffer:HQ offset:0 atIndex:0];
                         [E setBuffer:AQ offset:0 atIndex:1];
@@ -1394,13 +2379,18 @@ struct Engine {
             } else {
                 for (uint32_t st = 1; st <= 2; ++st) {
                     const Tensor& sw = (st == 1) ? sw1 : sw2;
-                    PSO_SET("nc_moe_fused_dedup");
+                    const uint32_t ecode = is_gguf ? ((st == 1) ? moe_w1_code[size_t(slot)] : moe_w2_code[size_t(slot)]) : 0u;
+                    const char* spec_k = (is_gguf && !all_exp_repacked) ? gguf_exp_dedup_k(ecode) : nullptr;
+                    const char* fk = !is_gguf ? "nc_moe_fused_dedup"
+                        : spec_k ? spec_k
+                        : ((all_exp_repacked && is_gguf_fast_code(sw.code)) ? "nc_moe_fused_dedup_rp" : "nc_moe_fused_dedup_iq");
+                    PSO_SET(fk);
                     [E setBuffer:sec3 offset:0 atIndex:1];
                     [E setBuffer:SMGRP offset:0 atIndex:2];
                     [E setBuffer:SMMETA offset:0 atIndex:3];
                     [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:4];
                     [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:5];
-                    [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:6];
+                    [E setBuffer:(st == 1 ? s1_out : YQ) offset:0 atIndex:6];
                     const uint32_t R = (st == 1) ? 4u : 2u;
                     const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / (4u * R);
                     const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
@@ -1409,10 +2399,10 @@ struct Engine {
                     [E setBuffer:E8F offset:0 atIndex:8];
                     [E setBuffer:sec1 offset:sw.off atIndex:9];
                     if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:10];
-                    else [E setBuffer:AHQ offset:shoff atIndex:10];
-                    [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:11];
+                    else [E setBuffer:(sw.fwht ? AHQ : AQ) offset:shoff atIndex:10];
+                    [E setBuffer:(st == 1 ? s1_out : UPD2) offset:(st == 1 ? shoff : 0) atIndex:11];
                     [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    if (st == 1) {
+                    if (st == 1 && !is_gguf) {
                         PSO_SET("nc_expert_act");
                         [E setBuffer:HQ offset:0 atIndex:0];
                         [E setBuffer:AQ offset:0 atIndex:1];
@@ -1423,7 +2413,7 @@ struct Engine {
             }
         } else {
         if (!(skm & 2) && s1gen) {
-            PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
+            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -1432,7 +2422,7 @@ struct Engine {
             ExpertP pg{1, uint32_t(slot), T * 10, 0};
             [E setBytes:&pg length:sizeof(pg) atIndex:6];
             [E setBuffer:E8F offset:0 atIndex:7];
-            [E dispatchThreadgroups:MTLSizeMake(1024 / (er > 1 ? er : 1), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [E dispatchThreadgroups:MTLSizeMake(1024 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
             [E setBuffer:AQ offset:0 atIndex:1];
@@ -1453,9 +2443,15 @@ struct Engine {
         [E dispatchThreadgroups:MTLSizeMake(32, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         nobar = true;
         }
-        if (!(skm & 16)) gemv_act_rot(sw1, sw1.fwht ? XH : X, 3072, SHH, 4096, T);
+        if (!(skm & 16)) {
+            if (sw2.fwht) gemv_act_rot(sw1, sw1.fwht ? XH : X, 3072, SHH, 4096, T);
+            else {
+                gemv_t(sw1, X, XH, 3072, SH, 4096, T, false);
+                relu2_inplace(SH, T * 4096u);
+            }
+        }
         if (!(skm & 4)) {
-        PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
+        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:AQ offset:0 atIndex:3];
@@ -1464,10 +2460,10 @@ struct Engine {
         ExpertP p2{2, uint32_t(slot), T * 10, 0};
         [E setBytes:&p2 length:sizeof(p2) atIndex:6];
         [E setBuffer:E8F offset:0 atIndex:7];
-        [E dispatchThreadgroups:MTLSizeMake(192 / (er > 1 ? er : 1), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(192 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nobar = true;
         }
-        if (!(skm & 32)) gemv(sw2, SHH, 0, 4096, UPD2, 0, 3072, T, false, true);
+        if (!(skm & 32)) gemv(sw2, sw2.fwht ? SHH : SH, 0, 4096, UPD2, 0, 3072, T, false, true);
         }
         if (skm & 8) return;
         PSO_SET("nc_up_combine");
@@ -1478,6 +2474,9 @@ struct Engine {
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:4];
         [E setBuffer:E8F offset:0 atIndex:5];
+        if (fl.has_lnorm) [E setBuffer:sec1 offset:fl.lnorm_off atIndex:6];
+        else [E setBuffer:ONES768 offset:0 atIndex:6];
+        set_u32(fl.up.code, 7);
         [E dispatchThreadgroups:MTLSizeMake(384, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -1487,7 +2486,7 @@ struct Engine {
             [E setBuffer:sec1 offset:t_embed.off atIndex:0];
             [E setBuffer:IDS offset:0 atIndex:1];
             [E setBuffer:Sa offset:0 atIndex:2];
-            [E setBuffer:sec1 offset:e8p_off atIndex:3];
+            [E setBuffer:E8F offset:0 atIndex:3];
             set_u32(t_embed.code, 4);
             set_u32(t_embed.fwht ? 1 : 0, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
@@ -1508,8 +2507,30 @@ struct Engine {
             }
             if (fl.has_ffn) {
                 if (fl.is_dense_ffn) {
-                    gemv_act_rot(fl.ffn_w1, fl.ffn_w1.fwht ? XH : X, 3072, HDH, 12288, T);
-                    gemv_t(fl.ffn_w2, HDH, HDH, 12288, UPD, 3072, T, false);
+                    if (fl.ffn_w2.fwht) {
+                        gemv_act_rot(fl.ffn_w1, fl.ffn_w1.fwht ? XH : X, 3072, HDH, 12288, T);
+                        gemv_t(fl.ffn_w2, HDH, HDH, 12288, UPD, 3072, T, false);
+                    } else {
+                        const uint32_t nt = (T == 1) ? 1 : (T == 2) ? 2 : (T == 3) ? 3 : (T == 4) ? 4 : 8;
+                        const bool fast_ded = (nt <= 4u) && (fl.ffn_w1.code == MC_Q8_0 || fl.ffn_w1.code == MC_IQ4_XS || fl.ffn_w1.code == MC_RP_Q4_3S);
+                        const char* nm = nullptr;
+                        if (fast_ded) {
+                            if (fl.ffn_w1.code == MC_Q8_0) nm = (nt == 1) ? "nc_gemv_q8_0_1" : (nt == 2) ? "nc_gemv_q8_0_2" : (nt == 3) ? "nc_gemv_q8_0_3" : "nc_gemv_q8_0_4";
+                            else if (fl.ffn_w1.code == MC_IQ4_XS) nm = (nt == 1) ? "nc_gemv_iq4xs_1" : (nt == 2) ? "nc_gemv_iq4xs_2" : (nt == 3) ? "nc_gemv_iq4xs_3" : "nc_gemv_iq4xs_4";
+                            else nm = (nt == 1) ? "nc_gemv_rp_q4_3s_1" : (nt == 2) ? "nc_gemv_rp_q4_3s_2" : (nt == 3) ? "nc_gemv_rp_q4_3s_3" : "nc_gemv_rp_q4_3s_4";
+                        } else {
+                            nm = (nt == 1) ? "nc_gemv_act_gguf_1" : (nt == 2) ? "nc_gemv_act_gguf_2" : (nt == 3) ? "nc_gemv_act_gguf_3" : (nt == 4) ? "nc_gemv_act_gguf_4" : "nc_gemv_act_gguf_8";
+                        }
+                        PSO_SET(nm);
+                        [E setBuffer:sec1 offset:fl.ffn_w1.off atIndex:0];
+                        [E setBuffer:X offset:0 atIndex:1];
+                        [E setBuffer:HD offset:0 atIndex:2];
+                        GemvP p{fl.ffn_w1.rows, fl.ffn_w1.cols, 3072u, 12288u, T, 0u, fl.ffn_w1.code, 1u};
+                        [E setBytes:&p length:sizeof(p) atIndex:3];
+                        if (!fast_ded) [E setBuffer:E8F offset:0 atIndex:4];
+                        [E dispatchThreadgroups:MTLSizeMake((fl.ffn_w1.rows + 7u) / 8u, (T + nt - 1u) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        gemv(fl.ffn_w2, HD, 0, 12288, UPD, 0, 3072, T, false);
+                    }
                 } else {
                     if (!skip_m) fast_moe(fl, T, a);
                 }
@@ -1584,6 +2605,9 @@ struct Engine {
         std::vector<id<MTLBuffer>> sec4_chunks;
         std::map<std::string, Tensor> tens;
         uint64_t e8p_off = 0;
+        bool is_gguf = false;
+        bool all_exp_repacked = false;
+        bool all_trunk_fast = false;
     };
     PackSlot mtp;
     NemoChonkPackReader mtp_reader;
@@ -1616,12 +2640,31 @@ struct Engine {
         std::swap(sec4_chunks, mtp.sec4_chunks);
         std::swap(tens, mtp.tens);
         std::swap(e8p_off, mtp.e8p_off);
+        std::swap(is_gguf, mtp.is_gguf);
+        std::swap(all_exp_repacked, mtp.all_exp_repacked);
+        std::swap(all_trunk_fast, mtp.all_trunk_fast);
     }
 
     bool load_mtp(const std::string& path, std::string& err) {
         const double t0 = now_s();
         if (!mtp_reader.open(path, err, true)) return false;
         const auto& h = mtp_reader.header();
+        const uint64_t ws = effective_ws_bytes();
+        // Auto-drop DMTP-5 when adding drafter weights + history + scratch would exceed the Metal working set (#10564).
+        {
+            const uint64_t mtp_pack_bytes = uint64_t(h.sections[1].byte_length) + uint64_t(h.sections[4].byte_length);
+            const uint64_t mtp_scratch_bytes = uint64_t(TMAX) * (6144ull * 2ull + 3072ull * 4ull) * 4ull +
+                                               (size_t(8) * 32 * (196608 + 16896 * 3) * 4ull) + (32ull << 20);
+            const uint64_t mtp_total = mtp_pack_bytes + mtp_scratch_bytes;
+            if (ws > 0 && !getenv("NC_MTP_FORCE") && (tight_ws || est_base_bytes + mtp_total > (ws * 95ull) / 100ull)) {
+                fprintf(stderr,
+                        "[metal] working set %.2f GiB too tight for DMTP-5 (+%.2f GiB on top of %.2f GiB model); "
+                        "auto-disabling DMTP-5 and running plain decode (NC_MTP_FORCE=1 overrides)\n",
+                        double(ws) / double(1ull << 30), double(mtp_total) / double(1ull << 30), double(est_base_bytes) / double(1ull << 30));
+                mtp_ok = false;
+                return true;
+            }
+        }
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) { err = "cannot open drafter pack"; return false; }
         struct stat st {};
@@ -1645,7 +2688,6 @@ struct Engine {
         // Fast Partial-MTP configuration:
         // On unified-memory >= 36 GiB Macs, zero-copy mmap of all 512 MTP experts uses LESS RSS than copying 64 experts
         // and yields +65% higher draft acceptance; smaller Macs default to Hot-64 MXFP4-only + top-6 resident-masked routing.
-        const uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
         mtp_hot_experts = getenv("NC_MTP_HOT_EXPERTS") ? uint32_t(atoi(getenv("NC_MTP_HOT_EXPERTS")))
                                                        : ((ws >= (36ull << 30)) ? 512u : 64u);
         if (mtp_hot_experts == 0u || mtp_hot_experts >= 512u) mtp_hot_experts = 512u;
@@ -1702,6 +2744,10 @@ struct Engine {
         }
         if (!mtp.tens.count("sq.e8p_tables") || !mtp.tens.count("mtp_linear.weight")) { err = "drafter pack lacks tensors"; return false; }
         mtp.e8p_off = mtp.tens["sq.e8p_tables"].off;
+        if (is_gguf) {
+            // Populate E8P table at E8F[0..2047] from DMTP5.strata (while preserving DeviceIqTables at E8F[2048..])
+            memcpy([E8F contents], (const uint8_t*)[mtp.sec1 contents] + mtp.e8p_off, 2048);
+        }
         const size_t T = TMAX;
         PAIR = nb(T * 6144 * 4); PAIRH = nb(T * 6144 * 4); U0 = nb(T * 3072 * 4); U1 = nb(T * 3072 * 4); HM = nb(T * 3072 * 4);
         HROWS = nb(16 * 3072 * 4); HFINP = nb(T * 3072 * 4); DLG = nb(32768 * 4); IDSM = nb(T * 4); MBUF = nb(16); DTOKS = nb(16 * 4);
@@ -1714,8 +2760,19 @@ struct Engine {
         MTP_VS = nb(size_t(mtp_W) * 4u);
 
         // Cleanroom 2-bit unshrunk least-squares proxy draft head (16,384 base + 512 dynamic context = 16,896 rows)
-        if (mtp_use_proxy && sec2 != nil && dh_ids_off != 0) {
-            const int32_t* ids32k = (const int32_t*)((const uint8_t*)[sec2 contents] + dh_ids_off);
+        const bool have_ids32k = (sec2 != nil && dh_ids_off != 0) || is_gguf;
+        if (mtp_use_proxy && have_ids32k) {
+            std::vector<int32_t> gguf_ids32k;
+            const int32_t* ids32k = nullptr;
+            if (sec2 != nil && dh_ids_off != 0) {
+                ids32k = (const int32_t*)((const uint8_t*)[sec2 contents] + dh_ids_off);
+            } else {
+                // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
+                // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
+                gguf_ids32k.resize(32768);
+                for (int32_t i = 0; i < 32768; ++i) gguf_ids32k[size_t(i)] = i;
+                ids32k = gguf_ids32k.data();
+            }
             proxy_in_sub.assign(262144u, 0u);
             proxy_ctx_ids.assign(PROXY_CTX, -1);
             std::vector<int32_t> base_toks;
@@ -1780,7 +2837,7 @@ struct Engine {
                     n_loaded_exp, double(mtp_exp_bytes) / 1048576.0, mtp_topk,
                     mtp_W, double(size_t(mtp_W) * (512u + 8u)) / 1048576.0, now_s() - t0);
         }
-        mtp_ok = (sec2 != nil && dh_ids_off != 0 && (mtp_use_proxy || dh_slab_off != 0));
+        mtp_ok = (mtp_use_proxy && have_ids32k) || (!mtp_use_proxy && sec2 != nil && dh_ids_off != 0 && dh_slab_off != 0);
         return mtp_ok;
     }
 
@@ -1884,7 +2941,7 @@ struct Engine {
             [E setBuffer:sec1 offset:te.off atIndex:0];
             [E setBuffer:IDSM offset:0 atIndex:1];
             [E setBuffer:Sb offset:0 atIndex:2];
-            [E setBuffer:sec1 offset:e8p_off atIndex:3];
+            [E setBuffer:E8F offset:0 atIndex:3];
             set_u32(te.code, 4);
             set_u32(te.fwht ? 1 : 0, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
@@ -1953,6 +3010,7 @@ struct Engine {
             [E setBuffer:ATT offset:0 atIndex:2];
             [E setBuffer:ATTH offset:0 atIndex:3];
             set_u32(nsplit, 4);
+            set_u32(1u, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         }
         if (commit_ring) mtp_mpos_lo = eff_lo;
@@ -2076,7 +3134,7 @@ struct Engine {
                 [E setBuffer:HQ offset:0 atIndex:7];
                 ExpertP p1{1u, 0u, n, mtp_topk};
                 [E setBytes:&p1 length:sizeof(p1) atIndex:8];
-                [E setBuffer:sec1 offset:e8p_off atIndex:9];
+                [E setBuffer:E8F offset:0 atIndex:9];
                 [E dispatchThreadgroups:MTLSizeMake((4096u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
             }
             PSO_SET("nc_expert_act");
@@ -2095,7 +3153,7 @@ struct Engine {
                 [E setBuffer:YQ offset:0 atIndex:7];
                 ExpertP p2{2u, 0u, n, 1u};
                 [E setBytes:&p2 length:sizeof(p2) atIndex:8];
-                [E setBuffer:sec1 offset:e8p_off atIndex:9];
+                [E setBuffer:E8F offset:0 atIndex:9];
                 [E dispatchThreadgroups:MTLSizeMake((768u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
             }
             PSO_SET("nc_mtp_combine");
@@ -2745,8 +3803,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         lq.cv.notify_all();
     });
     reader.detach();
-    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=44 vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s\n",
-           eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? "dmtp5-k1-greedy" : "off", pack_name.c_str());
+    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s\n",
+           eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? "dmtp5-k1-greedy" : "off", pack_name.c_str());
     printf("READY %u stop\n", ctx);
     fflush(stdout);
     std::vector<int> cached;  // tokens whose effect is in the engine state
@@ -3010,7 +4068,7 @@ int main(int argc, char** argv) {
     int gen = 16;
     uint32_t ctx = 32768;
     bool all_logits = false;
-    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2;
+    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
@@ -3031,6 +4089,7 @@ int main(int argc, char** argv) {
         else if (a == "--fuse-max") fuse_max = uint32_t(atoi(nx().c_str()));
         else if (a == "--no-mps") no_mps = true;
         else if (a == "--no-pipe") no_pipe = true;
+        else if (a == "--no-spec") no_spec = true;
         else if (a == "--serve") serve = true;
         else if (a == "--eos") eos_id = atoi(nx().c_str());
         else if (a == "--golden-in") golden_in = nx();
@@ -3038,6 +4097,20 @@ int main(int argc, char** argv) {
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
         else if (a == "--draft-k") draft_k = uint32_t(atoi(nx().c_str()));
+    }
+    if (serve && spec_pack.empty() && !no_spec && !getenv("NC_SPEC_OFF") && !model.empty()) {
+        std::error_code ec;
+        auto mdir = std::filesystem::path(model).parent_path();
+        const std::filesystem::path cands[2] = {
+            mdir / "NemoChonk-Nano-95B-A7B-DMTP5.strata",
+            mdir.parent_path() / "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+        };
+        for (const auto& c : cands) {
+            if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
+                spec_pack = c.string();
+                break;
+            }
+        }
     }
     if (metallib.empty()) {  // the metallib sits next to the executable
         char buf[4096];
@@ -3068,7 +4141,7 @@ int main(int argc, char** argv) {
     if (!bench_name.empty()) { bench_matrix(eng, bench_name, bench_m, 20); return 0; }
     if (!golden_in.empty()) { run_golden(eng, golden_in, golden_out); return 0; }
     if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) { fprintf(stderr, "drafter load failed: %s\n", err.c_str()); return 1; }
-    if (serve) return run_serve_protocol(eng, ctx, eos_id, std::filesystem::path(model).filename().string(), !spec_pack.empty(), std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u));
+    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u));
     std::ifstream pf_file;
     if (!serve) pf_file.open(prompts);
     std::istream& pf = serve ? std::cin : static_cast<std::istream&>(pf_file);
@@ -3082,7 +4155,7 @@ int main(int argc, char** argv) {
         std::vector<int> ids;
         int v;
         while (ss >> v) ids.push_back(v);
-        if (!spec_pack.empty()) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
+        if (eng.mtp_ok) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
         eng.reset();
         const uint32_t n = uint32_t(ids.size());
         std::vector<PosOut> outs;

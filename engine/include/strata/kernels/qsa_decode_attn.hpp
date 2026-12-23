@@ -13,6 +13,7 @@
 // FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`).  The grid is sized by the capacity;
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
+#include "strata/memory/kv_format.hpp"
 
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -37,6 +38,7 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    memory::KvFormat storage=memory::KvFormat::Fp16;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
@@ -80,9 +82,18 @@ struct QsaAttnSlotPools {
 /// otherwise calls split into groups of at most 8. Unsupported combinations return false for caller fallback.
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+/// Graph-capturable indirect variant of `qsa_decode_attn_slots`: reads `pools_d[blockIdx.z]` from device memory
+/// so captured CUDA graphs depend only on `(n_q, kv_mode)` instead of host `QsaState*` pointers. Bit-identical
+/// per-head attention math to `qsa_decode_attn_slots` (`kv_mode`: 0=FP16, 1=INT8/FP8, 2=Q4_0).
+bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d, int kv_mode, bool fp8,
+                                    const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                    float* scratch, float* attn, int64_t n_q, void* stream);
+/// For src/kernels/qsa_merge_daily_parity.cpp: the current card has STRATA_ATTN_PF's kernels (sm_86, with sm_86 code in the binary).
+bool qsa_decode_attn_pf_built();
 /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment
 /// says.  `chunks_only` runs the chunk pass into `scratch` with `daily_chunk` 0: attn_chunk_kernel (upstream's default),
-/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA).  `merge_only` merges those
+/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA); 2: that kernel as
+/// STRATA_ATTN_PF runs it (INT8 pools only, CUDA sm_86).  `merge_only` merges those
 /// partials with `v2` 0: attn_merge_kernel, 1: attn_merge_v2_kernel (STRATA_ATTN_MERGE_V2, on with STRATA_ATTN_DAILY).
 /// Width must not exceed an unaligned cap (the chunk pass keeps its upstream contract); for aligned caps the grid
 /// bounds widths above cap.  One input can go through every pair and the outputs be compared bit for bit.
@@ -113,5 +124,29 @@ bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, co
 void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                                     const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
                                     const float* q_full, void* x_q8_1, int64_t n_q, void* stream);
+
+/// SWARM-MTP (STRATA_MTP_PREFIX_CASCADE=1): cross-slot prefix cascade attention descriptor.
+/// Populated in host-mapped pinned memory before each batched MTP graph replay (100% CUDA-Graph capturable).
+constexpr int kQsaCascadeMaxSlots = 8;
+struct QsaCascadeDesc {
+    int32_t active;                          ///< 1 = run shared prefix + suffix cascade; 0 = exact per-slot fallback
+    int32_t shared_lo;                       ///< first cell in shared prefix zone
+    int32_t shared_hi;                       ///< one past last cell in shared prefix zone (= shared_lo + n_shared_chunks * 64)
+    int32_t n_shared_chunks;                 ///< number of 64-cell shared prefix chunks (0 when !active)
+    int32_t window;                          ///< 0 = full [0..pos], >0 = sliding window width
+    int32_t pad[3];
+    int32_t win_start[kQsaCascadeMaxSlots];  ///< per-slot window start cell
+    int32_t left_len[kQsaCascadeMaxSlots];   ///< shared_lo - win_start[t] (>= 0 when active)
+};
+static_assert(sizeof(QsaCascadeDesc) == 96, "QsaCascadeDesc fixed layout");
+
+/// SWARM-MTP cross-slot prefix cascade attention for `n_q` (2..kQsaCascadeMaxSlots) batch slots sharing a prefix.
+/// Shared prefix chunks [0, n_shared_chunks) read each K/V cell ONCE per slot group; remaining chunks run per-slot;
+/// `scratch` holds `scratch_slots` (1..kQsaCascadeMaxSlots) partial buffers so `n_q` slots run in ceil(n_q/scratch_slots)
+/// groups. Bit-for-bit identical partials to qsa_decode_attn_slots whenever left_len[t] == 0.
+bool qsa_decode_attn_slots_cascade(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+                                   const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                   int scratch_slots, float* attn, int64_t n_q, const QsaCascadeDesc* d_cascade,
+                                   void* stream);
 
 }  // namespace strata::kernels

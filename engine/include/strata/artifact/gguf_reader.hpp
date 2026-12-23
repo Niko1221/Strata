@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -418,6 +419,8 @@ public:
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
+    /// How many tensors the file's own directory lists (before split_qwen4_merged).
+    uint64_t listed_tensors() const { return listed_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
 
@@ -464,6 +467,16 @@ public:
         }
 #endif
         return true;
+    }
+
+    /// Release mapped/cached file pages back to the OS (useful on unified-memory devices before large GPU allocations).
+    void drop_pages() const {
+#ifndef _WIN32
+        if (base_ && size_ > 0) ::madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
+        if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+#endif
     }
 
 private:
@@ -557,11 +570,82 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        listed_ = n_tensors;
+        split_qwen4_merged();
+    }
+
+    // A Qwen4 GGUF as llama.cpp publishes it merges some projections along the output rows (attn_qkv_gate, ssm_beta_alpha,
+    // hc_*_down_inject) and counts its draft layer as a block.  A row is stored whole, so each part is a byte range of the
+    // merged tensor: the directory is rewritten to name the parts, and no weight is copied.  The result is the directory
+    // tools/qwen4_split_gguf.py writes into a trunk view (the draft layer's own tensors are left out; tools/qwen4_direct.py
+    // maps them).  A file without merged tensors - a trunk view, every other model - is not touched.
+    void split_qwen4_merged() {
+        const MetaValue* arch = get("general.architecture");
+        if (!arch || arch->s != "qwen4exp") return;
+        const std::string p = "qwen4exp.";
+        const auto num = [&](const char* k) -> uint64_t {
+            const MetaValue* v = get(p + k);
+            return v && v->is_num() ? v->u : 0;
+        };
+        const auto is_merged = [](const std::string& n) {
+            for (const char* s : {".attn_qkv_gate.weight", ".ssm_beta_alpha.weight", ".hc_attn_down_inject.weight",
+                                  ".hc_ffn_down_inject.weight"}) {
+                const size_t k = std::strlen(s);
+                if (n.size() > k && n.compare(n.size() - k, k, s) == 0) return true;
+            }
+            return false;
+        };
+        bool any = false;
+        for (const auto& t : tensors_) any = any || is_merged(t.name);
+        const uint64_t blocks = num("block_count"), mtp = num("nextn_predict_layers");
+        if (!any || mtp >= blocks) return;
+        const uint64_t trunk = blocks - mtp, inner = num("ssm.inner_size"), state = num("ssm.state_size"),
+                       group = num("ssm.group_count"), hc = num("hyper_connection.count"), lr = num("hyper_connection.low_rank");
+        if (!inner || !state || !group || !hc || !lr)
+            throw std::runtime_error("GGUF: merged Qwen4 tensors without their shape keys in " + path_);
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 8 * (size_t)trunk);
+        for (TensorInfo& t : tensors_) {
+            if (t.name.rfind("blk.", 0) == 0 && std::strtoull(t.name.c_str() + 4, nullptr, 10) >= trunk) continue;
+            if (!is_merged(t.name)) {
+                out.push_back(std::move(t));
+                continue;
+            }
+            const std::string blk = t.name.substr(0, t.name.find('.', 4) + 1), kind = t.name.substr(blk.size());
+            std::vector<std::pair<std::string, uint64_t>> parts;
+            if (kind == "attn_qkv_gate.weight") parts = {{"attn_qkv.weight", 2 * state * group + inner}, {"attn_gate.weight", inner}};
+            else if (kind == "ssm_beta_alpha.weight") parts = {{"ssm_beta.weight", inner / state}, {"ssm_alpha.weight", inner / state}};
+            else if (kind == "hc_attn_down_inject.weight") parts = {{"hc_attn_down.weight", lr}, {"hc_attn_inject.weight", hc}};
+            else parts = {{"hc_ffn_down.weight", lr}, {"hc_ffn_inject.weight", hc}};
+            int be = 0, bb = 0;
+            if (t.shape.size() != 2 || t.shape[1] != parts[0].second + parts[1].second || !block_geometry(t.type, be, bb) ||
+                t.shape[0] % (uint64_t)be)
+                throw std::runtime_error("GGUF: " + t.name + " does not have the merged shape its metadata says, in " + path_);
+            const uint64_t row = t.shape[0] / (uint64_t)be * (uint64_t)bb;
+            uint64_t at = t.offset;
+            for (const auto& part : parts) {
+                TensorInfo s = t;
+                s.name = blk + part.first;
+                s.shape[1] = part.second;
+                s.offset = at;
+                at += part.second * row;
+                out.push_back(std::move(s));
+            }
+        }
+        tensors_ = std::move(out);
+        meta_[p + "block_count"].u = trunk;
+        meta_.erase(p + "nextn_predict_layers");
+        for (const char* k : {"attention.compress_ratios", "attention.recurrent_layers"}) {
+            const auto it = meta_.find(p + k);
+            if (it == meta_.end() || it->second.type != MetaType::ARRAY || it->second.count <= trunk) continue;
+            it->second.count = trunk;
+            if (it->second.items.size() > trunk) it->second.items.resize((size_t)trunk);
+        }
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, listed_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
@@ -619,6 +703,9 @@ public:
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
+    void drop_pages() const {
+        for (const auto& s : shards_) s->drop_pages();
+    }
     /// The metadata shard: general.architecture and the model's keys.
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
@@ -668,7 +755,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -1049,6 +1136,26 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+/// Require the metadata keys Muse Glimmer's geometry is read from (dense 52-layer hybrid sliding/full attention).
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        "muse-glimmer.attention.sliding_window", "muse-glimmer.logit_scale",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    if ((int64_t) g.get("muse-glimmer.block_count")->u <= 0) return "muse-glimmer.block_count must be positive";
+    if ((int64_t) g.get("muse-glimmer.attention.sliding_window")->u <= 0)
+        return "muse-glimmer.attention.sliding_window must be positive";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
 /// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
@@ -1058,6 +1165,7 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

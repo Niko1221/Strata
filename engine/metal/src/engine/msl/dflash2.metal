@@ -106,7 +106,7 @@ kernel void df2_swiglu(device const float* g [[buffer(0)]], device const float* 
 // ---- attention.  Grid (n_heads / 4 query groups, chunks of 64 keys), 64 threads: each group handles 4 Q heads x 8 rows = 32 queries
 // sharing one KV head (kvh = qgroup / (n_heads / (4 * n_kv_heads)): works for both 32Q/8KV and Qwen4 16Q/2KV!).
 // part[chunk][qgroup][qi] = (m, l, O[128]).
-struct AttnArgs { uint ring; uint window; uint n_heads; uint n_kv_heads; };
+struct AttnArgs { uint ring; uint window; uint n_heads; uint n_kv_heads; uint causal; };
 constant int AK = 64;     // keys per chunk
 constant int AROWS = 8;   // the block's rows (and block keys)
 
@@ -128,14 +128,7 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     const int nkeys = nctx + AROWS;
     const int k_begin = int(chunk) * AK;
     device float* pbase = part + ((chunk * nqg + qg) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int qi = 0; qi < 32; ++qi) {
-            if (tid == 0) { pbase[qi * 130] = -INFINITY; pbase[qi * 130 + 1] = 0.0f; }
-            pbase[qi * 130 + 2 + tid] = 0.0f;
-            pbase[qi * 130 + 2 + tid + 64] = 0.0f;
-        }
-        return;
-    }
+    if (k_begin >= nkeys) return;
     const float scale = rsqrt(float(HD));
     for (int i = tid; i < 32 * HD; i += AK) {
         const int qa = i / HD, d = i % HD;
@@ -160,6 +153,7 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
         const int row = qi >> 2;
         bool ok = valid;
         if (ok && k < nctx) ok = (lo + k) > (s + row - int(a.window));   // s + row - j < window
+        else if (ok && a.causal) ok = (k - nctx) <= row;                 // causal inside the drafted block (Qwen4 DFlash2)
         Ss[qi * AK + tid] = ok ? sc[qi] : -INFINITY;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -308,7 +302,7 @@ kernel void df2_topk_merge(device const float* cval [[buffer(0)]], device const 
 }
 
 // ---- the selector's walk: one threadgroup of 256.  Scores: unary[i][j] + dot(succ[tok[i][j]], pred[prev] * hp[i]) over rank 256.
-struct SelArgs { uint rank; uint rows; };
+struct SelArgs { uint rank; uint rows; uint start_row; };
 
 static inline float bf16f(ushort h) { return as_type<float>(uint(h) << 16); }
 
@@ -322,7 +316,7 @@ kernel void df2_select(device const float* hp [[buffer(0)]], device const float*
     threadgroup int prev;
     if (tid == 0) prev = *anchor_tok;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < a.rows; ++i) {
+    for (uint i = a.start_row; i < a.rows; ++i) {
         vp[tid] = bf16f(pred_cb[uint(prev) * a.rank + tid]) * hp[i * a.rank + tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int j = w * 2; j < w * 2 + 2; ++j) {
@@ -345,9 +339,10 @@ kernel void df2_select(device const float* hp [[buffer(0)]], device const float*
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             float z = 0.0f;
             for (int j = 0; j < TOPK; ++j) z += exp(sc[j] - bv);
-            out_tok[i] = tok[i * TOPK + bj];
-            out_prob[i] = 1.0f / z;
-            prev = out_tok[i];
+            const int chosen = tok[i * TOPK + bj];
+            out_tok[i - a.start_row] = chosen;
+            out_prob[i - a.start_row] = 1.0f / z;
+            prev = chosen;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -374,7 +369,7 @@ kernel void df2_select_q4(device const float* hp [[buffer(0)]], device const flo
     const uint rowb = (a.rank / 32) * 18;   // 144 bytes a row
     if (tid == 0) prev = *anchor_tok;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < a.rows; ++i) {
+    for (uint i = a.start_row; i < a.rows; ++i) {
         vp[tid] = q4_0_val(pred_cb + uint(prev) * rowb, tid) * hp[i * a.rank + tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int j = w * 2; j < w * 2 + 2; ++j) {
@@ -393,9 +388,10 @@ kernel void df2_select_q4(device const float* hp [[buffer(0)]], device const flo
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             float z = 0.0f;
             for (int j = 0; j < TOPK; ++j) z += exp(sc[j] - bv);
-            out_tok[i] = tok[i * TOPK + bj];
-            out_prob[i] = 1.0f / z;
-            prev = out_tok[i];
+            const int chosen = tok[i * TOPK + bj];
+            out_tok[i - a.start_row] = chosen;
+            out_prob[i - a.start_row] = 1.0f / z;
+            prev = chosen;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

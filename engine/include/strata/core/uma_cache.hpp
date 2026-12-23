@@ -76,4 +76,41 @@ constexpr bool uma_carveout_all_vram_default(bool win_igpu_gfx1151, bool no_pref
     return expert_bytes + 16 * GiB <= gpu_free_bytes;
 }
 
+/// #8724: MiB an integrated GPU's load allocates AFTER the auto cache, out of system RAM, that the device figures do not show.  Radeon 890M (gfx1150,
+/// 64 GB, Linux, Qwen4-35B-A3B UD-Q4_K_XL, 262,144 context, MTP): MemAvailable fell 2.4-2.5 GiB from the cache's sizing to the end of the verify
+/// windows' capture (almost all of it at the first, 1-token window), against the 256 MiB kLateAllocMib prices, and the start ended 3.3 GiB under
+/// the desktop reserve.  STRATA_UMA_LATE_MIB=N sets it (0: only kLateAllocMib).
+constexpr int64_t kUmaLateAllocMib = 2560;
+inline int64_t uma_late_alloc_mib(const char* env_mib = std::getenv("STRATA_UMA_LATE_MIB")) {
+    if (env_mib != nullptr && env_mib[0] != '\0') {
+        char* end = nullptr;
+        const long long v = std::strtoll(env_mib, &end, 10);
+        if (end != env_mib && *end == '\0' && v >= 0) return (int64_t) v;
+    }
+    return kUmaLateAllocMib;
+}
+
+/// #10935: byte cap for the native-pack sizing loop on an integrated GPU whose auto cache was sized from system RAM.
+/// Using `slots * blob` (where `blob` is the floored mean layer size) can be a few KiB below the true sum of per-layer
+/// strided slot sizes when every expert fits, dropping the last expert (e.g. 10,239 of 10,240) and turning off the
+/// all-resident paths and zero-doorbell verify graph.  Pricing the cap from the actual UMA room `auto_cache_slots`
+/// itself used (`uma_free_b - reserve_b - post_cache_late_b`, or 0 when `auto_slots <= 0`) preserves the #8724 desktop
+/// and late-allocation reserves while letting all-resident packs open every slot.
+inline int64_t uma_auto_cache_cap_bytes(int64_t auto_slots, int64_t uma_free_b, int64_t reserve_b, int64_t post_cache_late_b) noexcept {
+    if (auto_slots <= 0) return 0;
+    const int64_t kept = reserve_b + (post_cache_late_b > 0 ? post_cache_late_b : 0);
+    return uma_free_b > kept ? (uma_free_b - kept) : 0;
+}
+
+/// #8724: the byte cap of the native-pack sizing loop, which walks the profile's pairs with each layer's own slot size.  `asked_budget`: the
+/// slots asked for, priced at the largest slot (an explicit --expert-cache N); `free_room`: the device's free figure less what stays free;
+/// `uma_cache_b`: the bytes an integrated GPU's auto sizing gave the cache, -1 when that sizing did not run.  With auto the device figure is
+/// the cap, except on an integrated GPU, whose device figure is the GTT pool (nearly all of the RAM): there the UMA bytes are kept, or the
+/// loop fills the whole profile into the RAM the auto sizing left to the OS.
+inline uint64_t native_cache_cap_bytes(bool auto_cache, uint64_t asked_budget, uint64_t free_room, int64_t uma_cache_b) {
+    if (!auto_cache) return asked_budget < free_room ? asked_budget : free_room;
+    if (uma_cache_b >= 0) return (uint64_t) uma_cache_b < free_room ? (uint64_t) uma_cache_b : free_room;
+    return free_room;
+}
+
 }  // namespace strata::core

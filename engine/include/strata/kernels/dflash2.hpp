@@ -78,6 +78,12 @@ void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
+struct Df2Slots {
+    const uint8_t* codes[3];
+    const float* scales[3];
+    float* output[3][3];
+};
+void df2_slot_gemm(const Df2Mat* mats, int count, Df2Slots slots, int width, int columns, void* stream);
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
@@ -130,6 +136,19 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+/// Repack `n_rows` rows of target head (`head_type`: 2=Q4_0, 8=Q8_0, 14=Q6_K) into row-scaled INT8 (out_i8, out_sc).
+/// If `row_ids != nullptr`, gathers rows `row_ids[0..n_rows-1]` from `head_w`; otherwise repacks contiguous `[0..n_rows)`.
+bool df2_head_repack_i8(int head_type, const void* head_w, const int32_t* row_ids, int n_rows, int n_in,
+                        int8_t* out_i8, float* out_sc, void* stream);
+
+/// Fused INT8 Tensor Core (mma.sync.m16n8k32) top-16 draft head: scores `fn_rows[ndraft, n_in]` against row-scaled
+/// `w_i8[n_rows, n_in]` without materializing global FP32 logits, writing exact top-16 `(val, tok)` directly.
+/// `n_rows_dev` (optional device pointer) bounds active shortlist rows dynamically inside CUDA Graphs (<= max_rows).
+bool df2_head_i8_mma_topk(const int8_t* w_i8, const float* w_sc, const int32_t* idx_map,
+                          int max_rows, const int32_t* n_rows_dev,
+                          const float* fn_rows, int n_in, int ndraft,
+                          uint32_t* scratch, float* top_val, int32_t* top_tok, void* stream);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes

@@ -70,7 +70,7 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   $PY "$here/fetch-engines.py" --out "$work" --skip-missing --flavors "$flavor" $src_arg > "$work/.fetch.out"
   line=$(tail -1 "$work/.fetch.out")
   bflavor=$(echo "$line" | cut -f2); folder=$(echo "$line" | cut -f3); hy4_folder=$(echo "$line" | cut -f4); ink_folder=$(echo "$line" | cut -f5)
-  ling_folder=$(echo "$line" | cut -f6); q4_folder=$(echo "$line" | cut -f7); nc_folder=$(echo "$line" | cut -f8)
+  ling_folder=$(echo "$line" | cut -f6); q4_folder=$(echo "$line" | cut -f7); nc_folder=$(echo "$line" | cut -f8); gl_folder=$(echo "$line" | cut -f9); ds_folder=$(echo "$line" | cut -f10)
   if [ "$folder" = "SKIP" ] || [ -z "$folder" ]; then echo "$flavor: no package in this release, skipped"; continue; fi
   img="$image:$version-$flavor"
   set -- --flavor "$bflavor" --engine "$folder" --tag "$img" --version "$version" --repo "$repo"
@@ -89,6 +89,12 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   if [ -n "$nc_folder" ] && [ -d "$nc_folder" ]; then
     set -- "$@" --shape-engine "nemochonk:$nc_folder"        # NemoChonk-Nano-95B-A7B: strata-nemochonk (0.2.36)
   fi
+  if [ -n "$gl_folder" ] && [ -d "$gl_folder" ]; then
+    set -- "$@" --shape-engine "glimmer:$gl_folder"          # Muse-Glimmer 1.5 30B: strata-glimmer (0.2.38)
+  fi
+  if [ -n "$ds_folder" ] && [ -d "$ds_folder" ]; then
+    set -- "$@" --shape-engine "dsv41:$ds_folder"            # DeepSeek-V4.1-Flash-1214: strata-dsv41 (0.2.39)
+  fi
   "$here/build.sh" "$@"
   [ -n "$latest" ] && docker tag "$img" "$image:latest-$flavor"
   # the image starts and its Terminal runs (no GPU needed for this)
@@ -99,6 +105,8 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   [ -n "$ling_folder" ] && rm -rf "$ling_folder"
   [ -n "$q4_folder" ] && rm -rf "$q4_folder"
   [ -n "$nc_folder" ] && rm -rf "$nc_folder"
+  [ -n "$gl_folder" ] && rm -rf "$gl_folder"
+  [ -n "$ds_folder" ] && rm -rf "$ds_folder"
   if [ -n "$push" ]; then
     docker push "$img"
     [ -n "$latest" ] && docker push "$image:latest-$flavor"

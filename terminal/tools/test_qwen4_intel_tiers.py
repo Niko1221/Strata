@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
-UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
-ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
+UD = tuple(g for g in F.GGUF_BUILDS if g.startswith("UD-"))
+ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
@@ -38,7 +38,7 @@ def tearDownModule():
 
 
 def ggufs_for(version):
-    kq = F.KQ_BUILDS if version in ("0.2.0", None) else ()                     # the kquants (public): from engine 0.1.81, or no engine yet (the install brings it)
+    kq = F.KQ_BUILDS + F.ABIRAY_BUILDS if version in ("0.2.0", None) else ()   # the kquants + Abiray Q4_K_S: from engine 0.1.81, or no engine yet (the install brings it)
     return ALL_GGUFS + kq if version in ("0.1.76", "0.2.0", None) else UD
 
 
@@ -53,7 +53,7 @@ def engine(declares=True, holds_program=True, windows=True, version="0.1.75"):
 class Offer(unittest.TestCase):
     def offered(self, backend="sycl", **kw):
         a, b, c, d = engine(**kw)
-        with a, b, c, d:
+        with a, b, c, d, mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
             return F.offered_builds(backend), F.default_build_for(backend)
 
     def test_the_flag_is_strata_tiers(self):
@@ -70,7 +70,7 @@ class Offer(unittest.TestCase):
         for backend in ("cuda", "hip"):
             for kw in ({"declares": True}, {"declares": False}):
                 offered, default = self.offered(backend=backend, **kw)
-                self.assertEqual(offered, TIERS + UD, (backend, kw))
+                self.assertEqual(offered, TIERS + UD + (F.ATOMIC_BUILDS if backend == "cuda" else ()), (backend, kw))
                 self.assertEqual(default, "Compact", (backend, kw))
 
 

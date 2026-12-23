@@ -70,8 +70,10 @@ __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
+#elif defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__)
+    return __dp4a(w, a, acc);
 #else
     return __builtin_amdgcn_sdot4(w, a, acc, false);
 #endif
@@ -270,7 +272,7 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
 
 // ---- T=8..16 Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 (direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) ----
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define STRATA_RDNA_WMMA_I8 1
 #else
 #define STRATA_RDNA_WMMA_I8 0
