@@ -104,6 +104,21 @@ export function engineFacts(config = {}) {
  * @param {string} [input.drafter]         the drafter this load runs (resolveDrafter): with dflash2 the app fills in one request at a time unless the person chose a number
  * @returns {{slots:number, batchMtp:boolean, explicit:boolean, requested:number, note:string|null, slotGb:number}}
  */
+/**
+ * Headroom-based GPU vision check so 16 GB cards (e.g. RX 9070 XT) can run GPU vision when the loaded model + context
+ * + reserve leave enough free VRAM (>= 2.5 GiB) instead of being unconditionally forced to CPU below 24 GB.
+ */
+export function shouldUseGpuVision({ vramGb, estimatedModelGb = 0, context = 32768, kv = 'int8', family = 'flash', reserveMib = 1536, unified = false, minHeadroomGb = 2.5 } = {}) {
+  const vram = Number(vramGb) || 0;
+  if (unified && vram >= 24) return true;
+  if (vram >= 24) return true;
+  if (vram < 12) return false;
+  const reserveGb = Math.max(0, Number(reserveMib) || 0) / 1024;
+  const kvGb = slotGb({ context, kv, family });
+  const headroomGb = vram - reserveGb - Math.max(0, Number(estimatedModelGb) || 0) - kvGb;
+  return headroomGb >= minHeadroomGb;
+}
+
 export function chooseParallel({ config = {}, values = {}, hardware = null, requested = DEFAULT_SLOTS, drafter = null }) {
   const facts = engineFacts(config);
   const slot = slotGb({ context: facts.context, kv: facts.kv, family: facts.family });
@@ -121,12 +136,17 @@ export function chooseParallel({ config = {}, values = {}, hardware = null, requ
   // DFlash2 (named, or Auto where the engine has it) and nobody chose a number of requests: one at a time, the app does not fill in slots beside it. (A number the person chose is kept
   // above: DFlash2 named runs it with that many requests; Auto keeps the MTP for several.)
   if ((drafter ?? ((values.drafting ?? config.drafting) === 'dflash2' ? 'dflash2' : null)) === 'dflash2') return { slots: 1, batchMtp: false, explicit: false, requested, note: DFLASH2_NOTE, slotGb: slot };
-  const cards = (hardware?.gpus ?? []).filter(g => facts.gpus.includes(g.index)).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const matchedGpus = (hardware?.gpus ?? []).filter(g => facts.gpus.includes(g.index) && Number.isFinite(Number(g.vram_gb)) && Number(g.vram_gb) > 0);
+  const cards = matchedGpus.map(g => Number(g.vram_gb));
   // Without a hardware read nothing can be sized: one at a time is the safe default (a number can still be chosen).
   if (!cards.length) return { slots: PARALLEL_POLICY === 'fixed' ? requested : 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   const total = cards.reduce((a, b) => a + b, 0);
   const oneCard = facts.gpus.length === 1 && cards.length === 1;
-  const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - NEXT_CARD_OTHER_GB * (cards.length - 1));
+  // FIRST_CARD_OTHER_GB assumes ~0.7 GiB default reserve; account for extra reserve (e.g. 1536 MiB on display AMD HIP <= 16 GB cards).
+  const cfgReserveMib = Number(argValue(facts.args, '--vram-reserve-mib') ?? config.vram_reserve_mib ?? 0) || 0;
+  const hipDisplayExtraGb = matchedGpus.some(g => g.vendor === 'amd' && g.drives_display !== false && Number(g.vram_gb) <= 16.5) && cfgReserveMib === 0 ? 0.8 : 0;
+  const extraReserveGb = cfgReserveMib > 700 ? (cfgReserveMib - 700) / 1024 : hipDisplayExtraGb;
+  const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - extraReserveGb - NEXT_CARD_OTHER_GB * (cards.length - 1));
   let slots = requested;
   if (PARALLEL_POLICY === 'fit') while (slots > 1 && slots * slot > CACHE_LOSS_SHARE * soloCache) slots -= 1;
   const note = slots >= requested ? null

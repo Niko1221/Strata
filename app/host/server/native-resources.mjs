@@ -26,18 +26,47 @@ function candidateReserve(config,values={},legacyDefaults=new Set()){
  return keyOk?key:argOk?arg:null;
 }
 
-/** What the app keeps free when the person asked for nothing: [work, performance]. A card that drives a display (or is not known to be headless) gets no
- *  less than 1536 MiB on a card of 16 GB or less, 1024 above, 2048 with pictures (the engine warns below ~1-1.5 GiB of free VRAM: the driver then pages GPU memory to
- *  system RAM and decoding falls to a few tokens a second, #2065); "work" also keeps a fifth of the card. A card the probe says drives no display keeps 512 MiB
- *  (700 with pictures) on either profile. */
+/**
+ * Bounded per-tier VRAM reserve policy for display cards across all modern AMD/NVIDIA sizes (8/12/16/20-24/32 GB):
+ * - <= 8 GB (e.g., RX 9060 / 9060 XT 8 GB): 1024 MiB floor (1536 with GPU vision), work capped at 1280 MiB so reserves do not eat 25% of VRAM.
+ * - <= 12 GB: 1280 MiB floor (1792 with GPU vision), work capped at 1536 MiB.
+ * - <= 16 GB (e.g., RX 9070 / RX 9070 XT 16 GB): 1536 MiB floor (2048 with GPU vision), work capped at 1536 MiB (preserves #10791 Wayland safety).
+ * - > 16 GB (e.g., 20/24 GB and 32 GB Radeon AI PRO R9700): 1024 MiB floor (2048 with GPU vision), work capped at 2048 MiB (prevents 20% = 6.4 GiB waste on 32 GB).
+ */
+export function displayVramTier(minVramGb){
+ if(!Number.isFinite(minVramGb)||minVramGb<=0)return {floor:1536,picturesFloor:2048,workCap:1536};
+ if(minVramGb<=8.5)return {floor:1024,picturesFloor:1536,workCap:1280};
+ if(minVramGb<=12.5)return {floor:1280,picturesFloor:1792,workCap:1536};
+ if(minVramGb<=16.5)return {floor:1536,picturesFloor:2048,workCap:1536};
+ return {floor:1024,picturesFloor:2048,workCap:2048};
+}
+
+/** Recommended operating tier for latest-gen AMD VRAM sizes (8, 12, 16, 20-24, 32 GB, and UMA). */
+export function recommendedAmdVramProfile(vramGb, { drivesDisplay = true, unified = false } = {}) {
+ const gb = Number(vramGb) || 0;
+ if (unified) return { tier: 'uma', reserveMib: 0, recommendedContext: 65536, recommendedKv: 'int8', visionMode: 'gpu', defaultParallel: 2 };
+ const tier = displayVramTier(gb);
+ const reserveMib = !drivesDisplay ? COMPUTE_ONLY_RESERVE_MIB : tier.floor;
+ if (gb <= 8.5) return { tier: '8gb', reserveMib: !drivesDisplay ? 384 : tier.floor, recommendedContext: 32768, recommendedKv: 'q4_0', visionMode: 'cpu', defaultParallel: 1 };
+ if (gb <= 12.5) return { tier: '12gb', reserveMib, recommendedContext: 32768, recommendedKv: 'k8v4', visionMode: 'adaptive', defaultParallel: 1 };
+ if (gb <= 16.5) return { tier: '16gb', reserveMib, recommendedContext: 65536, recommendedKv: 'int8', visionMode: 'adaptive', defaultParallel: 1 };
+ if (gb <= 24.5) return { tier: '24gb', reserveMib, recommendedContext: 131072, recommendedKv: 'int8', visionMode: 'gpu', defaultParallel: 2 };
+ return { tier: '32gb+', reserveMib, recommendedContext: 131072, recommendedKv: 'int8', visionMode: 'gpu', defaultParallel: 4 };
+}
+
+/** What the app keeps free when the person asked for nothing: [work, performance]. A card that drives a display (or is not known to be headless) gets a
+ *  tier-bounded reserve (1024 MiB on 8 GB, 1280 MiB on 12 GB, 1536 MiB on 16 GB, 1024 MiB above 16 GB; capped at 2048 MiB in "work" above 16 GB so 24/32 GB cards
+ *  do not sacrifice 4.8-6.4 GiB). A card the probe says drives no display (e.g., monitor on Ryzen X3D iGPU) keeps 512 MiB (700 with pictures) on either profile. */
 export function defaultReserves(config,hardware,baselineReserve=0){
  const placement=Array.isArray(config.gpu)?config.gpu:[config.gpu??0];
  const placed=(hardware?.gpus??[]).filter(g=>placement.includes(g.index)),gpuMemory=placed.map(g=>g.vram_gb).filter(n=>Number.isFinite(n)&&n>0);
+ const minVram=gpuMemory.length?Math.min(...gpuMemory):0;
  const headless=placed.length>0&&placed.every(computeOnly);   // no display on the card (the desktop is on an integrated GPU): no desktop to keep room for
  /* Only a picture reader that runs on the GPU needs VRAM of its own: the CPU reader (vision.gpu false) took the same 2048 floor and cost a 12 GB card a quarter of its expert cache (0.2.3 tuning, notes-023-tune.md). */
  const pictures=config.vision?(typeof config.vision==='object'?Boolean(config.vision.gpu):true):false;
- const floor=headless?(pictures?ENGINE_DEFAULT_RESERVE_MIB:COMPUTE_ONLY_RESERVE_MIB):gpuMemory.length&&Math.min(...gpuMemory)>16?1024:1536;
- const safety=headless?floor:Math.max(pictures?2048:floor,baselineReserve);
+ const tier=displayVramTier(minVram);
+ const floor=headless?(pictures?ENGINE_DEFAULT_RESERVE_MIB:COMPUTE_ONLY_RESERVE_MIB):tier.floor;
+ const safety=headless?floor:Math.max(pictures?tier.picturesFloor:floor,baselineReserve);
  /* A card that shares the PC's memory (Strix Halo, other APUs) has no memory of its own to keep a fifth of: that fifth is RAM, and "Leave 20% for my work" already keeps it
   *  through the RAM budget. A fifth of the shared pool here held back 16 GB of expert cache for nothing (#3510); the display floor stays. */
  const shared=placed.length>0&&placed.some(g=>g.uma===true||g.unified===true);
@@ -47,9 +76,9 @@ export function defaultReserves(config,hardware,baselineReserve=0){
   *  write for this chip, which Control's hardware report carries (setup_reserve_mib, one-card runs only, as setup's rule); without that (Linux, an older Control)
   *  the floor below, as before (with no reserve at all a Windows engine applies its own 2560 MiB floor, which hung UD-Q4_K_XL on Strix Halo: G16). */
  if(shared){const own=baselineReserve>0?baselineReserve:placement.length===1&&placed.length===1&&wholeMib(placed[0].setup_reserve_mib)>0?wholeMib(placed[0].setup_reserve_mib):null;if(own!==null)return {work:own,performance:own};}
- /* "work" keeps a fifth of the card, but on a card of 16 GB or less no more than 1536 MiB: a fifth of 12 GB (2457) cost 20% of the speed against 1536, which already leaves 1.1 GiB of VRAM free after the load (RTX 5070, Gyro-S 64K, 5 pairs; notes-023-tune.md). */
- const fifth=gpuMemory.length?Math.floor(Math.min(...gpuMemory)*1024*.2):0,cap=gpuMemory.length&&Math.min(...gpuMemory)<=16?1536:Infinity;
- return {work:gpuMemory.length&&!headless&&!shared?Math.max(safety,Math.min(fifth,cap)):safety,performance:safety};
+ /* "work" keeps up to a fifth of the card, bounded by the tier cap (1280 on 8 GB, 1536 on 12-16 GB, 2048 above 16 GB). */
+ const fifth=minVram>0?Math.floor(minVram*1024*.2):0;
+ return {work:minVram>0&&!headless&&!shared?Math.max(safety,Math.min(fifth,tier.workCap)):safety,performance:safety};
 }
 
 /** The reserve the person asked for (null: nothing) and the default for each profile. A 0.2.0-beta file has the key and the same number in "args" with no note that the
@@ -63,6 +92,27 @@ export const explicitReserve=(config,values={},hardware=null)=>reserveChoice(con
 
 /** True when the probe says this card drives no display: only compute runs on it. Unknown counts as a display card. */
 const computeOnly=g=>g?.drives_display===false;
+
+/**
+ * Physical-core worker sizing with AMD 3D V-Cache (X3D) CCD awareness:
+ * - On asymmetric dual-CCD X3D CPUs (7900X3D/7950X3D/9900X3D/9950X3D), "work" mode caps workers to the 96 MiB V-Cache CCD
+ *   (vcacheCores - 1) to avoid cross-CCD Infinity Fabric thrashing while leaving the frequency CCD free for desktop/UI/IO.
+ * - Opt-in `x3dVcacheOnly: true` in "performance" pins worker count to the full V-Cache CCD physical core count (e.g. 8 on 9950X3D).
+ * - Single-CCD X3D (7800X3D/9800X3D) and standard CPUs keep physical-core 80% ceiling in "work" (never SMT threads).
+ */
+export function x3dPoolWorkers(cpu, profile, { x3dVcacheOnly = false } = {}) {
+ const cores = Number(cpu?.cores) || 0;
+ const vcacheCores = Number(cpu?.vcacheCores) || 0;
+ if (profile === 'performance') {
+  if (x3dVcacheOnly && cpu?.x3d && vcacheCores > 1) return vcacheCores;
+  return null;
+ }
+ if (profile !== 'work' || cores <= 1) return null;
+ if (cpu?.x3d && cpu?.asymmetricCcd && vcacheCores > 1) {
+  return Math.max(1, Math.min(vcacheCores - 1, Math.ceil(vcacheCores * 0.85)));
+ }
+ return Math.max(1, Math.min(cores - 1, Math.ceil(cores * 0.8)));
+}
 
 /** Headroom is a worker/memory budget, not a hard utilisation throttle. */
 export function resourceSettings(config,hardware,profile,model={},values={}){
@@ -78,11 +128,10 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  if(profile==='performance'&&config.ui_resource_profile==='work'){
   remove('--pool-workers');if(baseline.workers>0)args.push('--pool-workers',String(baseline.workers));
  }
- const cores=Number(hardware?.cpu?.cores)||0;
- if(profile==='work'&&cores>1){
+ const workers=x3dPoolWorkers(hardware?.cpu,profile,{x3dVcacheOnly:Boolean(values?.x3dVcacheOnly)});
+ if(workers!==null){
   const at=args.indexOf('--pool-workers'),previous=at>=0?Number(args[at+1]):0;
-  /* 80% of the physical cores rounded UP, never more than the cores less the host thread (the engine's own count): floor(0.8 x 6) = 4 ran 8-10% slower than the engine's 5 on a 6-core Ryzen (notes-023-tune.md); 12 logical threads gave 9 in 0.2.1. */
-  const workers=Math.max(1,Math.min(cores-1,Math.ceil(cores*.8)));remove('--pool-workers');
+  remove('--pool-workers');
   args.push('--pool-workers',String(previous>0?Math.min(previous,workers):workers));
  }
  // Preserve calibrated worker counts and the installation's safety/vision reserve.
@@ -168,22 +217,38 @@ export const engineVersionOfExe=exe=>{const m=/engine[\\/](\d+(?:\.\d+)+)-/.exec
    failure as it was) or {config, words, detail}: the same run config with ONE safer memory setting, a sentence for the user and the
    technical line for Details. The caller tries once and never again, and does not save this config. */
 export function saferStart(config,hardware,model,failure){
- if(isHy4(config)||isLing32(config)||isQwen4(config)||isNemochonk(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
  const text=String(failure??'');
  // The engine refused an oversized prompt chunk at the start (an APU whose pool the expert cache fills; the person or the environment named the chunk): the same chunk would fail again, and a memory setting is not the cause.
  if(/prompt chunk does not fit/i.test(text))return null;
  // A start that died for a reason that is not memory (a missing or bad DLL, a crash, a blocked file) is not helped by a memory setting, and must not be called a memory failure.
  if(/0xC0000135|0xC000007B|0xC0000142|0xC000001D|0xC0000005|0xC0000409|0xC0000022|error while loading shared libraries|cannot open shared object file|\bENOENT\b|exit code 127|exit code 139|illegal instruction/i.test(text))return null;
- const ranOut=/out of memory|memory guard|\boom\b|\bkilled\b|exit code 137|cannot allocate|not enough memory|bad_alloc|insufficient memory/i.test(text),first=ranOut?'The first start ran out of memory':'The first start did not finish';
+ const ranOut=/out of memory|memory guard|\boom\b|\bkilled\b|exit code 137|cannot allocate|not enough memory|bad_alloc|insufficient memory|no VRAM (?:is|was) left/i.test(text),first=ranOut?'The first start ran out of memory':'The first start did not finish';
+ // Native Strata families (Qwen4, Hy4, Ling32, NemoChonk) have no Flash-Next resident budget flag, but on tight 8-16 GB cards stepping down an oversized context (128K -> 64K -> 32K) can rescue an OOM load.
+ if(isHy4(config)||isLing32(config)||isQwen4(config)||isNemochonk(config)){
+  if(!ranOut)return null;
+  const args=[...(config.args??[])];
+  const flagIdx=args.findIndex(a=>a==='--max-context'||a==='--context');
+  const curCtx=flagIdx>=0&&flagIdx+1<args.length?Number(args[flagIdx+1])||0:Number(config.max_context??config.context)||0;
+  if(!(curCtx>32768))return null;
+  const nextCtx=curCtx>65536?65536:32768;
+  const nextCfg={...config,args};
+  if(flagIdx>=0&&flagIdx+1<args.length)args[flagIdx+1]=String(nextCtx);
+  else if(config.max_context)nextCfg.max_context=nextCtx;
+  else if(config.context)nextCfg.context=nextCtx;
+  else args.push('--max-context',String(nextCtx));
+  return {config:nextCfg,words:`${first}, so Strata started again with a shorter conversation context (${nextCtx} tokens, was ${curCtx}). Nothing is saved; change it in the model's settings if you want it permanently.`,detail:`context ${nextCtx} (was ${curCtx})`};
+ }
  if(!/server_exited|exited before|died before|engine stopped|pinned-memory-exhausted|mapped staging|out of memory|memory guard|\bkilled\b/i.test(text))return null;
- // The engine stopped because the GPU's expert cache got no room (a 10 GB card with the app's 20% reserve and pictures on): the engine can shrink its own
- // reserve only when none was given, and the app always gives one. Ask for less kept free (never under 1024 MiB: below that the driver pages
- // graphics memory to RAM, #2065) and, when that is not enough, for a shorter context. Never saved.
+ // The engine stopped because the GPU's expert cache got no room (a 8-12 GB card with reserve and pictures on): ask for less kept free
+ // (floor 768 MiB on <= 8 GB cards, 1024 MiB above so the driver does not page VRAM to RAM, #2065) and, when that is not enough, a shorter context. Never saved.
  if(/no VRAM (?:is|was) left for the expert cache|needs the profile-filled VRAM expert tier/i.test(text)){
   const args=[...(config.args??[])],at=args.indexOf('--vram-reserve-mib'),cur=at>=0?Number(args[at+1])||0:Number(config.vram_reserve_mib)||0;
+  const placement=Array.isArray(config.gpu)?config.gpu:[config.gpu??0];
+  const placed=(hardware?.gpus??[]).filter(g=>placement.includes(g.index)).map(g=>Number(g.vram_gb)).filter(n=>Number.isFinite(n)&&n>0);
+  const minFloor=placed.length&&Math.min(...placed)<=8.5?768:1024;
   const short=Number((text.match(/about (\d+) MiB more than this card has free/)??[])[1])||700,need=short+256;
   const notes=[];let left=need;
-  if(cur>1024){const next=Math.max(1024,cur-need);left=need-(cur-next);if(next<cur){if(at>=0)args[at+1]=String(next);else args.push('--vram-reserve-mib',String(next));notes.push(`${next} MiB of graphics memory kept free for other programs (was ${cur})`);}}
+  if(cur>minFloor){const next=Math.max(minFloor,cur-need);left=need-(cur-next);if(next<cur){if(at>=0)args[at+1]=String(next);else args.push('--vram-reserve-mib',String(next));notes.push(`${next} MiB of graphics memory kept free for other programs (was ${cur})`);}}
   const cx=args.indexOf('--max-context'),ctx=cx>=0?Number(args[cx+1])||0:0,sess=text.match(/takes (\d+) MiB at (\d+) tokens/);
   if(left>0&&ctx>16384&&sess){
    const session=Number(sess[1]),tokens=Number(sess[2]);let next=ctx;
