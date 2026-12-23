@@ -37,6 +37,12 @@
 - Control: `control\strata_cli\__init__.py`（`PRODUCT_VERSION = "0.13.7"`）、`control\VERSION` **0.13.7**、`tools/strata_mcp.py`、`setup.py`、`tools/test_setup_feed_models.py`、`data/settings-register.json` を repo HEAD に同期。`control\python.exe strata.py --version` → **strata 0.13.7 (build 0.13.7; python 3.12.15)**
 - Tauri `strata-desktop.exe`: ビルド後に `stage97\strata-desktop.exe` へコピー、ProductVersion **0.13.7** 確認済み
 
+## リリース
+
+- コミット: `41d4d2a8b02dad7bb2a11e5e29c089e614aeb258`（`origin/main` へ push 済み）
+- タグ: `v0.13.7`（`origin` へ push 済み）
+- GitHub Release: https://github.com/zapabob/Strata/releases/tag/v0.13.7 （公開済み、assets なし。NSIS は `makensis` 不在のため未生成）
+
 ## 検証
 
 - Host 対象テスト 13 ファイル: 80 tests / 80 pass / 0 fail（`_docs/host-targeted-tests-last.log`）
