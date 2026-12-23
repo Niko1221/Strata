@@ -33527,17 +33527,43 @@ int main(int argc, char** argv) {
                 const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
+            static const bool srv_spec_b3_on = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_BLOCK3");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const bool srv_spec_snap_wide = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SNAP_WIDE");
+                return v == nullptr || v[0] == '\0' || v[0] != '0';
+            }();
+            static const double srv_spec_b2_ev_gain = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_EV_GAIN");
+                const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : 1.02;
+                return (g > 0.0) ? g : 1.02;
+            }();
+            static const double srv_spec_b3_ev_gain = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B3_EV_GAIN");
+                const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : srv_spec_b2_ev_gain;
+                return (g > 0.0) ? g : srv_spec_b2_ev_gain;
+            }();
+            static const int srv_sfx_tail_min_match = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SFX_TAIL_MIN_MATCH");
+                return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 2, 16) : 8;
+            }();
             strata::spec::SpeculativeController srv_bw_spec([&] {
                 strata::spec::SpecControllerConfig c{};
                 c.max_window_t = std::min<int>({o.spec, (int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT});
                 c.bw_chain_enabled = srv_bw_chain_on;
+                c.chain_block3_enabled = srv_spec_b3_on;
+                c.snap_wide_buckets = srv_spec_snap_wide;
+                c.min_block2_ev_gain = srv_spec_b2_ev_gain;
+                c.min_block3_ev_gain = srv_spec_b3_ev_gain;
                 c.draft_copy_enabled = sfx.draft_copy_enabled();
                 c.df2_skip_min = df2_skip_min;
                 c.shadow_skip_min = shadow_skip_min;
                 c.draft_conf = o.draft_conf;
                 return c;
             }());
-            int srv_bw_avail_k = 0, srv_bw_b1_n = 0, srv_bw_b2_n = 0;
+            int srv_bw_avail_k = 0, srv_bw_b1_n = 0, srv_bw_b2_n = 0, srv_bw_b3_n = 0;
             double srv_bw_draft_ms = 0.0;
             auto copy_tree8_to_16 = [](const strata::spec::TreePlan& t8, strata::spec::TreePlan16& t16) {
                 t16 = {};
@@ -33595,6 +33621,7 @@ int main(int argc, char** argv) {
 #endif
                 srv_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
                 srv_bw_b2_n = 0;
+                srv_bw_b3_n = 0;
                 srv_bw_avail_k = srv_bw_b1_n;
                 if (o.bw_deep_spec && !srv_have_tree && drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts) {
                     static const bool bw_chain = [] {
@@ -33629,6 +33656,33 @@ int main(int argc, char** argv) {
                             }
                             srv_bw_b2_n = take;
                             srv_bw_avail_k = srv_bw_b1_n + take;
+                            if (srv_bw_b2_n >= 2 && srv_bw_avail_k < max_k &&
+                                srv_bw_spec.should_chain_block3(dprob.data(), srv_bw_b1_n,
+                                                                  dprob.data() + srv_bw_b1_n, srv_bw_b2_n,
+                                                                  srv_bw_avail_k, max_k)) {
+                                const Clock::time_point tb3_0 = Clock::now();
+                                int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                int b3_nout = 0;
+                                const int32_t pfx3[2] = {drafts[(size_t) (srv_bw_avail_k - 2)], drafts[(size_t) (srv_bw_avail_k - 1)]};
+                                bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - 2, pfx3, 2, dd3, pp3, b3_nout, err);
+                                if (!b3_ok || b3_nout <= 0) {
+                                    b3_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd3, pp3, err);
+                                    b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                }
+                                const double b3m = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                srv_bw_spec.observe_draft(0.0, b3m);
+                                srv_bw_draft_ms += b3m;
+                                if (b3_ok && b3_nout > 0) {
+                                    const int take3 = std::min<int>(b3_nout, max_k - srv_bw_avail_k);
+                                    for (int i = 0; i < take3; ++i) {
+                                        drafts[(size_t) (srv_bw_avail_k + i)] = dd3[i];
+                                        dprob[(size_t) (srv_bw_avail_k + i)] = pp3[i];
+                                    }
+                                    srv_bw_b3_n = take3;
+                                    srv_bw_avail_k += take3;
+                                }
+                            }
                         }
                     }
                     // Dual-table SuffixDrafter LOOK tail extension up to K=16 (T=17) when drafted suffix enters history!
@@ -33638,7 +33692,7 @@ int main(int argc, char** argv) {
                             int32_t ltail[strata::spec::SpeculativeController::kMaxTrackedT];
                             int lm = 0;
                             const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm);
-                            if (lk > 0 && lm >= 8) {
+                            if (lk > 0 && lm >= srv_sfx_tail_min_match) {
                                 for (int i = 0; i < lk; ++i) {
                                     drafts[(size_t) (tail_base + i)] = ltail[i];
                                     dprob[(size_t) (tail_base + i)] = 0.92f;
@@ -34351,6 +34405,7 @@ int main(int argc, char** argv) {
                         bw_cs.avail_k = srv_bw_avail_k;
                         bw_cs.n_b1 = srv_bw_b1_n;
                         bw_cs.n_b2 = srv_bw_b2_n;
+                        bw_cs.n_b3 = srv_bw_b3_n;
                         bw_cs.room_t = bw_room;
                         bw_cs.from_lookup = false;
                         bw_cs.first_window = first_window;

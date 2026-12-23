@@ -40,8 +40,11 @@ struct SpecControllerConfig {
     int df2_skip_min = 0;
     int shadow_skip_min = 0;
     bool bw_chain_enabled = false;
+    bool chain_block3_enabled = false;
+    bool snap_wide_buckets = true;
     bool draft_copy_enabled = false;
     double min_block2_ev_gain = 1.02;
+    double min_block3_ev_gain = 1.02;
     double default_t1_ms = 3.55;
     double default_draft_ms = 0.45;
     double default_b2_ms = 0.35;
@@ -71,6 +74,7 @@ struct CandidateSet {
     int avail_k = 0;
     int n_b1 = 0;
     int n_b2 = 0;
+    int n_b3 = 0;
     int room_t = 0;
     std::uint64_t allowed_mask = 0;
     bool from_lookup = false;
@@ -207,6 +211,32 @@ public:
         return plan;
     }
 
+    bool should_chain_block3(const float* b1_probs, int b1_count,
+                             const float* b2_probs, int b2_count,
+                             int avail_k, int max_draft_k) const noexcept {
+        if (!cfg_.bw_chain_enabled || !cfg_.chain_block3_enabled ||
+            b1_probs == nullptr || b2_probs == nullptr ||
+            b1_count <= 0 || b2_count <= 0 || max_draft_k <= avail_k) {
+            return false;
+        }
+        double reach = 1.0;
+        for (int i = 0; i < b1_count; ++i) {
+            reach *= clamp_double(static_cast<double>(b1_probs[i]) * cal_b1_, 0.0, 0.995);
+        }
+        for (int j = 0; j < b2_count; ++j) {
+            reach *= clamp_double(static_cast<double>(b2_probs[j]) * cal_b2_, 0.0, 0.995);
+        }
+        const double gain_tok = reach * 4.0 * cal_b2_;
+        const int b1_t = clamp_int(b1_count + 1, 1, kMaxTrackedT);
+        const int b2_t = (std::min)(cfg_.max_window_t, 16);
+        const int b3_t = (std::min)(cfg_.max_window_t, 24);
+        const double base_rate =
+            (1.0 + 4.0 * acc_ema_) / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
+        const double marg_ms = (std::max)(0.05, cost_of(b3_t) - cost_of(b2_t));
+        const double extra_cost = (std::max)(0.01, b2_ms_) + marg_ms;
+        return (gain_tok / extra_cost) > (base_rate * cfg_.min_block3_ev_gain);
+    }
+
     WindowDecision choose_window(const CandidateSet& cs) const noexcept {
         WindowDecision dec{};
         int cap_t = (std::min)(
@@ -249,7 +279,7 @@ public:
                 cs.from_lookup
                     ? cal_look_
                     : ((k <= cs.n_b1) ? cal_b1_
-                                      : ((k <= cs.n_b1 + cs.n_b2) ? cal_b2_ : cal_look_));
+                                      : ((k <= cs.n_b1 + cs.n_b2 + cs.n_b3) ? cal_b2_ : cal_look_));
             const double pk =
                 clamp_double(static_cast<double>(cs.dprob[k - 1]) * cal, 0.0, 0.995);
             if (!use_bw_ev && cfg_.draft_conf > 0.0 && pk < cfg_.draft_conf) {
@@ -261,7 +291,9 @@ public:
             const double round_draft_ms =
                 cs.from_lookup
                     ? 0.01
-                    : (draft_ms_ + ((k > cs.n_b1 && cs.n_b2 > 0) ? b2_ms_ : 0.0));
+                    : (draft_ms_ +
+                       ((k > cs.n_b1 && cs.n_b2 > 0) ? b2_ms_ : 0.0) +
+                       ((k > cs.n_b1 + cs.n_b2 && cs.n_b3 > 0) ? b2_ms_ : 0.0));
             const double rate = exp_tok / (std::max)(0.25, cost_of(t) + round_draft_ms);
             rates[static_cast<std::size_t>(t)] = rate;
             if (is_allowed(t) && rate > best_rate) {
@@ -272,7 +304,7 @@ public:
 
         dec.raw_optimal_t = best_t;
 
-        if (use_bw_ev && best_t >= 9) {
+        if (use_bw_ev && cfg_.snap_wide_buckets && best_t >= 9) {
             // Snap to TC-aligned buckets {12, 16, 24, 32} (with 8 as aligned fallback if
             // cap_t < 12 or a cliff makes 8 faster than every wide bucket).
             int snapped_t = is_allowed(8) ? 8 : 1;
