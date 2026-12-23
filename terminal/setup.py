@@ -5667,11 +5667,11 @@ def amd_gpus(sysfs="/sys", dev=None):
     return found
 
 
-def amd_problem(g):
+def amd_problem(g, *, shape: bool = False):
     if g["arch"] not in AMD_ARCHS:
         return (f"not supported - Strata's AMD backend runs on {AMD_CARDS} only, this is {g['arch']}"
                 + (" (an integrated Radeon, not Strix Halo)" if g["arch"] in ("gfx1150", "gfx1152", "gfx1103") else ""))
-    if g.get("cannot_run"):                            # Windows: the installed engine's own check (--list-devices)
+    if g.get("cannot_run") and not shape:              # Windows: the installed main engine's own check (--list-devices); shape models run on their own shape engine (#11165)
         return g["cannot_run"]
     return None
 
@@ -5693,11 +5693,11 @@ def amd_gpus_win() -> list[dict]:
     return hip
 
 
-def amd_parse_gpus(text, amd) -> list:
+def amd_parse_gpus(text, amd, *, shape: bool = False) -> list:
     """--gpus with AMD cards, numbered as HIP numbers them (setup's list): "1,0", or "all" (every supported card, the
     most VRAM first).  Every chosen card must be one Strata supports (AMD_ARCHS; they may be of different
     architectures: the engine is compiled for each).  Returns the cards, the main one first."""
-    usable = [g for g in amd if amd_problem(g) is None]
+    usable = [g for g in amd if amd_problem(g, shape=shape) is None]
     if str(text).strip().lower() == "all":
         # "all" means the cards that help: a Strix Halo / APU beside a card with memory of its own adds no memory (its memory is the RAM),
         # draws the desktop, and as a stage it only slows the split down.  Named by number (--gpus 1,0) it is still taken as asked.
@@ -5719,7 +5719,7 @@ def amd_parse_gpus(text, amd) -> list:
     byid = {g["index"]: g for g in amd}
     for i in sel:
         g = byid.get(i)
-        p = "not found on this PC" if g is None else amd_problem(g)
+        p = "not found on this PC" if g is None else amd_problem(g, shape=shape)
         if p is not None:
             fail(f"AMD GPU {i}{'' if g is None else ' (' + g['name'] + ')'} cannot be used: {p}",
                  ("use these together: --gpus " + ",".join(str(x["index"]) for x in usable)) if len(usable) >= 2 else
@@ -8647,6 +8647,14 @@ def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, ex
     user_args.stamp(cfg)                               # args_written: what setup wrote, for the next hand-edit check
     if "images" in cfg and cfg["images"] is None:      # --images no (or not downloaded): no image section
         cfg.pop("images")
+    try:                                               # #11152: never persist ephemeral AppImage /tmp/.mount_* paths when a stable Control exists
+        from strata_control import control_paths
+        sanitized = control_paths.sanitize_for_save(cfg)
+        if sanitized is not cfg:
+            cfg.clear()
+            cfg.update(sanitized)
+    except Exception:                                  # noqa: BLE001
+        pass
     bak = None
     if cfg_path.is_file() and old != cfg:
         bak = cfg_path.with_name(cfg_path.name + ".bak")
@@ -14464,6 +14472,30 @@ def qwen4_main_prepare_if_needed(
     return out
 
 
+def qwen4_main_engine_gate(eng, meta: dict | None, model: str, backend: str) -> None:
+    """#11168: verify a packaged Qwen4 engine declares `strata_on_main` before downloading/converting a .strata tier into a v6 pack."""
+    if not eng or (meta or {}).get("component") == "missing":
+        return
+    manifest = Path(eng) / "engine-component.json"
+    if not manifest.is_file():
+        return
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    features = data.get("features")
+    if isinstance(features, dict):
+        has_flag = str(features.get("strata_on_main")) not in ("", "0", "None", "False", "false")
+    else:
+        has_flag = "strata_on_main" in [str(x) for x in (features or [])]
+    if not has_flag:
+        ver = data.get("version") or (meta or {}).get("version") or "unknown"
+        fail(
+            f"the installed Qwen4-35B-A3B engine ({ver}, {backend}) does not support .strata v6 packs yet (missing strata_on_main)",
+            "run 'strata update' when a compatible engine package is published for this GPU, or choose a GGUF build instead",
+        )
+
+
 def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False):
     """Prepare a `.strata` tier for the main engine. Stop with the specific error if preparation cannot proceed."""
     adv = qwen4_fit.advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, build=model, ple=ple_asked, vision=vision, mtp=mtp_mode != "off", loop=loop_on, backend=backend, kv=kv,
@@ -14523,6 +14555,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
     qwen4_gguf_engine_gate(model, backend)
+    qwen4_main_engine_gate(eng, meta, model, backend)
 
     step(5, f"downloading {fam['title']} {model}")
     main_here = all(qwen4_have(a, folder / n) for n in files)                        # asked BEFORE the downloads (as the standalone path does): the tier and its PLE table are already on the disk = a Load / Prepare of an existing model, which fetches no draft layer; after them it was always true, so a fresh install never got its draft layer
@@ -16426,6 +16459,9 @@ def dsv41_intel_setup(a, intel) -> int:
     """DeepSeek-V4.1-Flash-1214 on an Intel Arc card (SYCL engine strata-dsv41)."""
     say("Strata: DeepSeek-V4.1-Flash-1214 on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
+    if not dsv41_family.backend_shipped("sycl"):
+        fail(dsv41_family.not_shipped_words("sycl"),
+             "choose another model, or run DeepSeek-V4.1-Flash-1214 on NVIDIA, AMD, macOS, or Windows Intel Arc")
     if not intel:
         fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (12 GB or more) and its graphics driver")
     sel = _select_sycl_cards(a, intel)
@@ -16502,20 +16538,78 @@ def glimmer_fetch_optional(a, filename: str, folder: Path, own: bool, what: str)
         return None
 
 
+def _win_short_path(path: Path) -> str | None:
+    """Windows 8.3 short path for `path` when available and ASCII; else None."""
+    if not WIN:
+        return None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+        if 0 < n < len(buf) and buf.value.isascii():
+            return buf.value
+    except Exception:                                        # noqa: BLE001
+        pass
+    return None
+
+
 def glimmer_tokenizer_dir(model: Path, dst: Path, engine: Path | None, folder: Path) -> Path:
-    """Export Muse-Glimmer's tokenizer + chat template directly from the GGUF via `strata-glimmer --export-tokenizer`."""
+    """Export Muse-Glimmer's tokenizer + chat template directly from the GGUF via `strata-glimmer --export-tokenizer`.
+    #11140: on Windows, pass an ASCII alias (8.3 short path or same-volume hardlink) when `model` or `dst` has non-ASCII characters."""
     if (dst / "tokenizer.json").is_file() and (dst / "vocab.json").is_file():
         return dst
     if (folder / "tokenizer" / "tokenizer.json").is_file():
         return folder / "tokenizer"
     if engine is not None and engine.is_file():
         dst.mkdir(parents=True, exist_ok=True)
+        model_arg = str(model)
+        dst_arg = str(dst)
+        tmp_link: Path | None = None
+        tmp_out: Path | None = None
         try:
-            run([str(engine), "--export-tokenizer", str(model), str(dst)])
+            if WIN and not model_arg.isascii():
+                short = _win_short_path(model)
+                if short:
+                    model_arg = short
+                else:
+                    # Same-volume hardlink (0 bytes copied) in an ASCII temp folder next to dst or drive root
+                    for base in (dst.parent, Path(model.drive + "\\") if model.drive else None):
+                        if base is None or not str(base).isascii():
+                            continue
+                        try:
+                            cand_dir = Path(tempfile.mkdtemp(prefix="strata-glim-", dir=str(base)))
+                            cand = cand_dir / "model.gguf"
+                            os.link(model, cand)
+                            tmp_link = cand
+                            model_arg = str(cand)
+                            break
+                        except OSError:
+                            pass
+            if WIN and not dst_arg.isascii():
+                short_dst = _win_short_path(dst)
+                if short_dst:
+                    dst_arg = short_dst
+                else:
+                    tmp_out = Path(tempfile.mkdtemp(prefix="strata-tok-"))
+                    dst_arg = str(tmp_out)
+            run([str(engine), "--export-tokenizer", model_arg, dst_arg])
+            if tmp_out is not None:
+                for item in tmp_out.iterdir():
+                    if item.is_file():
+                        shutil.copy2(item, dst / item.name)
             if (dst / "tokenizer.json").is_file():
                 return dst
         except SystemExit:
             pass
+        finally:
+            if tmp_link is not None:
+                try:
+                    tmp_link.unlink(missing_ok=True)
+                    tmp_link.parent.rmdir()
+                except OSError:
+                    pass
+            if tmp_out is not None:
+                shutil.rmtree(tmp_out, ignore_errors=True)
     return dst
 
 
@@ -17741,7 +17835,9 @@ def main() -> int:
     step(1, "checking your PC")
     found = gpus()
     amd = amd_gpus()
-    amd_ok = [g for g in amd if amd_problem(g) is None]
+    is_shape_fam = bool(a.family and any(a.family in tbl for tbl in (
+        HY4_FAMILIES, INKLING_FAMILIES, LING32_FAMILIES, NEMOCHONK_FAMILIES, QWEN4_FAMILIES, GLIMMER_FAMILIES, DSV41_FAMILIES)))
+    amd_ok = [g for g in amd if amd_problem(g, shape=is_shape_fam) is None]
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
     is_ling = a.family in LING32_FAMILIES
     is_qwen4 = a.family in QWEN4_FAMILIES
@@ -17785,13 +17881,13 @@ def main() -> int:
         say("  Your AMD GPUs:" if amd else "  No AMD GPU found (" + ("Windows lists no AMD display adapter)." if WIN
                                                                    else "the amdgpu driver's KFD topology is empty)."))
         for g in amd:
-            say(f"    GPU {g['index']}: {g['name']}, {amd_mem_text(g)} - " + (amd_problem(g) or "can be used"))
+            say(f"    GPU {g['index']}: {g['name']}, {amd_mem_text(g)} - " + (amd_problem(g, shape=is_shape_fam) or "can be used"))
         if not WIN:                                    # WSL: the Linux HIP engines hang there; a warning, the run goes on
             from strata_control.engine_component import wsl_amd_note
             wsl_note = wsl_amd_note("hip", wsl=is_wsl())
             if wsl_note:
                 warn(wsl_note)
-        usable = [g for g in amd if amd_problem(g) is None]
+        usable = [g for g in amd if amd_problem(g, shape=is_shape_fam) is None]
         if not WIN and (amd or amd_pci_devices()):     # a warning only: recommend, never force
             acc = amd_device_access_problem()
             if acc:
@@ -17805,12 +17901,14 @@ def main() -> int:
         if not usable:
             fail("no AMD GPU Strata can use", f"the AMD backend runs on {AMD_CARDS}")
         if a.gpus:                                     # a layer split / expert-parallel across these cards (roles: Main is last)
-            chosen = amd_parse_gpus(a.gpus, amd)
+            chosen = amd_parse_gpus(a.gpus, amd, shape=is_shape_fam)
             gpu = chosen[-1] if getattr(a, "_roles", None) else chosen[0]
         elif a.gpu is not None:
             gpu = next((g for g in usable if g["index"] == a.gpu), None)
             if gpu is None:
-                fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable))
+                rej = next((g for g in amd if g["index"] == a.gpu), None)
+                extra_hint = " (or run 'strata update --backend hip' to install a multi-generation AMD engine)" if (rej and rej.get("cannot_run")) else ""
+                fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable) + extra_hint)
             chosen = [gpu]
         else:
             gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory

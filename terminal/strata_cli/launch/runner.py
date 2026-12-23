@@ -1974,7 +1974,7 @@ class Runner:
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
-        if self.is_nemochonk() or self.is_glimmer():         # NemoChonk / Muse-Glimmer: `gpu` / `cpu` go to setup directly
+        if self.is_nemochonk() or self.is_glimmer() or self.is_qwen4():  # NemoChonk / Muse-Glimmer / Qwen4: `gpu` / `cpu` go to setup directly (#11143)
             return s.vision if s.vision in ("gpu", "cpu") else "yes"
         if self.is_native_strata_family():
             return "yes"

@@ -3898,13 +3898,17 @@ class Tools:
                 from strata_control import glimmer_family
                 if not glimmer_family.backend_shipped("sycl"):
                     raise ToolError(f"{families[family]['title']} {model}: {glimmer_family.not_shipped_words('sycl')}")
+            if md.get("dsv41"):
+                from strata_control import dsv41_family
+                if not dsv41_family.engine_offered("sycl", self.nemochonk_feed()):
+                    raise ToolError(f"{families[family]['title']} {model}: {dsv41_family.not_shipped_words('sycl')}")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
                 raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("dsv41"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)
