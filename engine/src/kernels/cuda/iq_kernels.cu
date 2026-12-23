@@ -1910,6 +1910,71 @@ template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_do
         return r.d * sumf;
     }
 };
+// Opt-in NVFP4 fast micro-ops (STRATA_IQ_NVFP4_FAST_UNPACK=1, default 0, 0-ULP bit-exact, STACK:0 LOCAL:0):
+// 2-PRMT+LOP3 E2M1 unpack, branchless UE4M3 bit-assembly (preserving 0x00/0x7F/0x80/0xFF -> +0.0f),
+// and ld.global.cs weight streaming (ported from Glimmer).
+__device__ __forceinline__ uint32_t nvfp4_ld_cs_u32(const void* ptr) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+    uint32_t v;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint16_t nvfp4_ld_cs_u16(const void* ptr) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+    uint16_t v;
+    asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const uint16_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint8_t nvfp4_ld_cs_u8(const void* ptr) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+    uint16_t v;
+    asm("ld.global.cs.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return static_cast<uint8_t>(v);
+#else
+    return *reinterpret_cast<const uint8_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint32_t nvfp4_ld_cs_i32_b2_or_b4(const void* p, int i) {
+    if (((uintptr_t) p & 3u) == 0u) {
+        return nvfp4_ld_cs_u32(reinterpret_cast<const uint32_t*>(p) + i);
+    }
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(nvfp4_ld_cs_u16(p16 + 2 * i)) |
+           (static_cast<uint32_t>(nvfp4_ld_cs_u16(p16 + 2 * i + 1)) << 16);
+}
+
+// Branchless 2-PRMT + LOP3 unpack of 4 E2M1 nibbles -> doubled signed int8 {0,+-1,+-2,+-3,+-4,+-6,+-8,+-12}.
+// Bit-exact match to get_int_from_table_16(raw, kvalues_fp4).{x,y} for all 2^32 raw inputs.
+__device__ __forceinline__ uint32_t nvfp4_unpack_e2m1x2_4(uint32_t raw, bool hi) {
+    const uint32_t u = (hi ? (raw >> 4) : raw) & 0x0F0F0F0Fu;
+    const uint32_t m = u & 0x07070707u;
+    const uint32_t t = (m | (m >> 4)) & 0x00770077u;
+    const uint32_t sel = t | (t >> 8);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t mask = ((u & 0x08080808u) >> 3) * 0xFFu;
+    return (pos & ~mask) | (neg & mask);
+}
+
+// Branchless UE4M3 -> FP32 * 0.5f bit-assembly (zero I2F, zero branches):
+// preserves 0x00, 0x7F, 0x80, 0xFF -> +0.0f and matches ue4m3_to_f32_half() bit-for-bit on all 256 inputs.
+__device__ __forceinline__ float ue4m3_to_f32_half_fast(uint8_t x) {
+    const uint32_t u = static_cast<uint32_t>(x) & 0x7Fu;
+    const float norm = __uint_as_float(0x3B800000u + (u << 20));
+    const float sub = fmaf(norm, 2.0f, -0x1p-7f);
+    const float val = (u < 8u) ? sub : norm;
+    return (u == 0x7Fu) ? 0.0f : val;
+}
+
 template<> inline constexpr bool kSplit<40> = true;
 template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
     struct W { int2 v0[2], v1[2]; float sc[2]; };
@@ -1917,6 +1982,34 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_nvfp4* bq4 = (const block_nvfp4*) vbq + kbx;
         W r;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if constexpr (STAGE_GRID) {
+            const int is0 = iqs >> 1;
+            const uint8_t* dp = bq4->d + is0;
+            uint8_t d0, d1;
+            if (((uintptr_t) dp & 1u) == 0u) {
+                const uint16_t d01 = nvfp4_ld_cs_u16(dp);
+                d0 = static_cast<uint8_t>(d01 & 0xFFu);
+                d1 = static_cast<uint8_t>(d01 >> 8);
+            } else {
+                d0 = nvfp4_ld_cs_u8(dp);
+                d1 = nvfp4_ld_cs_u8(dp + 1);
+            }
+            r.sc[0] = ue4m3_to_f32_half_fast(d0);
+            r.sc[1] = ue4m3_to_f32_half_fast(d1);
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1;
+                const uint32_t q0 = nvfp4_ld_cs_i32_b2_or_b4(bq4->qs, iqs0);
+                const uint32_t q1 = nvfp4_ld_cs_i32_b2_or_b4(bq4->qs, iqs1);
+                r.v0[i] = make_int2(static_cast<int>(nvfp4_unpack_e2m1x2_4(q0, false)),
+                                    static_cast<int>(nvfp4_unpack_e2m1x2_4(q0, true)));
+                r.v1[i] = make_int2(static_cast<int>(nvfp4_unpack_e2m1x2_4(q1, false)),
+                                    static_cast<int>(nvfp4_unpack_e2m1x2_4(q1, true)));
+            }
+            return r;
+        }
+#endif
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
@@ -2886,7 +2979,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 template<int TD, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n, int t,
                                              float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
-    if constexpr (TD == 40) row_dot_20_sub8<TD, NC, EXACT_N>(row, x, off, n, t, s);
+    if constexpr (TD == 40) row_dot_20_sub8<TD, NC, EXACT_N, 20, STAGE_GRID>(row, x, off, n, t, s);
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
 
@@ -4466,6 +4559,18 @@ void launch_mmvq_multi_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* 
     }
 }
 
+bool iq_nvfp4_fast_unpack_on() {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IQ_NVFP4_FAST_UNPACK");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
@@ -4478,6 +4583,9 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
             return;
         }
         launch_mmvq_multi_nc<TY, true>(grid, block, s, W, rb, X, y, n_in, n_out, ncols);
+    } else if constexpr (TY == 40) {
+        if (iq_nvfp4_fast_unpack_on()) launch_mmvq_multi_nc<40, true>(grid, block, s, W, rb, X, y, n_in, n_out, ncols);
+        else launch_mmvq_multi_nc<40, false>(grid, block, s, W, rb, X, y, n_in, n_out, ncols);
     } else {
         launch_mmvq_multi_nc<TY, false>(grid, block, s, W, rb, X, y, n_in, n_out, ncols);
     }
@@ -5279,6 +5387,14 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         if constexpr (kTqType<TG>) sg.x = (grid.x + tq_row_chunks() - 1) / tq_row_chunks();   // the staged codebook is paid once per chunks
         if (g_no_sub16_gu) native_gu_multi_kernel<TG, true, false><<<sg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         else native_gu_multi_kernel<TG, true, true><<<sg, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if constexpr (TG == 40) {
+        if (iq_nvfp4_fast_unpack_on()) {
+            if (g_no_sub16_gu) native_gu_multi_kernel<40, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else native_gu_multi_kernel<40, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        } else {
+            if (g_no_sub16_gu) native_gu_multi_kernel<40, false, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else native_gu_multi_kernel<40, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        }
     } else {
         if (g_no_sub16_gu) native_gu_multi_kernel<TG, false, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         else native_gu_multi_kernel<TG, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -5337,6 +5453,9 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
         if constexpr (kStageIqGrid<TG>) {
             if (stage) native_gu_swiglu_kernel<TG, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             else native_gu_swiglu_kernel<TG, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        } else if constexpr (TG == 40) {
+            if (iq_nvfp4_fast_unpack_on()) native_gu_swiglu_kernel<40, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else native_gu_swiglu_kernel<40, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         } else {
             native_gu_swiglu_kernel<TG, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         }
@@ -5369,6 +5488,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
 #endif
+    else if constexpr (TD == 40) {
+        if (iq_nvfp4_fast_unpack_on()) {
+            if (g_no_sub16_gu) native_down_multi_kernel<40, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_multi_kernel<40, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else if (g_no_sub16_gu) native_down_multi_kernel<40, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_multi_kernel<40, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
@@ -7221,7 +7347,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LNT = LDS_NT, bool R97_SUB8 = false, int MAX_CNT = 99999, bool FIXED_IQ = false>
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LNT = LDS_NT, bool R97_SUB8 = false, int MAX_CNT = 99999, bool FIXED_IQ = false, bool NVFP4_FAST = false>
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -7242,6 +7368,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 21)));
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+    constexpr bool kLoadFast = kStageSplit || (TD == 40 && NVFP4_FAST);
 #if STRATA_IQ_W32
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17) ? 1024 : (TD == 16 || TD == 21) ? 512 : (TD == 18) ? 256 : 1;
 #else
@@ -7402,10 +7529,10 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) off[j] = j * hb;
                             if constexpr ((NV16_SUB8 && TD == 40) || (R97_SUB8 && (TD == 10 || TD == 11 || TD == 23 || TD == 42))) {
-                                if (n_items == 16) row_dot_20_sub8<TD, NTC, true, 16>(w, sh, off, NTC, slane, s, q2u_ptr);
-                                else row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s, q2u_ptr);
+                                if (n_items == 16) row_dot_20_sub8<TD, NTC, true, 16, kLoadFast>(w, sh, off, NTC, slane, s, q2u_ptr);
+                                else row_dot_20_sub8<TD, NTC, true, 20, kLoadFast>(w, sh, off, NTC, slane, s, q2u_ptr);
                             } else {
-                                row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s, q2u_ptr);
+                                row_dot_20_sub8<TD, NTC, true, 20, kLoadFast>(w, sh, off, NTC, slane, s, q2u_ptr);
                             }
                             if (slane == 0) {
 #pragma unroll
@@ -7423,7 +7550,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     for (int k = slane; k < n_items; k += 8) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                         if constexpr (kSplit<TD>) {
-                            const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+                            const auto rw = Split<TD>::template load<kLoadFast>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
@@ -7558,7 +7685,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
                         for (int k = t16; k < n_items; k += 16) {
                             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                            const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+                            const auto rw = Split<TD>::template load<kLoadFast>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
@@ -7614,8 +7741,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                     if constexpr (kSplit<TD>) {
-                        const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
-                        const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+                        const auto rw0 = Split<TD>::template load<kLoadFast>(w0, kbx, iqs, sgrid);
+                        const auto rw1 = Split<TD>::template load<kLoadFast>(w1, kbx, iqs, sgrid);
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
@@ -8322,7 +8449,7 @@ __global__ void __launch_bounds__(256, 3) native_gu_iq3s_r97_kernel(
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999>
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999, bool NVFP4_FAST = false>
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -8387,6 +8514,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    constexpr bool kLoadFast = kStageSplit || (TG == 40 && NVFP4_FAST);
     for (int ci = (int) blockIdx.y; ci < n_total; ci += (int) gridDim.y) {
     const int g = (SKIP_HOT && cold_idx != nullptr) ? cold_idx[ci] : ci;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -8471,21 +8599,21 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
                         if constexpr (NV64_SUB16 && TG == 40) {
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                             (const uint32_t*) sgrid);
+                            row_dot2_80_sub16<TG, NTC, true, kLoadFast, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                            (const uint32_t*) sgrid);
                         } else if (kitems == 80) {
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                          (const uint32_t*) sgrid);
+                            row_dot2_80_sub16<TG, NTC, true, kLoadFast>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                        (const uint32_t*) sgrid);
                         } else if constexpr (NV64_SUB16) {   // kSub64Gu<TG>, kitems == 64 (the branch's test)
-                            row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                          (const uint32_t*) sgrid);
+                            row_dot2_64_sub16<TG, NTC, true, kLoadFast>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                        (const uint32_t*) sgrid);
                         } else if constexpr (SUB16_64) {
                             if (kitems == 64) {
-                                row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                              (const uint32_t*) sgrid, gu_q2u_ptr);
+                                row_dot2_64_sub16<TG, NTC, true, kLoadFast>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                            (const uint32_t*) sgrid, gu_q2u_ptr);
                             } else {
-                                row_dot2_sub16<TG, NTC, 128, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                                (const uint32_t*) sgrid, gu_q2u_ptr);
+                                row_dot2_sub16<TG, NTC, 128, true, kLoadFast>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                              (const uint32_t*) sgrid, gu_q2u_ptr);
                             }
                         }
                         if (t16 == 0) {
@@ -8530,8 +8658,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                     for (int k = lane; k < nb * F::ipb; k += 32) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                         if constexpr (kSplit<TG>) {
-                            const auto rw0 = Split<TG>::template load<kStageSplit>(w0, kbx, iqs, (const uint32_t*) sgrid);
-                            const auto rw1 = Split<TG>::template load<kStageSplit>(w1, kbx, iqs, (const uint32_t*) sgrid);
+                            const auto rw0 = Split<TG>::template load<kLoadFast>(w0, kbx, iqs, (const uint32_t*) sgrid);
+                            const auto rw1 = Split<TG>::template load<kLoadFast>(w1, kbx, iqs, (const uint32_t*) sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
@@ -9901,7 +10029,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
-                if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
+                if (iq_nvfp4_fast_unpack_on()) {
+                    if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
+                        launch_pdl(native_gu_fused_kernel<40, 256, false, true, false, LDS_NT, 99999, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
+                    else
+                        launch_pdl(native_gu_fused_kernel<40, 256, false, false, false, LDS_NT, 99999, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
+                } else if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
                     launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
                 else
 #endif
@@ -10206,7 +10339,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
-                if (sub8 && L.n_ff == 512)
+                if (iq_nvfp4_fast_unpack_on()) {
+                    if (sub8 && L.n_ff == 512)
+                        launch_pdl(native_down_lds_kernel<40, 256, false, true, false, LDS_NT, false, 99999, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                    else
+                        launch_pdl(native_down_lds_kernel<40, 256, false, false, false, LDS_NT, false, 99999, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                } else if (sub8 && L.n_ff == 512)
                     launch_pdl(native_down_lds_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
                 else
 #endif

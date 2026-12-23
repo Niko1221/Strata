@@ -5930,6 +5930,21 @@ bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
     return true;
 }
 
+void native_q8_0_tc_exact_v2_prepare(void* stream) {
+    q8_tc_exact_v2_prepare_impl(stream);
+}
+
+bool native_q8_0_tc_exact_v2_head(const void* weights, const void* x_q8_1, float* y,
+                                  int n_in, int n_out, int ncols, void* stream) {
+    if (!q8_tc_exact_v2_launch_impl(x_q8_1, n_in, ncols, weights, y, n_out,
+                                    nullptr, nullptr, 0, nullptr, nullptr, 0, stream,
+                                    /*mode_override=*/1)) {
+        return false;
+    }
+    strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n_out, ncols);
+    return true;
+}
+
 template<int NCOLS>
 void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
                       cudaStream_t s) {

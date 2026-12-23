@@ -593,8 +593,8 @@ static bool q8_tc_exact_v2_launch_impl(
     const void* w0, float* y0, int n0,
     const void* w1, float* y1, int n1,
     const void* w2, float* y2, int n2,
-    void* stream) {
-    const int mode = q8_tc_exact_v2_mode();
+    void* stream, int mode_override = 0) {
+    const int mode = (mode_override > 0) ? mode_override : q8_tc_exact_v2_mode();
     if (mode == 0) return false;
     if (stream == nullptr) return false;
     if (!q8_tc_exact_v2::eligible_multi(
@@ -669,6 +669,12 @@ static bool q8_tc_exact_v2_launch_impl(
 #endif
 }
 
+static void q8_tc_exact_v2_prepare_impl(void* stream) {
+    if (stream == nullptr) return;
+    int dev = -1;
+    (void) q8_tc_exact_v2_arch_ok(dev, static_cast<cudaStream_t>(stream));
+}
+
 static bool q8_tc_exact_v2_launch(const void* weights, const void* x_q8_1, float* y,
                                   int n_in, int n_out, int ncols, void* stream) {
     return q8_tc_exact_v2_launch_impl(x_q8_1, n_in, ncols, weights, y, n_out,
@@ -679,9 +685,11 @@ static bool q8_tc_exact_v2_launch(const void* weights, const void* x_q8_1, float
 
 [[maybe_unused]] static int q8_tc_exact_v2_mode() { return 0; }
 
+[[maybe_unused]] static void q8_tc_exact_v2_prepare_impl(void*) {}
+
 [[maybe_unused]] static bool q8_tc_exact_v2_launch_impl(
     const void*, int, int, const void*, float*, int, const void*, float*, int,
-    const void*, float*, int, void*) {
+    const void*, float*, int, void*, int = 0) {
     return false;
 }
 

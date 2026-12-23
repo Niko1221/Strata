@@ -2282,8 +2282,10 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     const int tiles_per_mat = n_out >> 4;
     const int tiles_per_layer = tiles_per_mat << 1;
     const int bid = blockIdx.x;
+    const int c_base = (int) blockIdx.y * 8;
+    const int nc = (ncols - c_base < 8) ? (ncols - c_base) : 8;
     const int l = bid / tiles_per_layer;
-    if (l >= n_layers) { pdl_trigger(); return; }
+    if (l >= n_layers || nc <= 0) { pdl_trigger(); return; }
     const int rem = bid - l * tiles_per_layer;
     const bool is_v = rem >= tiles_per_mat;
     const int tile_in_mat = is_v ? (rem - tiles_per_mat) : rem;
@@ -2306,16 +2308,16 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
 
     pdl_wait();
     for (int st = 0; st < steps; ++st) {
-        const int tot_i4 = ncols * 32;
+        const int tot_i4 = nc * 32;
         for (int i = tid; i < tot_i4; i += 128) {
             const int c = i >> 5;
             const int k4 = i & 31;
-            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) (c_base + c) * n_in_i4 + st * 32 + k4];
         }
-        if (tid < ncols * 16) {
+        if (tid < nc * 16) {
             const int c = tid >> 4;
             const int bi = tid & 15;
-            s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
+            s_xd[c][bi] = xd[(size_t) (c_base + c) * nb + st * 16 + bi];
         }
         __syncthreads();
 
@@ -2345,16 +2347,16 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
             }
             const float dw0 = __half2float(base_d0[(size_t) st * 128 + g * 16 + bi]);
             const float dw1 = __half2float(base_d1[(size_t) st * 128 + g * 16 + bi]);
-            const uint32_t b0 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
-            const uint32_t b1 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
+            const uint32_t b0 = (g < nc) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
+            const uint32_t b1 = (g < nc) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
             int32_t d[4] = {0, 0, 0, 0};
             df2_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
-            if (t0 < ncols) {
+            if (t0 < nc) {
                 const float dx0 = s_xd[t0][bi];
                 acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
                 acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
             }
-            if (t1 < ncols) {
+            if (t1 < nc) {
                 const float dx1 = s_xd[t1][bi];
                 acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
                 acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
@@ -2372,10 +2374,10 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     pdl_trigger();
     const int r = tid >> 3;
     const int c = tid & 7;
-    if (c < ncols) {
+    if (c < nc) {
         const float sum = (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
         float* dst = is_v ? desc.vc_scratch : desc.kc_scratch;
-        dst[(size_t) c * n_out + row0 + r] = sum;
+        dst[(size_t) (c_base + c) * n_out + row0 + r] = sum;
     }
 #else
     (void) layers; (void) n_layers; (void) heads; (void) xq_; (void) xd_; (void) n_in; (void) ncols;
@@ -3113,6 +3115,165 @@ __global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, i
     pdl_trigger();
 }
 
+// Opt-in STRATA_DF2_FORK_2ND=1: zero-GEMM 2nd-branch fork from precomputed pair_sc_ (STACK:0 LOCAL:0).
+// Primary chain out_tok[0..rows-1] and out_prob[0..rows-1] are 0-ULP bit-identical to select_walk_kernel;
+// additionally selects highest-EV early runner-up at step d in {0, 1} and walks up to 2 conditioned
+// continuation tokens directly in pair_sc_ (0 extra GEMMs, 0 extra codebook loads).
+__global__ void __launch_bounds__(32)
+select_walk_fork_kernel(const float* pair_sc_, const int32_t* tok_, int rows,
+                        int32_t* out_tok_, float* out_prob_, int32_t* fork_out_) {
+    const float* DF2_PDL_RESTRICT pair_sc = pair_sc_;
+    const int32_t* DF2_PDL_RESTRICT tok = tok_;
+    int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
+    float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    int32_t* DF2_PDL_RESTRICT fork_out = fork_out_;
+    pdl_wait();
+    if (threadIdx.x == 0) {
+        int b = 0;
+        float p0 = 1.0f;
+        int best_d = -1;
+        int best_alt_j = -1;
+        int32_t best_alt_tok = -1;
+        float best_alt_prob = 0.0f;
+        float best_ev = 0.0f;
+        for (int i = 0; i < rows; ++i) {
+            const float* sc = pair_sc + b * kDf2TopK;
+            int bj = 0;
+            float bv = sc[0];
+            for (int j = 1; j < kDf2TopK; ++j)
+                if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            float z = 0.0f;
+            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+            const int32_t btok = tok[i * kDf2TopK + bj];
+            const float p1 = 1.0f / z;
+            out_tok[i] = btok;
+            out_prob[i] = p1;
+            if (i <= 1 && p1 <= 0.88f) {
+                int aj = -1;
+                float av = -INFINITY;
+                for (int j = 0; j < kDf2TopK; ++j) {
+                    if (j != bj && tok[i * kDf2TopK + j] != btok && (aj < 0 || sc[j] > av)) {
+                        av = sc[j];
+                        aj = j;
+                    }
+                }
+                if (aj >= 0 && isfinite(av)) {
+                    const float p2 = __expf(av - bv) / z;
+                    const float ev = (i == 0 ? 1.0f : p0) * p2;
+                    if (p2 >= 0.09f && ev > best_ev) {
+                        best_d = i;
+                        best_alt_j = aj;
+                        best_alt_tok = tok[i * kDf2TopK + aj];
+                        best_alt_prob = p2;
+                        best_ev = ev;
+                    }
+                }
+            }
+            if (i == 0) p0 = p1;
+            b = 1 + i * kDf2TopK + bj;
+        }
+        int32_t next_tok = -1, next2_tok = -1;
+        float next_prob = 0.0f, next2_prob = 0.0f;
+        if (best_d >= 0 && best_alt_j >= 0 && best_d + 1 < rows) {
+            int fb = 1 + best_d * kDf2TopK + best_alt_j;
+            const int s1 = best_d + 1;
+            const float* sc1 = pair_sc + fb * kDf2TopK;
+            int bj1 = 0;
+            float bv1 = sc1[0];
+            for (int j = 1; j < kDf2TopK; ++j)
+                if (sc1[j] > bv1) { bv1 = sc1[j]; bj1 = j; }
+            float z1 = 0.0f;
+            for (int j = 0; j < kDf2TopK; ++j) z1 += __expf(sc1[j] - bv1);
+            next_tok = tok[s1 * kDf2TopK + bj1];
+            next_prob = 1.0f / z1;
+            if (best_d + 2 < rows) {
+                const int fb2 = 1 + s1 * kDf2TopK + bj1;
+                const int s2 = best_d + 2;
+                const float* sc2 = pair_sc + fb2 * kDf2TopK;
+                int bj2 = 0;
+                float bv2 = sc2[0];
+                for (int j = 1; j < kDf2TopK; ++j)
+                    if (sc2[j] > bv2) { bv2 = sc2[j]; bj2 = j; }
+                float z2 = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z2 += __expf(sc2[j] - bv2);
+                next2_tok = tok[s2 * kDf2TopK + bj2];
+                next2_prob = 1.0f / z2;
+            }
+        }
+        int32_t ap_bits = 0, np_bits = 0, n2p_bits = 0;
+        memcpy(&ap_bits, &best_alt_prob, sizeof(ap_bits));
+        memcpy(&np_bits, &next_prob, sizeof(np_bits));
+        memcpy(&n2p_bits, &next2_prob, sizeof(n2p_bits));
+        fork_out[0] = best_d;
+        fork_out[1] = best_alt_tok;
+        fork_out[2] = ap_bits;
+        fork_out[3] = next_tok;
+        fork_out[4] = np_bits;
+        fork_out[5] = next2_tok;
+        fork_out[6] = n2p_bits;
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
+// Opt-in STRATA_DF2_WIDE_COMMIT_GRAPH=1: graph-captured ring tag clear inside exec_[0] (1 warp, PDL-safe, STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(32)
+clear_ring_tags_dev_kernel(int64_t* tag_, int ring_slots, const int32_t* pos0_ptr_, const int32_t* count_ptr_) {
+    int64_t* DF2_PDL_RESTRICT tag = tag_;
+    const int32_t* DF2_PDL_RESTRICT pos0_ptr = pos0_ptr_;
+    const int32_t* DF2_PDL_RESTRICT count_ptr = count_ptr_;
+    pdl_wait();
+    const int count = *count_ptr;
+    const int pos0 = *pos0_ptr;
+    if (count > 0 && pos0 >= 0 && ring_slots > 0) {
+        const int n = (count > ring_slots) ? ring_slots : count;
+        for (int i = (int) threadIdx.x; i < n; i += 32) {
+            const int64_t slot = ((int64_t) pos0 + (int64_t) i) % (int64_t) ring_slots;
+            tag[slot] = -1;
+        }
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
+// Opt-in STRATA_DF2_WIDE_COMMIT_GRAPH=1: 1-warp PDL bridge between B2 and B3 inside fused exec_b2_b3_ graph
+// (replaces 7 eager 132 B cudaMemcpyAsync calls with 1 graph-captured kernel, 0-ULP bit-exact, STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(32)
+bridge_b2_b3_kernel(int32_t* out_tok_, const float* out_prob_, int32_t* d_meta_, const int32_t* m_meta_, int ndraft) {
+    int32_t* out_tok = out_tok_;
+    const float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    int32_t* DF2_PDL_RESTRICT d_meta = d_meta_;
+    const int32_t* DF2_PDL_RESTRICT m_meta = m_meta_;
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    if (tid < 7) {
+        out_tok[64 + tid] = out_tok[tid];
+        const float p = out_prob[tid];
+        int32_t pbits = 0;
+        memcpy(&pbits, &p, sizeof(pbits));
+        out_tok[80 + tid] = pbits;
+    }
+    if (tid < 8) {
+        d_meta[8 + tid] = m_meta[32 + 8 + tid];
+    }
+    if (tid < 6) {
+        d_meta[26 + tid] = m_meta[32 + 26 + tid];
+    }
+    if (tid == 0) {
+        d_meta[17] = m_meta[32 + 17];
+        d_meta[18] = m_meta[32 + 18];
+        d_meta[20] = 0;
+        d_meta[21] = 0;
+        const int32_t t0 = out_tok[ndraft - 2];
+        const int32_t t1 = out_tok[ndraft - 1];
+        d_meta[16] = t0;
+        d_meta[24] = t0;
+        d_meta[25] = t1;
+    }
+    __syncwarp();
+    pdl_trigger();
+}
+
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -3219,6 +3380,8 @@ bool df2_kv_fuse_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_KV_FUSE");
         if (e != nullptr && e[0] != '\0') return e[0] == '1';
+        const char* wc = std::getenv("STRATA_DF2_WIDE_COMMIT_GRAPH");
+        if (wc != nullptr && wc[0] == '1' && wc[1] == '\0') return true;
         return strata::core::kqp_cuda_active();
     }();
     return on;
@@ -3305,11 +3468,11 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
     int dev = 0;
     if (!df2_current_dev(dev) || !df2_dev_is_sm80_plus(dev))
         throw std::runtime_error("df2_record_kv_all: requires CUDA sm_80+ binary");
-    if (n_layers < 1 || heads < 1 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2Rows)
+    if (n_layers < 1 || heads < 1 || n_in % 512 != 0 || ncols < 1 || ncols > 32)
         throw std::invalid_argument("df2_record_kv_all: unsupported shape");
     const int n_out = heads * HD;
     const int tiles_per_layer = (n_out / 16) * 2;
-    const dim3 gemm_grid((unsigned) (n_layers * tiles_per_layer));
+    const dim3 gemm_grid((unsigned) (n_layers * tiles_per_layer), (unsigned) ((ncols + 7) / 8));
     const dim3 ring_grid((unsigned) ncols, (unsigned) heads, (unsigned) n_layers);
     cudaStream_t st = (cudaStream_t) stream;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
@@ -3885,6 +4048,35 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     check("select");
+}
+
+void df2_select_fork(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                     const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch, int32_t* fork_out) {
+    if (rank != 256) throw std::invalid_argument("df2_select_fork: the selector rank must be 256");
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pair_scratch != nullptr && fork_out != nullptr && rows > 1) {
+        const int nblocks = 1 + (rows - 1) * kDf2TopK;
+        if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+        check("select_pair");
+        launch_pdl(select_walk_fork_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob, fork_out);
+        check("select_walk_fork");
+        return;
+    }
+    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, pair_scratch);
+}
+
+void df2_clear_ring_tags_dev(int64_t* tag, int ring_slots, const int32_t* pos0_ptr, const int32_t* count_ptr, void* stream) {
+    if (tag == nullptr || pos0_ptr == nullptr || count_ptr == nullptr || ring_slots <= 0) return;
+    launch_pdl(clear_ring_tags_dev_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, tag, ring_slots, pos0_ptr, count_ptr);
+    check("clear_ring_tags_dev");
+}
+
+void df2_bridge_b2_b3(int32_t* out_tok, const float* out_prob, int32_t* d_meta, const int32_t* m_meta, int ndraft, void* stream) {
+    if (out_tok == nullptr || out_prob == nullptr || d_meta == nullptr || m_meta == nullptr || ndraft < 2)
+        throw std::invalid_argument("df2_bridge_b2_b3: invalid arguments");
+    launch_pdl(bridge_b2_b3_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, out_tok, out_prob, d_meta, m_meta, ndraft);
+    check("bridge_b2_b3");
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
