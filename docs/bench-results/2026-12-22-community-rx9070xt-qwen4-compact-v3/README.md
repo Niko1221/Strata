@@ -32,8 +32,9 @@ was written.
 
 ## Tuned settings (the configuration this machine actually runs)
 
-Same model, `--vram-reserve-mib 768` plus `STRATA_ATTN_LANECELL=0`, `STRATA_PREFILL_CPU_SHARE=0`,
-`STRATA_HIPBLASLT_TABLE=off`, `STRATA_PREFILL_WARM=0`. Spot checks, 2 reps each:
+Same model, `--vram-reserve-mib 768` plus `STRATA_PREFILL_CPU_SHARE=0` and `STRATA_PREFILL_WARM=0`
+(`STRATA_ATTN_LANECELL=0` and `STRATA_HIPBLASLT_TABLE=off` are no-ops here — see the controlled matrix
+below). Spot checks, 2 reps each:
 
 | Prompt tokens | Prompt tok/s | Decode tok/s | TTFT |
 |---:|---:|---:|---:|
@@ -44,12 +45,14 @@ The 768 reserve holds 7,085 experts (8.12 GiB) instead of 5,375 — that is wher
 the halved TTFT at 64K come from. The launch-generated defaults (2,560 MiB reserve) were the slow case:
 1,538–1,956 tok/s prefill at 32–64K.
 
-**`STRATA_ATTN_LANECELL=0` is not a default — it has to be set explicitly.** The gfx12 default keeps lane
-cells on, and on this card that costs roughly half the prefill: the same pack and reserve measured
-1,538–1,956 tok/s at 32–64K with the defaults, against 4,402 tok/s at 64K with lane cells off. The switch
-is the "one-cell-per-thread attention scores" decode layout documented for the 780M / Strix Halo; note that
-v0.2.34 now drops an old `LANECELL=1` at start for the 780M / 890M, where it is a detriment, while an
-explicit value you set is kept. On gfx1201 the useful value is **0**, not 1.
+**Controlled matrix (2026-12-23): the reserve is the lever, not `STRATA_ATTN_LANECELL`.** The Qwen4-35B-A3B
+(q4_lite) HIP build already leaves the lane-cell scorer out of its defaults (`arch_defaults.cpp`: "the
+lane-cell scorer is the slow one there"; `arch_defaults_test.cpp` asserts it), so `=0` changes nothing.
+Measured at a ~62K prompt, 2 reps per config: `=0` 3,941 vs unset 3,972 (0.8%, noise); the opt-in hipBLASLt
+table `=on` 3,993 vs default 3,972 (0.5%, noise — the engine log confirms the table loaded). The same 768
+reserve with a stock env measured 3,597; 1536 reserve with the tuned env 2,965; 1536 with stock env 1,747.
+So reserve 1536 → 768 is +33.5% at the tuned env and +105.9% at stock env, and the share/warm bundle is
++10.0% at 768 and +69.7% at 1536. The earlier 4,402 at 64K came from that bundle, not from the switch.
 
 ## Coding decode
 
