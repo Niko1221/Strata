@@ -3045,8 +3045,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                if (strata::kernels::native_q8_0_soa_sm120_enabled() &&
+                    wqkv->native_type == 8 && wg->native_type == 8) {
+                    gdn_qkvz_fused = strata::kernels::native_q8_0_soa_sm120_multi(
+                        xq_, (int) N, n,
+                        wqkv->native_data, qkv + (size_t) tb * C, (int) C,
+                        wg->native_data, z_ + (size_t) tb * ZV, (int) ZV,
+                        nullptr, nullptr, 0, cs);
+                }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
-                if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
+                if (!gdn_qkvz_fused && n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
                         xq_, (int) N, n,
                         wqkv->native_data, qkv + (size_t) tb * C, (int) C,
@@ -3507,6 +3517,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 bool qsa_qkv_fused = false;
                 auto try_fuse_qsa_qkv = [&]() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                    if (!qsa_qkv_fused && strata::kernels::native_q8_0_soa_sm120_enabled() &&
+                        wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
+                        qsa_qkv_fused = strata::kernels::native_q8_0_soa_sm120_multi(
+                            xq_, (int) N, n,
+                            wq->native_data, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD),
+                            wk->native_data, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                            wv->native_data, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                            cs);
+                    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                     if (!qsa_qkv_fused && n > 16 && n <= 32 &&
                         wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
@@ -4603,6 +4624,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 auto sh9_shape = [](const WeightRef* w) { return (w->ne0 == 2048 && w->ne1 == 512) || (w->ne0 == 512 && w->ne1 == 2048); };
                 if (tsg && tsu && tsd && tsgi && tsg->native_data && tsu->native_data && tsd->native_data &&
                     tsg->native_type == 8 && tsu->native_type == 8 && tsd->native_type == 8 &&
+                    !strata::kernels::native_q8_0_is_inplace(tsg->native_data) &&
+                    !strata::kernels::native_q8_0_is_inplace(tsu->native_data) &&
+                    !strata::kernels::native_q8_0_is_inplace(tsd->native_data) &&
                     sh9_shape(tsg) && sh9_shape(tsu) && sh9_shape(tsd)) {
 #if STRATA_EXPERT_NIBBLE_BUILT
                     sh9_want = !strata::core::nibble::layer(l).on;
@@ -5650,15 +5674,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
         const bool bf16_wide_ok = strata::kernels::fused_gr_bf16tc_wide_active();
+        const int bf16_wide_cap = strata::kernels::fused_gr_bf16tc_wide_cap();
 #else
         const bool bf16_wide_ok = false;
+        const int bf16_wide_cap = 24;
 #endif
         const bool mix_bf16_wide =
             !mix_q8_all && hd->hc_q8 == nullptr && hu->hc_q8 == nullptr &&
             head_ != nullptr && head_->loaded() && (fuse_head_gr || head_mix_multi_enabled()) &&
             bf16_wide_ok;
         const int h_step =
-            (single_pass_head && ((mix_q8_all && T <= kFusedGrWideT) || (mix_bf16_wide && T <= std::min(kFusedGrWideT, 24))))
+            (single_pass_head && ((mix_q8_all && T <= kFusedGrWideT) || (mix_bf16_wide && T <= std::min(kFusedGrWideT, bf16_wide_cap))))
                 ? T
                 : kFusedGrMaxT;
       for (int h0 = 0; h0 < T; h0 += h_step) {

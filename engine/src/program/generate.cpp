@@ -32635,6 +32635,7 @@ int main(int argc, char** argv) {
 #endif
             if (sfx_on) {
                 sfx.reset();
+                policy.reset_lookup_ema();
                 if (sfx.sam_mode() && !ids.empty()) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
