@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -139,6 +140,12 @@ struct HostEmbedding {
 struct GlimmerLoadOptions {
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
+    // Optional load-time direct GPU repack callback (e.g. IQ* -> RP_Q* via a single staging buffer,
+    // avoiding hundreds of post-load hipMalloc+hipFree cycles and WDDM suballocator heap retention).
+    using DirectRepackFn = std::function<bool(int dev, const std::string& name, int src_qt,
+                                              int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
+                                              void*& out_d_ptr, int& out_qt, size_t& out_bytes)>;
+    DirectRepackFn direct_repack_fn;
 };
 
 struct CudaError : std::runtime_error {
@@ -322,6 +329,22 @@ public:
         m.device = dev;
         m.owns_mem = true;
         if (qt == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+        if (active_direct_repack_ && qt != 40) {
+            void* rep_ptr = nullptr;
+            int rep_qt = 0;
+            size_t rep_bytes = 0;
+            if (active_direct_repack_(dev, name, qt, n_in, n_out, raw.data(), raw.size(),
+                                      rep_ptr, rep_qt, rep_bytes) &&
+                rep_ptr != nullptr && rep_qt != 0 && rep_bytes > 0) {
+                auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+                vec.push_back(rep_ptr);
+                vram_bytes[dev] += rep_bytes;
+                m.d_ptr = rep_ptr;
+                m.qtype = rep_qt;
+                m.bytes = rep_bytes;
+                return m;
+            }
+        }
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
     }
@@ -737,6 +760,11 @@ public:
         }
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
+        active_direct_repack_ = opts.direct_repack_fn;
+        struct DirectRepackGuard {
+            GlimmerLoadOptions::DirectRepackFn& fn;
+            ~DirectRepackGuard() { fn = nullptr; }
+        } repack_guard{active_direct_repack_};
         layers.resize(static_cast<size_t>(cfg.n_layers));
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
@@ -763,6 +791,7 @@ public:
         output_norm = load_vec(gm, "output_norm.weight", tail_dev);
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
         output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size);
+        active_direct_repack_ = nullptr;
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
@@ -898,6 +927,7 @@ public:
 private:
     std::vector<void*> allocs_dev0_;
     std::vector<void*> allocs_dev1_;
+    GlimmerLoadOptions::DirectRepackFn active_direct_repack_;
 };
 
 } // namespace strata::glimmer
