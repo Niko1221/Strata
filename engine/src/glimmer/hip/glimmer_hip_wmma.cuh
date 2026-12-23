@@ -1661,7 +1661,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
 #endif
 }
 
-__global__ void __launch_bounds__(256) k_hip_splitk_reduce(
+static __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
     const float* __restrict__ partials, float* __restrict__ out,
     int total_elems, int n_splits) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
