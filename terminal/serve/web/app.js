@@ -992,11 +992,17 @@ function blocks(text) {
   const out = [], lines = text.split("\n");
   let para = [], list = null;
   const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
+  const flushList = () => { if (list) out.push(`<${list.tag}${list.start && list.start !== "1" ? ` start="${list.start}"` : ""}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
-    if (!l.trim()) { flushPara(); flushList(); continue; }
+    if (!l.trim()) {
+      flushPara();
+      // a blank line between numbered items does not end the list: "1." / blank / "1." still counts 1, 2
+      while (i + 1 < lines.length && !lines[i + 1].trim()) i++;  // one look past a whole run of blank lines
+      if (!(list && list.tag === "ol" && /^\s*\d+[.)]\s/.test(lines[i + 1] || ""))) flushList();
+      continue;
+    }
     if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
     if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
     if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
@@ -1013,7 +1019,7 @@ function blocks(text) {
     if ((m = l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
       flushPara();
       const tag = m[1] ? "ol" : "ul";
-      if (!list || list.tag !== tag) { flushList(); list = {tag, items: []}; }
+      if (!list || list.tag !== tag) { flushList(); list = {tag, start: m[1], items: []}; }
       list.items.push(m[2]);
       continue;
     }
@@ -1027,13 +1033,19 @@ function blocks(text) {
 function markdown(text) {
   let html = "", rest = text;
   for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
+    // a fence may be indented or follow a list marker ("- ```", "1. Install: ```", "1. Install ```bash")
+    const m = rest.match(/(^|\n)([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+((?:[^`\s]|`[^`\n]+`)(?:[^`\n]|`[^`\n]+`)*(?:[:：][*_]*[ \t]*|[ \t](?=```\w)))?)?)```([^\n`]*)\n/);
     if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
+    const width = m[2].length - (m[3] || "").length;
+    html += blocks(rest.slice(0, m.index) + m[1] + m[2]);  // m[2] keeps the list item and its text
     rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
+    const end = rest.match(new RegExp(`(^|\\n)[ \\t]{0,${width && width + 3}}\`\`\`[ \\t]*(\\n|$)`));
+    const code = (s) => {  // the code loses the fence's width, but never more than its least indented line has: the nesting stays
+      const cut = s.split("\n").reduce((n, c) => c.trim() ? Math.min(n, c.search(/\S/)) : n, width);
+      return s.replace(new RegExp(`^[ \\t]{0,${cut}}`, "gm"), "");
+    };
+    if (!end) { html += codeBlock(m[4].trim(), code(rest), false); break; }  // still streaming: no preview of a half-written block
+    html += codeBlock(m[4].trim(), code(rest.slice(0, end.index)), true);
     rest = rest.slice(end.index + end[0].length);
   }
   return html;
