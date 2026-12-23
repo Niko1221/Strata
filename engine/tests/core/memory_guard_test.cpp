@@ -587,6 +587,78 @@ int main() {
         const auto boxed = f.sample();
         check(boxed && boxed->available <= 10 * GiB, "under a container's 40 GiB limit: the limit's room, not the host's ARC");
     }
+    // opt-in STRATA_MEM_GUARD_SUBTRACT_PLE: subtract unlocked RAM-mapped PLE bytes from Linux MemAvailable without
+    // double-subtracting container cgroup room (which already deducts own_evictable_mapped_bytes)
+    {
+        auto set_env_var = [](const char* name, const char* val) {
+#ifdef _WIN32
+            _putenv_s(name, val != nullptr ? val : "");
+#else
+            if (val != nullptr) setenv(name, val, 1);
+            else unsetenv(name);
+#endif
+        };
+        check(!mem_guard_subtract_ple(nullptr) && !mem_guard_subtract_ple("") &&
+                  !mem_guard_subtract_ple("0") && !mem_guard_subtract_ple("off") &&
+                  !mem_guard_subtract_ple("OFF") && !mem_guard_subtract_ple("false") &&
+                  !mem_guard_subtract_ple("FALSE"),
+              "STRATA_MEM_GUARD_SUBTRACT_PLE: off values parse false");
+        check(mem_guard_subtract_ple("1") && mem_guard_subtract_ple("true") && mem_guard_subtract_ple("on"),
+              "STRATA_MEM_GUARD_SUBTRACT_PLE: truthy values parse true");
+        check(unlocked_ple_bytes() == 0, "unlocked PLE bytes default to 0");
+        const uint64_t ple = 38 * GiB;
+        check(adjust_available_for_unlocked_ple(90 * GiB, ple, false) == 90 * GiB, "subtract disabled leaves available unchanged");
+        check(adjust_available_for_unlocked_ple(90 * GiB, 0, true) == 90 * GiB, "zero PLE leaves available unchanged");
+        check(adjust_available_for_unlocked_ple(90 * GiB, ple, true) == 52 * GiB, "subtracts unlocked PLE bytes");
+        check(adjust_available_for_unlocked_ple(ple, ple, true) == 0, "exact match yields 0");
+        check(adjust_available_for_unlocked_ple(20 * GiB, ple, true) == 0, "underflow saturates to 0");
+
+        Fixture f;
+        f.meminfo(176 * GiB, 90 * GiB);
+        set_env_var("STRATA_MEM_GUARD_SUBTRACT_PLE", nullptr);
+        set_unlocked_ple_bytes(ple);
+        check(unlocked_ple_bytes() == ple, "unlocked PLE bytes round trip");
+        const auto off = f.sample();
+        check(off && off->available == 90 * GiB && off->mem_available == 90 * GiB && off->current == 86 * GiB,
+              "default OFF leaves sample_host_memory unchanged even with unlocked PLE set");
+
+        set_env_var("STRATA_MEM_GUARD_SUBTRACT_PLE", "0");
+        const auto zero = f.sample();
+        check(zero && zero->available == 90 * GiB && zero->mem_available == 90 * GiB,
+              "STRATA_MEM_GUARD_SUBTRACT_PLE=0 keeps default behavior");
+
+        set_env_var("STRATA_MEM_GUARD_SUBTRACT_PLE", "1");
+        const auto on = f.sample();
+        check(on && on->source == MemorySource::meminfo && on->available == 52 * GiB &&
+                  on->mem_available == 52 * GiB && on->current == 124 * GiB,
+              "STRATA_MEM_GUARD_SUBTRACT_PLE=1 subtracts unlocked PLE from MemAvailable and updates current");
+        check(!conversation_memory_admit(on->available, 50 * GiB, 4 * GiB),
+              "RAM gate refuses park that would encroach on unlocked PLE");
+        check(conversation_memory_admit(on->available, 48 * GiB, 4 * GiB),
+              "RAM gate admits park fitting cleanly above unlocked PLE + floor");
+
+        // saturating underflow on bare-metal MemAvailable < unlocked PLE
+        f.meminfo(176 * GiB, 20 * GiB);
+        const auto sat = f.sample();
+        check(sat && sat->available == 0 && sat->mem_available == 0 && sat->current == 176 * GiB,
+              "MemAvailable below unlocked PLE saturates cleanly to 0");
+
+        // container cgroup (limit < MemTotal): cgroup term already deducts own_evictable_mapped_bytes (no double subtraction)
+        Fixture c;
+        c.meminfo(200 * GiB, 140 * GiB);   // MemAvailable - 38 GiB = 102 GiB
+        c.self("0::/");
+        c.put("cgroup/memory.max", 100 * GiB);
+        c.put("cgroup/memory.current", 60 * GiB);
+        c.put("cgroup/memory.stat", "anon 10737418240\nfile 42949672960\nactive_file " + std::to_string(ple) +
+                                        "\ninactive_file " + std::to_string(2 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
+        c.rss_file(ple);   // own_mapped = 38 GiB -> credit = (38 + 2) - 38 = 2 GiB -> cgroup room = 100 - (60 - 2) = 42 GiB
+        const auto cg = c.sample();
+        check(cg && cg->source == MemorySource::cgroup && cg->available == 42 * GiB && cg->mem_available == 102 * GiB,
+              "container cgroup room is not double-subtracted when STRATA_MEM_GUARD_SUBTRACT_PLE=1");
+
+        set_env_var("STRATA_MEM_GUARD_SUBTRACT_PLE", nullptr);
+        set_unlocked_ple_bytes(0);
+    }
     std::printf("memory_guard_test: %d checks passed\n", checks);
     return 0;
 }

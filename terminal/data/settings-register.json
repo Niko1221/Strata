@@ -49268,6 +49268,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MEM_GUARD_SUBTRACT_PLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_memory.cpp",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Subtract unlocked RAM-mapped PLE file bytes from Linux MemAvailable before combining with cgroup/operator limits so --conversation-cache-min-free-mib fires before unlocked PLE pages are evicted (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ALLOC_LOG",
    "backends": [
     "metal"
