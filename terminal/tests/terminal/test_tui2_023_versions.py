@@ -22,7 +22,10 @@ def first(path, pattern):
 class VersionBump(unittest.TestCase):
     def test_product_control_and_engine_versions_are_consistent(self):
         product = (ROOT.parent / "VERSION").read_text(encoding="utf-8").strip()
-        numeric = product.split("-", 1)[0].split("+", 1)[0]
+        public = product.split("-", 1)[0].split("+", 1)[0]
+        preview = re.fullmatch(r"(\d+\.\d+\.\d+)([a-z]+)?", public)
+        self.assertIsNotNone(preview, public)
+        numeric = preview.group(1)
         self.assertEqual(strata_cli.PRODUCT_VERSION, product)
         self.assertEqual(strata_cli.version(), numeric)
         release = json.loads((ROOT.parent / "docs/data/release.json").read_text(encoding="utf-8"))
