@@ -407,10 +407,15 @@ else()
     CUDA::cublasLt
     Threads::Threads
   )
+  set(_glimmer_volta_srcs
+    glimmer_v70.cu
+    glimmer_tiles70.cu
+  )
   set(_glimmer_gpu_srcs
     glimmer_engine.cu
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
+    ${_glimmer_volta_srcs}
   )
 endif()
 if(UNIX AND NOT APPLE)
@@ -487,6 +492,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
+    ${_glimmer_volta_srcs}
     ${_glimmer_cpu_ffn_srcs}
   )
   if(COMMAND strata_utf8_manifest)

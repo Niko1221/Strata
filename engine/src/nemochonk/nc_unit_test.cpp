@@ -7,6 +7,7 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "ncx/ncx_gdp_halo_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2964,6 +2965,43 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_http_image_route_11017() {
+    constexpr int EOS = 2, INST = 3, INST_END = 4, THINK = 34, THINK_END = 35;
+    bool ok = true;
+    // reasoning_effort=none appends [THINK][/THINK] after [/INST], producing a valid split_pos < len.
+    const std::vector<int> img_none = {1, INST, 100, 101, INST_END, THINK, THINK_END};
+    const int sp = nc_prefix_split_pos(img_none.data(), (int)img_none.size(), 0, EOS, INST_END);
+    ok &= (sp == 5);
+    // Text-only request: reuses prefix and takes the split_pos checkpoint branch.
+    ok &= nc_http_should_reuse_prefix(false);
+    ok &= nc_http_should_split_prefix(false, sp, 0, (int)img_none.size());
+    // Image request (#11017): must NOT reuse a text-only prefix and must NOT take the text-only split branch.
+    ok &= !nc_http_should_reuse_prefix(true);
+    ok &= !nc_http_should_split_prefix(true, sp, 0, (int)img_none.size());
+    ok &= !nc_http_should_split_prefix(true, sp, 3, (int)img_none.size());
+    std::printf("[%s] HTTP image routing on reasoning=none & cached prefix (#11017): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_gdp_halo_plan_11047() {
+    bool ok = true;
+    // Short prompts (6-8 tokens, T <= 256) route to dedicated fixed small halo buffer (never reallocated).
+    ok &= ncx::gdppp::gdp_halo_use_small(6);
+    ok &= ncx::gdppp::gdp_halo_use_small(8);
+    ok &= ncx::gdppp::gdp_halo_use_small(256);
+    ok &= !ncx::gdppp::gdp_halo_use_small(257);
+    ok &= !ncx::gdppp::gdp_halo_use_small(4096);
+    ok &= (ncx::gdppp::gdp_halo_small_elems() == (size_t)3 * 16896u);
+    // Multi-tile halo floor is 16 tiles (4096 tokens) and grows cleanly past 4096.
+    ok &= (ncx::gdppp::gdp_halo_target_cap(8) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4096) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4097) == (size_t)17 * 3 * 16896u);
+    std::printf("[%s] GDP halo capture-safe sizing & small-tile isolation (#11047): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_decode_serve_path() {
     bool ok = true;
     ok &= (nc_decode_serve_path("/tmp/a.png") == "/tmp/a.png");
@@ -3019,6 +3057,8 @@ int main() {
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
+    ok &= test_http_image_route_11017();
+    ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");

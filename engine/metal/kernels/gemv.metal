@@ -37,6 +37,11 @@ constant bool gemv_heads = is_function_constant_defined(GEMV_HW) && is_function_
 
 // IQ4_XS's 32 weights are four codebook values per packed ushort. Stream those values directly into the unit's
 // four FMA chains rather than holding q[32] and xs[32] live together. The order matches unit_combine exactly.
+// GEMV_DECODE_ONCE (the host's prelude, msl_libs.h: an M1): a window of 2+ tokens decodes a weight unit once and multiplies it with every
+// token's inputs.  The *_add forms below decode it again for each token: as fast for one token, but slower on an M1 for more
+#ifndef GEMV_DECODE_ONCE
+#define GEMV_DECODE_ONCE 0
+#endif
 static inline void gemv_iq4xs_add(device const uchar* row, int u, device const float* xp, int x_stride,
                                   thread float* acc, threadgroup const uint* tab) {
     device const uchar* b = row + (u >> 3) * 136;
@@ -169,7 +174,7 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
                     acc[r][t] += unit_combine<UNIT>(q, sc, xs, xsum);
                 }
             }
-    } else if (gemv_probe == 0 && KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+    } else if (gemv_probe == 0 && KS == 1 && (!GEMV_DECODE_ONCE || NTOK == 1) && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
         for (int u = u0 + li; u < u1; u += LPR)
             for (int r = 0; r < NR; ++r) {
                 if (F == T_IQ4_XS) gemv_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);
@@ -389,7 +394,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    if (KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+    if (KS == 1 && (!GEMV_DECODE_ONCE || NTOK == 1) && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
         for (int u = u0 + li; u < u1; u += LPR)
             for (int r = 0; r < NR; ++r) {
                 if (F == T_IQ4_XS) gemv16_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);

@@ -21,8 +21,9 @@ def card(i, gb, cc="8.6"):
 
 class Numbers(unittest.TestCase):
     def test_experts_are_the_pack_less_trunk_and_section2(self):
-        self.assertAlmostEqual(N.experts_gib("Ultra"), 47.217 - 4.95 - 0.10, places=1)
-        self.assertAlmostEqual(N.experts_gib("Compact"), 35.53 - 4.95 - 0.10, places=1)
+        # #10948: exact verified Section 4 routed-expert byte totals (45,325,910,016 B Ultra / 32,981,778,432 B Compact)
+        self.assertAlmostEqual(N.experts_gib("Ultra"), F.EXPERT_BYTES["Ultra"] / N.GIB, places=6)
+        self.assertAlmostEqual(N.experts_gib("Compact"), F.EXPERT_BYTES["Compact"] / N.GIB, places=6)
 
     def test_kv_per_token(self):
         self.assertAlmostEqual(N.kv_gib(1024 * 1024, "bf16", dmtp5=False), 8 * 1280 * 1048576 / 2 ** 30, places=3)       # 10 GiB for a million tokens in bf16 (ncx_main.cu)

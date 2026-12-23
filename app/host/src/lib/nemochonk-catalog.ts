@@ -6,6 +6,19 @@
  */
 export const NEMOCHONK_FAMILY_ID = 'nemochonk';
 
+/** Kujirachan CHiPS-Abliterated .strata packs (exact same sizes as official Ultra/Compact; share DMTP5, Vision, and tokenizer). */
+export const NEMOCHONK_CHIPS_MODELS = ['CHiPS-Ultra', 'CHiPS-Compact'] as const;
+export const NEMOCHONK_CHIPS_META = {
+  'CHiPS-Ultra': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata', bytes: 50_699_124_736, gib: 47.22 },
+  'CHiPS-Compact': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata', bytes: 38_153_666_560, gib: 35.53 },
+} as const;
+export const isNemochonkChipsModel = (model: string | null | undefined): boolean =>
+  !!model && (NEMOCHONK_CHIPS_MODELS as readonly string[]).includes(model);
+export function nemochonkVersionLabel(model: string): string {
+  if (/^CHiPS-/i.test(model)) return `Kujirachan CHiPS · ${model.replace(/^CHiPS-/i, '')}`;
+  return model;
+}
+
 /** GSQ-RCO GGUF builds (unified ncx runtime; single metadata mirror of terminal/strata_control/nemochonk_family.py). */
 export const NEMOCHONK_GSQRCO_MODELS = ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25'] as const;
 export const NEMOCHONK_GSQRCO_RELEASED = false;

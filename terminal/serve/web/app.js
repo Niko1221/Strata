@@ -6,7 +6,17 @@ const $ = (id) => document.getElementById(id);
 const SPRITE = "web/sprite.svg";
 const icon = (name, cls = "st-icon") => `<svg class="${cls}" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
+// A live dashboard reuses the same few precisions and time formats for every sample.
+const numberFormats = new Map();
+function fmt(n, d = 0) {
+  if (n == null || n === "" || !Number.isFinite(Number(n))) return "–";
+  if (!numberFormats.has(d)) numberFormats.set(d, new Intl.NumberFormat(undefined, {maximumFractionDigits:d, minimumFractionDigits:d}));
+  return numberFormats.get(d).format(n);
+}
+const clockTime = new Intl.DateTimeFormat(undefined, {hour:"2-digit", minute:"2-digit"});
+const requestTime = new Intl.DateTimeFormat(undefined, {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+const percent = (part, total) => Number.isFinite(part) && Number.isFinite(total) && total > 0
+  ? Math.max(0, Math.min(100, 100 * part / total)) : null;
 const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
 // a context size: 32768 -> "32K" (powers of two), else like kfmt
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
@@ -42,8 +52,24 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
     b.onclick = () => { action.run(); el.remove(); };
     el.appendChild(b);
   }
-  $("toasts").appendChild(el);
-  setTimeout(() => el.remove(), ms);
+  const close = document.createElement("button");
+  close.className = "st-btn st-btn--icon";
+  close.type = "button";
+  close.setAttribute("aria-label", tr("close", "Close"));
+  close.innerHTML = icon("x", "st-icon st-icon--sm");
+  close.onclick = () => el.remove();
+  const stack = $("toasts");
+  el.append(close);
+  for (const prior of stack.children) {
+    if (!action && prior.textContent === el.textContent) prior.remove();
+  }
+  stack.appendChild(el);
+  while (stack.childElementCount > 3) stack.firstChild.remove();
+  const expire = () => {
+    if (el.matches(":focus-within, :hover")) setTimeout(expire, 1000);
+    else el.remove();
+  };
+  setTimeout(expire, ms);
 }
 
 async function copyText(text, btn) {
@@ -51,7 +77,12 @@ async function copyText(text, btn) {
     await navigator.clipboard.writeText(text);
   } catch (e) {                                   // http on another host: no async clipboard
     const ta = document.createElement("textarea");
-    ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    const focus = document.activeElement;
+    try {
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      if (!document.execCommand("copy")) throw new Error();
+    } catch { toast("warn", tr("toast.copyFailed", "Couldn't copy. Select the text to copy it manually.")); return; }
+    finally { ta.remove(); focus?.focus({preventScroll: true}); }
   }
   if (btn) {
     const use = btn.querySelector("use");
@@ -62,40 +93,77 @@ async function copyText(text, btn) {
 }
 
 // ------------------------------------------------------------------ theme and tabs
-// the system's theme until the user picks one (only a click is saved)
-function setTheme(t, save) {
+// Follow the system unless About has an explicit local override.
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+let appearance = "system";
+try { appearance = localStorage.getItem("strata.theme") || "system"; } catch {}
+function setTheme(choice, save = true) {
+  appearance = ["light", "dark"].includes(choice) ? choice : "system";
+  const t = appearance === "system" ? (systemDark.matches ? "dark" : "light") : appearance;
+  if (save) try {
+    if (appearance === "system") localStorage.removeItem("strata.theme");
+    else localStorage.setItem("strata.theme", t);
+  } catch {}
   document.documentElement.dataset.theme = t;
-  if (save) try { localStorage.setItem("strata.theme", t); } catch (e) { /* ignore */ }
-  $("theme-icon").setAttribute("href", `${SPRITE}#i-${t === "dark" ? "sun" : "moon"}`);
-  $("dark-toggle").setAttribute("aria-checked", String(t === "dark"));
-  refreshPreviews();                                  // the preview frames carry the page's colours
+  $("appearance").value = appearance;
+  refreshPreviews();
+  StrataExperts.redraw?.();
 }
-const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
-$("theme-btn").onclick = flipTheme;
-$("dark-toggle").onclick = flipTheme;
-setTheme(document.documentElement.dataset.theme || "light", false);
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
-  let saved = null;
-  try { saved = localStorage.getItem("strata.theme"); } catch (err) { /* ignore */ }
-  if (!saved) setTheme(e.matches ? "dark" : "light", false);
+window.addEventListener("storage", event => {
+  if (event.key === "strata.theme" || event.key === null) setTheme(event.newValue, false);
 });
+$("appearance").onchange = e => setTheme(e.target.value);
+setTheme(appearance, false);
+systemDark.addEventListener("change", () => { if (appearance === "system") setTheme(appearance, false); });
 
 let tab = "chat";
-const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
+let requestedView = location.hash.slice(1), imageMode = false;
+let expertReady = false, authBlocked = false, engineName = "", healthEpoch = 0, healthRetry;
+function connectExperts() {
+  if (tab !== "monitor") return StrataExperts.stop();
+  if (!expertReady || authBlocked) return;
+  StrataExperts.start($("monitor-experts"), requestedView === "experts");
+  requestedView = "monitor";
+}
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "experts", "about"].includes(name) ? name : "chat";
-  if (tab === "experts" && $("tab-btn-experts").hidden) tab = "chat";          // only when the model saves its expert profile (#5723)
-  for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
-  if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
-  if (tab === "images") $("img-prompt").focus();
-  if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
-  if (tab === "chat") $("input").focus();
-  if (tab === "monitor") loadMcp();
+  requestedView = name;
+  if (name === "images" && health.image_generation) {
+    requestedView = name = "chat";
+    if (!$("input").value && !busy && !panel && !pending) setImageMode(true);
+  }
+  if (name === "experts") name = "monitor";  // Bookmarks from the former tab open the grid in place.
+  if (name !== "chat") {
+    showDrop(false);
+    if (!$("scrim").hidden) openDrawer(false);
+  }
+  const target = Array.from(document.querySelectorAll(".st-tab")).find(b => b.dataset.tab === name && !b.hidden);
+  tab = target ? name : "chat";
+  for (const b of document.querySelectorAll(".st-tab")) {
+    b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+    b.tabIndex = b.dataset.tab === tab ? 0 : -1;
+    $(b.getAttribute("aria-controls")).hidden = b.dataset.tab !== tab;
+  }
+  connectExperts();
+  if (location.hash.slice(1) !== tab) history.replaceState(null, "", location.pathname + location.search + (tab === "chat" ? "" : `#${tab}`));
+  if (tab === "monitor") { loadMcp(); refreshMetrics(); }
   if (tab === "about") loadConfig();
+  if (tab === "chat") { autosize(); scrollDown(); }
+  else {
+    if ($("picture-preview").open) $("picture-preview").close();
+    if (!$("chat-shade").hidden) setSidebar(false, false);
+  }
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
+document.querySelector(".st-tabs").addEventListener("keydown", e => {
+  const tabs = [...document.querySelectorAll(".st-tab:not([hidden])")];
+  const step = document.dir === "rtl" ? -1 : 1, i = tabs.indexOf(e.target);
+  const next = {Home: 0, End: tabs.length - 1, ArrowLeft: i - step, ArrowRight: i + step}[e.key];
+  if (i < 0 || next == null) return;
+  e.preventDefault();
+  const b = tabs[(next + tabs.length) % tabs.length];
+  b.focus(); b.click();
+});
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
@@ -117,20 +185,49 @@ function headers(json = false) {
 }
 $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
+  const previous = apiKey;
   apiKey = normalizeApiKey($("api-key").value);        // usable even when browser storage is blocked or full
   if ($("api-key").value !== apiKey) $("api-key").value = apiKey;
   if (typeof keyWarned !== "undefined") keyWarned = false;
+  if (apiKey !== previous) {
+    clearProtectedReadings();
+    $("monitor-age").classList.add("is-connecting");
+    $("monitor-age").textContent = "Checking the connection…";
+    $("monitor-age").hidden = false;
+  }
+  if (notify) refreshMetrics();
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
     else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
-    if (typeof tab !== "undefined" && tab === "about" && typeof loadConfig === "function") loadConfig();
+    if (!authBlocked && tab === "about") loadConfig();
   }
 }
-$("api-key").oninput = () => saveApiKey();
-$("api-key").onchange = () => saveApiKey(true);
+$("key-form").onsubmit = e => { e.preventDefault(); saveApiKey(true); };
+$("api-key").onkeydown = e => {
+  if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); $("api-key").value = apiKey; }
+};
 
-let health = {model: "strata", family: null, images: false, max_context: 0};
+const unknownModel = {model:"strata", family:null, images:false, image_generation:false, max_context:0};
+let health = unknownModel;
+function resetModelInfo() {
+  // A queued follow-up was meant for the previous model and credentials.
+  if (pending) { if (busy) busy.cutAfterTool = false; pending.mode = "manual"; renderPending(); }
+  healthEpoch++;
+  mcpVersion++;
+  clearTimeout(healthRetry);
+  clearTimeout(mcpRetry);
+  health = unknownModel;
+  mcpInfo = {};
+  renderMcp();
+  renderEmptyChat();
+  setImageMode(imageMode);
+  for (const b of $("chat").querySelectorAll("[data-ask],[data-reuse]")) b.hidden = true;
+  sharedOn = false;
+  $("s-share").disabled = true;
+  $("s-share").setAttribute("aria-checked", "false");
+  drawerVersion++;
+}
 function thinkingForFamily(v, family = health && health.family) {
   if (family === "hy4") {
     if (v === "none" || v === "no_think" || v === "off") return "none";
@@ -159,21 +256,47 @@ function syncThinkingUI() {
 function renderEmptyChat() {
   $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
                                         : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
-  $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
+  $("drop-types").textContent = health.images ? tr("file.types", "Pictures up to 20 MB · Text files up to 512 KB") : tr("file.textTypes", "Text files up to 512 KB");
+  $("chat-empty-sub").textContent = health.model && health.model !== "strata" ? tr("chat.emptyModel", "{model}", {model: health.model}) : "";
+}
+// Short metadata reads have a deadline. Generation and model loads can take much longer.
+function metadata(endpoint) {
+  return fetch(endpoint, {headers: headers(), cache:"no-store", signal: AbortSignal.timeout?.(8000)});
 }
 async function loadHealth() {
+  const request = ++healthEpoch;
+  clearTimeout(healthRetry);
   try {
-    health = await (await fetch("health")).json();
+    const r = await metadata("health");
+    if (!r.ok) throw new Error("Health unavailable");
+    const result = await r.json();
+    if (request !== healthEpoch || authBlocked) return;
+    if (!result || typeof result !== "object" || result.error) throw new Error("No model information");
+    health = {...result, model:result.model || "strata"};
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
-    $("tab-btn-images").hidden = !health.image_generation;
-    if (location.hash === "#images" && health.image_generation) showTab("images");
-    StrataExperts.init({headers, timeStr});
-    StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
-  } catch (e) {
-    setTimeout(loadHealth, 2000);
+    if (!$("scrim").hidden) {
+      // A late family change can hide the previously checked radio. Keep a visible tab stop.
+      const current = thinkingForFamily(segValue("s-thinking") || settings.thinking);
+      for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
+      $("esp-row").hidden = !projectionLoaded();
+      outputs();
+    }
+    // A legacy bookmark can preselect the mode, never submit or override a draft typed during startup.
+    const linked = requestedView === "images";
+    if (linked) requestedView = "chat";
+    setImageMode(imageMode || (linked && health.image_generation && !busy && !pending && !panel));
+    for (const b of $("chat").querySelectorAll("[data-reuse]")) b.hidden = !health.image_generation;
+    for (const b of $("chat").querySelectorAll("[data-ask]")) b.hidden = !health.images;
+    fitHeader();
+    if (tab === "about" && lastMetrics) renderAbout(lastMetrics.engine, lastMetrics.hardware || {}, lastMetrics.hardware_static || {});
+    expertReady = true;
+    StrataExperts.init({headers, timeStr, model: engineName || health.model});
+    connectExperts();
+  } catch {
+    if (request === healthEpoch && !authBlocked) healthRetry = setTimeout(loadHealth, 3000);
   }
 }
 
@@ -190,42 +313,70 @@ const METRICS = [
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "ram", label: "System RAM", icon: "memory", unit: "GB"},
 ];
+function chart(id, tone = "") {
+  return `<svg class="st-metric__spark" id="sp-${id}" viewBox="0 0 100 32" preserveAspectRatio="none" data-tone="${tone}" aria-hidden="true">
+    <path class="area" fill="currentColor" opacity=".1"/><path class="line" fill="none" stroke="currentColor"
+    stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+}
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
+  <div data-metric="${m.key}" class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
     <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
     ${m.key === "speed" ? `<div class="speed-values">
-      <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
-      <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
+      <div><span class="speed-label" id="ms-speed">Decode</span><span class="st-metric__value" id="mv-speed">–</span><span class="st-metric__sub speed-range" id="sr-speed"></span>${chart("speed")}</div>
+      <div class="speed-prefill"><span class="speed-label" id="ms-prefill">Prefill</span><span class="st-metric__value" id="mv-prefill">–</span><span class="st-metric__sub speed-range" id="sr-prefill"></span>${chart("prefill")}</div>
     </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
     <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
     <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
-    ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
-      <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
-      stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-      ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
-      <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
-      stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>`}</div></div>`).join("");
+    ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : m.key === "speed" ? "" :
+        chart(m.key, m.tone) + (m.key === "ram" ? '<div class="st-progress" id="ram-meter" hidden><div class="st-progress__bar"></div></div>' : "")}</div></div>`).join("");
 
 function spark(id, values, max) {
   const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
-  if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
-  const top = Math.max(max || 0, ...v, 1);
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
-  svg.querySelector(".line").setAttribute("d", line);
-  svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
+  // Keep the server’s actual sample positions. Missing telemetry is a gap.
+  const v = Array.isArray(values) ? values.slice(-120) : [];
+  const valid = n => Number.isFinite(n) && n >= 0;
+  const top = Math.max(valid(max) ? max : 0, ...v.filter(valid), 1);
+  let line = "", area = "", run = "", start = "", end = "";
+  for (let i = 0; i <= v.length; ++i) {
+    if (valid(v[i])) {
+      const x = (100 * i / Math.max(1, v.length - 1)).toFixed(2);
+      if (!run) start = x;
+      end = x;
+      run += `${run ? "L" : "M"}${x},${(30 - v[i] / top * 26).toFixed(2)}`;
+    } else if (run) {
+      line += run + (start === end ? "h0.01" : "");
+      area += `${run}L${end},32L${start},32Z`;
+      run = "";
+    }
+  }
+  for (const [selector, d] of [[".line", line], [".area", area]]) {
+    const path = svg.querySelector(selector);
+    if (path.getAttribute("d") !== d) path.setAttribute("d", d);
+  }
 }
+
 function setMetric(key, value, unit, sub, why) {
-  $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
-  $(`ms-${key}`).textContent = sub || "";
+  const val = $(`mv-${key}`), note = $(`ms-${key}`);
+  const html = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
+  if (val.innerHTML !== html) val.innerHTML = html;
+  if (note.textContent !== (sub || "")) note.textContent = sub || "";
   // why a card has no reading (the server's gpu_note), on its line and as its tooltip (#5457)
   $(`ms-${key}`).title = why || "";
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let metricsEpoch = 0;
+let metricsEpoch = 0, metricsUpdatedAt = 0;
+let pollTimer, pollInFlight = false, pollAgain = false;
+function refreshMetrics() {
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  if (pollInFlight) { pollAgain = true; return; }
+  poll();
+}
+document.addEventListener("visibilitychange", refreshMetrics);
+window.addEventListener("online", refreshMetrics);
 // After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
@@ -237,36 +388,121 @@ function metricsAgree(live, state) {
 }
 // #7063: the 401 messages say where the key comes from, in one more sentence
 const keyFrom = () => tr("toast.keyFrom", "That is the key the server was started with: --api-key, STRATA_API_KEY, the run config's api_key, or the sk-strata- key that strata launch made when sharing beyond this computer.");
+function clearProtectedReadings() {
+  document.querySelector("dialog.snapshot[open]")?.close();
+  if (!authBlocked) clearToolMedia();
+  authBlocked = true;
+  expertReady = false;
+  StrataExperts.reset();
+  speedWin = new Map(); speedWinSince = null;
+  hwWin = hwKey = hwLast = null;
+  lastMetrics = metricsHold = null;
+  metricsUpdatedAt = 0;
+  $("monitor-share").disabled = true;
+  setPill("idle", tr("pill.connecting", "Connecting…"));
+  setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
+  $("view-monitor").classList.add("metrics-private");
+  for (const id of ["facts-engine", "facts-hw", "facts-api"]) facts($(id), []);
+  $("cfg-card").hidden = true;
+  $("cfg-msg").textContent = "";
+  cfgDirty = false;
+  configVersion++;
+  cfgKeys = [];
+  $("cfg-form").replaceChildren();
+  $("cfg-file").textContent = "";
+  $("cfg-reload").hidden = true;
+  engineName = "";
+  resetModelInfo();
+}
 async function poll() {
+  if (pollInFlight || document.hidden) return;
+  pollInFlight = true;
   const epoch = ++metricsEpoch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6500);
+  const credentials = apiKey;
+  function stale(message) {
+    $("monitor-age").classList.remove("is-connecting");
+    $("monitor-age").textContent = message;
+    $("monitor-age").hidden = false;
+    $("monitor-share").disabled = true;
+    modelButton(null);
+  }
   try {
-    const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
-    if (r.status === 401) {
+    const r = await fetch(reqShowAll && tab === "monitor" ? "metrics?requests=all" : "metrics",
+                          {headers: headers(), signal: controller.signal, cache: "no-store"});
+    if (credentials !== apiKey) return;
+    if (r.status === 401 || r.status === 403) {
+      clearProtectedReadings();
+      metricsFailures++;
+      stale("Enter your API key under About to see current readings.");
       setPill("error", tr("pill.keyNeeded", "API key needed"));
       if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
     } else if (r.ok) {
       const m = await r.json();
+      if (credentials !== apiKey) return;
+      const validRows = rows => rows == null || (Array.isArray(rows) && rows.every(r => r && typeof r === "object"));
+      if (!m?.live || !m.engine || !validRows(m.requests) || !validRows(m.hardware?.gpus)) throw Error("Incomplete metrics");
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        setTimeout(poll, 1000);
         return;
       }
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
-      lastMetrics = m;
+      const changedModel = !!(engineName && m.engine.model && engineName !== m.engine.model);
+      if (m.engine.model) engineName = m.engine.model;
+      if (authBlocked || changedModel) {
+        const reconnecting = authBlocked;
+        authBlocked = expertReady = false;
+        if (reconnecting) hydrateToolImages($("chat"));
+        StrataExperts.reset();
+        if (changedModel) {
+          resetModelInfo();
+          configVersion++;
+          if (cfgDirty) {
+            $("cfg-form").inert = false;
+            $("cfg-save").disabled = true;
+            $("cfg-reload").hidden = false;
+            $("cfg-msg").textContent = "The model changed. Your edits are still here. Discard them to load the new settings.";
+          } else $("cfg-card").hidden = true;
+        }
+        loadHealth().then(loadMcp);
+        if (!$("scrim").hidden) loadShared();
+        if (tab === "about") loadConfig();
+      }
       metricsFailures = 0;
-      render(lastMetrics);
-    } else {
-      throw new Error(`HTTP ${r.status}`);
-    }
+      sampleHw(m.hardware || {}, ["reading","generating","queued"].includes(m.live.state) || m.live.queued > 0,
+               `${m.totals?.since}|${m.engine.model || ""}`);
+      render(m);
+      lastMetrics = m;
+      keyWarned = false;
+      metricsUpdatedAt = Date.now();
+      $("monitor-age").hidden = true;
+      $("view-monitor").classList.remove("metrics-private");
+      $("monitor-share").disabled = false;
+      if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();
+    } else throw new Error(`HTTP ${r.status}`);
   } catch (e) {
-    if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
+    if (credentials !== apiKey) return;
+    metricsFailures++;
+    stale(metricsUpdatedAt ? `Showing readings from ${timeStr(metricsUpdatedAt)} · Reconnecting…` : "Waiting for telemetry · Reconnecting…");
+    setPill("error", tr("pill.unreachable", "Server not reachable"));
+  } finally {
+    clearTimeout(timeout);
+    pollInFlight = false;
+    const wait = pollAgain ? 0 : metricsFailures ? Math.min(8000, 1000 * 2 ** (metricsFailures - 1))
+                                              : tab === "monitor" || pageBusy() || modelOp ? 1000 : 2500;
+    pollAgain = false;
+    if (!document.hidden) pollTimer = setTimeout(poll, wait);
   }
-  if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  setTimeout(poll, 1000);
 }
 
 function setPill(state, text) {
-  $("pill").dataset.state = state === "error" ? "queued" : state;
-  $("pill-text").textContent = text;
+  const pill = $("pill");
+  // Labels like "Loading" and "Idle" share a neutral dot but are different announcements.
+  if (pill.dataset.state !== state || (state === "idle" && lastPillText !== text)) {
+    pill.dataset.state = state;
+    $("status-summary").textContent = text;
+  }
+  if ($("pill-text").textContent !== text) $("pill-text").textContent = text;
   // a poll re-sets the sentence every second; refit only when its text changed
   if (text !== lastPillText) { lastPillText = text; fitHeader(); }
 }
@@ -280,31 +516,37 @@ function fitHeader() {
 }
 window.addEventListener("resize", fitHeader);
 
-// ------------------------------------------------------------------ Load / Unload (POST /load, /unload: the header button)
+// ------------------------------------------------------------------ Load / Unload (POST /load, /unload from About)
 // Metrics stay "unloaded" until the engine is READY, so a turn or an image job on this page has to paint Loading itself.
 // modelOp covers the button's own POST, which returns before the next poll can agree.
 let modelOp = null;
-let imageBusy = false;
-function pageBusy() { return busy != null || imageBusy; }
-// "generating an image" is the job a refresh can see. imageBusy is this page's POST before that phase is published. A chat
+function pageBusy() { return busy != null; }
+// "generating an image" is the job a refresh can see. busy.image is this page's POST before that phase is published. A chat
 // phase already on the metrics wins, because Stop still stops that reply.
 function imageLive(live) {
   if (live && live.phase === "generating an image") return true;
   const state = live && live.state;
   if (state === "reading" || state === "generating") return false;
-  return imageBusy;
+  return !!busy?.image;
 }
-function paintLive() { if (lastMetrics) render(lastMetrics); }
+function paintLive() { if (lastMetrics && !metricsFailures) render(lastMetrics); }
+function refreshAfterReply() {
+  paintLive();
+  // Refresh an active sample promptly. Other clients can still be generating on this server.
+  if (!metricsFailures && (pollInFlight || ["reading", "generating", "unloaded"].includes(lastMetrics?.live?.state))) refreshMetrics();
+}
 function turnBlocksUnload(live) {
   const state = (live && live.state) || "";
   return pageBusy() || state === "reading" || state === "generating" || (live && live.queued > 0);
 }
-function setModelButton(text, title, disabled) {
-  const btn = $("unload-btn");
-  btn.textContent = text; btn.title = title; btn.disabled = disabled;
-  fitHeader();
+function setModelButton(text, description, disabled) {
+  const btn = $("unload-btn"), hint = $("model-hint");
+  if (btn.textContent !== text) btn.textContent = text;
+  if (hint.textContent !== description) hint.textContent = description;
+  if (btn.disabled !== disabled) btn.disabled = disabled;
 }
 function modelButton(live) {
+  if (metricsFailures) return setModelButton("…", authBlocked ? tr("pill.keyNeeded", "API key needed") : tr("pill.unreachable", "Server not reachable"), true);
   if (modelOp === "load") return setModelButton(tr("model.loading", "Loading…"), tr("model.loadingTitle", "The model is loading"), true);
   if (modelOp === "unload") return setModelButton(tr("model.unloading", "Unloading…"), tr("model.unloadingTitle", "The model is unloading"), true);
   const state = (live && live.state) || "";
@@ -314,15 +556,15 @@ function modelButton(live) {
   if (state === "unloaded") {
     if (imageNow) return setModelButton(tr("model.loading", "Loading…"), tr("model.imageLoading", "An image is already loading the model"), true);
     if (pageBusy()) return setModelButton(tr("model.loading", "Loading…"), tr("model.replyLoading", "A reply is already loading the model"), true);
-    return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load the model now. A message also loads it."), false);
+    return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load now or send a message to load automatically."), false);
   }
   if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
   if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
-  return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
+  return setModelButton(unload, tr("model.unloadTitle", "Free GPU memory until your next message."), false);
 }
 $("unload-btn").onclick = async () => {
-  if (modelOp) return;
+  if (tab !== "about" || modelOp || metricsFailures || !lastMetrics) return;
   const live = (lastMetrics && lastMetrics.live) || {};
   const loading = live.state === "unloaded";
   const busyCopy = (sample, stillLoading) => stillLoading
@@ -332,14 +574,15 @@ $("unload-btn").onclick = async () => {
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(live, loading));
     return;
   }
-  if (!loading && !confirm(tr("model.confirmUnload", "Unload the model and free the GPU? Load, or the next message, brings it back."))) return;
+  if (!loading && !confirm(tr("model.confirmUnload", "Unload the model to free GPU memory? Your next message will load it again."))) return;
   // confirm() blocks the poll. Yield so a sample that arrived during the dialog is applied. A confirmed Unload stays an unload.
   if (!loading) {
     modelOp = "unload";
     modelButton(live);
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  const now = (lastMetrics && lastMetrics.live) || {};
+  if (!lastMetrics || metricsFailures || tab !== "about") { modelOp = null; refreshMetrics(); return; }
+  const now = lastMetrics.live || {};
   const loadingNow = loading;
   if (loadingNow ? pageBusy() : turnBlocksUnload(now)) {
     modelOp = null;
@@ -351,7 +594,7 @@ $("unload-btn").onclick = async () => {
   modelButton(now);
   if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
   const remember = (state) => {
-    if (!lastMetrics) lastMetrics = {};
+    if (!lastMetrics) return;
     lastMetrics.live = Object.assign({}, lastMetrics.live, {state, queued: 0});
     metricsHold = {state, after: metricsEpoch};
   };
@@ -374,16 +617,9 @@ $("unload-btn").onclick = async () => {
       remember("unloaded");
       toast(status === "unloaded" ? "success" : "info",
             status === "unloaded" ? tr("model.unloaded", "Model unloaded") : tr("model.alreadyUnloaded", "Already unloaded"),
-            tr("model.gpuFree", "The GPU is free. Load, or the next message, brings it back."));
+            tr("model.gpuFree", "Your next message will load the model again."));
     } else if (r.status === 409 || status === "busy") {
-      let sample = (lastMetrics && lastMetrics.live) || {};
-      try {
-        const mr = await fetch("metrics", {headers: headers()});
-        if (mr.ok) {
-          const m = await mr.json();
-          if (m && m.live) { sample = m.live; lastMetrics = m; }
-        }
-      } catch (e) { /* the 409 body has no phase */ }
+      const sample = lastMetrics?.live || {};
       toast("warn", tr("model.busy", "Model is busy"), imageLive(sample)
         ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
     } else if (status === "unsupported") {
@@ -396,6 +632,7 @@ $("unload-btn").onclick = async () => {
   } finally {
     modelOp = null;
     if (lastMetrics) render(lastMetrics); else modelButton({});
+    refreshMetrics();
   }
 };
 
@@ -404,18 +641,22 @@ function render(m) {
   const last = (m.requests || [])[0];
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
-  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
-  if (modelOp === "load") {
+  const localLoad = live.state === "unloaded" && pageBusy();
+  if (metricsFailures) {
+    setPill("error", authBlocked ? tr("pill.keyNeeded", "API key needed") : tr("pill.unreachable", "Server not reachable"));
+  } else if (modelOp === "load") {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (modelOp === "unload") {
     setPill("idle", tr("model.unloading", "Unloading…"));
   } else if (localLoad) {
     setPill("idle", tr("model.loading", "Loading…"));
+  } else if (live.queued > 0) {
+    setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   } else if (imageLive(live)) {
     setPill("reading", tr("pill.image", "Generating image…"));
   } else if (live.state === "reading") {
-    const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
-    setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
+    const pct = percent(live.prompt_read, live.prompt_total);
+    setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct: Math.round(pct)}) : tr("pill.reading", "Reading prompt"));
   } else if (live.state === "generating") {
     setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
   } else if (live.state === "unloaded") {
@@ -424,7 +665,6 @@ function render(m) {
     setPill("idle", tr("pill.idle", "Idle"));
   }
   modelButton(live);
-  if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
@@ -440,7 +680,7 @@ function since(t) {
 function renderConvCache(c) {
   $("cc-card").hidden = !c;
   if (!c) return;                                  // an older server
-  const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
+  const pct = (a, b) => `${percent(a,b) ?? 0}%`;
   $("cc-bars").hidden = !c.enabled;
   if (c.enabled) {
     $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
@@ -487,7 +727,7 @@ function pcieLink(hw) {
 // map and drops the oldest past SPEED_KEPT, so an extreme the server has let go of is gone here too. A new totals window (a server
 // restart) starts the map afresh from one full pull.
 const SPEED_KEPT = 500;
-let speedWin = new Map(), speedWinSince = null;
+let speedWin = new Map(), speedWinSince = null, speedModel = "";
 function keepNewest(map, cap) {
   if (map.size <= cap) return map;
   const rows = [...map.values()].sort((a, b) => (a.time || 0) - (b.time || 0));
@@ -497,16 +737,21 @@ const prefillOf = (r) => (r.prompt_ms > 0 && r.prompt_tokens != null && r.prompt
                           ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null);
 function speedRange(rows) {
   const out = {};
-  for (const [key, get] of [["decode", (r) => r.decode_tok_s], ["prefill", prefillOf]]) {
+  for (const [key, get] of [["decode", (r) => r.output_tokens > 1 ? r.decode_tok_s : null], ["prefill", prefillOf]]) {
     const v = rows.map(get).filter((x) => x != null && x > 0);
     out[key] = v.length ? {min: Math.min(...v), max: Math.max(...v), n: v.length} : null;
   }
   return out;
 }
 async function pullSpeedWindow() {
+  const since = speedWinSince, credentials = apiKey, model = speedModel;
   try {
-    const r = await fetch("metrics?requests=all", {headers: headers()});
-    if (r.ok) for (const q of ((await r.json()).requests || [])) if (q.id != null) speedWin.set(q.id, q);
+    const r = await metadata("metrics?requests=all");
+    if (!r.ok) return;
+    const data = await r.json();
+    if (!lastMetrics || authBlocked || credentials !== apiKey || model !== speedModel || since !== speedWinSince ||
+        data.totals?.since !== since || (data.engine?.model && data.engine.model !== model)) return;
+    for (const q of (data.requests || [])) if (q.id != null && !speedWin.has(q.id)) speedWin.set(q.id, q);
     speedWin = keepNewest(speedWin, SPEED_KEPT);
     fillSpeedRange();
   } catch { /* the window stays as it is; the next polls add to it */ }
@@ -524,32 +769,34 @@ function fillSpeedRange() {
 // background tab, another tab of this page) neither drops that time nor lets one sample stand for minutes. A new totals window or
 // another model starts the averages afresh. They cover what this page has watched, and their tooltip says how long that was.
 const HW_GAP_S = 2;
-let hwWin = [], hwKey = null, hwLast = null;
-function hwAverages(samples) {
-  let secs = 0, pw = 0, ps = 0;
-  const cols = samples.reduce((n, s) => Math.max(n, s.t.length), 0), tw = Array(cols).fill(0), ts = Array(cols).fill(0);
-  for (const s of samples) {
-    secs += s.w;
-    if (s.p != null) { pw += s.w; ps += s.w * s.p; }
-    s.t.forEach((x, c) => { if (x != null) { tw[c] += s.w; ts[c] += s.w * x; } });
-  }
-  return {seconds: secs, power: pw ? ps / pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
-}
-function hwSample(win, last, now, hw, working) {
-  const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
-  if (!working || !w) return win;
-  const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
-  if (!g.length && hw.gpu_power == null) return win;
-  win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
-  return win.length > 21600 ? win.slice(-18000) : win;
-}
+// Only accumulate weighted sums. Rendering the most recent sample again must not add another reading.
+let hwWin = null, hwKey = null, hwLast = null;
 const spanText = (s) => (s < 90 ? `${fmt(s)} s` : s < 5400 ? `${fmt(s / 60)} min` : `${fmt(s / 3600, 1)} h`);
-function sampleHw(hw, working, key) {
-  const now = Date.now() / 1000;
-  if (hwKey !== key) { hwWin = []; hwKey = key; hwLast = null; }
-  hwWin = hwSample(hwWin, hwLast, now, hw, working);
+function sampleHw(hw, working, key, now = performance.now() / 1000) {
+  const cards = [...(hw.gpus || [])].sort((a,b) => (a.index || 0) - (b.index || 0));
+  if (!cards.length && Number.isFinite(hw.gpu_temp)) cards.push({index:0, temp:hw.gpu_temp});
+  const devices = JSON.stringify([key, cards.map(g => [g.index, g.name])]);
+  if (hwKey !== devices) {
+    hwKey = devices;
+    hwLast = null;
+    hwWin = {seconds:0, power:0, powerSeconds:0, temps:cards.map(g => ({name:g.name, total:0, seconds:0}))};
+  }
+  const w = hwLast == null ? 1 : Math.max(0, Math.min(now - hwLast, HW_GAP_S));
   hwLast = now;
-  const avg = hwAverages(hwWin), span = spanText(avg.seconds);
+  const power = Number.isFinite(hw.gpu_power);
+  if (!working || !w || (!power && !cards.some(g => Number.isFinite(g.temp)))) return;
+  hwWin.seconds += w;
+  if (power) { hwWin.powerSeconds += w; hwWin.power += w * hw.gpu_power; }
+  cards.forEach((g, i) => {
+    if (!Number.isFinite(g.temp)) return;
+    hwWin.temps[i].total += w * g.temp;
+    hwWin.temps[i].seconds += w;
+  });
+}
+function renderHwAverages() {
+  const avg = {power:hwWin?.powerSeconds ? hwWin.power / hwWin.powerSeconds : null,
+    temps:(hwWin?.temps || []).map(x => x.seconds ? x.total / x.seconds : null)};
+  const span = spanText(hwWin?.seconds || 0);
   const pe = $("sr-power");
   if (pe) {
     pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
@@ -559,7 +806,7 @@ function sampleHw(hw, working, key) {
   if (te) {
     const any = avg.temps.some((x) => x != null);
     te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
-    const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
+    const names = (hwWin?.temps || []).map(x => x.name);
     const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
     te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
   }
@@ -607,17 +854,28 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
+// Shared by the dashboard and the frozen export. Never count cached prompt tokens as prefill.
+function monitorRates(live, totals, last) {
+  const rate = value => Number.isFinite(value) && value >= 0 ? value : null;
+  const avg = totals?.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0)
+    ? rate(totals.output_tokens * 1000 / totals.decode_ms) : null;
+  const previous = last?.output_tokens > 1 ? rate(last.decode_tok_s) : null;
+  const promptAverage = totals ? rate(prefillOf(totals)) : null;
+  const writing = live?.state === "generating" && live.phase !== "generating an image";
+  const reading = live?.state === "reading";
+  const speed = writing ? rate(live.tok_s) : avg ?? previous;
+  const prefill = writing || reading ? rate(live.prefill_tok_s_mean) : promptAverage ?? (last ? rate(prefillOf(last)) : null);
+  const speedLabel = writing ? "Decode now" : avg != null ? "Decode · run average" : previous != null ? "Decode last request" : "Decode";
+  const prefillLabel = reading ? "Prefill now" : writing ? "Prefill this request" : promptAverage != null ? "Prefill · run average" : prefill != null ? "Prefill last request" : "Prefill";
+  return {speed, prefill, speedLabel, prefillLabel};
+}
+
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const lastDecode = last && last.output_tokens > 1 && Number.isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
-  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
-  for (const b of document.querySelectorAll("#state-badges .st-badge")) {
-    const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
-    b.classList.toggle("on", lit);
-  }
   const prog = $("state-progress");
   let label = "Waiting for a request", detail = "", pct = 0;
   if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
@@ -635,47 +893,46 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   } else if (live.state === "reading") {
     label = "Reading prompt";
     prog.dataset.tone = "info";
-    if (live.prompt_total) {
-      pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
+    pct = percent(live.prompt_read, live.prompt_total);
+    if (pct != null) {
+      detail = `${fmt(Math.max(0, Math.min(live.prompt_total, live.prompt_read)))} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
     } else {
-      detail = `${fmt(live.prompt_tokens)} tokens`;
+      detail = live.prompt_tokens != null || live.prompt_total ? `${fmt(live.prompt_tokens ?? live.prompt_total)} tokens` : "";
     }
   } else if (live.state === "generating") {
     label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
     delete prog.dataset.tone;
-    pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
+    pct = percent(live.generated, live.max_tokens);
+    detail = `${fmt(live.generated)}${live.max_tokens ? ` / ${fmt(live.max_tokens)}` : ""} tokens · ${fmt(live.tok_s, 1)} tok/s`;
   } else if (live.state === "unloaded") {
     label = "Unloaded";
     delete prog.dataset.tone;
-    detail = "Load brings it back. A message does too.";
+    detail = "Send a message or choose Load in About.";
   } else if (last) {
     delete prog.dataset.tone;
     detail = `last: ${fmt(last.output_tokens)} tokens${lastDecode != null ? ` at ${fmt(lastDecode, 1)} tok/s` : ""}`;
   }
+  prog.setAttribute("role", "progressbar");
+  prog.setAttribute("aria-label", live.state === "generating" ? "Output token limit used" : label);
+  prog.setAttribute("aria-valuenow", String(Math.round(Math.min(100, Math.max(0, pct || 0)))));
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
-  $("state-bar").style.width = `${pct}%`;
+  $("state-bar").style.width = `${Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0}%`;
+  prog.hidden = !(pct > 0 || (label === "Reading prompt" && pct === 0));
+  $("state-badges").hidden = !live.queued;
+  $("state-badges").textContent = live.queued > 0 ? `${live.queued} queued` : "";
 
-  // the eight cards
-  // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
-  // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
-  // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it: when every request gave one token (output_tokens == requests) the decode time is a few
-  // milliseconds of bookkeeping and the average would read thousands of tokens a second. Then there is no run average (and the last request is ignored the same way, lastDecode).
-  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? totals.output_tokens / (totals.decode_ms / 1000) : null;
-  const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
-  const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastDecode;
-  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : lastDecode != null ? "Decode last request" : "Decode");
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
-                : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
-  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+  const {speed, prefill, speedLabel, prefillLabel} = monitorRates(live, totals, last);
+  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s", speedLabel);
+  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s", prefillLabel);
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
-  if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
+  if (speedWinSince !== totals?.since || speedModel !== eng.model) {
+    speedWin = new Map();
+    speedWinSince = totals?.since;
+    speedModel = eng.model;
+    if (totals?.since != null && (kept == null || kept > requests.length)) pullSpeedWindow();
+  }
   for (const r of requests) if (r.id != null) speedWin.set(r.id, r);
   speedWin = keepNewest(speedWin, SPEED_KEPT);
   fillSpeedRange();
@@ -687,7 +944,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   spark("sp-gpu", h.gpu_util, 100);
   setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
             multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available" : ""));
   spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
@@ -734,8 +991,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
               hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
   }
   spark("sp-disk", h.disk_read_mb);
+  setMetric("ram", hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB",
+            hw.ram_total && hw.ram_used != null ? `${fmt(100 * hw.ram_used / hw.ram_total)}% used` : "");
+  spark("sp-ram", h.ram_used, hw.ram_total);
+  const ratio = hw.ram_total > 0 && Number.isFinite(hw.ram_used) ? hw.ram_used / hw.ram_total : null;
+  const meter = $("ram-meter");
+  meter.hidden = ratio == null || !!$("sp-ram").querySelector(".line").getAttribute("d");
+  $("sp-ram").style.display = meter.hidden ? "" : "none";
+  if (!meter.hidden) meter.firstElementChild.style.width = `${Math.max(0, Math.min(100, 100 * ratio))}%`;
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
-  sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
+  renderHwAverages();
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
@@ -747,7 +1012,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("ms-model").title = "The context window this model runs with, and the engine's version.";
   const avg = [];
   if (totals && totals.requests) {
-    const read = totals.prompt_tokens - totals.reused;
+    const read = totals.prompt_tokens - (totals.reused || 0);
     avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
               "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
     avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
@@ -756,13 +1021,15 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
               "The average prompt and answer length of one request."]);
     avg.push(["Prompt reused", totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
               "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."]);
-    const t0 = new Date(totals.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    const t0 = totals.since ? timeStr(totals.since * 1000) : "–";
     avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
               "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
   }
-  $("model-facts").innerHTML = avg.length
+  const modelFacts = avg.length
     ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
     : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
+
+  if ($("model-facts")._html !== modelFacts) { $("model-facts").innerHTML = modelFacts; $("model-facts")._html = modelFacts; }
 
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
@@ -770,7 +1037,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
   $("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
-  const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
+  const ramPct = percent(hw.ram_used, hw.ram_total) ?? 0;
   $("ram-bar").style.width = `${ramPct}%`;
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
@@ -779,28 +1046,34 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // recent requests
   const body = $("req-body");
   // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
-  const anyHit = requests.some((r) => r.hit_rate != null);
+  const anyHit = (reqShowAll ? requests : requests.slice(0, 12)).some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
-  if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
-  } else {
-    const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
-                   timeout: ["st-badge--queued", "Timeout"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
-      const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
-      const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-      const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
-      // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
-      const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
-        (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
-      // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
-      const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
-      const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
-        <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
-    }).join("");
+  // Retain focus, selections and scroll positions when a poll repeats the same rows.
+  const visible = reqShowAll ? requests : requests.slice(0, 12);
+  const tableKey = JSON.stringify([visible, anyHit]);
+  if (body._snapshot !== tableKey) {
+    body._snapshot = tableKey;
+    if (!requests.length) {
+      body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+    } else {
+      const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
+                     disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
+                     timeout: ["st-badge--queued", "Timeout"]};
+      body.innerHTML = visible.map((r) => {
+        const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
+        const t = Number.isFinite(new Date(r.time * 1000).getTime()) ? requestTime.format(r.time * 1000) : "–";
+        const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
+        // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
+        const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
+          (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
+        // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
+        const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
+        const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+        return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+          <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.output_tokens > 1 ? r.decode_tok_s : null, 1)}</td>
+          ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+      }).join("");
+    }
   }
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
@@ -811,8 +1084,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 }
 
 function facts(el, rows) {
+  const key = JSON.stringify(rows);
+  if (key === el._facts) return;
+  el._facts = key;
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
-    `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
+    `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy ${esc(k)}" title="Copy ${esc(k)}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
 // INFO cvec=project:4-44[:singleL] | add:A-B | 0
 function projectionText(c) {
@@ -834,7 +1110,7 @@ function renderAbout(eng, hw, st) {
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
     // #8052: strata-q4-lite's INFO says spec=mtp|off (a word, no mtp_max): the row then names the layer without a count, never "NaN tokens"
     ["Speculation", eng.spec && eng.spec !== "off" && (eng.drafting == null || eng.drafting === "mtp") ? `${Number.isFinite(Number(eng.mtp_max || eng.spec)) ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens` : "MTP draft layer on"}${eng.lookup ? ", prompt lookup on" : ""}` : null],
-    ["Images", eng.images ? "on" : "off"],
+    ["Images", [health.images && "Chat attachments", health.image_generation && "Image generation"].filter(Boolean).join(" · ") || "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
@@ -854,17 +1130,24 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
   if (b) copyText(b.dataset.copy, b);
 });
-$("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
+$("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); refreshMetrics(); });
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config: the chat offers them to the model (opt-in per request,
 // "strata_mcp": true, which only this page sends); the Monitor lists the servers and what they offer.
-let mcpInfo = {servers: [], tools: 0}, mcpRetry = null;
+let mcpInfo = {servers: [], tools: 0}, mcpRetry = null, mcpVersion = 0;
 async function loadMcp() {
+  if (authBlocked) return;
+  const version = ++mcpVersion;
+  clearTimeout(mcpRetry);
+  const credentials = apiKey;
   try {
-    const r = await fetch("mcp", {headers: headers()});
+    const r = await metadata("mcp");
     if (!r.ok) return;
-    mcpInfo = await r.json();
+    const info = await r.json();
+    if (version !== mcpVersion || credentials !== apiKey || authBlocked || !info || (info.servers && !Array.isArray(info.servers))) return;
+    mcpInfo = {...info, servers:(info.servers || []).filter(Boolean).map(s =>
+      ({...s, tools:Array.isArray(s.tools) ? s.tools.filter(Boolean) : []}))};
   } catch (e) { return; /* an older server: no MCP */ }
   renderMcp();
   clearTimeout(mcpRetry);                          // right after the start, servers may still be starting (npx downloads)
@@ -876,7 +1159,7 @@ function renderMcp() {
   const servers = mcpInfo.servers || [];
   $("mcp-card").hidden = !servers.length;
   $("mcp-row").hidden = !servers.length;
-  const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
+  const ready = servers.filter((s) => s.status === "ready");
   $("mcp-sum").textContent = servers.length ? `${fmt(mcpInfo.tools)} tools · ${ready.length} of ${servers.length} servers connected` : "";
   $("mcp-row-sub").textContent = mcpInfo.tools ? `${fmt(mcpInfo.tools)} tools from ${ready.map((s) => s.name).join(", ")}; the model calls them when it decides to`
                                                : "no server is connected yet (see the Monitor)";
@@ -894,13 +1177,31 @@ function renderMcp() {
 // ------------------------------------------------------------------ Model settings (GET / POST /config, #564)
 // A few documented keys of the run config (strata-<model>.json), for every client, from the next start on.  The
 // server lists them, checks every value and keeps every other key of the file as it is.
-let cfgKeys = [];
+let cfgKeys = [], configVersion = 0, cfgDirty = false;
+$("cfg-form").addEventListener("input", () => { cfgDirty = true; $("cfg-msg").textContent = ""; });
+$("cfg-form").onsubmit = e => { e.preventDefault(); $("cfg-save").click(); };
+$("cfg-reload").onclick = () => {
+  cfgDirty = false;
+  $("cfg-reload").hidden = true;
+  $("cfg-card").hidden = true;
+  $("cfg-msg").textContent = "";
+  loadConfig();
+};
 async function loadConfig() {
-  let r;
-  try { r = await fetch("config", {headers: headers()}); } catch (e) { return; }
-  if (!r.ok) { $("cfg-card").hidden = true; return; }       // no run config, an older server, or no key yet
-  const c = await r.json();
-  cfgKeys = c.keys || [];
+  if (cfgDirty || authBlocked) return;
+  const version = ++configVersion;
+  let c;
+  try {
+    const r = await metadata("config");
+    c = r.ok ? await r.json() : null;
+  } catch { c = null; }
+  if (version !== configVersion || cfgDirty || authBlocked) return;
+  if (!Array.isArray(c?.keys) || !c.keys.length || !c.keys.every(k => k && k.key && (k.kind !== "enum" || Array.isArray(k.choices)))) {
+    $("cfg-card").hidden = true;
+    return;
+  }
+  $("cfg-save").disabled = $("cfg-form").inert = false;
+  cfgKeys = c.keys;
   $("cfg-file").textContent = c.file || "";
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
@@ -927,6 +1228,7 @@ function configValue(k, el) {
   return s;                                         // enum, or names (the server splits them at commas)
 }
 $("cfg-save").addEventListener("click", async () => {
+  if (authBlocked || !$("cfg-reload").hidden || $("cfg-save").disabled || !$("cfg-form").reportValidity()) return;
   const set = {};
   cfgKeys.forEach((k, i) => {
     const v = configValue(k, $(`cfg-${i}`));
@@ -934,28 +1236,59 @@ $("cfg-save").addEventListener("click", async () => {
     if (JSON.stringify(v) !== JSON.stringify(old ?? null)) set[k.key] = v;
   });
   if (!Object.keys(set).length) { $("cfg-msg").textContent = "Nothing changed."; return; }
+  const version = ++configVersion;
+  $("cfg-save").disabled = true;
+  $("cfg-form").inert = true;
+  $("cfg-msg").textContent = "Saving…";
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
     const b = await r.json();
-    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    if (version !== configVersion) return;
+    if (!r.ok || !Array.isArray(b?.changed)) throw new Error(b?.error?.message || `HTTP ${r.status}`);
+    cfgDirty = false;
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Start the model again to use it.` : "Nothing changed.";
-    loadConfig();
+      ? `Saved ${b.changed.join(", ")}. Restart the model to apply the changes.${b.file ? ` Backup saved to ${b.file}.bak.` : ""}` : "Nothing changed.";
+    $("cfg-form").inert = false;
+    await loadConfig();
   } catch (e) {
-    $("cfg-msg").textContent = "";
+    if (version !== configVersion) return;
+    $("cfg-msg").textContent = "Couldn’t save. Your edits are still here.";
     toast("error", "Not saved", String(e.message || e), 6000);
+  } finally {
+    if (version !== configVersion) return;
+    $("cfg-form").inert = false;
+    $("cfg-save").disabled = !$("cfg-reload").hidden;
   }
 });
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
-function inline(s) {
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  s = esc(s)
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+// Treat code, escapes and HTTP(S) links as opaque while formatting text and splitting table cells.
+// Slot delimiters cannot come from the answer, and no slot can become part of a URL.
+function inline(s, row = false) {
+  if (!row && !/[`*_\[~\\\0]/.test(s)) return esc(s);
+  const slots = [];
+  const keep = html => "\0" + (slots.push(html) - 1) + "\0";
+  s = s.replace(/\0/g, "\uFFFD").replace(
+    /\\([`*_~|\\])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|\[([^[\]]+)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
+    (raw, escaped, wide, code, label, url) => {
+      if (escaped) return keep(esc(escaped));
+      if (!url) return keep('<code class="inline">' + esc(wide || code) + '</code>');
+      if (url.includes("STRATAMATHPLACEHOLDER")) return raw;
+      return keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>');
+    });
+  const format = part => {
+    let html = esc(part);
+    if (/[*_~]/.test(html)) html = html
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^\w_])__([^_]+)__(?!\w)/g, "$1<strong>$2</strong>")
+      .replace(/(^|[^*\w])\*([^*\s](?:[^*]*[^*\s])?)\*(?![*\w])/g, "$1<em>$2</em>")
+      .replace(/(^|[^\w_])_([^_\s](?:[^_]*[^_\s])?)_(?!\w)/g, "$1<em>$2</em>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>") // An inner italic span can now be wrapped in strong emphasis.
+      .replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    return slots.length ? html.replace(/\0(\d+)\0/g, (_, i) => slots[i]) : html;
+  };
+  if (!row) return format(s);
+  return s.trim().replace(/^\||\|$/g, "").split("|").map(cell => format(cell.trim()));
 }
 // An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
 // frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
@@ -986,57 +1319,102 @@ function codeBlock(lang, code, complete) {
     (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
     `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
   const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
-  return `<div class="st-code">${head}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
+  return `<div class="st-code">${head}<pre tabindex="0"><code>${esc(code)}</code></pre>${prev}</div>`;
 }
-function blocks(text) {
+function blocks(text, depth = 0) {
   const out = [], lines = text.split("\n");
-  let para = [], list = null;
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    let m;
-    if (!l.trim()) { flushPara(); flushList(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      flushPara(); flushList();
-      const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-      let html = `<table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
-      i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
-      i--;
-      out.push(html + "</tbody></table>");
-      continue;
-    }
-    if ((m = l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
-      flushPara();
-      const tag = m[1] ? "ol" : "ul";
-      if (!list || list.tag !== tag) { flushList(); list = {tag, items: []}; }
-      list.items.push(m[2]);
-      continue;
-    }
-    if (list && /^\s{2,}\S/.test(l)) { list.items[list.items.length - 1] += " " + l.trim(); continue; }
-    flushList();
-    para.push(l);
+  let para = [];
+  function flush() {
+    if (para.length) out.push("<p>" + para.join("<br>") + "</p>");
+    para = [];
   }
-  flushPara(); flushList();
+  // Limit nesting work even on an unfinished or unusually deeply indented reply.
+  const nested = body => depth < 8 ? blocks(body.join("\n"), depth + 1) : body.map(line => inline(line)).join("<br>");
+  const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*$/;
+  const item = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.*)$/;
+  const quote = /^ {0,3}> ?/;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) { flush(); continue; }
+
+    // Only the same marker, at least as wide as the opener, can finish a code block.
+    if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length &&
+        (m[2][0] === "~" || !m[3].includes("`"))) {
+      flush();
+      const code = [], marker = m[2], indent = m[1].length;
+      while (++i < lines.length) {
+        const part = lines[i], close = part.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (close && close[1][0] === marker[0] && close[1].length >= marker.length) break;
+        code.push(indent ? part.slice(Math.min(indent, part.match(/^ */)[0].length)) : part);
+      }
+      out.push(codeBlock(m[3].trim(), code.join("\n"), i < lines.length));
+      continue;
+    }
+    if ((m = line.match(/^ {0,3}(#{1,6})[ \t]+(.*)$/))) {
+      flush();
+      const tag = m[1].length <= 2 ? "h3" : "h4";
+      out.push("<" + tag + ">" + inline(m[2].replace(/[ \t]+#+[ \t]*$/, "")) + "</" + tag + ">");
+      continue;
+    }
+    if (rule.test(line)) {
+      flush(); out.push("<hr>"); continue;
+    }
+    if (quote.test(line)) {
+      flush();
+      const body = [line.replace(quote, "")];
+      while (i + 1 < lines.length && quote.test(lines[i + 1])) body.push(lines[++i].replace(quote, ""));
+      out.push("<blockquote>" + nested(body) + "</blockquote>");
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^[ \t|:-]+$/.test(lines[i + 1]) && lines[i + 1].includes("|")) {
+      const separators = lines[i + 1].trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const head = inline(line, true);
+      if (head.length === separators.length && separators.every(c => /^:?-+:?$/.test(c))) {
+        flush();
+        const align = separators.map(c => c.endsWith(":") ? c.startsWith(":") ? "center" : "right" : c.startsWith(":") ? "left" : "");
+        const tableRow = (cells, tag) => "<tr>" + cells.map((cell, j) =>
+          "<" + tag + (tag === "th" ? ' scope="col"' : "") + (align[j] ? ' style="text-align:' + align[j] + '"' : "") +
+          ">" + cell + "</" + tag + ">").join("") + "</tr>";
+        out.push('<table tabindex="0"><thead>', tableRow(head, "th"), "</thead><tbody>");
+        i++;
+        while (i + 1 < lines.length && lines[i + 1].includes("|")) out.push(tableRow(inline(lines[++i], true), "td"));
+        out.push("</tbody></table>");
+        continue;
+      }
+    }
+    if ((m = line.match(item))) {
+      flush();
+      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const tag = start == null ? "ul" : "ol";
+      out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
+      for (;;) {
+        out.push("<li>", inline(m[3]));
+        // A blank line inside an indented snippet belongs to the item when its next line does.
+        const body = [], padding = m[0].length - m[3].length;
+        for (let next = i + 1; next < lines.length; next++) {
+          const offset = lines[next].search(/\S/);
+          if (offset < 0) continue;
+          if (offset <= indent) break;
+          while (i + 1 < next) { body.push(""); i++; }
+          body.push(lines[++i].slice(Math.min(offset, padding)));
+        }
+        if (body.length) out.push(nested(body));
+        out.push("</li>");
+        m = i + 1 < lines.length && lines[i + 1].match(item);
+        if (!m || rule.test(lines[i + 1]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
+        i++;
+      }
+      out.push("</" + tag + ">");
+      continue;
+    }
+    para.push(inline(line));
+  }
+  flush();
   return out.join("");
 }
 function markdown(text) {
-  let html = "", rest = text;
-  for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
-    if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
-    rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
-    rest = rest.slice(end.index + end[0].length);
-  }
-  return html;
+  return blocks(text.replace(/\r\n?/g, "\n"));
 }
 
 // ------------------------------------------------------------------ Chat
@@ -1049,15 +1427,17 @@ const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, ma
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
   const t = +s.temperature;
-  return (t === DEFAULTS.temperature || t === OLD_DEFAULT_TEMPERATURE) && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
+  return t === DEFAULTS.temperature && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
-if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+// Only unversioned settings can contain the old automatic 0.6 default.
+if (!settings.samplingVersion && +settings.temperature === OLD_DEFAULT_TEMPERATURE &&
+    samplingUntouched({...settings, temperature:DEFAULTS.temperature})) settings.temperature = DEFAULTS.temperature;
 let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
 let busy = null;                      // {controller, msg, cut, cutAfterTool}
 let pending = null;                   // a message parked while an answer is written: {text, images, files, mode}
-function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
+function timeStr(t) { return Number.isFinite(new Date(t).getTime()) ? clockTime.format(new Date(t)) : "–"; }
 
 function msgEl(m, i) {
   const el = document.createElement("div");
@@ -1071,7 +1451,8 @@ function msgEl(m, i) {
         const c = document.createElement("span");
         c.className = "chip";
         c.innerHTML = icon("attach", "st-icon st-icon--sm");
-        c.append(f.name);
+        c.append(node("span", "chip-name", f.name));
+        c.title = f.name;
         wrap.appendChild(c);
       }
       el.appendChild(wrap);
@@ -1081,7 +1462,7 @@ function msgEl(m, i) {
       wrap.className = "msg-images";
       for (const im of m.images) {
         const shownSrc = im.url || (StrataHistory.validThumb(im.thumb) ? im.thumb : "");   // a stored preview only when it is one this page makes
-        if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
+        if (shownSrc) wrap.appendChild(pictureButton(im, false));
         else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || tr("chat.image", "image")); wrap.appendChild(c); }
       }
       el.appendChild(wrap);
@@ -1092,8 +1473,10 @@ function msgEl(m, i) {
     el.appendChild(b);
     const meta = document.createElement("div");
     meta.className = "st-msg__meta";
-    meta.textContent = `${tr("chat.you", "You")} · ${timeStr(m.time)}`;
+    meta.textContent = `${m.imageTask ? tr("image.create", "Create image") : tr("chat.you", "You")} · ${timeStr(m.time)}`;
     el.appendChild(meta);
+  } else if (m.imageTask) {
+    renderImageResult(el, m, messages[i-1]?.text || "");
   } else {
     el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
       `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking"></div></details>` +
@@ -1116,8 +1499,8 @@ const TOOL_STATE = {writing: ["st-badge--reading", () => tr("tool.writing", "Wri
 function toolHtml(t, k) {
   const [cls, labelOf] = TOOL_STATE[t.state] || ["", () => t.state];
   const label = labelOf();
-  const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
-  const preview = t.result != null ? t.result : args.replace(/\s+/g, " ");
+  const args = t.arguments == null || (!t.open && t.result != null) ? "" : JSON.stringify(t.arguments, null, 2);
+  const preview = t.result != null ? String(t.result) : args.replace(/\s+/g, " ");
   let body = "";
   if (t.open) {
     body = `<div class="tool-call__label">${esc(tr("tool.arguments", "Arguments"))}</div><pre class="tool-call__pre">${esc(args || tr("tool.beingWritten", "(being written)"))}</pre>`;
@@ -1138,6 +1521,8 @@ const mediaBlobs = new Map();
 let mediaEpoch = 0;
 function clearToolMedia() {
   mediaEpoch++;
+  for (const img of document.querySelectorAll("[data-tool-image][src]")) img.removeAttribute("src");
+  for (const a of document.querySelectorAll("[data-tool-download][href]")) a.removeAttribute("href");
   for (const pending of mediaBlobs.values()) pending.then((url) => URL.revokeObjectURL(url), () => {});
   mediaBlobs.clear();
 }
@@ -1150,9 +1535,10 @@ function toolImages(t) {
     `<figcaption><a class="st-btn" data-tool-download="${esc(im.url)}" download="${esc(im.name || "generated-image.png")}">Download image</a></figcaption></figure>`).join("");
 }
 function hydrateToolImages(root) {
+  if (authBlocked) return;
   root.querySelectorAll("[data-tool-image]").forEach((img) => {
     const url = img.dataset.toolImage, epoch = mediaEpoch;
-    if (!safeToolMedia(url)) return;
+    if (!safeToolMedia(url) || img.getAttribute("src")) return;
     if (!mediaBlobs.has(url)) mediaBlobs.set(url, fetch(url, {headers: headers()}).then((r) => {
       if (!r.ok) throw new Error("Image unavailable");
       return r.blob();
@@ -1162,7 +1548,7 @@ function hydrateToolImages(root) {
       img.src = blob;
       const a = img.closest("figure").querySelector("[data-tool-download]");
       a.href = blob;
-    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
+    }).catch(() => { if (epoch === mediaEpoch) img.alt = "Image unavailable. Try refreshing."; });
   });
 }
 // the answer's text with the tool blocks where the model called them
@@ -1194,42 +1580,85 @@ function onTool(m, x) {
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
+// Keep a completed block in the document while a later block streams. Replacing an iframe
+// would stop its preview and lose keyboard focus, scroll offsets or an active text selection.
+function paintAnswer(bubble, html) {
+  if (!bubble.childNodes.length) { bubble.innerHTML = html; return; }
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  let previous = bubble.firstChild;
+  for (const next of Array.from(template.content.childNodes)) {
+    if (!previous) { bubble.append(next); continue; }
+    const current = previous;
+    previous = current.nextSibling;
+    if (current.isEqualNode(next)) continue;
+    if (current.classList?.contains("tool-image") && next.classList?.contains("tool-image") &&
+        current.querySelector("img")?.dataset.toolImage === next.querySelector("img")?.dataset.toolImage) continue;
+    if (current.classList?.contains("st-code") && next.classList?.contains("st-code") &&
+        current.querySelector("pre").textContent === next.querySelector("pre").textContent &&
+        current.querySelector("iframe")?.dataset.lang === next.querySelector("iframe")?.dataset.lang &&
+        current.querySelector(".st-code__head span").textContent === next.querySelector(".st-code__head span").textContent) continue;
+    if (current.tagName === next.tagName && current.childNodes.length === 1 && next.childNodes.length === 1 &&
+        current.firstChild.nodeType === 3 && next.firstChild.nodeType === 3 &&
+        current.attributes.length === 0 && next.attributes.length === 0 &&
+        next.textContent.startsWith(current.textContent)) {
+      current.firstChild.appendData(next.textContent.slice(current.textContent.length));
+    } else current.replaceWith(next);
+  }
+  while (previous) { const extra = previous; previous = extra.nextSibling; extra.remove(); }
+}
 function updateAssistant(el, m, streaming) {
+  if (m.imageTask) return;
   const det = el.querySelector("details.think");
   if (m.reasoning) {
     det.hidden = false;
     const thinkingNow = streaming && !m.text && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
     el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
       m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
-    const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) body.textContent = m.reasoning;
-    else body.dataset.pending = "1";
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
     if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
     if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
+    const body = el.querySelector(".thinking");
+    if (det.open) {
+      const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+      if (body.textContent !== m.reasoning) body.textContent = m.reasoning;
+      delete body.dataset.pending;
+      if (follow && thinkingNow) body.scrollTop = body.scrollHeight;
+    } else body.dataset.pending = "1";
   }
   const bubble = el.querySelector(".st-bubble");
-  if (m.error && !m.text && !(m.tools && m.tools.length)) {
-    bubble.innerHTML = `<div class="msg-error"></div>`;
-    bubble.firstChild.textContent = m.error;
-  } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-    bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+  if (!m.text && streaming && !m.tools?.length) {
+    if (m.reasoning) { if (bubble.firstChild) bubble.replaceChildren(); }
+    else if (!bubble.firstChild) {
+      const status = node("span", "reply-wait", tr("chat.waiting", "Preparing reply…"));
+      status.setAttribute("role", "status");
+      bubble.append(status);
+    }
   } else {
-    bubble.innerHTML = answerHtml(m);
+    paintAnswer(bubble, answerHtml(m));
+    if (m.error) {
+      const error = node("div", "msg-error", m.error);
+      error.setAttribute("role", "alert");
+      bubble.append(error);
+    }
     hydrateToolImages(bubble);
-    if (settings.math) StrataMath.hydrate(bubble);
-    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
-    if (m.error) bubble.appendChild(node("div", "msg-error", m.error));   // below what was already written
+    if (!streaming && settings.math) StrataMath.hydrate(bubble);
   }
+  bubble.classList.toggle("cursor", streaming && !!m.text);
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
   const finish = el.querySelector("[data-msg-finish]");
-  if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
+  if (finish) {
+    finish.hidden = streaming || !canFinishFromThinking(m);
+    finish.disabled = !!panel || !!pending || chatsLoading || !!busy;
+  }
 }
 function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
+  document.querySelector(".chat-main").classList.toggle("empty", !messages.length);
+  syncSend();
   messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
   renderSidebar();
   renderParent();
@@ -1250,8 +1679,10 @@ function followAfterScroll(distance, wasFollowing, msSinceInput) {
 function scrollDown(force) {
   const s = $("chat-scroll");
   if (force) stickToBottom = true;
-  if (stickToBottom) s.scrollTop = s.scrollHeight;
+  $("jump-latest").hidden = stickToBottom || !messages.length;
+  if (stickToBottom && tab === "chat") s.scrollTop = s.scrollHeight;
 }
+$("jump-latest").onclick = () => { scrollDown(true); $("chat-scroll").focus({preventScroll: true}); };
 (function watchReader() {
   const s = $("chat-scroll");
   const touch = () => { lastReaderInput = Date.now(); };
@@ -1264,6 +1695,7 @@ function scrollDown(force) {
   });
   s.addEventListener("scroll", () => {
     stickToBottom = followAfterScroll(s.scrollHeight - s.scrollTop - s.clientHeight, stickToBottom, Date.now() - lastReaderInput);
+    $("jump-latest").hidden = stickToBottom || !messages.length;
   }, {passive: true});
 })();
 
@@ -1330,8 +1762,9 @@ function canReplayQwen4Reply(m) {
 function apiMessages() {
   const out = [];
   for (const m of messages) {
+    if (m.imageTask) continue;  // Generation is a separate, prompt-only API. Never replay it as chat context.
     if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.url);
+      const imgs = health.images ? (m.images || []).filter((i) => i.url) : [];
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
@@ -1374,6 +1807,7 @@ function assistantMessages(m) {
 }
 
 function busyHint() {
+  if (busy?.image) return "";
   const mode = settings.whileBusy;
   return mode === "queue" ? tr("composer.hintQueue", "Enter sends when the answer is done")
        : mode === "interject" ? tr("composer.hintInterject", "Enter stops the answer here and sends now") : "";
@@ -1382,10 +1816,16 @@ function busyHint() {
 const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";
 function setBusy(on) {
   $("stop-btn").hidden = !on;
-  $("send-btn").disabled = (on && !parksWhileBusy()) || !!panel;
+  $("stop-btn").querySelector("span").textContent = busy?.image ? tr("image.stop", "Stop waiting") : tr("composer.stop", "Stop");
+  syncSend();
   $("input").disabled = !!panel;
+  $("attach-btn").disabled = !!panel || imageMode;
   $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
                                          : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
+  for (const b of $("chat").querySelectorAll("[data-msg-finish]:not([hidden])")) {
+    b.disabled = !!panel || !!pending || chatsLoading || !!on;
+  }
+  for (const b of $("chat").querySelectorAll("[data-reuse],[data-ask]")) b.disabled = !!panel || !!pending || !!on;
   if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
   $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
   renderUndoBar();
@@ -1420,10 +1860,10 @@ function renderPending() {
       "<button type=\"button\" class=\"st-btn st-btn--secondary\" data-pending-back></button></span>";
     el.querySelector("[data-pending-now]").onclick = pendingNow;
     el.querySelector("[data-pending-back]").onclick = releasePending;
-    $("composer").before(el);
+    $("composer-notices").prepend(el);
   }
   const quote = (pending.text || (pending.files[0] || pending.images[0] || {}).name || "").replace(/\s+/g, " ").slice(0, 70);
-  const text = !busy ? tr("pending.ready", "Not sent yet: “{text}”", {text: quote})
+  const text = !busy || pending.mode === "manual" ? tr("pending.ready", "Not sent yet: “{text}”", {text: quote})
     : pending.mode === "queue" ? tr("pending.queued", "Sends when this answer is done: “{text}”", {text: quote})
     : busy.cutAfterTool ? tr("pending.afterTool", "Waiting for the tool to finish, then sending: “{text}”", {text: quote})
     : tr("pending.cutting", "Stopping the answer, then sending: “{text}”", {text: quote});
@@ -1444,6 +1884,7 @@ function pendingNow() {
 // the waiting message goes back into the message box (a chat switch or a new chat must not lose it)
 function releasePending() {
   if (!pending) return;
+  if (busy) busy.cutAfterTool = false;
   const p = pending;
   pending = null;
   returnToComposer(p);
@@ -1452,7 +1893,7 @@ function releasePending() {
 function returnToComposer(p) {
   if (!$("input").value.trim()) $("input").value = p.text;
   else $("input").value = `${p.text}\n\n${$("input").value}`;
-  attachments = [...p.images, ...p.files, ...attachments];
+  attachments.unshift(...p.images, ...p.files);
   renderAttachments(); autosize();
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
@@ -1463,27 +1904,46 @@ function settlePending(cut, finished) {
     pending = null;
     setBusy(false);
     send(p);
+  } else {
+    // A stopped or interrupted turn must never release its queue after an unrelated future reply.
+    pending.mode = "manual";
+    renderPending();
   }
 }
 
 // the message box (or a parked message, `payload`) becomes a user turn and a reply is asked for
+const readingFiles = () => attachments.some(a => a.reading);
+function syncSend() {
+  const reading = readingFiles();
+  $("composer").setAttribute("aria-busy", String(reading));
+  $("image-mode").disabled = chatsLoading || !!panel || !!pending || !!busy || !!attachments.length;
+  $("send-btn").disabled = chatsLoading || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !parksWhileBusy())) ||
+    (!$("input").value.trim() && !attachments.length);
+}
 async function send(payload) {
+  if (chatsLoading || busy?.image || (!payload && readingFiles())) return;
+  if (!payload && imageMode) return generateImage();
   const own = !payload;
   const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
                         files: attachments.filter((a) => a.kind === "file")};
   if (!p.text && !p.images.length && !p.files.length) return;
+  if (p.images.length && !health.images) {
+    if (!own) returnToComposer(p);
+    toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files."));
+    return;
+  }
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
   const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
   messages.push(user);
+  saveChat();  // Commit the question before waiting for the server.
   if (own) {
     attachments = [];
     renderAttachments();
     $("input").value = "";
     autosize();
   }
-  saveChat();                                         // a reload before the answer ends keeps the question
   return generateReply({user});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
@@ -1491,9 +1951,22 @@ async function send(payload) {
 const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
 const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
 function finishFromThinking(m) {
-  if (!canFinishFromThinking(m)) return;
+  if (panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
   clearUndo();
   return generateReply({into: m});
+}
+function appendReply(user, m) {
+  const thread = $("chat");
+  if (user && thread.childElementCount === messages.length - 1) {
+    $("chat-empty").hidden = true;
+    document.querySelector(".chat-main").classList.remove("empty");
+    const question = msgEl(user, messages.length - 2), answer = msgEl(m, messages.length - 1);
+    question.classList.add("fresh");
+    answer.classList.add("fresh");
+    thread.append(question, answer);
+    scrollDown(true);
+  } else renderChat();
+  return thread.lastElementChild;
 }
 // an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
 async function generateReply(opts = {}) {
@@ -1501,8 +1974,7 @@ async function generateReply(opts = {}) {
   const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
   if (finishing) { delete m.stopped; delete m.meta; m.fromThinking = true; }
   else messages.push(m);
-  renderChat();
-  const el = $("chat").lastElementChild;
+  const el = appendReply(opts.user, m);
   const controller = new AbortController();
   busy = {controller, msg: m, cut: false, cutAfterTool: false};
   setBusy(true);
@@ -1528,25 +2000,50 @@ async function generateReply(opts = {}) {
   const cacheKey = qwen4CacheKey(health.family, body.model, body.reasoning_effort);
   let finishReason = null, streamDone = false;
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
-  const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
+  let previousPaint = 0, checkpointAt = Date.now(), changed = false;
+  const paint = now => {
+    if (now - previousPaint < (m.text.length > 8192 ? 80 : 34)) { frame = requestAnimationFrame(paint); return; }
+    previousPaint = now;
+    frame = 0;
+    updateAssistant(el, m, true);
+    scrollDown();
+  };
+  const checkpoint = () => {
+    if (!changed || busy?.msg !== m) return;
+    saveChat({interrupted: true});
+    changed = false;
+    checkpointAt = Date.now();
+  };
+  const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("beforeunload", checkpoint);   // pagehide is too late for the chat list: it reads before it writes
+  window.addEventListener("pagehide", checkpoint);
+  document.addEventListener("visibilitychange", onHidden);
+  updateAssistant(el, m, true);
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                    signal: controller.signal});
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
-      try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+      try {
+        const body = await r.json();
+        const detail = body?.error?.message ?? body?.error ?? body?.detail;
+        if (typeof detail === "string" && detail) msg = detail;
+      } catch (e) { /* A proxy can return a plain 413 without JSON. */ }
       const user = opts.user;
-      if (r.status === 400 && user?.images.length && messages.at(-2) === user &&
-          typeof msg === "string" && msg.startsWith("the image could not be read")) {
-        // The rejected turn will block later requests if its picture stays in the history.
+      const tooLarge = r.status === 413 && (user?.images.length || user?.files.length);
+      const badPicture = user?.images.length && [400, 415, 422].includes(r.status) && /image|picture|vision/i.test(msg);
+      if ((tooLarge || badPicture) && messages.at(-2) === user) {
+        // An attachment rejected by the server would block every subsequent request if left in history.
         messages.splice(-2);
         busy = null;
         setBusy(false);
         returnToComposer(user);
+        if (pending) { pending.mode = "manual"; renderPending(); }
         renderChat();
         paintLive();
         saveChat();
         toast("error", tr("toast.requestFailed", "The request failed"),
+              r.status === 413 ? tr("file.payload", "This request is too large. Remove a file or try a smaller picture.") :
               tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
         return;
       }
@@ -1555,19 +2052,18 @@ async function generateReply(opts = {}) {
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
-    for (;;) {
+    while (!streamDone) {
       const {value, done} = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, {stream: true});
+      buf += done ? dec.decode() + "\n" : dec.decode(value, {stream: true});
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
         const data = line.slice(5).trim();
-        if (data === "[DONE]") { streamDone = true; continue; }
+        if (data === "[DONE]") { streamDone = true; break; }
         let j;
-        try { j = JSON.parse(data); } catch (e) { continue; }
+        try { j = JSON.parse(data); } catch { throw new Error(tr("chat.interrupted", "Interrupted")); }
         if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
         if (j.usage) usage = j.usage;
         if (j.strata_mcp) {
@@ -1591,12 +2087,27 @@ async function generateReply(opts = {}) {
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
           m.text += d.content;
         }
+        changed = true;
+        if (Date.now() - checkpointAt >= 5000) checkpoint();
         if (!frame) frame = requestAnimationFrame(paint);
       }
+      if (done) break;
     }
+    if (!streamDone || ["error", "cancel", "cancelled", "timeout", "disconnect"].includes(finishReason)) throw new Error(tr("chat.interrupted", "Interrupted"));
+    if (!m.text?.trim() && !m.reasoning?.trim() && !m.tools?.length) throw new Error(tr("chat.noAnswer", "The model returned an empty reply. Try sending your message again."));
+    reader.cancel().catch(() => {});
   } catch (e) {
-    if (e.name === "AbortError") m.stopped = true;
-    else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
+    if (controller.signal.aborted) m.stopped = true;
+    else {
+      controller.abort();
+      m.error = e.message || String(e);
+      if (firstAt || m.tools?.length) m.interrupted = m.stopped = true;
+      toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
+    }
+  } finally {
+    window.removeEventListener("beforeunload", checkpoint);
+    window.removeEventListener("pagehide", checkpoint);
+    document.removeEventListener("visibilitychange", onHidden);
   }
   const cut = busy.cut;                                      // an interjection ended it: kept as written, marked interrupted
   if (cut) m.interrupted = true;
@@ -1606,13 +2117,13 @@ async function generateReply(opts = {}) {
   }
   if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
   const n = usage ? usage.completion_tokens : null;
-  const ended = cut ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
+  const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
     m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
              (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
   } else if (m.stopped) {
-    m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
+    m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
@@ -1621,49 +2132,70 @@ async function generateReply(opts = {}) {
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
   busy = null;
   setBusy(false);
-  paintLive();
+  refreshAfterReply();
   if (frame) cancelAnimationFrame(frame);
   updateAssistant(el, m, false);
-  if (!(finishing && m.error && !m.text)) saveChat();  // a reload breaks the stream first: keep the stored reply, it still offers to finish
+  if (!finishing || !m.error || m.text.trim() || m.tools?.length) saveChat();   // nothing new: the stored reply still offers to finish
   scrollDown();
-  settlePending(cut, !m.stopped && !m.error);
+  settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
-$("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
-// A closed tab in the middle of an answer: what is written so far is kept, as a stopped reply. Put back after
-// the save, because the page may come back from the back/forward cache and go on.
-window.addEventListener("pagehide", () => {
-  if (!busy || (busy.msg.fromThinking && !busy.msg.text)) return;   // nothing new yet: the stored reply still offers to finish
-  const m = busy.msg, {stopped, tools} = m;
-  m.stopped = true;
-  m.tools = tools && tools.map((t) => (t.state === "writing" || t.state === "running" ? {...t, state: "skipped"} : t));
-  saveChat();
-  Object.assign(m, {stopped, tools});
-});
+$("stop-btn").onclick = () => { if (busy) { busy.cut = busy.cutAfterTool = false; busy.controller.abort(); } };
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
-function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.4)}px`; }
-$("input").addEventListener("input", autosize);
+function autosize() {
+  const t = $("input");
+  syncSend();
+  if (tab !== "chat") return;
+  t.style.height = "auto";
+  t.style.height = `${Math.min(t.scrollHeight, Math.max(42, (window.visualViewport?.height || innerHeight) * 0.32))}px`;
+}
+$("input").addEventListener("input", () => {
+  if (requestedView === "images") requestedView = "chat";  // do not reinterpret typing when a slow capability check finishes
+  if (requestedView === "images") requestedView = "chat";
+  autosize();
+});
+function resizePage() {
+  const height = Math.round(window.visualViewport?.height || innerHeight);
+  document.documentElement.style.setProperty("--viewport", `${height}px`);
+  document.documentElement.classList.toggle("short", height < 510);
+  document.documentElement.classList.toggle("compact", height < 400);
+  autosize();
+  scrollDown();
+}
+(window.visualViewport || window).addEventListener("resize", resizePage);
+resizePage();
 
 // one chat, as before: New chat clears it, with an Undo (with the saved-chats list on, its own New chat button does this job)
 $("new-btn").onclick = () => {
+  if (chatsLoading) return;
+  if (listOn) return startChat();
   if (busy) { stillWriting(); return; }
-  if (panel) { closePanel(); }
+  if (panel) {
+    toast("warn", tr("hist.finishFirst", "Finish what is open first"), tr("hist.finishFirstText", "Save it or press Cancel."));
+    return;
+  }
   clearUndo();
   releasePending();
-  if (!messages.length) return;
-  const backup = messages;
+  const backup = messages, draft = {attachments, text:$("input").value, image:imageDraft()};
+  resetImageDraft();
+  if (!messages.length && !attachments.length && !$("input").value && !draft.image) return;
+  attachments = [];
+  $("input").value = "";
+  renderAttachments(); autosize();
   clearToolMedia();
   messages = [];
   saveChat();
   renderChat();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
-    messages = backup; saveChat(); renderChat();
+    if (busy || messages.length || listOn || chatsLoading || imageMode || $("input").value || attachments.length) return;                         // a new question since: the cleared chat is not put back over it
+    attachments = draft.attachments; $("input").value = draft.text;
+    resetImageDraft(draft.image);
+    messages = backup; renderAttachments(); autosize(); saveChat(); renderChat();
   }});
 };
 $("export-btn").onclick = () => {
@@ -1687,43 +2219,84 @@ function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
 }
-// a small preview kept next to the name: the full data URL would fill the browser's store, the thumbnail does not. The rule is in
-// history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.
-const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
-
+// Reserve the draft slot immediately. Asynchronous reads fill that same slot even after a chat switch.
+// Two workers bound simultaneous image decodes when dropping multiple files.
+const fileJobs = [];
+let readers = 0;
+function runFileJobs() {
+  while (readers < 2 && fileJobs.length) {
+    const {file, target, entry} = fileJobs.shift();
+    if (!target.includes(entry)) continue;
+    readers++;
+    readAttachment(file, entry).catch(error => {
+      const index = target.indexOf(entry);
+      if (index < 0) return;
+      target.splice(index, 1);
+      const binary = error?.message === "binary";
+      toast("warn", binary ? tr("file.notText", "Not a text file") : tr("file.failed", "Couldn't read {name}", {name: entry.name}),
+            binary ? tr("file.binaryText", "{name} looks like a binary file.", {name: entry.name}) : "");
+    }).finally(() => {
+      delete entry.reading;
+      readers--;
+      if (target === attachments) renderAttachments();
+      runFileJobs();
+    });
+  }
+}
+async function readAttachment(file, entry) {
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = reader.onabort = reject;
+    reader.onload = () => resolve(reader.result);
+    if (entry.kind === "image") reader.readAsDataURL(file);
+    else reader.readAsText(file);
+  });
+  if (entry.kind === "file") {
+    if (data.includes("\u0000")) throw new Error("binary");
+    entry.text = data;
+    return;
+  }
+  let invalid = false;
+  const thumb = await StrataHistory.makeThumb(data, {
+    makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas"),
+    onDecodeError: () => { invalid = true; },
+  });
+  // Some browser decoders lack HEIC or TIFF even when the server supports them.
+  if (invalid && /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(file.type)) throw new Error("decode");
+  entry.url = data;
+  if (thumb) entry.thumb = thumb;
+}
 function addFiles(files) {
+  if (chatsLoading || panel) return;
+  if (imageMode) return toast("warn", tr("image.files", "Switch back to a message to attach files."));
+  if (requestedView === "images") requestedView = "chat";
   for (const f of files) {
-    if (f.type.startsWith("image/")) {
+    // Files dragged from a phone or a network volume can lack a MIME type.
+    const ext = /\.(png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$/i.exec(f.name)?.[1].toLowerCase();
+    const inferred = (!f.type || f.type === "application/octet-stream") && ext;
+    const picture = f.type.startsWith("image/") || !!inferred;
+    if (picture) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
-      const r = new FileReader();
-      r.onload = () => {
-        const url = r.result;
-        // the original goes in at once; the preview is added to the same entry when it is ready (a message sent before that keeps none)
-        const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
-        attachments.push(entry);
-        renderAttachments();
-        StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
-      };
-      r.readAsDataURL(f);
-      continue;
+    } else {
+      if (!isTextFile(f)) { toast("warn", tr("file.notText", "Not a text file"), health.images ? tr("file.notTextPictures", "{name}: attach text files (code, notes, logs, data) or pictures.", {name: f.name})
+                                                                : tr("file.notTextOnly", "{name}: attach text files (code, notes, logs, data).", {name: f.name})); continue; }
+      if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
     }
-    if (!isTextFile(f)) { toast("warn", tr("file.notText", "Not a text file"), health.images ? tr("file.notTextPictures", "{name}: attach text files (code, notes, logs, data) or pictures.", {name: f.name})
-                                                              : tr("file.notTextOnly", "{name}: attach text files (code, notes, logs, data).", {name: f.name})); continue; }
-    if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
-    const r = new FileReader();
-    r.onload = () => {
-      const text = String(r.result);
-      if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
-      attachments.push({kind: "file", name: f.name, text});
-      renderAttachments();
-    };
-    r.readAsText(f);
+    const name = f.name || tr("file.pasted", "pasted image");
+    if (!f.size) { toast("warn", tr("file.failed", "Couldn't read {name}", {name})); continue; }
+    const entry = {kind:picture ? "image" : "file", name, size:f.size, reading:true};
+    attachments.push(entry);
+    const type = ext === "jpg" ? "jpeg" : ext === "tif" ? "tiff" : ext;
+    fileJobs.push({file:inferred ? f.slice(0, f.size, `image/${type}`) : f, target:attachments, entry});
   }
+  renderAttachments();
+  $("attachments").scrollTop = $("attachments").scrollHeight;
+  runFileJobs();
 }
 // a file's text in the message, fenced with more backticks than it contains itself
 function fileBlock(f) {
-  const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map((s) => s.length));
+  const longest = (f.text.match(/`+/g) || []).reduce((n, run) => Math.max(n, run.length), 2);
   const fence = "`".repeat(longest + 1);
   return `File: ${f.name}\n${fence}\n${f.text}\n${fence}`;
 }
@@ -1731,55 +2304,222 @@ function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
+function fileSize(bytes) {
+  if (bytes == null) return "";
+  return bytes >= 1000000 ? `${fmt(bytes/1000000,1)} MB` : bytes >= 1000 ? `${fmt(bytes/1000)} KB` : `${bytes} B`;
+}
+const picture = $("picture-preview");
+let pictureOrigin = null;
+function pictureButton(a, draft, generated = false) {
+  const name = a.name || tr("chat.image", "image");
+  const button = node("button", "attachment-preview");
+  button.type = "button";
+  button.title = name;
+  button.setAttribute("aria-haspopup", "dialog");
+  button.setAttribute("aria-label", `${tr("preview.titleSvg", "Picture preview")} · ${name}`);
+  const img = node("img");
+  img.alt = name;
+  img.decoding = "async";
+  const thumb = StrataHistory.validThumb(a.thumb) ? a.thumb : "";
+  img.src = generated && a.url ? a.url : thumb || a.url;
+  img.draggable = false;
+  img.onerror = () => { button.replaceChildren(node("span", "chip-name", name)); button.disabled = true; };
+  if (!draft) {
+    img.loading = "lazy";
+    img.onload = () => { if (img.isConnected && stickToBottom) scrollDown(); };
+  }
+  button.append(img);
+  button.onclick = () => {
+    const source = a.url || thumb;
+    if (!source || picture.open) return;
+    pictureOrigin = button;
+    $("picture-name").textContent = name;
+    $("picture-info").textContent = a.url ? fileSize(a.size) : generated ? tr("image.preview", "Saved preview") : tr("file.savedPreview", "Saved preview · Reattach the original to use it again");
+    $("picture-image").alt = name;
+    $("picture-image").src = source;
+    picture.showModal();
+  };
+  return button;
+}
+$("picture-close").onclick = () => picture.close();
+picture.onclick = e => {
+  if (e.target !== picture) return;
+  const r = picture.getBoundingClientRect();
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) picture.close();
+};
+picture.onclose = () => {
+  $("picture-image").removeAttribute("src");
+  if (tab === "chat") (pictureOrigin?.isConnected ? pictureOrigin : $("attach-btn")).focus({preventScroll:true});
+  pictureOrigin = null;
+};
 function renderAttachments() {
+  syncSend();
   const box = $("attachments");
+  const focus = box.contains(document.activeElement) ? document.activeElement : null;
+  const old = new Map(Array.from(box.children, c => [c.entry, c]));
   box.hidden = !attachments.length;
-  box.innerHTML = "";
-  attachments.forEach((a, i) => {
-    const c = document.createElement("span");
-    c.className = "chip";
-    c.innerHTML = icon(a.kind === "file" ? "attach" : "image", "st-icon st-icon--sm");
-    c.append(a.name);
-    const x = document.createElement("button");
-    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", tr("file.remove", "Remove"));
-    x.innerHTML = icon("trash");
-    x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
-    c.appendChild(x);
-    box.appendChild(c);
-  });
+  for (const [i, a] of attachments.entries()) {
+    let c = old.get(a);
+    old.delete(a);
+    if (!c) {
+      c = node("div", "chip");
+      c.entry = a;
+      const x = node("button", "st-btn st-btn--icon");
+      x.type = "button";
+      x.innerHTML = icon("x");
+      x.onclick = () => {
+        const i = attachments.indexOf(a);
+        if (i < 0) return;
+        const next = c.nextElementSibling || c.previousElementSibling;
+        attachments.splice(i, 1);
+        renderAttachments();
+        (next?.querySelector(".st-btn") || $("attach-btn")).focus({preventScroll:true});
+      };
+      c.append(node("span", "file-symbol"), node("span", "file-caption"), x);
+    }
+    const ready = !a.reading;
+    if (c.ready !== ready || c.langCode !== StrataI18n.lang) {
+      c.langCode = StrataI18n.lang;
+      c.lastElementChild.setAttribute("aria-label", `${tr("file.remove", "Remove")} · ${a.name}`);
+      c.ready = ready;
+      c.classList.toggle("is-reading", !ready);
+      const lead = c.firstElementChild, caption = c.children[1];
+      if (ready && a.url) lead.replaceChildren(pictureButton(a, true));
+      else lead.innerHTML = icon(a.kind === "file" ? "attach" : "image");
+      caption.title = a.name;
+      caption.replaceChildren(node("span", "chip-name", a.name),
+        node("small", "muted", ready ? fileSize(a.size) : tr("file.reading", "Reading…")));
+    }
+    if (box.children[i] !== c) box.insertBefore(c, box.children[i] || null);
+  }
+  for (const chip of old.values()) chip.remove();
+  if (focus?.isConnected && focus !== document.activeElement) focus.focus({preventScroll:true});
+  scrollDown();
 }
 $("attach-btn").onclick = () => $("file").click();
-// drop files on the chat or the message box
-for (const id of ["chat", "composer"]) {
-  const el = $(id);
-  el.addEventListener("dragover", (e) => {
-    if (![...(e.dataTransfer || {}).types || []].includes("Files")) return;
-    e.preventDefault();
-    $("composer").classList.add("dragging");
-  });
-  el.addEventListener("dragleave", () => $("composer").classList.remove("dragging"));
-  el.addEventListener("drop", (e) => {
-    $("composer").classList.remove("dragging");
-    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
-    e.preventDefault();
-    addFiles(e.dataTransfer.files);
-    $("input").focus();
-  });
-}
 $("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
-$("input").addEventListener("paste", (e) => {
-  if (!health.images) return;
-  const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
-  if (files.length) { e.preventDefault(); addFiles(files); }
+function canAttach() {
+  return tab === "chat" && !chatsLoading && !panel && $("scrim").hidden &&
+    !picture.open && $("chat-shade").hidden;
+}
+function showDrop(active) {
+  const hint = document.querySelector(".drop-hint");
+  if (hint.hidden === !active) return;
+  hint.hidden = !active;
+  mainChat.classList.toggle("dragging", active);
+}
+function dragFiles(e) {
+  return Array.from(e.dataTransfer?.types || []).includes("Files") || e.dataTransfer?.files?.length;
+}
+// A stray drop must never replace a running conversation with a local file.
+document.addEventListener("dragover", e => {
+  if (!dragFiles(e)) return;
+  e.preventDefault();
+  const accept = !imageMode && canAttach() && mainChat.contains(e.target);
+  e.dataTransfer.dropEffect = accept ? "copy" : "none";
+  showDrop(accept);
+});
+document.addEventListener("dragleave", e => {
+  if (!mainChat.contains(e.relatedTarget)) showDrop(false);
+});
+document.addEventListener("dragend", () => showDrop(false));
+window.addEventListener("blur", () => showDrop(false));
+document.addEventListener("drop", e => {
+  showDrop(false);
+  if (!dragFiles(e)) return;
+  e.preventDefault();
+  if (!canAttach() || !mainChat.contains(e.target)) return;
+  addFiles(e.dataTransfer.files);
+  $("input").focus({preventScroll:true});
+});
+document.addEventListener("paste", e => {
+  if (e.defaultPrevented || !canAttach() || (e.target !== $("input") &&
+      (e.target.matches?.("input,textarea,select") || e.target.isContentEditable))) return;
+  const files = Array.from(e.clipboardData?.files || []);
+  if (!files.length) return;
+  e.preventDefault();
+  addFiles(files);
+  const text = e.clipboardData.getData("text/plain");
+  if (text && e.target === $("input")) {
+    const box = $("input");
+    box.setRangeText(text, box.selectionStart, box.selectionEnd, "end");
+    autosize();
+  }
 });
 
 // ------------------------------------------------------------------ the chat settings drawer
-function openDrawer(open) {
-  $("drawer").dataset.open = String(open);
-  $("drawer").setAttribute("aria-hidden", String(!open));
-  $("scrim").hidden = !open;
-  if (open) { loadDrawer(); loadShared(); loadMcp(); }
+const compactHistory = matchMedia("(max-width: 760px)");
+const mainChat = document.querySelector(".chat-main");
+function syncSidebar() {
+  const overlay = listOn && sidebarOpen && compactHistory.matches;
+  $("chat-shade").hidden = !overlay;
+  mainChat.inert = overlay;
+  const header = document.querySelector(".st-header");
+  header.inert = overlay || !$("scrim").hidden;
+  if (overlay) {
+    $("sidebar").setAttribute("role","dialog");
+    $("sidebar").setAttribute("aria-modal","true");
+  } else {
+    $("sidebar").removeAttribute("role");
+    $("sidebar").removeAttribute("aria-modal");
+  }
+  document.querySelector(".chat-top").hidden = !listOn || sidebarOpen;
+  $("open-list").setAttribute("aria-expanded", String(sidebarOpen));
+  if (overlay) $("sidebar-toggle").focus({preventScroll: true});
+  requestAnimationFrame(() => { if (tab === "chat") { autosize(); scrollDown(); } });
 }
+function hideHistory() {
+  setSidebar(false, false);
+  syncSidebar();
+  $("open-list").focus({preventScroll: true});
+}
+$("chat-shade").onclick = hideHistory;
+$("open-list").onclick = () => {
+  setSidebar(true, !compactHistory.matches);
+  $("sidebar-toggle").focus({preventScroll: true});
+};
+$("quick-new").onclick = startChat;
+new MutationObserver(syncSidebar).observe($("sidebar"), {attributes: true, attributeFilter: ["hidden", "data-open"]});
+$("sidebar-toggle").addEventListener("click", () => requestAnimationFrame(() => {
+  if (!sidebarOpen) $("open-list").focus({preventScroll: true});
+}));
+compactHistory.addEventListener("change", e => setSidebar(!e.matches && store.get("sidebar", true), false));
+document.addEventListener("strata-chat-change", () => {
+  if (compactHistory.matches && sidebarOpen) hideHistory();
+});
+let drawerVersion = 0;
+function openDrawer(open) {
+  drawerVersion++;
+  const drawer = $("drawer");
+  $("sampling-btn").setAttribute("aria-expanded", String(open));
+  $("scrim").hidden = !open;
+  drawer.dataset.open = String(open);
+  document.querySelector("body > main").inert = open;
+  document.querySelector(".st-header").inert = open || !$("chat-shade").hidden;
+  if (!open) $("sampling-btn").focus({preventScroll: true});
+  drawer.inert = !open;
+  drawer.setAttribute("aria-hidden", String(!open));
+  if (open) {
+    loadDrawer(); loadShared(); loadMcp();
+    drawer.querySelector(".st-drawer__body").scrollTop = 0;
+    $("drawer-close").focus({preventScroll: true});
+  }
+}
+function cycleFocus(e, root) {
+  const controls = [...root.querySelectorAll("button:not(:disabled), input:not(:disabled), select, textarea")]
+    .filter(b => b.tabIndex >= 0 && b.getClientRects().length);
+  const first = controls[0], last = controls.at(-1);
+  if (!first || (e.shiftKey ? document.activeElement !== first : document.activeElement !== last)) return;
+  e.preventDefault();
+  (e.shiftKey ? last : first).focus();
+}
+document.addEventListener("keydown", e => {
+  if (e.defaultPrevented || e.isComposing) return;
+  const drawer = !$("scrim").hidden;
+  if (!drawer && ($("chat-shade").hidden || tab !== "chat")) return;
+  if (e.key === "Escape") drawer ? openDrawer(false) : hideHistory();
+  if (e.key === "Tab") cycleFocus(e, drawer ? $("drawer") : $("sidebar"));
+});
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
@@ -1800,13 +2540,19 @@ function loadDrawer(s = settings) {
   outputs();
 }
 // "Use for other apps too": the server keeps these settings as every client's defaults (GET/POST /settings)
-let sharedOn = false;
+let sharedOn = false, savingShared = false;
 async function loadShared() {
+  const version = drawerVersion;
+  $("s-share").disabled = true;
   try {
-    const r = await fetch("settings", {headers: headers()});
-    if (r.ok) sharedOn = !!(await r.json()).shared;
-  } catch (e) { /* an older server: the switch just stays off */ }
-  $("s-share").setAttribute("aria-checked", String(sharedOn));
+    if (authBlocked) return;
+    const r = await metadata("settings");
+    const result = r.ok ? await r.json() : null;
+    if (typeof result?.shared !== "boolean" || authBlocked || version !== drawerVersion || savingShared) return;
+    sharedOn = !!result.shared;
+    $("s-share").setAttribute("aria-checked", String(sharedOn));
+    $("s-share").disabled = false;
+  } catch { /* Older servers may not support shared defaults. */ }
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
@@ -1830,7 +2576,9 @@ async function saveShared(on, s) {
     try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
     throw new Error(msg);
   }
-  sharedOn = !!(await r.json()).shared;
+  const result = await r.json();
+  if (result?.shared !== on) throw new Error("The server did not confirm the change.");
+  return result.shared;
 }
 // the engine was started with the experimental-speed-projection control vector (INFO cvec=...)
 function projectionLoaded() {
@@ -1838,6 +2586,7 @@ function projectionLoaded() {
   return !!c && c !== "0";
 }
 function outputs() {
+  for (const b of document.querySelectorAll(".seg button")) b.tabIndex = b.getAttribute("aria-checked") === "true" ? 0 : -1;
   const t = +$("s-temp").value;
   $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
@@ -1851,15 +2600,38 @@ function outputs() {
     queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
   for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
+  for (const el of document.querySelectorAll("#drawer input[type=range]")) {
+    el.style.setProperty("--filled", `${percent(el.valueAsNumber - +el.min, +el.max - +el.min)}%`);
+  }
 }
-for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
-for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
+for (const group of [$("s-thinking"), $("s-busy")]) {
+  group.onclick = e => {
+    if (e.target.getAttribute("role") !== "radio") return;
+    for (const x of group.children) x.setAttribute("aria-checked", String(x === e.target));
+    outputs();
+  };
+  group.onkeydown = e => {
+    const items = [...group.children].filter(b => !b.hidden && !b.disabled);
+    const dir = document.dir === "rtl" ? -1 : 1;
+    if (items.length && (e.key === "Home" || e.key === "End")) {
+      e.preventDefault();
+      const next = e.key === "Home" ? items[0] : items.at(-1);
+      next.click(); next.focus(); return;
+    }
+    const step = {ArrowUp: -1, ArrowDown: 1, ArrowLeft: -dir, ArrowRight: dir}[e.key];
+    if (!step || !items.length) return;
+    e.preventDefault();
+    const next = items[(items.indexOf(e.target) + step + items.length) % items.length];
+    next.click(); next.focus();
+  };
+}
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
 $("s-reset").onclick = () => loadDrawer(DEFAULTS);
 $("s-apply").onclick = async () => {
+  if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
@@ -1868,34 +2640,51 @@ $("s-apply").onclick = async () => {
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "wait"};
-  store.set("sampling", settings);
-  StrataMath.reset();                                  // math on or off: every answer is drawn again
+  const saved = store.set("sampling", {...settings, samplingVersion:1});
+  const feedback = saved ? tr("drawer.saved", "Chat settings saved") :
+    tr("drawer.temporary", "This browser couldn't save your settings. Changes apply in this tab until reload.");
+  const mathChanged = settings.math !== prev.math;
+  if (mathChanged) StrataMath.reset();
   if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
   if (settings.chatEdit !== !!prev.chatEdit) { clearUndo(); syncActions(); }
   if (settings.whileBusy === "wait" && pending) releasePending();    // "wait" parks nothing: a waiting message goes back to the box
   setBusy(!!busy);
-  for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
-    const m = messages[+el.dataset.i];
-    updateAssistant(el, m, !!busy && busy.msg === m);  // the element send() holds stays the same while an answer streams
+  // Slider and preference edits should not parse a long conversation again.
+  if (mathChanged && settings.chatList === !!prev.chatList) {
+    for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
+      const m = messages[+el.dataset.i];
+      updateAssistant(el, m, busy?.msg === m);
+    }
+    scrollDown();
+  } else if (busy && !busy.image && settings.show !== prev.show) {
+    updateAssistant($("chat").lastElementChild, busy.msg, true);
   }
   const share = checked("s-share");
   openDrawer(false);
-  if (share || sharedOn) {
+  if (!$("s-share").disabled && (share || sharedOn)) {
+    savingShared = true;
+    const generation = healthEpoch;
     try {
-      await saveShared(share, settings);
-      toast("success", tr("drawer.saved", "Chat settings saved"), share ? tr("drawer.savedShared", "Other apps (omp, API clients) use these settings from their next request.")
+      const current = await saveShared(share, settings);
+      if (authBlocked || generation !== healthEpoch) return;
+      sharedOn = current;
+      toast(saved ? "success" : "warn", feedback, share ? tr("drawer.savedShared", "Other apps (omp, API clients) use these settings from their next request.")
                                                                          : tr("drawer.savedOwn", "Other apps use their own settings again."));
     } catch (e) {
-      toast("error", tr("drawer.savedHere", "Saved here, but not for other apps"), e.message, 6000);
+      if (authBlocked || generation !== healthEpoch) return;
+      toast("error", saved ? tr("drawer.savedHere", "Saved here, but not for other apps") : feedback, e.message, 6000);
+    } finally {
+      savingShared = false;
+      if (!$("scrim").hidden) loadShared();
     }
     return;
   }
-  toast("success", tr("drawer.saved", "Chat settings saved"), settings.temperature === 0 ? tr("drawer.savedGreedy", "Greedy: the same question gives the same answer.") : "");
+  toast(saved ? "success" : "warn", feedback, settings.temperature === 0 ? tr("drawer.savedGreedy", "Greedy: the same question gives the same answer.") : "");
 };
 $("sampling-btn").onclick = () => openDrawer(true);
 $("drawer-close").onclick = () => openDrawer(false);
 $("scrim").onclick = () => openDrawer(false);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("drawer").dataset.open === "true") openDrawer(false); });
+
 
 // ------------------------------------------------------------------ language (serve/web/i18n.js)
 // The user's own choice, kept in this browser: English until they pick another. /?lang=de shows one for this visit only.
@@ -1904,9 +2693,11 @@ $("lang").innerHTML = StrataI18n.LANGUAGES.map(([code, name]) => `<option value=
 function showLanguage() {
   $("lang").value = StrataI18n.lang;
   renderEmptyChat();
+  setImageMode(imageMode);
   setSidebar(sidebarOpen, false);
+  renderAttachments();
   outputs();
-  renderChat();
+  if (!busy && !panel) renderChat();
   setBusy(!!busy);
   if (lastMetrics) render(lastMetrics);
 }
@@ -1935,45 +2726,181 @@ async function start() {
   }
   loadHealth().then(loadMcp);
   showTab(location.hash.slice(1) || "chat");
-  if (startQuestion && tab === "chat") $("input").focus();
+  if (startQuestion && tab === "chat" && !matchMedia("(pointer: coarse)").matches) $("input").focus();
   poll();
   requestAnimationFrame(fitHeader);
 }
-start();
-
-// ------------------------------------------------------------------ images (POST /v1/images/generations)
-$("img-form").onsubmit = async (ev) => {
-  ev.preventDefault();
-  const prompt = $("img-prompt").value.trim();
-  if (!prompt) return;
-  const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
-  if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
-  imageBusy = true;
-  $("img-go").disabled = true;
-  paintLive();
-  const t0 = performance.now();
-  $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
-  try {
-    const r = await fetch("v1/images/generations", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
-    const j = await r.json();
-    if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
-    for (const d of j.data) {
-      const fig = document.createElement("figure");
-      const img = document.createElement("img");
-      img.src = "data:image/png;base64," + d.b64_json;
-      img.alt = prompt;
-      const cap = document.createElement("figcaption");
-      cap.textContent = `${j.size}, seed ${d.seed}, ${((performance.now() - t0) / 1000).toFixed(0)} s: ${prompt}`;
-      fig.append(img, cap);
-      $("img-results").prepend(fig);
-    }
-    $("img-hint").textContent = "Done. Right-click an image to save it.";
-  } catch (e) {
-    $("img-hint").textContent = "";
-    toast("error", "No image", String(e.message || e), 8000);
-  } finally {
-    imageBusy = false;
-    $("img-go").disabled = false;
-    paintLive();
-  }
+// Image generation is an explicit, one-shot composer action, independent of vision uploads.
+function imageDraft() {
+  return imageMode ? {size:$("img-size").value, seed:$("img-seed").value} : null;
+}
+function resetImageDraft(draft) {
+  $("img-size").value = draft?.size || "1024x1024";
+  $("img-seed").value = draft?.seed ?? "";
+  setImageMode(!!draft);
+}
+function setImageMode(on) {
+  const button = $("image-mode"), input = $("input");
+  imageMode = !!on && !attachments.length;
+  button.hidden = !health.image_generation && !imageMode;
+  $("image-unavailable").hidden = !imageMode || !!health.image_generation;
+  button.setAttribute("aria-pressed", String(imageMode));
+  button.title = imageMode ? tr("image.cancel", "Back to message") : tr("image.create", "Create image");
+  button.setAttribute("aria-label", button.title);
+  $("composer").classList.toggle("image-mode", imageMode);
+  $("image-options").hidden = $("img-seed").disabled = $("img-size").disabled = !imageMode;
+  $("attach-btn").disabled = imageMode || !!panel;
+  input.placeholder = imageMode ? tr("image.prompt", "Describe the image…") : tr("composer.placeholder", "Ask anything…");
+  input.setAttribute("aria-label", imageMode ? input.placeholder : tr("composer.message", "Message"));
+  $("send-btn").setAttribute("aria-label", imageMode ? tr("image.generate", "Generate") : tr("composer.send", "Send"));
+  document.querySelector(".chat-empty__title").textContent = imageMode ? tr("image.create", "Create image") : tr("chat.empty", "What are we working on?");
+  autosize();
+  scrollDown();
+}
+$("image-mode").onclick = () => {
+  setImageMode(!imageMode);
+  $("input").focus({preventScroll:true});
 };
+$("composer").addEventListener("keydown", e => {
+  if (e.key !== "Escape" || !imageMode || e.isComposing || e.defaultPrevented) return;
+  e.preventDefault();
+  setImageMode(false);
+  $("input").focus({preventScroll:true});
+});
+function renderImageResult(el, m, prompt) {
+  const result = node("div", "generated-result");
+  el.replaceChildren(result);
+  if (busy?.msg === m) {
+    const status = node("span", "reply-wait", tr("image.working", "Creating image…"));
+    status.setAttribute("role", "status");
+    const spec = node("span", "result-spec", m.imageTask.size.replace("x"," × "));
+    const elapsed = node("span", "image-elapsed");
+    elapsed.setAttribute("aria-hidden", "true");
+    result.append(status, spec, elapsed);
+    result.classList.add("image-working");
+    return;
+  }
+  const task = m.imageTask, images = m.images || [];
+  const controls = node("div", "result-actions");
+  if (images.length) {
+    for (const im of images) {
+      if (!im.url && !StrataHistory.validThumb(im.thumb)) continue;
+      result.append(pictureButton({...im, name:prompt}, false, true));
+      if (!im.url) continue;
+      const link = node("a", "st-btn st-btn--secondary");
+      link.innerHTML = icon("download", "st-icon st-icon--sm");
+      link.append(tr("image.save", "Save PNG"));
+      link.href = im.url;
+      link.download = im.name;
+      controls.append(link);
+    }
+    if (images.length === 1 && images[0].url && images[0].size <= 20e6) {
+      const ask = node("button", "st-btn");
+      ask.type = "button";
+      ask.dataset.ask = "";
+      ask.hidden = !health.images;
+      ask.innerHTML = icon("chat", "st-icon st-icon--sm");
+      ask.append(tr("image.ask", "Ask about it"));
+      ask.onclick = () => {
+        if (busy || pending || panel || chatsLoading || !health.images) return;
+        if (imageMode) return toast("info", tr("image.files", "Switch back to a message to attach files."));
+        if (!attachments.some(a => a.url === images[0].url)) attachments.push({kind:"image", ...images[0]});
+        renderAttachments();
+        $("attachments").scrollTop = $("attachments").scrollHeight;
+        $("input").focus({preventScroll:true});
+      };
+      controls.append(ask);
+    }
+    const spec = node("span", "result-spec", m.text);
+    spec.setAttribute("role", "status");
+    result.append(spec);
+  } else {
+    const status = node("div", m.error ? "msg-error" : "muted", m.error || m.text);
+    status.setAttribute("role", m.error ? "alert" : "status");
+    result.append(status);
+  }
+  const reuse = node("button", "st-btn");
+  reuse.type = "button";
+  reuse.dataset.reuse = "";
+  reuse.hidden = !health.image_generation || !prompt;
+  reuse.innerHTML = icon("edit", "st-icon st-icon--sm");
+  reuse.append(tr("image.reuse", "Use prompt"));
+  reuse.onclick = () => {
+    if (busy || pending || panel || chatsLoading || !health.image_generation) return;
+    if ($("input").value || attachments.length) return toast("info", tr("image.draft", "Finish your draft before reusing a prompt."));
+    $("input").value = prompt;
+    resetImageDraft(task);
+    $("input").focus({preventScroll:true});
+  };
+  controls.append(reuse);
+  result.append(controls);
+  if (images.length) {
+    const hasPreview = StrataHistory.validThumb(images[0].thumb);
+    const hint = images[0].url
+      ? (hasPreview ? tr("image.original", "Save the PNG before reloading. Only a preview stays in this chat.") : tr("image.noPreview", "Preview unavailable"))
+      : (hasPreview ? tr("image.preview", "Saved preview") : tr("image.noPreview", "Preview unavailable"));
+    result.append(node("small", "muted", hint));
+  }
+}
+async function generateImage() {
+  const prompt = $("input").value.trim();
+  if (!prompt || !health.image_generation || busy || panel || pending || attachments.length || !$("composer").reportValidity()) return;
+  const task = imageDraft();
+  const body = {prompt, size:task.size, response_format:"b64_json"};
+  if (task.seed !== "") body.seed = Number(task.seed);
+  const user = {role:"user", text:prompt, time:Date.now(), imageTask:true};
+  const m = {role:"assistant", time:user.time, imageTask:task, text:tr("chat.interrupted", "Interrupted")};
+  const controller = new AbortController(), signal = controller.signal;
+  clearUndo();
+  messages.push(user, m);
+  busy = {controller, msg:m, image:true};
+  saveChat();  // A reload will show an interrupted turn instead of an endless progress indicator.
+  $("input").value = "";
+  resetImageDraft();
+  setBusy(true);
+  paintLive();
+  const el = appendReply(user, m);
+  const started = performance.now(), elapsed = el.querySelector(".image-elapsed");
+  const tick = () => {
+    if (document.hidden || tab !== "chat" || !elapsed) return;
+    const seconds = Math.floor((performance.now() - started) / 1000);
+    elapsed.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  };
+  tick();
+  const clock = setInterval(tick, 1000);
+  const failed = tr("image.failed", "Couldn’t create image");
+  try {
+    const r = await fetch("v1/images/generations", {method:"POST", headers:headers(true), body:JSON.stringify(body), signal});
+    const json = await r.json().catch(() => null);
+    if (!r.ok || !Array.isArray(json?.data) || !json.data.length) {
+      throw new Error(json?.error?.message || (!r.ok ? `HTTP ${r.status}` : ""));
+    }
+    const images = [];
+    for (const d of json.data) {
+      if (signal.aborted || typeof d?.b64_json !== "string" || !d.b64_json.startsWith("iVBOR")) throw new Error();
+      const url = "data:image/png;base64," + d.b64_json;
+      let invalid = false;
+      const thumb = await StrataHistory.makeThumb(url, {
+        makeImage:() => new Image(), makeCanvas:() => document.createElement("canvas"), onDecodeError:() => { invalid = true; }
+      });
+      if (invalid || signal.aborted) throw new Error();
+      images.push({name:`strata-${m.time}-${images.length+1}.png`, size:Math.floor(d.b64_json.replace(/=+$/, "").length*.75), url, thumb});
+    }
+    const seed = json.data[0].seed ?? body.seed;
+    const size = /^\d{1,5}x\d{1,5}$/.test(json.size) ? json.size : body.size;
+    m.text = size.replace("x"," × ") + (seed == null ? "" : ` · ${tr("image.seed", "Seed")} ${seed}`);
+    m.images = images;
+  } catch (e) {
+    if (signal.aborted) m.text = tr("image.stopped", "Stopped waiting. The server may still finish the image.");
+    else m.text = m.error = e.message ? `${failed} · ${e.message}` : failed;
+  } finally {
+    clearInterval(clock);
+    busy = null;
+    renderImageResult(el, m, prompt);
+    setBusy(false);
+    refreshAfterReply();
+    saveChat();
+    scrollDown();
+  }
+}
+start();

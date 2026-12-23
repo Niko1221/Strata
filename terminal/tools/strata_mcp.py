@@ -918,7 +918,7 @@ class Strata:
         foot = round(nemochonk_fit.memory_gb(model), 1)
         return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(nemochonk_fit.experts_gib(model) * 1.073741824, 1), "vision": True, "engine": None, "families": (family,),
-                "context_fit": None, "nemochonk": True, "footprint_gb": foot}
+                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model)}
 
     def glimmer_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, kv: str | None = None) -> dict | None:
         """Where Meta Muse-Glimmer 1.5 30B `build` fits on this PC (strata_control/glimmer_fit.py)."""
@@ -2268,6 +2268,7 @@ class Strata:
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"offered": False, "offered_note": nemo["backend_words"]} if (nemo and not nemo.get("shipped", True)) else {}),
                                   **({"nemochonk": nemo} if nemo else {}),
+                                  **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": False,                   # the frozen Mac engine reads no pictures (nemochonk_family.METAL_NO_PICTURES_WORDS)
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2362,6 +2363,7 @@ class Strata:
                                   **({"offered": False, "offered_note": glim["backend_words"]} if (glim and not glim.get("shipped", True)) else {}),
                                   **({"glimmer": glim} if glim else {}),
                                   **({"format": "gguf"} if d.get("format") else {}),
+                                  **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,

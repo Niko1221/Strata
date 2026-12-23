@@ -99,10 +99,46 @@ __device__ __forceinline__ void trigger() {
 #endif
 }
 
+inline void prefer_max_smem_sm86_if_heavy(const void* kern, cudaStream_t st) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return;
+    static int sm_cache[32] = {};
+    int sm = sm_cache[dev];
+    if (sm == 0) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return;
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+        sm = maj * 10 + min;
+        sm_cache[dev] = sm;
+    }
+    if (sm != 86) return;
+    thread_local const void* seen[32][64] = {};
+    const size_t h = (reinterpret_cast<uintptr_t>(kern) >> 4) & 63u;
+    for (size_t probe = 0; probe < 12; ++probe) {
+        const size_t idx = (h + probe) & 63u;
+        const void* cur = seen[dev][idx];
+        if (cur == kern) return;
+        if (cur == nullptr) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (st != nullptr && cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+                return;
+            }
+            cudaFuncAttributes attr = {};
+            if (cudaFuncGetAttributes(&attr, kern) == cudaSuccess && attr.sharedSizeBytes > 24576u) {
+                (void)cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+            }
+            seen[dev][idx] = kern;
+            return;
+        }
+    }
+}
+
 template <typename... KArgs, typename... Args>
 inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem,
                    cudaStream_t st, Args... args) {
     if (grid.x == 0 || grid.y == 0 || grid.z == 0) return;
+    prefer_max_smem_sm86_if_heavy(reinterpret_cast<const void*>(kern), st);
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
     if (is_enabled()) {
         cudaLaunchConfig_t cfg = {};

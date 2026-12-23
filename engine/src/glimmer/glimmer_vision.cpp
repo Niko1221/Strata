@@ -4,6 +4,7 @@
 // precomputed 2D RoPE + runtime SIMD dispatch (AVX-512 / AVX2+FMA / ARM64 NEON / Scalar)
 // with zero baseline TU SIMD tainting.
 
+#include "glimmer_runtime_flags.hpp"
 #include "glimmer_vision.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
@@ -1197,11 +1198,17 @@ void add_inplace_mt(VisionThreadPool& pool, float* dst, const float* src, size_t
     });
 }
 
+inline bool env_flag_enabled(const char* name) noexcept {
+    return parse_env_bool(std::getenv(name), false);
+}
+
 } // namespace
 
 struct GlimmerVision::Impl {
     GgufReader reader;
     mutable std::vector<std::vector<uint8_t>> owned_bufs;
+    mutable std::mutex gpu_mu;
+    mutable vision_detail::CudaVisionStatePtr gpu_state;
 
     int image_size = 896;
     int patch_size = 14;
@@ -1293,7 +1300,28 @@ void GlimmerVision::set_use_gpu(bool enable) {
     use_gpu_ = enable;
 }
 
+void GlimmerVision::set_gpu_mode(VisionGpuMode mode) {
+    gpu_opt_explicit_ = true;
+    gpu_mode_ = mode;
+    if (mode != VisionGpuMode::Resident && impl_) {
+        std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+        impl_->gpu_state.reset();
+    }
+}
+
+void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
+    if (!enabled) {
+        set_gpu_mode(VisionGpuMode::Off);
+    } else {
+        set_gpu_mode(resident ? VisionGpuMode::Resident : VisionGpuMode::Stream2Slot);
+    }
+}
+
 void GlimmerVision::release_gpu_cache() {
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+        impl_->gpu_state.reset();
+    }
 #if defined(STRATA_VISION_CUDA)
     vision_cuda::clear_cache();
 #endif
@@ -1366,9 +1394,26 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err,
                                       const std::function<bool()>& should_cancel) const {
+    return encode_image_file_traced(image_path, out, nullptr, err, should_cancel);
+}
+
+bool GlimmerVision::encode_image_file_traced(const std::string& image_path, VisionImageResult& out,
+                                             VisionTrace* trace, std::string& err,
+                                             const std::function<bool()>& should_cancel) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
     const auto t_start = std::chrono::steady_clock::now();
+    VisionGpuMode mode = gpu_mode_;
+    if (!gpu_opt_explicit_) {
+        if (env_flag_enabled("GLIMMER_VISION_GPU_FAST")) {
+            mode = env_flag_enabled("GLIMMER_VISION_GPU_RESIDENT")
+                       ? VisionGpuMode::Resident
+                       : VisionGpuMode::Stream2Slot;
+        } else {
+            mode = VisionGpuMode::Off;
+        }
+    }
+    const bool use_gpu_fast = (mode != VisionGpuMode::Off);
     int img_w = 0, img_h = 0, img_c = 0;
     unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
     if (!raw) { err = "failed to decode image: " + image_path; return false; }
@@ -1394,10 +1439,83 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     const int head_dim = H / n_head;
     const int M = impl_->merge_size;
     const int align = P * M;
-    const int req = std::max(img_w, img_h);
-    const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
-    const int grid = S / P;
-    const int n_patches = grid * grid;
+
+    // Aspect-ratio-preserving rectangular grid up to (image_size / align)^2 merged tokens
+    // (= 4096 patches / 1024 merged tokens for Muse-Glimmer image_size=896, P=14, M=2).
+    // Square inputs produce the exact same S x S dimensions as before.
+    int out_w = 0;
+    int out_h = 0;
+    {
+        const int max_side_tok = std::max(1, impl_->image_size / align);
+        const int max_tok = max_side_tok * max_side_tok;
+        const int min_side_tok = std::min(max_side_tok, 8);
+        const int min_tok = min_side_tok * min_side_tok;
+        if (img_w == img_h) {
+            const int S = std::max(std::min(impl_->image_size, align * 8),
+                                   std::min(impl_->image_size, ((img_w + align - 1) / align) * align));
+            out_w = S;
+            out_h = S;
+        } else {
+            double fw = static_cast<double>(img_w) / static_cast<double>(align);
+            double fh = static_cast<double>(img_h) / static_cast<double>(align);
+            const double area = fw * fh;
+            if (area > static_cast<double>(max_tok)) {
+                const double sc = std::sqrt(static_cast<double>(max_tok) / area);
+                fw *= sc;
+                fh *= sc;
+            } else if (area < static_cast<double>(min_tok)) {
+                const double sc = std::sqrt(static_cast<double>(min_tok) / area);
+                fw *= sc;
+                fh *= sc;
+            }
+            const double target_ar = static_cast<double>(img_w) / static_cast<double>(img_h);
+            const int w_cands[2] = {
+                std::max(1, static_cast<int>(std::floor(fw))),
+                std::max(1, static_cast<int>(std::ceil(fw)))
+            };
+            const int h_cands[2] = {
+                std::max(1, static_cast<int>(std::floor(fh))),
+                std::max(1, static_cast<int>(std::ceil(fh)))
+            };
+            int best_nx = 0;
+            int best_ny = 0;
+            double best_err = std::numeric_limits<double>::infinity();
+            for (int cx : w_cands) {
+                for (int cy : h_cands) {
+                    if (cx * cy > max_tok) continue;
+                    const double ar = static_cast<double>(cx) / static_cast<double>(cy);
+                    const double ar_err = std::abs(std::log(ar / target_ar));
+                    const bool better = (ar_err < best_err - 1e-12) ||
+                                        (std::abs(ar_err - best_err) <= 1e-12 &&
+                                         cx * cy > best_nx * best_ny);
+                    if (better) {
+                        best_err = ar_err;
+                        best_nx = cx;
+                        best_ny = cy;
+                    }
+                }
+            }
+            if (best_nx == 0 || best_ny == 0) {
+                best_nx = std::max(1, static_cast<int>(std::floor(fw)));
+                best_ny = std::max(1, static_cast<int>(std::floor(fh)));
+                while (best_nx * best_ny > max_tok) {
+                    if (best_nx >= best_ny && best_nx > 1) {
+                        --best_nx;
+                    } else if (best_ny > 1) {
+                        --best_ny;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out_w = best_nx * align;
+            out_h = best_ny * align;
+        }
+    }
+    const int grid_w = out_w / P;
+    const int grid_h = out_h / P;
+    const int max_grid = std::max(grid_w, grid_h);
+    const int n_patches = grid_w * grid_h;
     int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     if (const char* lim = std::getenv("NCXV_THREADS")) {
         char* end = nullptr;
@@ -1417,21 +1535,21 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 
     if (ctx.check_cancel()) { err = "cancelled"; return false; }
 
-    // 1. Parallel bilinear resize to S x S and normalize with (x/255 - mean) / std
-    std::vector<float> pix(static_cast<size_t>(3) * S * S);
+    // 1. Parallel aspect-ratio-preserving bilinear resize to out_w x out_h and normalize with (x/255 - mean) / std
+    std::vector<float> pix(static_cast<size_t>(3) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w));
     {
         constexpr int kRowChunk = 16;
-        const int n_chunks = (S + kRowChunk - 1) / kRowChunk;
+        const int n_chunks = (out_h + kRowChunk - 1) / kRowChunk;
         pool.parallel_for(n_chunks, [&](int /*wid*/, int cidx) {
             const int y_start = cidx * kRowChunk;
-            const int y_end = std::min(S, y_start + kRowChunk);
+            const int y_end = std::min(out_h, y_start + kRowChunk);
             for (int y = y_start; y < y_end; ++y) {
-                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img_h) / static_cast<float>(S) - 0.5f;
+                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img_h) / static_cast<float>(out_h) - 0.5f;
                 const int y0 = std::max(0, std::min(img_h - 1, static_cast<int>(std::floor(sy))));
                 const int y1 = std::min(img_h - 1, y0 + 1);
                 const float fy = std::max(0.0f, std::min(1.0f, sy - static_cast<float>(y0)));
-                for (int x = 0; x < S; ++x) {
-                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(img_w) / static_cast<float>(S) - 0.5f;
+                for (int x = 0; x < out_w; ++x) {
+                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(img_w) / static_cast<float>(out_w) - 0.5f;
                     const int x0 = std::max(0, std::min(img_w - 1, static_cast<int>(std::floor(sx))));
                     const int x1 = std::min(img_w - 1, x0 + 1);
                     const float fx = std::max(0.0f, std::min(1.0f, sx - static_cast<float>(x0)));
@@ -1443,7 +1561,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
                         const float v0 = v00 + (v01 - v00) * fx;
                         const float v1 = v10 + (v11 - v10) * fx;
                         const float v = (v0 + (v1 - v0) * fy) / 255.0f;
-                        pix[(static_cast<size_t>(c) * S + y) * S + x] = (v - impl_->mean[c]) / impl_->std_v[c];
+                        pix[(static_cast<size_t>(c) * out_h + y) * out_w + x] = (v - impl_->mean[c]) / impl_->std_v[c];
                     }
                 }
             }
@@ -1457,13 +1575,13 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
     const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
     std::vector<float> patches(static_cast<size_t>(n_patches) * patch_k);
-    pool.parallel_for(grid, [&](int /*wid*/, int py) {
-        for (int px = 0; px < grid; ++px) {
-            const int pid = py * grid + px;
+    pool.parallel_for(grid_h, [&](int /*wid*/, int py) {
+        for (int px = 0; px < grid_w; ++px) {
+            const int pid = py * grid_w + px;
             float* dst_p = patches.data() + static_cast<size_t>(pid) * patch_k;
             for (int c = 0; c < 3; ++c) {
                 for (int dy = 0; dy < P; ++dy) {
-                    const size_t src = (static_cast<size_t>(c) * S + (py * P + dy)) * S + (px * P);
+                    const size_t src = (static_cast<size_t>(c) * out_h + (py * P + dy)) * out_w + (px * P);
                     std::memcpy(dst_p + (c * P + dy) * P, pix.data() + src, static_cast<size_t>(P) * sizeof(float));
                 }
             }
@@ -1490,17 +1608,17 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     patches.clear();
     patches.shrink_to_fit();
 
-    // 3. Parallel learned position embeddings (bilinearly interpolated from pos_g x pos_g)
+    // 3. Parallel learned position embeddings (bilinearly interpolated from pos_g x pos_g to grid_h x grid_w)
     const int pos_n = impl_->pos_embd.n_out;
     const int pos_g = static_cast<int>(std::round(std::sqrt(static_cast<double>(pos_n))));
     const float* pe = Impl::as_f32(impl_->pos_embd, "pos_embd");
-    pool.parallel_for(grid, [&](int /*wid*/, int py) {
-        const float sy = (static_cast<float>(py) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid) - 0.5f;
+    pool.parallel_for(grid_h, [&](int /*wid*/, int py) {
+        const float sy = (static_cast<float>(py) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid_h) - 0.5f;
         const int y0 = std::max(0, std::min(pos_g - 1, static_cast<int>(std::floor(sy))));
         const int y1 = std::min(pos_g - 1, y0 + 1);
         const float fy = std::max(0.0f, std::min(1.0f, sy - static_cast<float>(y0)));
-        for (int px = 0; px < grid; ++px) {
-            const float sx = (static_cast<float>(px) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid) - 0.5f;
+        for (int px = 0; px < grid_w; ++px) {
+            const float sx = (static_cast<float>(px) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid_w) - 0.5f;
             const int x0 = std::max(0, std::min(pos_g - 1, static_cast<int>(std::floor(sx))));
             const int x1 = std::min(pos_g - 1, x0 + 1);
             const float fx = std::max(0.0f, std::min(1.0f, sx - static_cast<float>(x0)));
@@ -1508,7 +1626,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             const float* p01 = pe + static_cast<size_t>(y0 * pos_g + x1) * H;
             const float* p10 = pe + static_cast<size_t>(y1 * pos_g + x0) * H;
             const float* p11 = pe + static_cast<size_t>(y1 * pos_g + x1) * H;
-            float* dst = x.data() + static_cast<size_t>(py * grid + px) * H;
+            float* dst = x.data() + static_cast<size_t>(py * grid_w + px) * H;
             for (int h = 0; h < H; ++h) {
                 const float v0 = p00[h] + (p01[h] - p00[h]) * fx;
                 const float v1 = p10[h] + (p11[h] - p10[h]) * fx;
@@ -1520,15 +1638,15 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     // 4. Precompute 2D RoPE cos/sin tables ONCE per image (replaces 157M std::pow/sin/cos calls!)
     const int half_d = head_dim >> 1;
     const int qtr_d = half_d >> 1;
-    std::vector<float> rope_cos(static_cast<size_t>(grid) * static_cast<size_t>(qtr_d));
-    std::vector<float> rope_sin(static_cast<size_t>(grid) * static_cast<size_t>(qtr_d));
+    std::vector<float> rope_cos(static_cast<size_t>(max_grid) * static_cast<size_t>(qtr_d));
+    std::vector<float> rope_sin(static_cast<size_t>(max_grid) * static_cast<size_t>(qtr_d));
     {
         std::vector<float> freqs(static_cast<size_t>(qtr_d));
         for (int i = 0; i < qtr_d; ++i) {
             freqs[static_cast<size_t>(i)] =
                 std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
         }
-        for (int p = 0; p < grid; ++p) {
+        for (int p = 0; p < max_grid; ++p) {
             const float pos = static_cast<float>(p + 1);
             float* cp = rope_cos.data() + static_cast<size_t>(p) * qtr_d;
             float* sp = rope_sin.data() + static_cast<size_t>(p) * qtr_d;
@@ -1540,6 +1658,92 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         }
     }
 
+    // Opt-in two-mode cuBLAS BF16 ViT path (strictly OFF by default; activated only via
+    // GLIMMER_VISION_GPU_FAST=1 or explicit set_gpu_mode/set_gpu_options).
+    if (use_gpu_fast) {
+        auto to_view = [](const RawTensor& t) -> vision_detail::TensorView {
+            vision_detail::TensorView v;
+            v.data = t.data;
+            v.type = t.qtype;
+            v.n_in = t.n_in;
+            v.n_out = t.n_out;
+            v.row_bytes = t.row_bytes;
+            return v;
+        };
+        std::vector<vision_detail::LayerView> lviews(static_cast<size_t>(impl_->n_layers));
+        for (int l = 0; l < impl_->n_layers; ++l) {
+            const auto& lw = impl_->layers[static_cast<size_t>(l)];
+            auto& lv = lviews[static_cast<size_t>(l)];
+            lv.ln1_w = Impl::as_f32(lw.ln1_w, "ln1_w");
+            lv.ln1_b = Impl::as_f32(lw.ln1_b, "ln1_b");
+            lv.ln2_w = Impl::as_f32(lw.ln2_w, "ln2_w");
+            lv.ln2_b = Impl::as_f32(lw.ln2_b, "ln2_b");
+            lv.q_w = to_view(lw.q_w);
+            lv.q_b = Impl::as_f32(lw.q_b, "q_b");
+            lv.k_w = to_view(lw.k_w);
+            lv.k_b = Impl::as_f32(lw.k_b, "k_b");
+            lv.v_w = to_view(lw.v_w);
+            lv.v_b = Impl::as_f32(lw.v_b, "v_b");
+            lv.out_w = to_view(lw.out_w);
+            lv.out_b = Impl::as_f32(lw.out_b, "out_b");
+            lv.ffn_up_w = to_view(lw.ffn_up_w);
+            lv.ffn_up_b = Impl::as_f32(lw.ffn_up_b, "ffn_up_b");
+            lv.ffn_down_w = to_view(lw.ffn_down_w);
+            lv.ffn_down_b = Impl::as_f32(lw.ffn_down_b, "ffn_down_b");
+        }
+        vision_detail::ModelView mv;
+        mv.n_embd = H;
+        mv.n_ff = I;
+        mv.n_layers = impl_->n_layers;
+        mv.n_head = n_head;
+        mv.merge_size = M;
+        mv.proj_dim = impl_->mm2.n_out;
+        mv.eps = impl_->eps;
+        mv.pre_ln_w = Impl::as_f32(impl_->pre_ln_w, "pre_ln_w");
+        mv.pre_ln_b = Impl::as_f32(impl_->pre_ln_b, "pre_ln_b");
+        mv.post_ln_w = Impl::as_f32(impl_->post_ln_w, "post_ln_w");
+        mv.post_ln_b = Impl::as_f32(impl_->post_ln_b, "post_ln_b");
+        mv.mm0 = to_view(impl_->mm0);
+        mv.mm1 = to_view(impl_->mm1);
+        mv.mm2 = to_view(impl_->mm2);
+        mv.layers = lviews.data();
+
+        vision_detail::GpuResult gres;
+        {
+            std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
+                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+                return false;
+            }
+        }
+        const int nx = grid_w / M;
+        const int ny = grid_h / M;
+        out.n_tokens = nx * ny;
+        out.nx = nx;
+        out.ny = ny;
+        out.proj_dim = impl_->mm2.n_out;
+        out.emb = std::move(gres.proj_out);
+        if (trace) {
+            trace->grid = max_grid;
+            trace->grid_w = grid_w;
+            trace->grid_h = grid_h;
+            trace->n_patches = n_patches;
+            trace->n_embd = H;
+            trace->n_layers = impl_->n_layers;
+            trace->mid_layer = impl_->n_layers / 2;
+            trace->final_layer = impl_->n_layers - 1;
+            trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
+            layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
+                                trace->patch_out.data(), n_patches, H, impl_->eps);
+            trace->layer0_out = std::move(gres.layer0_out);
+            trace->mid_out = std::move(gres.mid_out);
+            trace->final_out = std::move(gres.final_out);
+            trace->merged_out = std::move(gres.merged_out);
+            trace->proj_out = out.emb;
+        }
+        return true;
+    }
+
     auto apply_rope_2d = [&](float* buf) {
         constexpr int kChunk = 64;
         const int n_chunks = (n_patches + kChunk - 1) / kChunk;
@@ -1547,10 +1751,10 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             const int t0 = cidx * kChunk;
             const int t1 = std::min(n_patches, t0 + kChunk);
             for (int t = t0; t < t1; ++t) {
-                const float* cw_row = rope_cos.data() + static_cast<size_t>(t % grid) * qtr_d;
-                const float* sw_row = rope_sin.data() + static_cast<size_t>(t % grid) * qtr_d;
-                const float* ch_row = rope_cos.data() + static_cast<size_t>(t / grid) * qtr_d;
-                const float* sh_row = rope_sin.data() + static_cast<size_t>(t / grid) * qtr_d;
+                const float* cw_row = rope_cos.data() + static_cast<size_t>(t % grid_w) * qtr_d;
+                const float* sw_row = rope_sin.data() + static_cast<size_t>(t % grid_w) * qtr_d;
+                const float* ch_row = rope_cos.data() + static_cast<size_t>(t / grid_w) * qtr_d;
+                const float* sh_row = rope_sin.data() + static_cast<size_t>(t / grid_w) * qtr_d;
                 float* tptr = buf + static_cast<size_t>(t) * H;
                 for (int hd = 0; hd < n_head; ++hd) {
                     float* vptr = tptr + hd * head_dim;
@@ -1583,6 +1787,19 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     layer_norm_batch_mt(pool, x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
                         Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
                         x.data(), n_patches, H, impl_->eps);
+
+    const int mid_layer = impl_->n_layers / 2;
+    if (trace) {
+        trace->grid = max_grid;
+        trace->grid_w = grid_w;
+        trace->grid_h = grid_h;
+        trace->n_patches = n_patches;
+        trace->n_embd = H;
+        trace->n_layers = impl_->n_layers;
+        trace->mid_layer = mid_layer;
+        trace->final_layer = impl_->n_layers - 1;
+        trace->patch_out = x;
+    }
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const bool gpu_on = use_gpu_;
@@ -1632,16 +1849,24 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
         if (ctx.check_cancel()) { err = "cancelled"; return false; }
         add_inplace_mt(pool, x.data(), branch.data(), x.size());
+
+        if (trace) {
+            if (l == 0) trace->layer0_out = x;
+            if (l == mid_layer) trace->mid_out = x;
+        }
     }
 
     // 6. Post-LN
     layer_norm_batch_mt(pool, x.data(), Impl::as_f32(impl_->post_ln_w, "post_ln_w"),
                         Impl::as_f32(impl_->post_ln_b, "post_ln_b"),
                         x.data(), n_patches, H, impl_->eps);
+    if (trace) {
+        trace->final_out = x;
+    }
 
     // 7. 2x2 pixel-shuffle downsample -> [nx * ny, H * 4] channel-outer: out[c*(ds*ds)+s]
-    const int nx = grid / M;
-    const int ny = grid / M;
+    const int nx = grid_w / M;
+    const int ny = grid_h / M;
     const int n_tok = nx * ny;
     const int mm = M * M;
     const int merged_dim = mm * H;
@@ -1652,7 +1877,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             int s = 0;
             for (int dy = 0; dy < M; ++dy) {
                 for (int dx = 0; dx < M; ++dx) {
-                    const float* src = x.data() + static_cast<size_t>((my * M + dy) * grid + (mx * M + dx)) * H;
+                    const float* src = x.data() + static_cast<size_t>((my * M + dy) * grid_w + (mx * M + dx)) * H;
                     for (int c = 0; c < H; ++c) {
                         dst[c * mm + s] = src[c];
                     }
@@ -1663,6 +1888,9 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     });
 
     // 8. Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2 -> perception_emb_norm (weight-less RMSNorm, eps=1e-5)
+    if (trace) {
+        trace->merged_out = merged;
+    }
     std::vector<float> h0(static_cast<size_t>(n_tok) * impl_->mm0.n_out);
     std::vector<float> h1(static_cast<size_t>(n_tok) * impl_->mm1.n_out);
     out.n_tokens = n_tok;
@@ -1682,14 +1910,37 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 
     constexpr float kPerceptionEmbNormEps = 1e-5f;
     rms_norm_inplace_no_weight_mt(pool, out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);
+    if (trace) {
+        trace->proj_out = out.emb;
+    }
 
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     std::fprintf(stderr,
-                 "[glimmer] vision encode: %dx%d -> %d patches, %d tokens in %.2fs (backend=%s, gpu_ops=%d/%d, threads=%d)\n",
-                 img_w, img_h, n_patches, n_tok, elapsed_s,
+                 "[glimmer] vision encode: %dx%d -> %dx%d (%dx%d=%d patches, %dx%d=%d tokens) in %.2fs (backend=%s, gpu_ops=%d/%d, threads=%d)\n",
+                 img_w, img_h, out_w, out_h, grid_w, grid_h, n_patches, nx, ny, n_tok, elapsed_s,
                  (ctx.gpu_ops == ctx.total_ops && ctx.total_ops > 0) ? "gpu" : simd_level_name(simd_lvl),
                  ctx.gpu_ops, ctx.total_ops, n_threads);
     return true;
 }
+
+#if !defined(STRATA_VISION_CUDA) || defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_METAL) || defined(STRATA_GLIMMER_SYCL)
+namespace vision_detail {
+
+struct CudaVisionState {};
+
+void CudaVisionStateDeleter::operator()(CudaVisionState*) const noexcept {}
+
+bool cuda_vision_available() noexcept {
+    return false;
+}
+
+bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, bool,
+                        CudaVisionStatePtr&, GpuResult&, std::string& err) {
+    err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
+    return false;
+}
+
+} // namespace vision_detail
+#endif
 
 } // namespace strata::glimmer
