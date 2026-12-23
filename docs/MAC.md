@@ -190,6 +190,32 @@ and the v1.0 step-40 file (its 342 all-zero LoRA pairs are skipped, no work).  `
 NLL over 1022 tokens each of prose / code / math): stock 0.968 / 0.431 / 0.469; v1.0 T=2 0.964 / 0.428 / 0.473, T=3 0.973 / 0.436 / 0.473,
 T=2 + b2plus 0.965 / 0.430 / 0.471; v2.2 T=2 0.951 / 0.431 / 0.466, T=3 0.951 / 0.436 / 0.471 - within the noise of stock on code and
 math, as the adapter's own multi-seed audit says.  Decode reads 56 (T=2) or 72 (T=3) layers a token instead of 40.
+### An Intel Mac with a discrete GPU (source build, experimental)
+
+The Metal engine also builds for macOS on x86_64 with a discrete AMD GPU (no unified memory). The release packages are Apple silicon only; build
+it from a checkout (`engine/metal`, as in `tools/packaging/mac/build_engine.sh`, on an x86_64 Mac). The CPU expert kernels use AVX2 or AVX-512.
+
+On a Mac without unified memory the engine keeps what the kernels read in the card's memory instead of host memory, because every read over PCIe
+costs a multiple of a read from the card: the dense weights, the expert arena (6 GB, filled through a staging buffer), the Gated DeltaNet state
+and the MTP drafter's weights. It also runs a window as one command buffer per segment and keeps the expert file in the page cache. None of
+this applies to a Mac with unified memory, which runs exactly as before. Each part has a switch (see [SETTINGS.md](SETTINGS.md)):
+`STRATA_METAL_VRAM_DENSE`, `STRATA_METAL_VRAM_ARENA`, `STRATA_METAL_VRAM_STATE`, `STRATA_METAL_MTP_VRAM`, `STRATA_METAL_NOCACHE`,
+`STRATA_METAL_SEG_CB`, `STRATA_METAL_MOE_INDIRECT`, `STRATA_METAL_UPLOAD_THREAD`, `STRATA_METAL_UPLOAD_PAR`. The prompt GEMM is off there by
+default (its MetalPerformancePrimitives kernels do not translate on that GPU); `STRATA_METAL_PROMPT_GEMM=1` turns it on.
+
+Measured on a Radeon RX 9070 XT (16 GB) with a Ryzen 7 9800X3D and 64 GB of RAM, Qwen4-35B-A3B UD-Q4_K_XL, 128 new tokens after a four-token
+prompt, `--spec 2` without a drafter and `--spec 4 --mtp` with one (the token ids were identical in every run):
+
+| Step | tok/s |
+|---|---:|
+| Segment command buffers, everything else in host memory | 9.4 (profiler on) |
+| + dense weights in the card's memory | 17.8 (profiler on) |
+| + expert arena in the card's memory | 27.8 |
+| + page cache, GDN state in the card's memory, 16-lane tiles, direct expert dispatch | 48 |
+| + MTP drafter (`--spec 4`) with its weights in the card's memory | 77 to 80 |
+
+A 295-token prompt reads at 65 tok/s and then decodes at 48 tok/s with the drafter (it accepts fewer drafts on free text than on a list of
+facts).
 
 ## Measured (M5 Max, 128 GB)
 

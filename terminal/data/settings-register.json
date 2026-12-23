@@ -51128,6 +51128,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_INDIRECT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 771,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal routed-expert dispatch: 1 takes the group count from the plan (an indirect dispatch), 0 dispatches the most groups the plan can name. The default is 0 on a discrete GPU, where an indirect dispatch is a host step, and 1 on a unified-memory Mac.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MOE_SPLIT",
    "backends": [
     "metal"
@@ -51449,6 +51482,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MTP_VRAM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3308,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU: 0 keeps the MTP drafter's weights in host memory; the default copies them to the card's memory (Private twin).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_NANSCAN",
    "backends": [
     "metal"
@@ -51523,6 +51589,45 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] Check switch, listed as off unless set. [gh-sweep-1031/INT-TRIAL2.md:95]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NOCACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 68,
+     "backend": "metal",
+     "fn": "env_int"
+    },
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 132,
+     "backend": "metal",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "nocache_",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal expert file: 1 reads it with F_NOCACHE (the arena is the cache), 0 leaves it in the page cache. The default is 1 on a unified-memory Mac and 0 on a discrete GPU, where the experts are copied to the card and the host has the memory.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52480,6 +52585,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SEG_CB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 1100,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU (no unified memory): 1 runs a window as one command buffer per segment, 0 uses the shared-event handshake; the default is 1 there and 0 on a unified-memory Mac. The RDNA4 driver can run an event wait ahead of the work encoded before it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SEG_FILL",
    "backends": [
     "metal"
@@ -53182,6 +53320,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_UPLOAD_PAR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 598,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU with the arena in card memory: the threads that copy the slots to the staging buffer (default 4).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_UPLOAD_THREAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2483,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2483,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU with the arena in card memory: 0 uploads the slots a read completed in the host turn of each layer instead of on an upload thread.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_URGENT_IO",
    "backends": [
     "metal"
@@ -53244,6 +53454,105 @@
    "status": "rollback",
    "owner": "metal/kernels",
    "note": "Default ON on Apple Silicon (0 disables): enables lossless Q8 bitplane vhead kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_VRAM_ARENA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 789,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU: 0 keeps the expert arena in host memory; the default keeps it in the card's memory (Private chunks filled through a staging buffer, 6 GB unless STRATA_METAL_ARENA_GB says otherwise). Needs the prompt GEMM off, which is the default there.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_VRAM_DENSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1253,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU: 0 keeps the dense weights in host memory; the default copies them to the card's memory (Private twin). No effect on a unified-memory Mac.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_VRAM_STATE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1068,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a78c55d7d",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "2a78c55d7d",
+   "last_date": "2026-12-19",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Metal on a discrete GPU: 0 keeps the GDN state and conv history in host memory; the default keeps them in the card's memory (Private twin).",
    "retire_after": "",
    "retired_in": ""
   },
