@@ -4764,6 +4764,72 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
 }
 
+// Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
+static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
+    if (!fatc::available(prop.major, prop.minor)) {
+        std::printf("[SKIP] test_segmented_kv_prefill requires sm_80+\n");
+        return;
+    }
+    constexpr int NH = 32, NKV = 2, D = 128;
+    std::mt19937 rng(20260u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const int fmt : {fatc::kKvNvFp4, fatc::kKvQ8_0}) {
+        for (const auto& [pos0, T] : {std::pair<int, int>{3000, 200}, {1900, 1024}, {4032, 64 + 1}, {0, 1500}}) {
+            const int total = pos0 + T;
+            const size_t stride = static_cast<size_t>(
+                fmt == fatc::kKvNvFp4 ? fatc::detail::kv_nvfp4_stride(NKV) : fatc::detail::kv8_stride(NKV));
+            std::vector<uint8_t> hk(stride * total), hv(stride * total);
+            for (int t = 0; t < total; ++t) {
+                for (auto* row : {hk.data() + stride * t, hv.data() + stride * t}) {
+                    for (size_t i = 0; i < stride; ++i) row[i] = static_cast<uint8_t>(rng());
+                    if (fmt == fatc::kKvNvFp4) {
+                        for (size_t i = 0; i < stride; i += 9) row[i] = static_cast<uint8_t>(0x30 + rng() % 12);
+                    } else {
+                        for (size_t i = 0; i < 8; ++i) {
+                            const uint16_t h = static_cast<uint16_t>(0x2000 + rng() % 512);
+                            std::memcpy(row + NKV * D + 2 * i, &h, 2);
+                        }
+                    }
+                }
+            }
+            std::vector<float> hq(static_cast<size_t>(T) * NH * D);
+            for (float& x : hq) x = nd(rng);
+            DeviceBuf<uint8_t> dk(hk.size()), dv(hv.size());
+            DeviceBuf<float> dq(hq.size()), ref(hq.size()), out(hq.size()), st(static_cast<size_t>(T) * NH * 2);
+            DeviceBuf<__half> sk(static_cast<size_t>(total) * NKV * D), sv(static_cast<size_t>(total) * NKV * D);
+            DeviceBuf<int> dpos(1);
+            dk.upload(hk); dv.upload(hv); dq.upload(hq); dpos.upload(std::vector<int>{pos0});
+            ref.poison_nan();
+            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+            CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, total, T, NKV, nullptr) &&
+                       fatc::launch_flash_prefill_gqa16_tc(fatc::kKvFp16, dq.ptr, sk.ptr, sv.ptr, ref.ptr, dpos.ptr, T,
+                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr),
+                       "single-shot staged prefill failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto want = ref.download();
+            check_all_finite(want, "single-shot staged prefill");
+            for (const int seg : {64, 1024, 2048, 8192}) {
+                out.poison_nan(); st.poison_nan();
+                for (int s0 = 0; s0 < total; s0 += seg) {
+                    const int s1 = std::min(total, s0 + seg);
+                    CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, s1 - s0, T,
+                                                             NKV, nullptr, s0) &&
+                               fatc::launch_flash_prefill_gqa16_seg(dq.ptr, sk.ptr, sv.ptr, out.ptr, st.ptr,
+                                                                    st.ptr + static_cast<size_t>(T) * NH, dpos.ptr, T,
+                                                                    NH, NKV, D, s0, s1, s1 == total, scale, nullptr),
+                               "segmented prefill launch failed");
+                }
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got = out.download();
+                CHECK_TRUE(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0,
+                           "segmented prefill differs from single-shot: fmt=" + std::to_string(fmt) + " pos0=" +
+                               std::to_string(pos0) + " T=" + std::to_string(T) + " seg=" + std::to_string(seg));
+            }
+        }
+    }
+    std::printf("[PASS] test_segmented_kv_prefill (NVFP4, Q8_0; bit-exact)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4800,6 +4866,7 @@ int main(int argc, char** argv) {
         };
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
