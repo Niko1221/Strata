@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "record_type": "curated_partial_telemetry_extract",
+  "raw_export": false,
+  "completeness": "partial",
+  "report_date": "2026-12-23",
+  "provider": "Strata",
+  "runtime_evidence": {
+    "source_file": null,
+    "source_type": "User-supplied Strata UI screenshot reviewed during preparation; intentionally excluded from this bundle because it showed an in-progress download and no model loaded.",
+    "application_version_displayed": "0.2.38",
+    "engine_version_displayed": "0.1.84",
+    "model_family_displayed": "Qwen4-35B-A3B",
+    "model_variant_label_displayed": "Huihui IQ3_XXS (Custom)",
+    "conversation_context_selected": "512K",
+    "drafting_option_selected": "DFlash2",
+    "hardware_displayed": {
+      "gpu": "NVIDIA GeForce RTX 4070",
+      "gpu_memory_total_gib": 12,
+      "system_ram_total_gib": 31.8
+    },
+    "memory_snapshot_displayed": {
+      "gpu_memory_free_gib": 10.9,
+      "gpu_memory_total_gib": 12,
+      "system_ram_free_gib": 8.5,
+      "system_ram_total_gib": 31.8
+    },
+    "critical_interpretation": "The same screenshot visibly says 'No model loaded' and shows a download at 59% (23 GB / 38 GB). It is therefore evidence of the displayed app/engine version, selected model/configuration and a download-time memory snapshot only. It does NOT prove that this model was loaded, that DFlash2 was active during inference, or that these free-memory values describe the benchmark run. The screenshot is intentionally not distributed in this bundle; its visible state was not evidence of successful inference.",
+    "evidence_included": false
+  },
+  "workload_counters_from_prior_summary": {
+    "strata_output_tokens": {
+      "value": 320842,
+      "unit": "tokens",
+      "status": "reported_not_independently_recomputed"
+    },
+    "weighted_decode_telemetry": {
+      "value": 116.25,
+      "unit": "tokens_per_second",
+      "scope": "weighted decode telemetry during this long workload",
+      "status": "reported_not_independently_recomputed",
+      "not_comparable_to": "standard short-chat decode benchmark or strata bench run"
+    }
+  },
+  "cross_source_counter_comparison": {
+    "lapo_completion_tokens": 316266,
+    "strata_output_tokens": 320842,
+    "absolute_difference": 4576,
+    "difference_percent_relative_to_lapo": 1.4468833197,
+    "interpretation": "These counters come from different measurement layers. Their difference is recorded for reconciliation, not treated as an error rate, token loss, or proof of a particular accounting cause."
+  },
+  "not_available": [
+    "raw /metrics response or engine metrics export",
+    "engine run ID and epoch status",
+    "actual model-loaded confirmation for the measured run",
+    "actual active drafting mode and draft acceptance counters",
+    "prefill throughput and prompt lengths",
+    "time window and aggregation formula for weighted decode telemetry",
+    "per-phase Strata measurements",
+    "inference-time VRAM/RAM and SSD residency measurements"
+  ]
+}

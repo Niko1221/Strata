@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "record_type": "curated_partial_benchmark_extract",
+  "raw_export": false,
+  "completeness": "partial",
+  "report_date": "2026-12-23",
+  "workload": {
+    "name": "Flower 3D workload",
+    "description": "A LAPO-coordinated local software-generation workload for the Flower 3D project."
+  },
+  "run_metadata": {
+    "run_id": null,
+    "started_at": null,
+    "finished_at": null,
+    "lapo_version_for_this_run": null,
+    "source_note": "This file is a manually curated extract from the user-provided benchmark summary in the conversation. The raw LAPO usage ledger/export was not supplied, so these values have not been independently re-computed."
+  },
+  "metrics": {
+    "completion_tokens": {
+      "value": 316266,
+      "unit": "tokens",
+      "source": "LAPO completion counter as reported in the prior benchmark summary",
+      "status": "reported_not_independently_recomputed"
+    },
+    "compaction_count": {
+      "value": 0,
+      "unit": "events",
+      "source": "LAPO compaction counter as reported in the prior benchmark summary",
+      "status": "reported_not_independently_recomputed"
+    }
+  },
+  "excluded_metrics": [
+    {
+      "name": "Reasoning Overrides Applied",
+      "reason": "Excluded because the prior summary's value of 114 is not a defensible override count; SIMPLE was separately reported as 114 and COMPLEX as 110. Classification counts must not be relabelled as applied overrides."
+    },
+    {
+      "name": "History Chars Compacted",
+      "reported_value": 948337,
+      "reason": "Excluded because compaction_count was reported as 0. The characters value is contradictory or has a different/unidentified measurement boundary and cannot be safely presented as compacted history."
+    }
+  ],
+  "not_available": [
+    "API request count",
+    "tool-call count",
+    "per-phase durations and outcomes",
+    "prompt-token count",
+    "reasoning-token count",
+    "finish-reason distribution",
+    "phase-level reasoning settings",
+    "raw event timestamps and ledger rows"
+  ]
+}

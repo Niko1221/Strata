@@ -1,0 +1,30 @@
+MODEL PROVENANCE — FLOWER / STRATA COMMUNITY WORKLOAD
+Report date: 2026-12-23
+
+Model family
+- Displayed Strata family: Qwen4-35B-A3B
+- User-identified variant: Huihui IQ3_XXS
+- Quantization: GSQ-RCO IQ3_XXS (as identified by the supplied filenames)
+- Strata UI variant label in the supplied screenshot: "Huihui IQ3_XXS (Custom)"
+- Hugging Face repository/revision: not recorded in the supplied evidence
+- Revision pin: NOT PINNED (do not infer a commit/revision)
+- License: not independently verified in this provenance record
+
+Files and SHA-256 values
+1. Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+   SHA-256: ED73491515E2654F24CE8818BEE444090B0710FC53357D1DDF6290335F3B68C5
+
+2. Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+   SHA-256: 537FAC733DD303202D4D13E517FD27EB0726B4E6452A45AE6540FA5DB067BA0E
+
+Hash provenance
+- Both SHA-256 values are transcribed from the PowerShell Get-FileHash output supplied by the user.
+- The original GGUF bytes were not uploaded to this session, so these hashes were not recomputed here.
+- Keep both shards together as the supplied two-file model set. Do not rename, omit, re-quantize, or publish the model weights as part of this report.
+- Local source folder label supplied by the user: Huihui-IQ3_XXS. The full local Windows path is intentionally omitted from the public report.
+
+Important identity boundary
+- The screenshot shows a Strata UI entry labelled "Huihui IQ3_XXS (Custom)" and a download item labelled
+  "GSQ-RCO-IQ3_XXS-abliterated". The supplied filenames themselves do not contain the "abliterated" suffix.
+  This record preserves those observations separately and does not claim that the UI download label and the
+  two locally hashed files are byte-identical without a direct file-to-entry verification.

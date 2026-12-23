@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "record_type": "curated_partial_laya_usage_extract",
+  "raw_export": false,
+  "completeness": "partial",
+  "report_date": "2026-12-23",
+  "component": "Laya",
+  "source_note": "Counts below are transcribed from the prior user-provided benchmark summary. The raw Laya event/decision log was not supplied in this conversation and values have not been independently re-computed.",
+  "classification_counts": {
+    "SIMPLE": 114,
+    "COMPLEX": 110,
+    "total_classified": 224
+  },
+  "not_available": [
+    "decision timestamps and phase mapping",
+    "per-decision reasoning-effort output",
+    "override-applied events",
+    "latency per decision",
+    "Laya model/version and calibration revision for this run",
+    "raw decision/event records"
+  ],
+  "excluded_metrics": [
+    {
+      "name": "Reasoning Overrides Applied",
+      "reason": "Do not reuse 114 as an override count: it is also the reported SIMPLE classification count, and the available summary does not establish how many overrides were actually applied."
+    }
+  ]
+}
