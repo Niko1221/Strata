@@ -29,6 +29,36 @@
 namespace strata::ds4::gguf {
 namespace {
 
+// Weight words read once a launch. ld.global.cs drops them from the V100's 6 MB L2 ahead of the next kernel's code.
+__device__ __forceinline__ uint32_t ld_u32_cs(const uint32_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    unsigned v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(const uint4* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint4 z;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w) : "l"(p));
+    return z;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint16_t ld_u16_cs(const uint16_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    unsigned v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint16_t) v;
+#else
+    return *p;
+#endif
+}
+
 std::atomic<int> g_errors{0};
 
 void check(const char* what) {
@@ -83,7 +113,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
     if (VEC) {
         for (int i = lane * 8; i < b.k; i += 256) {
-            const uint4 q = *(const uint4*) (w + i);
+            const uint4 q = ld_u4_cs((const uint4*) (w + i));
             const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
                                  __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
                                  __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
@@ -107,7 +137,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
         }
     } else {
         for (int i = lane; i < b.k; i += 32) {
-            const float wf = __uint_as_float((uint32_t) w[i] << 16);
+            const float wf = __uint_as_float((uint32_t) ld_u16_cs(w + i) << 16);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (c < b.ncol) acc[c] = fmaf(wf, b.x[c * b.xcs + i], acc[c]);
@@ -378,7 +408,7 @@ template <int BB>
 __device__ __forceinline__ void stage_chunk(const uint8_t* row, int b0, int nbk, uint32_t* st) {
     const uint32_t* src = (const uint32_t*) (row + (size_t) b0 * BB);
     __syncwarp();   // (the lanes are done with the chunk before)
-    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = src[i];
+    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = ld_u32_cs(src + i);
     __syncwarp();
 }
 // a row's next chunk of 32 blocks (BB bytes each) in the lanes' registers, then into the warp's stage
@@ -393,7 +423,7 @@ struct Fetch {
 #pragma unroll
         for (int j = 0; j < W; ++j) {
             const int i = (int) (threadIdx.x & 31) + 32 * j;
-            r[j] = i < n ? src[i] : 0u;
+            r[j] = i < n ? ld_u32_cs(src + i) : 0u;
         }
     }
     __device__ __forceinline__ void store(uint32_t* st) const {

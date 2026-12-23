@@ -29,6 +29,18 @@ namespace {
 
 constexpr int kThreads = 256;
 
+// A weight row read once. Cache-streaming keeps it from sitting in the V100's 6 MB L2.
+__device__ __forceinline__ uint4 ld_u4_cs(const uint4* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint4 z;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w) : "l"(p));
+    return z;
+#else
+    return *p;
+#endif
+}
+
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 
 __device__ __forceinline__ uint16_t f2bf16(float f) {   // round to nearest even (the values here are exact anyway)
@@ -428,7 +440,7 @@ __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __re
     const float* xv = x + (size_t) t * k;
     float acc = 0.0f;
     for (int c = lane * 8; c < k; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (w + c);
+        const uint4 q = ld_u4_cs((const uint4*) (w + c));
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -457,7 +469,7 @@ __global__ void __launch_bounds__(kThreads) gemv_f16_rows_kernel(const uint16_t*
 #pragma unroll
     for (int t = 0; t < kRowsT; ++t) acc[t] = 0.0f;
     for (int c = lane * 8; c < k; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (w + c);
+        const uint4 q = ld_u4_cs((const uint4*) (w + c));
         const __half2* hp = (const __half2*) &q;
         float xv[kRowsT][8];
 #pragma unroll
@@ -1393,7 +1405,7 @@ __global__ void __launch_bounds__(kThreads) markov_kernel(float* __restrict__ lo
     const uint16_t* hr = H + (size_t) v * R;
     float a = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (hr + c);
+        const uint4 q = ld_u4_cs((const uint4*) (hr + c));
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1446,7 +1458,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restric
     const uint16_t* hr = H + (size_t) v * R;
     float a = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (hr + c);
+        const uint4 q = ld_u4_cs((const uint4*) (hr + c));
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
