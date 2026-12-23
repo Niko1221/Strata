@@ -41,6 +41,7 @@ const cases = {
     assert.deepEqual(lists("1. a\n\n   ```\n   x\n   ```\n\n1. b"), ["<ol>", '<ol start="2">'], "with a code block in the item");
     assert.deepEqual(lists("1. a\n\n2. b"), ["<ol>", '<ol start="2">']);
     assert.deepEqual(lists("1. a\n2. b\n\n1. c"), ["<ol>", "<ol>"], "a new list");
+    assert.deepEqual(lists("1. a\n\n1) b\n2) c"), ["<ol>", "<ol>"], "1) after 1. is another list");
     assert.deepEqual(lists("1. a\n\ntext\n\n1. b"), ["<ol>", "<ol>"], "text between them: a new list");
     assert.deepEqual(lists("1. a\n\n- x\n\n1. b"), ["<ol>", "<ul>", "<ol>"]);
   },

@@ -1387,7 +1387,7 @@ function blocks(text, depth = 0) {
     }
     if ((m = line.match(item))) {
       flush();
-      const indent = m[1].length, one = Number(m[2]) === 1, start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
+      const indent = m[1].length, one = /^[ \t]*1\./.test(line), start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
       const tag = start == null ? "ul" : "ol";
       out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
       for (let first = true; ; first = false) {
