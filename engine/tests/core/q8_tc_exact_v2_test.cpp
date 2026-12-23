@@ -1089,6 +1089,549 @@ void test_negative_controls() {
     check(diff_naive_ks4 > 0, "NEG3: naive scalar-per-warp KS=4 must diverge from stock");
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: STRATA_Q8_TC_V2_RING3 (zero-div staging, transposed half2 dx,
+//         3-stage single-barrier ring, odd n_out OOB check, 0-ULP parity)
+// ---------------------------------------------------------------------------
+template<int BM, int TW>
+void sim_q8_tc_v2_ring3_kernel(
+    const uint8_t* w0, float* y0, int n0,
+    const uint8_t* w1, float* y1, int n1,
+    const uint8_t* w2, float* y2, int n2,
+    const uint8_t* xq, int n_in, int T) {
+    using L = Layout<BM, TW>;
+    constexpr int BN = L::kTileCols;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+    const int b0 = cta_count(n0, BM);
+    const int b1 = b0 + cta_count(n1, BM);
+    const int total_blocks = b1 + cta_count(n2, BM);
+    const int chunks = n_in / kSubChunkElems;
+    const int nb32 = chunks * 8;
+    const std::size_t w_rbytes = std::size_t(chunks) * kSubChunkWBytes;
+
+    for (int bxi = 0; bxi < total_blocks; ++bxi) {
+        const uint8_t* weights = w0;
+        float* y = y0;
+        int n_out = n0;
+        int m0 = bxi * BM;
+        if (bxi >= b1) {
+            weights = w2; y = y2; n_out = n2; m0 = (bxi - b1) * BM;
+        } else if (bxi >= b0) {
+            weights = w1; y = y1; n_out = n1; m0 = (bxi - b0) * BM;
+        }
+        const std::size_t w_total_bytes = std::size_t(n_out) * w_rbytes;
+
+        uint8_t sw[3][BM][272] = {};
+        int8_t sxq[3][BN][272] = {};
+        uint16_t sdx[3][8][BN] = {};
+        float red[8][4][BN][BM] = {};
+
+        auto stage_w = [&](int chunk, int slot) {
+            int hits[BM][17] = {};
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                auto copy_seg = [&](int wr, int ws) {
+                    check(wr >= 0 && wr < BM && ws >= 0 && ws < 17, "ring3 stage_w coords in bounds");
+                    ++hits[wr][ws];
+                    const int gr = m0 + wr;
+                    uint8_t* dst = &sw[slot][wr][ws * 16];
+                    if (gr < n_out) {
+                        const std::size_t off = std::size_t(gr) * w_rbytes + std::size_t(chunk) * 272u + std::size_t(ws) * 16u;
+                        check(off + 16u <= w_total_bytes, "ring3 stage_w zero OOB");
+                        std::memcpy(dst, weights + off, 16);
+                    } else {
+                        std::memset(dst, 0, 16);
+                    }
+                };
+                if constexpr (BM == 16 && TW == 1) {
+                    copy_seg(tid >> 4, tid & 15);
+                    if (tid < 16) copy_seg(tid, 16);
+                } else if constexpr (BM == 16 && TW == 2) {
+                    if (tid < 272) copy_seg(tid >= 256 ? (tid - 256) : (tid >> 4), tid >= 256 ? 16 : (tid & 15));
+                } else {
+                    if (tid < 136) copy_seg(tid >= 128 ? (tid - 128) : (tid >> 4), tid >= 128 ? 16 : (tid & 15));
+                }
+            }
+            for (int r = 0; r < BM; ++r)
+                for (int s = 0; s < 17; ++s) check(hits[r][s] == 1, "ring3 stage_w exact bijection");
+        };
+
+        auto stage_x = [&](int chunk, int slot) {
+            constexpr int kWarps = L::kThreads / 32;
+            for (int warp = 0; warp < kWarps; ++warp) {
+                const int tk = warp;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int b = lane >> 2;
+                    const int ql = lane & 3;
+                    if (tk < T) {
+                        const uint8_t* blk = xq + (std::size_t(tk) * nb32 + chunk * 8 + b) * kBlockXBytes;
+                        std::memcpy(&sxq[slot][tk][b * 32 + ql * 8], blk + 4 + ql * 8, 8);
+                        if (ql == 0) sdx[slot][b][tk] = read_u16(blk);
+                    } else {
+                        std::memset(&sxq[slot][tk][b * 32 + ql * 8], 0, 8);
+                        if (ql == 0) sdx[slot][b][tk] = 0u;
+                    }
+                }
+            }
+        };
+
+        auto advance_wc = [&](int& w, int& c) -> bool {
+            if (c + 4 < chunks) { c += 4; return true; }
+            ++w;
+            if (w < 4 && w < chunks) { c = w; return true; }
+            return false;
+        };
+
+        std::vector<std::array<std::array<float, kNR>, 4>> sum_w(L::kThreads);
+        std::vector<std::array<std::array<float, kNR>, 4>> tmp_w(L::kThreads);
+        for (int tid = 0; tid < L::kThreads; ++tid) {
+            for (int t = 0; t < 4; ++t) { sum_w[tid][t].fill(0.0f); tmp_w[tid][t].fill(0.0f); }
+        }
+
+        int w_pf = 0, c_pf = 0;
+        const int c0 = c_pf;
+        stage_w(c0, 0);
+        stage_x(c0, 0);
+        bool pf_ok = advance_wc(w_pf, c_pf);
+        if (pf_ok) {
+            stage_w(c_pf, 1);
+            stage_x(c_pf, 1);
+            pf_ok = advance_wc(w_pf, c_pf);
+        }
+
+        auto eval_slot = [&](int slot) {
+            constexpr int kWarps = L::kThreads / 32;
+            for (int warp = 0; warp < kWarps; ++warp) {
+                const int kw = warp & 7;
+                const int tw = (TW == 2) ? (warp >> 3) : 0;
+                const bool odd_kw = (kw & 1) != 0;
+
+                float sc[32][kNR] = {};
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int g = lane >> 2;
+                    const int tig = lane & 3;
+                    const bool v0 = (m0 + g) < n_out;
+                    const int t0 = tw * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    const uint8_t* blk0 = sw[slot][g] + kw * kBlockWBytes;
+                    const float dw0 = v0 ? f16_to_f32(read_u16(blk0)) : 0.0f;
+                    const float dx0 = f16_to_f32(sdx[slot][kw][t0]);
+                    const float dx1 = f16_to_f32(sdx[slot][kw][t1]);
+                    sc[lane][0] = fmul_ftz(dw0, dx0);
+                    sc[lane][1] = fmul_ftz(dw0, dx1);
+                    if constexpr (BM == 16) {
+                        const bool v1 = (m0 + 8 + g) < n_out;
+                        const uint8_t* blk1 = sw[slot][g + 8] + kw * kBlockWBytes;
+                        const float dw1 = v1 ? f16_to_f32(read_u16(blk1)) : 0.0f;
+                        sc[lane][2] = fmul_ftz(dw1, dx0);
+                        sc[lane][3] = fmul_ftz(dw1, dx1);
+                    }
+                }
+                for (int half = 0; half < 2; ++half) {
+                    std::array<uint32_t, 32> a0_lo{}, a0_hi{}, a1_lo{}, a1_hi{}, b0{};
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int g = lane >> 2, tig = lane & 3, tg = tw * 8 + g;
+                        const bool v0 = (m0 + g) < n_out;
+                        const uint8_t* blk0 = sw[slot][g] + kw * kBlockWBytes;
+                        uint32_t a0 = 0u;
+                        if (v0) {
+                            a0 = odd_kw ? read_u32(blk0 + (half ? 18 : 2) + tig * 4)
+                                        : funnelshift_r_cpu(read_u32(blk0 + (half * 4 + tig) * 4),
+                                                            read_u32(blk0 + (half * 4 + tig + 1) * 4), 16u);
+                        }
+                        a0_lo[lane] = (tig < 2) ? a0 : 0u;
+                        a0_hi[lane] = (tig >= 2) ? a0 : 0u;
+                        if constexpr (BM == 16) {
+                            const bool v1 = (m0 + 8 + g) < n_out;
+                            const uint8_t* blk1 = sw[slot][g + 8] + kw * kBlockWBytes;
+                            uint32_t a1 = 0u;
+                            if (v1) {
+                                a1 = odd_kw ? read_u32(blk1 + (half ? 18 : 2) + tig * 4)
+                                            : funnelshift_r_cpu(read_u32(blk1 + (half * 4 + tig) * 4),
+                                                                read_u32(blk1 + (half * 4 + tig + 1) * 4), 16u);
+                            }
+                            a1_lo[lane] = (tig < 2) ? a1 : 0u;
+                            a1_hi[lane] = (tig >= 2) ? a1 : 0u;
+                        }
+                        b0[lane] = read_u32(reinterpret_cast<const uint8_t*>(&sxq[slot][tg][kw * 32 + half * 16 + tig * 4]));
+                    }
+                    if constexpr (BM == 16) {
+                        std::array<std::array<int32_t, 4>, 32> d_lo{}, d_hi{};
+                        ptx_mma_m16n8k16_z_warp(a0_lo, a1_lo, b0, d_lo);
+                        ptx_mma_m16n8k16_z_warp(a0_hi, a1_hi, b0, d_hi);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int tid = warp * 32 + lane;
+                            for (int r = 0; r < 4; ++r) {
+                                tmp_w[tid][half * 2 + 0][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                tmp_w[tid][half * 2 + 1][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                            }
+                        }
+                    } else {
+                        std::array<std::array<int32_t, 2>, 32> d_lo{}, d_hi{};
+                        ptx_mma_m8n8k16_z_warp(a0_lo, b0, d_lo);
+                        ptx_mma_m8n8k16_z_warp(a0_hi, b0, d_hi);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int tid = warp * 32 + lane;
+                            for (int r = 0; r < 2; ++r) {
+                                tmp_w[tid][half * 2 + 0][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                tmp_w[tid][half * 2 + 1][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        int w_cur = 0, c_cur = 0, slot = 0;
+        for (int step = 0; step < chunks; ++step) {
+            if (pf_ok) {
+                const int nslot = (slot == 0) ? 2 : (slot - 1);
+                check(nslot != slot, "ring3 nslot != slot (zero read/write hazard)");
+                stage_w(c_pf, nslot);
+                stage_x(c_pf, nslot);
+                pf_ok = advance_wc(w_pf, c_pf);
+            }
+            if (c_cur < 4) {
+                for (int tid = 0; tid < L::kThreads; ++tid)
+                    for (int t = 0; t < 4; ++t) tmp_w[tid][t].fill(0.0f);
+            }
+            eval_slot(slot);
+            if (c_cur + 4 >= chunks) {
+                for (int tid = 0; tid < L::kThreads; ++tid) {
+                    for (int t = 0; t < 4; ++t) {
+                        for (int r = 0; r < kNR; ++r) {
+                            if (w_cur == 0) sum_w[tid][t][r] = tmp_w[tid][t][r];
+                            else sum_w[tid][t][r] = fadd_ftz(sum_w[tid][t][r], tmp_w[tid][t][r]);
+                        }
+                    }
+                }
+            }
+            (void) advance_wc(w_cur, c_cur);
+            slot = (slot == 2) ? 0 : (slot + 1);
+        }
+
+        if (chunks < 4) {
+            for (int tid = 0; tid < L::kThreads; ++tid)
+                for (int t = 0; t < 4; ++t)
+                    for (int r = 0; r < kNR; ++r) sum_w[tid][t][r] = fadd_ftz(sum_w[tid][t][r], 0.0f);
+        }
+
+        for (int tid = 0; tid < L::kThreads; ++tid) {
+            const int warp = tid >> 5, lane = tid & 31, kw = warp & 7;
+            const int tw = (TW == 2) ? (warp >> 3) : 0;
+            const int g = lane >> 2, tig = lane & 3, t0 = tw * 8 + 2 * tig, t1 = t0 + 1;
+            for (int t = 0; t < 4; ++t) {
+                red[kw][t][t0][g] = sum_w[tid][t][0];
+                red[kw][t][t1][g] = sum_w[tid][t][1];
+                if constexpr (BM == 16) {
+                    red[kw][t][t0][g + 8] = sum_w[tid][t][2];
+                    red[kw][t][t1][g + 8] = sum_w[tid][t][3];
+                }
+            }
+        }
+        auto xor8 = [&](int slice, int ecol, int erow) -> float {
+            const float a = fadd_ftz(fadd_ftz(red[0][slice][ecol][erow], red[4][slice][ecol][erow]),
+                                     fadd_ftz(red[2][slice][ecol][erow], red[6][slice][ecol][erow]));
+            const float b = fadd_ftz(fadd_ftz(red[1][slice][ecol][erow], red[5][slice][ecol][erow]),
+                                     fadd_ftz(red[3][slice][ecol][erow], red[7][slice][ecol][erow]));
+            return fadd_ftz(a, b);
+        };
+        for (int tid = 0; tid < BN * BM; ++tid) {
+            const int erow = tid & (BM - 1);
+            const int ecol = tid >> ((BM == 16) ? 4 : 3);
+            const int row = m0 + erow;
+            if (ecol < T && row < n_out) {
+                const float c0r = xor8(0, ecol, erow), c1r = xor8(1, ecol, erow);
+                const float c2r = xor8(2, ecol, erow), c3r = xor8(3, ecol, erow);
+                y[std::size_t(ecol) * std::size_t(n_out) + std::size_t(row)] =
+                    fadd_ftz(fadd_ftz(c0r, c2r), fadd_ftz(c1r, c3r));
+            }
+        }
+    }
+}
+
+template<int BM, int TW>
+void sim_q8_tc_v2_splitk_kernel(
+    const uint8_t* w0, float* y0, int n0,
+    const uint8_t* w1, float* y1, int n1,
+    const uint8_t* w2, float* y2, int n2,
+    const uint8_t* xq, int n_in, int T) {
+    using L = Layout<BM, TW>;
+    constexpr int BN = L::kTileCols;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+    const int b0 = cta_count(n0, BM);
+    const int b1 = b0 + cta_count(n1, BM);
+    const int total_blocks = b1 + cta_count(n2, BM);
+    const int total_out = n0 + n1 + n2;
+    const int chunks = n_in / kSubChunkElems;
+    const int nb32 = chunks * 8;
+    const std::size_t w_rbytes = std::size_t(chunks) * kSubChunkWBytes;
+
+    std::vector<float> part(std::size_t(T) * std::size_t(total_out) * 128u, 0.0f);
+
+    for (int w_slice = 0; w_slice < 4; ++w_slice) {
+        const int n_w = (chunks - 1 - w_slice) / 4 + 1;
+        for (int bxi = 0; bxi < total_blocks; ++bxi) {
+            const uint8_t* weights = w0;
+            int n_out = n0, m0 = bxi * BM, row_off = 0;
+            if (bxi >= b1) { weights = w2; n_out = n2; m0 = (bxi - b1) * BM; row_off = n0 + n1; }
+            else if (bxi >= b0) { weights = w1; n_out = n1; m0 = (bxi - b0) * BM; row_off = n0; }
+
+            uint8_t sw[3][BM][272] = {};
+            int8_t sxq[3][BN][272] = {};
+            uint16_t sdx[3][8][BN] = {};
+            float epi[BN][BM][32] = {};
+
+            auto stage_wx = [&](int chunk, int slot) {
+                for (int wr = 0; wr < BM; ++wr) {
+                    const int gr = m0 + wr;
+                    if (gr < n_out) std::memcpy(sw[slot][wr], weights + std::size_t(gr) * w_rbytes + std::size_t(chunk) * 272u, 272);
+                    else std::memset(sw[slot][wr], 0, 272);
+                }
+                for (int tk = 0; tk < BN; ++tk) {
+                    for (int b = 0; b < 8; ++b) {
+                        if (tk < T) {
+                            const uint8_t* blk = xq + (std::size_t(tk) * nb32 + chunk * 8 + b) * kBlockXBytes;
+                            std::memcpy(&sxq[slot][tk][b * 32], blk + 4, 32);
+                            sdx[slot][b][tk] = read_u16(blk);
+                        } else {
+                            std::memset(&sxq[slot][tk][b * 32], 0, 32);
+                            sdx[slot][b][tk] = 0u;
+                        }
+                    }
+                }
+            };
+
+            stage_wx(w_slice, 0);
+            stage_wx(w_slice + 4, 1);
+
+            std::vector<std::array<std::array<float, kNR>, 4>> tmp_w(L::kThreads);
+            for (int tid = 0; tid < L::kThreads; ++tid)
+                for (int t = 0; t < 4; ++t) tmp_w[tid][t].fill(0.0f);
+
+            int slot = 0;
+            for (int step = 0; step < n_w; ++step) {
+                if (step + 2 < n_w) {
+                    const int nslot = (slot == 0) ? 2 : (slot - 1);
+                    stage_wx(w_slice + 4 * (step + 2), nslot);
+                }
+                constexpr int kWarps = L::kThreads / 32;
+                for (int warp = 0; warp < kWarps; ++warp) {
+                    const int kw = warp & 7;
+                    const int tw = (TW == 2) ? (warp >> 3) : 0;
+                    const bool odd_kw = (kw & 1) != 0;
+                    float sc[32][kNR] = {};
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int g = lane >> 2, tig = lane & 3, t0 = tw * 8 + 2 * tig, t1 = t0 + 1;
+                        const bool v0 = (m0 + g) < n_out;
+                        const float dw0 = v0 ? f16_to_f32(read_u16(sw[slot][g] + kw * kBlockWBytes)) : 0.0f;
+                        const float dx0 = f16_to_f32(sdx[slot][kw][t0]);
+                        const float dx1 = f16_to_f32(sdx[slot][kw][t1]);
+                        sc[lane][0] = fmul_ftz(dw0, dx0);
+                        sc[lane][1] = fmul_ftz(dw0, dx1);
+                        if constexpr (BM == 16) {
+                            const bool v1 = (m0 + 8 + g) < n_out;
+                            const float dw1 = v1 ? f16_to_f32(read_u16(sw[slot][g + 8] + kw * kBlockWBytes)) : 0.0f;
+                            sc[lane][2] = fmul_ftz(dw1, dx0);
+                            sc[lane][3] = fmul_ftz(dw1, dx1);
+                        }
+                    }
+                    for (int half = 0; half < 2; ++half) {
+                        std::array<uint32_t, 32> a0_lo{}, a0_hi{}, a1_lo{}, a1_hi{}, b0{};
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int g = lane >> 2, tig = lane & 3, tg = tw * 8 + g;
+                            const bool v0 = (m0 + g) < n_out;
+                            const uint8_t* blk0 = sw[slot][g] + kw * kBlockWBytes;
+                            uint32_t a0 = v0 ? (odd_kw ? read_u32(blk0 + (half ? 18 : 2) + tig * 4)
+                                                       : funnelshift_r_cpu(read_u32(blk0 + (half * 4 + tig) * 4),
+                                                                           read_u32(blk0 + (half * 4 + tig + 1) * 4), 16u)) : 0u;
+                            a0_lo[lane] = (tig < 2) ? a0 : 0u;
+                            a0_hi[lane] = (tig >= 2) ? a0 : 0u;
+                            if constexpr (BM == 16) {
+                                const bool v1 = (m0 + 8 + g) < n_out;
+                                const uint8_t* blk1 = sw[slot][g + 8] + kw * kBlockWBytes;
+                                uint32_t a1 = v1 ? (odd_kw ? read_u32(blk1 + (half ? 18 : 2) + tig * 4)
+                                                           : funnelshift_r_cpu(read_u32(blk1 + (half * 4 + tig) * 4),
+                                                                               read_u32(blk1 + (half * 4 + tig + 1) * 4), 16u)) : 0u;
+                                a1_lo[lane] = (tig < 2) ? a1 : 0u;
+                                a1_hi[lane] = (tig >= 2) ? a1 : 0u;
+                            }
+                            b0[lane] = read_u32(reinterpret_cast<const uint8_t*>(&sxq[slot][tg][kw * 32 + half * 16 + tig * 4]));
+                        }
+                        if constexpr (BM == 16) {
+                            std::array<std::array<int32_t, 4>, 32> d_lo{}, d_hi{};
+                            ptx_mma_m16n8k16_z_warp(a0_lo, a1_lo, b0, d_lo);
+                            ptx_mma_m16n8k16_z_warp(a0_hi, a1_hi, b0, d_hi);
+                            for (int lane = 0; lane < 32; ++lane) {
+                                const int tid = warp * 32 + lane;
+                                for (int r = 0; r < 4; ++r) {
+                                    tmp_w[tid][half * 2 + 0][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                    tmp_w[tid][half * 2 + 1][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                                }
+                            }
+                        } else {
+                            std::array<std::array<int32_t, 2>, 32> d_lo{}, d_hi{};
+                            ptx_mma_m8n8k16_z_warp(a0_lo, b0, d_lo);
+                            ptx_mma_m8n8k16_z_warp(a0_hi, b0, d_hi);
+                            for (int lane = 0; lane < 32; ++lane) {
+                                const int tid = warp * 32 + lane;
+                                for (int r = 0; r < 2; ++r) {
+                                    tmp_w[tid][half * 2 + 0][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                    tmp_w[tid][half * 2 + 1][r] = fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                                }
+                            }
+                        }
+                    }
+                }
+                slot = (slot == 2) ? 0 : (slot + 1);
+            }
+
+            // XOR-swizzled scatter into epi[BN][BM][32]
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                const int warp = tid >> 5, lane = tid & 31, kw = warp & 7;
+                const int tw = (TW == 2) ? (warp >> 3) : 0;
+                const int g = lane >> 2, tig = lane & 3, t0 = tw * 8 + 2 * tig, t1 = t0 + 1;
+                for (int t = 0; t < 4; ++t) {
+                    const int swz = (kw * 4 + t) ^ lane;
+                    epi[t0][g][swz] = tmp_w[tid][t][0];
+                    epi[t1][g][swz] = tmp_w[tid][t][1];
+                    if constexpr (BM == 16) {
+                        epi[t0][g + 8][swz] = tmp_w[tid][t][2];
+                        epi[t1][g + 8][swz] = tmp_w[tid][t][3];
+                    }
+                }
+            }
+            for (int idx = 0; idx < BN * BM; ++idx) {
+                const int erow = idx & (BM - 1);
+                const int ecol = idx >> ((BM == 16) ? 4 : 3);
+                const int local_row = m0 + erow;
+                if (ecol < T && local_row < n_out) {
+                    const int g_row = row_off + local_row;
+                    const int key = ((erow & 7) << 2) | ((ecol & 7) >> 1);
+                    for (int lane = 0; lane < 32; ++lane) {
+                        part[((std::size_t(ecol) * total_out + g_row) * 4u + w_slice) * 32u + lane] =
+                            epi[ecol][erow][lane ^ key];
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2 fold: per-lane (((w0+w1)+w2)+w3) then exact 32-lane XOR warp_sum
+    for (int col = 0; col < T; ++col) {
+        for (int g_row = 0; g_row < total_out; ++g_row) {
+            float lane_s[32];
+            const std::size_t base = (std::size_t(col) * total_out + g_row) * 128u;
+            for (int lane = 0; lane < 32; ++lane) {
+                const float v0 = part[base + 0u + lane];
+                const float v1 = part[base + 32u + lane];
+                const float v2 = part[base + 64u + lane];
+                const float v3 = part[base + 96u + lane];
+                lane_s[lane] = fadd_ftz(fadd_ftz(fadd_ftz(v0, v1), v2), v3);
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float nxt[32];
+                for (int i = 0; i < 32; ++i) nxt[i] = fadd_ftz(lane_s[i], lane_s[i ^ off]);
+                for (int i = 0; i < 32; ++i) lane_s[i] = nxt[i];
+            }
+            if (g_row >= n0 + n1) y2[std::size_t(col) * n2 + (g_row - (n0 + n1))] = lane_s[0];
+            else if (g_row >= n0) y1[std::size_t(col) * n1 + (g_row - n0)] = lane_s[0];
+            else y0[std::size_t(col) * n0 + g_row] = lane_s[0];
+        }
+    }
+}
+
+void test_ring3_and_splitk_0ulp() {
+    // 8a. Bank-conflict check for s_xq[3][BN][272] and Split-K XOR-swizzle epi[BN][BM][32]
+    for (int kw = 0; kw < 8; ++kw) {
+        for (int half = 0; half < 2; ++half) {
+            std::array<int, 32> banks{};
+            for (int lane = 0; lane < 32; ++lane) {
+                const int g = lane >> 2, tig = lane & 3;
+                const int word = g * (272 / 4) + kw * 8 + half * 4 + tig;
+                ++banks[word & 31];
+            }
+            for (int b = 0; b < 32; ++b) check(banks[b] == 1, "ring3 sxq has 0-way bank conflict");
+        }
+    }
+    for (int kw = 0; kw < 8; ++kw) {
+        for (int t = 0; t < 4; ++t) {
+            std::array<int, 32> wbanks{};
+            for (int lane = 0; lane < 32; ++lane) ++wbanks[((kw * 4 + t) ^ lane) & 31];
+            for (int b = 0; b < 32; ++b) check(wbanks[b] == 1, "splitk epi write has 0-way bank conflict");
+        }
+    }
+    for (int key = 0; key < 32; ++key) {
+        std::array<int, 32> rbanks{};
+        for (int lane = 0; lane < 32; ++lane) ++rbanks[(lane ^ key) & 31];
+        for (int b = 0; b < 32; ++b) check(rbanks[b] == 1, "splitk epi read has 0-way bank conflict");
+    }
+
+    // 8b. Tail CTA OOB check matching odd DFlash2 n_out = 106,299 (last CTA m0 = 106,288, 11 valid rows)
+    {
+        const int n_out = 106299;
+        const int chunks = 8;
+        const std::size_t w_rbytes = std::size_t(chunks) * 272u;
+        const std::size_t total_bytes = std::size_t(n_out) * w_rbytes;
+        const int last_cta = cta_count(n_out, 16) - 1;
+        const int m0 = last_cta * 16;
+        check(m0 == 106288 && (n_out - m0) == 11, "DFlash2 106,299 tail CTA geometry");
+        for (int tid = 0; tid < 512; ++tid) {
+            if (tid < 272) {
+                const int wr = (tid >= 256) ? (tid - 256) : (tid >> 4);
+                const int ws = (tid >= 256) ? 16 : (tid & 15);
+                const int gr = m0 + wr;
+                if (gr < n_out) {
+                    const std::size_t off = std::size_t(gr) * w_rbytes + std::size_t(chunks - 1) * 272u + std::size_t(ws) * 16u;
+                    check(off + 16u <= total_bytes, "DFlash2 106,299 tail CTA zero OOB");
+                }
+            }
+        }
+    }
+
+    // 8c. Full 0-ULP parity for Ring3 across n_in = 256..4096, odd n_out, 1/2/3-matrix, T = 5..16
+    std::mt19937 rng(20261223u);
+    for (int n_in : {256, 512, 768, 1024, 2048, 4096}) {
+        const auto xq = make_random_q8_1(rng, 16, n_in);
+        const int n0 = 25, n1 = 19, n2 = 11;
+        const auto w0 = make_random_q8_0(rng, n0, n_in);
+        const auto w1 = make_random_q8_0(rng, n1, n_in);
+        const auto w2 = make_random_q8_0(rng, n2, n_in);
+        for (int T : {5, 8, 13, 16}) {
+            std::vector<float> r0(std::size_t(T) * n0), r1(std::size_t(T) * n1), r2(std::size_t(T) * n2);
+            ref_stock_q8_0_mmvq(w0.data(), xq.data(), r0.data(), n_in, n0, T);
+            ref_stock_q8_0_mmvq(w1.data(), xq.data(), r1.data(), n_in, n1, T);
+            ref_stock_q8_0_mmvq(w2.data(), xq.data(), r2.data(), n_in, n2, T);
+
+            std::vector<float> o0a(r0.size()), o1a(r1.size()), o2a(r2.size());
+            std::vector<float> o0b(r0.size()), o1b(r1.size()), o2b(r2.size());
+            if (T <= 8) {
+                sim_q8_tc_v2_ring3_kernel<8, 1>(w0.data(), o0a.data(), n0, w1.data(), o1a.data(), n1, w2.data(), o2a.data(), n2, xq.data(), n_in, T);
+                sim_q8_tc_v2_ring3_kernel<16, 1>(w0.data(), o0b.data(), n0, w1.data(), o1b.data(), n1, w2.data(), o2b.data(), n2, xq.data(), n_in, T);
+            } else {
+                sim_q8_tc_v2_ring3_kernel<8, 2>(w0.data(), o0a.data(), n0, w1.data(), o1a.data(), n1, w2.data(), o2a.data(), n2, xq.data(), n_in, T);
+                sim_q8_tc_v2_ring3_kernel<16, 2>(w0.data(), o0b.data(), n0, w1.data(), o1b.data(), n1, w2.data(), o2b.data(), n2, xq.data(), n_in, T);
+            }
+            check(vec_bit_equal(r0, o0a) && vec_bit_equal(r1, o1a) && vec_bit_equal(r2, o2a), "ring3 3-matrix BM=8 0-ULP parity");
+            check(vec_bit_equal(r0, o0b) && vec_bit_equal(r1, o1b) && vec_bit_equal(r2, o2b), "ring3 3-matrix BM=16 0-ULP parity");
+
+            if (n_in >= 2048) {
+                std::vector<float> s0a(r0.size()), s1a(r1.size()), s2a(r2.size());
+                std::vector<float> s0b(r0.size()), s1b(r1.size()), s2b(r2.size());
+                if (T <= 8) {
+                    sim_q8_tc_v2_splitk_kernel<8, 1>(w0.data(), s0a.data(), n0, w1.data(), s1a.data(), n1, w2.data(), s2a.data(), n2, xq.data(), n_in, T);
+                    sim_q8_tc_v2_splitk_kernel<16, 1>(w0.data(), s0b.data(), n0, w1.data(), s1b.data(), n1, w2.data(), s2b.data(), n2, xq.data(), n_in, T);
+                } else {
+                    sim_q8_tc_v2_splitk_kernel<8, 2>(w0.data(), s0a.data(), n0, w1.data(), s1a.data(), n1, w2.data(), s2a.data(), n2, xq.data(), n_in, T);
+                    sim_q8_tc_v2_splitk_kernel<16, 2>(w0.data(), s0b.data(), n0, w1.data(), s1b.data(), n1, w2.data(), s2b.data(), n2, xq.data(), n_in, T);
+                }
+                check(vec_bit_equal(r0, s0a) && vec_bit_equal(r1, s1a) && vec_bit_equal(r2, s2a), "splitk4 3-matrix BM=8 0-ULP parity");
+                check(vec_bit_equal(r0, s0b) && vec_bit_equal(r1, s1b) && vec_bit_equal(r2, s2b), "splitk4 3-matrix BM=16 0-ULP parity");
+            }
+        }
+    }
+}
+
+
 }  // namespace
 
 int main() {
@@ -1102,11 +1645,12 @@ int main() {
     test_ptx_warp_0ulp_parity();
     test_adversarial_ieee754();
     test_negative_controls();
+    test_ring3_and_splitk_0ulp();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "q8_tc_exact_v2_test FAILED (%d failures)\n", g_fail);
         return 1;
     }
-    std::printf("q8_tc_exact_v2_test PASS (0 failures, 0-ULP verified across all 4 (BM,TW) kernels)\n");
+    std::printf("q8_tc_exact_v2_test PASS (0 failures, 0-ULP verified across v2, Ring3, and SplitK4)\n");
     return 0;
 }

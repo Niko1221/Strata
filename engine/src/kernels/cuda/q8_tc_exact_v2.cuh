@@ -31,8 +31,24 @@ namespace {
 
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
 
+[[maybe_unused]] static int q8_tc_exact_v2_ring3_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_Q8_TC_V2_RING3");
+        if (v == nullptr || v[0] == '\0') return 0;
+        if (v[0] == '1' && v[1] == '\0') return 1;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        if (v[0] == '3' && v[1] == '\0') return 3;
+        return 0;
+    }();
+    return mode;
+}
+
 [[maybe_unused]] static int q8_tc_exact_v2_mode() {
-    static const int mode = q8_tc_exact_v2::parse_mode(std::getenv("STRATA_Q8_TC_EXACT_V2"));
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_Q8_TC_EXACT_V2");
+        if (v != nullptr) return q8_tc_exact_v2::parse_mode(v);
+        return (q8_tc_exact_v2_ring3_mode() > 0) ? 1 : 0;
+    }();
     return mode;
 }
 
@@ -73,7 +89,720 @@ __device__ __forceinline__ void q8_v2_mma_m8n8k16_z(int32_t (&d)[2], uint32_t a0
         : "=r"(d[0]), "=r"(d[1])
         : "r"(a0), "r"(b0), "r"(z));
 }
+
+// Zero-division 128-bit cp.async.cg weight loader for 272B (17 x 16B) Q8_0 chunks.
+// Strict gr < n_out guard prevents OOB reads on odd n_out (e.g. DFlash2 106,299).
+template<int BM, int TW>
+__device__ __forceinline__ void q8_v2_ring3_stage_w(
+    uint8_t (&sw_slot)[BM][272],
+    const uint8_t* __restrict__ weights,
+    size_t w_rbytes, int m0, int n_out, int chunk, int tid) {
+    const size_t c_off = size_t(chunk) * 272u;
+    if constexpr (BM == 16 && TW == 1) {
+        const int wr = tid >> 4;
+        const int ws = tid & 15;
+        const int gr = m0 + wr;
+        const bool wok = (gr < n_out);
+        const unsigned sm = unsigned(__cvta_generic_to_shared(&sw_slot[wr][ws * 16]));
+        const uint8_t* src = wok ? (weights + size_t(gr) * w_rbytes + c_off + size_t(ws) * 16u) : weights;
+        const int wz = wok ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(sm), "l"(src), "r"(wz) : "memory");
+        if (tid < 16) {
+            const int gr16 = m0 + tid;
+            const bool wok16 = (gr16 < n_out);
+            const unsigned sm16 = unsigned(__cvta_generic_to_shared(&sw_slot[tid][256]));
+            const uint8_t* src16 = wok16 ? (weights + size_t(gr16) * w_rbytes + c_off + 256u) : weights;
+            const int wz16 = wok16 ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sm16), "l"(src16), "r"(wz16) : "memory");
+        }
+    } else if constexpr (BM == 16 && TW == 2) {
+        if (tid < 272) {
+            const bool tail = (tid >= 256);
+            const int wr = tail ? (tid - 256) : (tid >> 4);
+            const int ws = tail ? 16 : (tid & 15);
+            const int gr = m0 + wr;
+            const bool wok = (gr < n_out);
+            const unsigned sm = unsigned(__cvta_generic_to_shared(&sw_slot[wr][ws * 16]));
+            const uint8_t* src = wok ? (weights + size_t(gr) * w_rbytes + c_off + size_t(ws) * 16u) : weights;
+            const int wz = wok ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sm), "l"(src), "r"(wz) : "memory");
+        }
+    } else {
+        // BM == 8 (256 or 512 threads): 8 * 17 = 136 transfers, <= 1 per thread, zero division
+        if (tid < 136) {
+            const bool tail = (tid >= 128);
+            const int wr = tail ? (tid - 128) : (tid >> 4);
+            const int ws = tail ? 16 : (tid & 15);
+            const int gr = m0 + wr;
+            const bool wok = (gr < n_out);
+            const unsigned sm = unsigned(__cvta_generic_to_shared(&sw_slot[wr][ws * 16]));
+            const uint8_t* src = wok ? (weights + size_t(gr) * w_rbytes + c_off + size_t(ws) * 16u) : weights;
+            const int wz = wok ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sm), "l"(src), "r"(wz) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// Zero-division warp-coalesced activation staging with transposed __half s_dx[3][8][BN].
+// Each warp stages one token tk = warp (8 tokens for TW=1, 16 for TW=2), 4 lanes per Q81Block.
+template<int BN>
+__device__ __forceinline__ void q8_v2_ring3_stage_x(
+    int8_t (&s_xq_slot)[BN][272],
+    __half (&s_dx_slot)[8][BN],
+    const Q81Block* STRATA_PDL_RESTRICT xq,
+    int nb32, int T, int chunk, int warp, int lane) {
+    const int tk = warp;
+    const int b = lane >> 2;
+    const int ql = lane & 3;
+    uint2* dst2 = reinterpret_cast<uint2*>(&s_xq_slot[tk][b * 32 + ql * 8]);
+    if (tk < T) {
+        const Q81Block& blk = xq[size_t(tk) * size_t(nb32) + size_t(chunk * 8 + b)];
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+        *dst2 = make_uint2(s32[ql * 2], s32[ql * 2 + 1]);
+        if (ql == 0) {
+            s_dx_slot[b][tk] = __low2half(blk.ds);
+        }
+    } else {
+        *dst2 = make_uint2(0u, 0u);
+        if (ql == 0) {
+            s_dx_slot[b][tk] = __float2half(0.0f);
+        }
+    }
+}
 #endif
+
+// Opt-in 3-stage cp.async.cg single-barrier ring + zero-div + transposed half2 dx kernel
+// (STRATA_Q8_TC_V2_RING3=1|2|3). Strictly 0-ULP bit-identical (memcmp == 0) to baseline.
+template<int BM, int TW>
+__global__ void __launch_bounds__(
+    q8_tc_exact_v2::Layout<BM, TW>::kThreads,
+    (TW == 2) ? 2 : ((BM == 16) ? 3 : 4))
+q8_0_tc_exact_v2_ring3_kernel(const uint8_t* __restrict__ w0, float* y0, int n0, int b0,
+                              const uint8_t* __restrict__ w1, float* y1, int n1, int b1,
+                              const uint8_t* __restrict__ w2, float* y2, int n2,
+                              const Q81Block* xq_,
+                              int n_in,
+                              int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    using namespace q8_tc_exact_v2;
+    using L = Layout<BM, TW>;
+    constexpr int BN = L::kTileCols;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kw = warp & 7;
+    const int tw = (TW == 2) ? (warp >> 3) : 0;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int bxi = int(blockIdx.x);
+    const uint8_t* __restrict__ weights = w0;
+    float* y_ = y0;
+    int n_out = n0;
+    int m0 = bxi * BM;
+    if (bxi >= b1) {
+        weights = w2;
+        y_ = y2;
+        n_out = n2;
+        m0 = (bxi - b1) * BM;
+    } else if (bxi >= b0) {
+        weights = w1;
+        y_ = y1;
+        n_out = n1;
+        m0 = (bxi - b0) * BM;
+    }
+
+    const int chunks = n_in / kSubChunkElems;
+    const int nb32 = chunks * 8;
+    const size_t w_rbytes = size_t(chunks) * size_t(kSubChunkWBytes);
+
+    __shared__ union {
+        struct {
+            alignas(16) uint8_t sw[3][BM][272];
+            alignas(16) int8_t sxq[3][BN][272];
+            alignas(16) __half sdx[3][8][BN];
+        } st;
+        alignas(16) float red[8][4][BN][BM];
+        alignas(16) float full_red[8][4][BN * BM];
+    } u;
+    static_assert(sizeof(u) <= 32768u, "q8_0_tc_exact_v2_ring3_kernel SMEM must stay <= 32 KiB");
+
+    auto advance_wc = [&](int& w, int& c) -> bool {
+        if (c + 4 < chunks) {
+            c += 4;
+            return true;
+        }
+        ++w;
+        if (w < 4 && w < chunks) {
+            c = w;
+            return true;
+        }
+        return false;
+    };
+
+    // PDL: prefetch first 2 weight chunks of stock order before waiting on activations.
+    int w_pf = 0, c_pf = 0;
+    const int c0 = c_pf;
+    q8_v2_ring3_stage_w<BM, TW>(u.st.sw[0], weights, w_rbytes, m0, n_out, c0, tid);
+    bool pf_ok = advance_wc(w_pf, c_pf);
+    const int c1 = pf_ok ? c_pf : -1;
+    if (pf_ok) {
+        q8_v2_ring3_stage_w<BM, TW>(u.st.sw[1], weights, w_rbytes, m0, n_out, c1, tid);
+        pf_ok = advance_wc(w_pf, c_pf);
+    }
+
+    pdl_wait();
+    pdl_trigger();
+
+    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    q8_v2_ring3_stage_x<BN>(u.st.sxq[0], u.st.sdx[0], xq, nb32, T, c0, warp, lane);
+    if (c1 >= 0) {
+        q8_v2_ring3_stage_x<BN>(u.st.sxq[1], u.st.sdx[1], xq, nb32, T, c1, warp, lane);
+    }
+
+    const bool v0 = (m0 + g) < n_out;
+    const bool v1 = (BM == 16) ? ((m0 + 8 + g) < n_out) : false;
+    const int t0 = tw * 8 + 2 * tig;
+    const int t1 = t0 + 1;
+    const int tg = tw * 8 + g;
+    const bool odd_kw = (kw & 1) != 0;
+
+    float sum_w[4][kNR] = {};
+    float tmp_w[4][kNR] = {};
+
+    auto eval_slot = [&](int slot) {
+        const uint8_t* const blk0 = u.st.sw[slot][g] + kw * kBlockWBytes;
+        const float dw0 = v0 ? q8_v2_smem_fp16(blk0) : 0.0f;
+        const half2 hdx = *reinterpret_cast<const half2*>(&u.st.sdx[slot][kw][t0]);
+        const float dx0 = __low2float(hdx);
+        const float dx1 = __high2float(hdx);
+        const float sc0 = dw0 * dx0;
+        const float sc1 = dw0 * dx1;
+
+        if constexpr (BM == 16) {
+            const uint8_t* const blk1 = u.st.sw[slot][g + 8] + kw * kBlockWBytes;
+            const float dw1 = v1 ? q8_v2_smem_fp16(blk1) : 0.0f;
+            const float sc2 = dw1 * dx0;
+            const float sc3 = dw1 * dx1;
+
+            // Half 0: qs[0..15] -> exact 8-elem sub-dots t = 0 and t = 1
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, tig))
+                                       : 0u;
+                const uint32_t a1 = v1 ? (odd_kw ? q8_v2_ld32_odd(blk1, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk1, tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + tig * 4]);
+                int32_t d[4];
+                q8_v2_mma_m16n8k16_z(d, tig < 2 ? a0 : 0u, tig < 2 ? a1 : 0u, b0);
+                tmp_w[0][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[0][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[0][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[0][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+
+                q8_v2_mma_m16n8k16_z(d, tig >= 2 ? a0 : 0u, tig >= 2 ? a1 : 0u, b0);
+                tmp_w[1][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[1][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[1][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[1][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+            }
+            // Half 1: qs[16..31] -> exact 8-elem sub-dots t = 2 and t = 3
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, 4 + tig))
+                                       : 0u;
+                const uint32_t a1 = v1 ? (odd_kw ? q8_v2_ld32_odd(blk1, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk1, 4 + tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + 16 + tig * 4]);
+                int32_t d[4];
+                q8_v2_mma_m16n8k16_z(d, tig < 2 ? a0 : 0u, tig < 2 ? a1 : 0u, b0);
+                tmp_w[2][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[2][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[2][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[2][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+
+                q8_v2_mma_m16n8k16_z(d, tig >= 2 ? a0 : 0u, tig >= 2 ? a1 : 0u, b0);
+                tmp_w[3][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[3][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[3][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[3][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+            }
+        } else {
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + tig * 4]);
+                int32_t d[2];
+                q8_v2_mma_m8n8k16_z(d, tig < 2 ? a0 : 0u, b0);
+                tmp_w[0][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[0][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+
+                q8_v2_mma_m8n8k16_z(d, tig >= 2 ? a0 : 0u, b0);
+                tmp_w[1][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[1][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+            }
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, 4 + tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + 16 + tig * 4]);
+                int32_t d[2];
+                q8_v2_mma_m8n8k16_z(d, tig < 2 ? a0 : 0u, b0);
+                tmp_w[2][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[2][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+
+                q8_v2_mma_m8n8k16_z(d, tig >= 2 ? a0 : 0u, b0);
+                tmp_w[3][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[3][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+            }
+        }
+    };
+
+    int w_cur = 0, c_cur = 0;
+    int slot = 0;
+
+#pragma unroll 1
+    for (int step = 0; step < chunks; ++step) {
+        if (step + 1 < chunks) {
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        if (pf_ok) {
+            const int nslot = (slot == 0) ? 2 : (slot - 1);
+            q8_v2_ring3_stage_w<BM, TW>(u.st.sw[nslot], weights, w_rbytes, m0, n_out, c_pf, tid);
+            q8_v2_ring3_stage_x<BN>(u.st.sxq[nslot], u.st.sdx[nslot], xq, nb32, T, c_pf, warp, lane);
+            pf_ok = advance_wc(w_pf, c_pf);
+        }
+
+        if (c_cur < 4) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                for (int r = 0; r < kNR; ++r) tmp_w[t][r] = 0.0f;
+            }
+        }
+
+        eval_slot(slot);
+
+        if (c_cur + 4 >= chunks) {
+            if (w_cur == 0) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                    for (int r = 0; r < kNR; ++r) sum_w[t][r] = tmp_w[t][r];
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                    for (int r = 0; r < kNR; ++r) sum_w[t][r] += tmp_w[t][r];
+                }
+            }
+        }
+
+        (void) advance_wc(w_cur, c_cur);
+        slot = (slot == 2) ? 0 : (slot + 1);
+    }
+
+    // All warps finish reading u.st before epilogue writes into u.red / u.full_red.
+    __syncthreads();
+
+    if (chunks < 4) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+#pragma unroll
+            for (int r = 0; r < kNR; ++r) sum_w[t][r] += 0.0f;
+        }
+    }
+
+    if constexpr (BM == 16 && TW == 2) {
+        const int offset = (16 * t0 + g) ^ (tig << 3);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            u.full_red[kw][t][offset]      = sum_w[t][0];
+            u.full_red[kw][t][offset ^ 16] = sum_w[t][1];
+            u.full_red[kw][t][offset ^ 8]  = sum_w[t][2];
+            u.full_red[kw][t][offset ^ 24] = sum_w[t][3];
+        }
+        __syncthreads();
+        const int row = m0 + (tid & 15);
+        const int col = tid >> 4;
+        if (tid < 256 && col < T && row < n_out) {
+            const int addr = tid ^ ((col & 6) << 2);
+            float c[4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                c[t] = ((u.full_red[0][t][addr] + u.full_red[4][t][addr]) +
+                        (u.full_red[2][t][addr] + u.full_red[6][t][addr])) +
+                       ((u.full_red[1][t][addr] + u.full_red[5][t][addr]) +
+                        (u.full_red[3][t][addr] + u.full_red[7][t][addr]));
+            }
+            y[size_t(col) * size_t(n_out) + size_t(row)] = (c[0] + c[2]) + (c[1] + c[3]);
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            u.red[kw][t][t0][g] = sum_w[t][0];
+            u.red[kw][t][t1][g] = sum_w[t][1];
+            if constexpr (BM == 16) {
+                u.red[kw][t][t0][g + 8] = sum_w[t][2];
+                u.red[kw][t][t1][g + 8] = sum_w[t][3];
+            }
+        }
+        __syncthreads();
+
+        constexpr int kEpiThreads = BN * BM;
+        if (tid < kEpiThreads) {
+            const int erow = tid & (BM - 1);
+            const int ecol = tid >> ((BM == 16) ? 4 : 3);
+            const int row = m0 + erow;
+            if (ecol < T && row < n_out) {
+                float c[4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    c[t] = ((u.red[0][t][ecol][erow] + u.red[4][t][ecol][erow]) +
+                            (u.red[2][t][ecol][erow] + u.red[6][t][ecol][erow])) +
+                           ((u.red[1][t][ecol][erow] + u.red[5][t][ecol][erow]) +
+                            (u.red[3][t][ecol][erow] + u.red[7][t][ecol][erow]));
+                }
+                y[size_t(ecol) * size_t(n_out) + size_t(row)] = (c[0] + c[2]) + (c[1] + c[3]);
+            }
+        }
+    }
+#else
+    (void) w0; (void) y0; (void) n0; (void) b0;
+    (void) w1; (void) y1; (void) n1; (void) b1;
+    (void) w2; (void) y2; (void) n2;
+    (void) xq_; (void) n_in; (void) T;
+#endif
+}
+
+// Opt-in exact 0-ULP 4-slice Split-K Stage 1 (grid.y == 4 warp-slices w = 0..3, chunks >= 8).
+// Uses only tmp_w (no sum_w -> half accumulator regs, STACK:0 LOCAL:0) and zero-bank-conflict
+// XOR-swizzled SMEM epilogue for 128B coalesced stores into L2-resident scratch `part`.
+template<int BM, int TW>
+__global__ void __launch_bounds__(
+    q8_tc_exact_v2::Layout<BM, TW>::kThreads,
+    (TW == 2) ? 2 : ((BM == 16) ? 3 : 4))
+q8_0_tc_exact_v2_splitk_s1_kernel(const uint8_t* __restrict__ w0, int n0, int b0,
+                                  const uint8_t* __restrict__ w1, int n1, int b1,
+                                  const uint8_t* __restrict__ w2, int n2,
+                                  const Q81Block* xq_,
+                                  float* part_,
+                                  int n_in,
+                                  int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    using namespace q8_tc_exact_v2;
+    using L = Layout<BM, TW>;
+    constexpr int BN = L::kTileCols;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+    constexpr int kWarps = L::kThreads / 32;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kw = warp & 7;
+    const int tw = (TW == 2) ? (warp >> 3) : 0;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int bxi = int(blockIdx.x);
+    const int w_slice = int(blockIdx.y);  // 0..3 -> exact stock warp-slice w
+    const uint8_t* __restrict__ weights = w0;
+    int n_out = n0;
+    int m0 = bxi * BM;
+    int row_off = 0;
+    if (bxi >= b1) {
+        weights = w2;
+        n_out = n2;
+        m0 = (bxi - b1) * BM;
+        row_off = n0 + n1;
+    } else if (bxi >= b0) {
+        weights = w1;
+        n_out = n1;
+        m0 = (bxi - b0) * BM;
+        row_off = n0;
+    }
+    const int total_out = n0 + n1 + n2;
+
+    const int chunks = n_in / kSubChunkElems;
+    const int nb32 = chunks * 8;
+    const size_t w_rbytes = size_t(chunks) * size_t(kSubChunkWBytes);
+    const int n_w = (chunks - 1 - w_slice) / 4 + 1;  // >= 2 since launcher requires chunks >= 8
+
+    __shared__ union {
+        struct {
+            alignas(16) uint8_t sw[3][BM][272];
+            alignas(16) int8_t sxq[3][BN][272];
+            alignas(16) __half sdx[3][8][BN];
+        } st;
+        alignas(16) float epi[BN][BM][32];
+    } u;
+    static_assert(sizeof(u) <= 32768u, "q8_0_tc_exact_v2_splitk_s1_kernel SMEM must stay <= 32 KiB");
+
+    q8_v2_ring3_stage_w<BM, TW>(u.st.sw[0], weights, w_rbytes, m0, n_out, w_slice, tid);
+    q8_v2_ring3_stage_w<BM, TW>(u.st.sw[1], weights, w_rbytes, m0, n_out, w_slice + 4, tid);
+
+    pdl_wait();
+    pdl_trigger();
+
+    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* STRATA_PDL_RESTRICT part = part_;
+    q8_v2_ring3_stage_x<BN>(u.st.sxq[0], u.st.sdx[0], xq, nb32, T, w_slice, warp, lane);
+    q8_v2_ring3_stage_x<BN>(u.st.sxq[1], u.st.sdx[1], xq, nb32, T, w_slice + 4, warp, lane);
+
+    const bool v0 = (m0 + g) < n_out;
+    const bool v1 = (BM == 16) ? ((m0 + 8 + g) < n_out) : false;
+    const int t0 = tw * 8 + 2 * tig;
+    const int t1 = t0 + 1;
+    const int tg = tw * 8 + g;
+    const bool odd_kw = (kw & 1) != 0;
+
+    float tmp_w[4][kNR] = {};
+    int slot = 0;
+
+#pragma unroll 1
+    for (int step = 0; step < n_w; ++step) {
+        if (step + 1 < n_w) {
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        if (step + 2 < n_w) {
+            const int nslot = (slot == 0) ? 2 : (slot - 1);
+            const int pf_c = w_slice + 4 * (step + 2);
+            q8_v2_ring3_stage_w<BM, TW>(u.st.sw[nslot], weights, w_rbytes, m0, n_out, pf_c, tid);
+            q8_v2_ring3_stage_x<BN>(u.st.sxq[nslot], u.st.sdx[nslot], xq, nb32, T, pf_c, warp, lane);
+        }
+
+        const uint8_t* const blk0 = u.st.sw[slot][g] + kw * kBlockWBytes;
+        const float dw0 = v0 ? q8_v2_smem_fp16(blk0) : 0.0f;
+        const half2 hdx = *reinterpret_cast<const half2*>(&u.st.sdx[slot][kw][t0]);
+        const float dx0 = __low2float(hdx);
+        const float dx1 = __high2float(hdx);
+        const float sc0 = dw0 * dx0;
+        const float sc1 = dw0 * dx1;
+
+        if constexpr (BM == 16) {
+            const uint8_t* const blk1 = u.st.sw[slot][g + 8] + kw * kBlockWBytes;
+            const float dw1 = v1 ? q8_v2_smem_fp16(blk1) : 0.0f;
+            const float sc2 = dw1 * dx0;
+            const float sc3 = dw1 * dx1;
+
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, tig))
+                                       : 0u;
+                const uint32_t a1 = v1 ? (odd_kw ? q8_v2_ld32_odd(blk1, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk1, tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + tig * 4]);
+                int32_t d[4];
+                q8_v2_mma_m16n8k16_z(d, tig < 2 ? a0 : 0u, tig < 2 ? a1 : 0u, b0);
+                tmp_w[0][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[0][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[0][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[0][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+
+                q8_v2_mma_m16n8k16_z(d, tig >= 2 ? a0 : 0u, tig >= 2 ? a1 : 0u, b0);
+                tmp_w[1][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[1][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[1][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[1][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+            }
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, 4 + tig))
+                                       : 0u;
+                const uint32_t a1 = v1 ? (odd_kw ? q8_v2_ld32_odd(blk1, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk1, 4 + tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + 16 + tig * 4]);
+                int32_t d[4];
+                q8_v2_mma_m16n8k16_z(d, tig < 2 ? a0 : 0u, tig < 2 ? a1 : 0u, b0);
+                tmp_w[2][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[2][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[2][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[2][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+
+                q8_v2_mma_m16n8k16_z(d, tig >= 2 ? a0 : 0u, tig >= 2 ? a1 : 0u, b0);
+                tmp_w[3][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[3][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+                tmp_w[3][2] += sc2 * i2f_small(d[2] + kI2fMagic);
+                tmp_w[3][3] += sc3 * i2f_small(d[3] + kI2fMagic);
+            }
+        } else {
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 2 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + tig * 4]);
+                int32_t d[2];
+                q8_v2_mma_m8n8k16_z(d, tig < 2 ? a0 : 0u, b0);
+                tmp_w[0][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[0][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+
+                q8_v2_mma_m8n8k16_z(d, tig >= 2 ? a0 : 0u, b0);
+                tmp_w[1][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[1][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+            }
+            {
+                const uint32_t a0 = v0 ? (odd_kw ? q8_v2_ld32_odd(blk0, 18 + tig * 4)
+                                                 : q8_v2_ld32_even(blk0, 4 + tig))
+                                       : 0u;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+                    &u.st.sxq[slot][tg][kw * 32 + 16 + tig * 4]);
+                int32_t d[2];
+                q8_v2_mma_m8n8k16_z(d, tig < 2 ? a0 : 0u, b0);
+                tmp_w[2][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[2][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+
+                q8_v2_mma_m8n8k16_z(d, tig >= 2 ? a0 : 0u, b0);
+                tmp_w[3][0] += sc0 * i2f_small(d[0] + kI2fMagic);
+                tmp_w[3][1] += sc1 * i2f_small(d[1] + kI2fMagic);
+            }
+        }
+        slot = (slot == 2) ? 0 : (slot + 1);
+    }
+
+    __syncthreads();
+
+    // Bank-conflict-free XOR-swizzled scatter into u.epi[BN][BM][32].
+    // For all 4 outputs of lane = (g<<2)|tig, key(ecol, erow) == ((erow&7)<<2)|((ecol&7)>>1) == lane.
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int swz = (kw * 4 + t) ^ lane;
+        u.epi[t0][g][swz] = tmp_w[t][0];
+        u.epi[t1][g][swz] = tmp_w[t][1];
+        if constexpr (BM == 16) {
+            u.epi[t0][g + 8][swz] = tmp_w[t][2];
+            u.epi[t1][g + 8][swz] = tmp_w[t][3];
+        }
+    }
+    __syncthreads();
+
+    // Coalesced 128B global stores (1 warp = 32 lanes per (ecol, erow)).
+    for (int idx = warp; idx < BN * BM; idx += kWarps) {
+        const int erow = idx & (BM - 1);
+        const int ecol = idx >> ((BM == 16) ? 4 : 3);
+        const int local_row = m0 + erow;
+        if (ecol < T && local_row < n_out) {
+            const int g_row = row_off + local_row;
+            const int key = ((erow & 7) << 2) | ((ecol & 7) >> 1);
+            const float val = u.epi[ecol][erow][lane ^ key];
+            part[((size_t(ecol) * size_t(total_out) + size_t(g_row)) * 4u + size_t(w_slice)) * 32u + size_t(lane)] = val;
+        }
+    }
+#else
+    (void) w0; (void) n0; (void) b0;
+    (void) w1; (void) n1; (void) b1;
+    (void) w2; (void) n2;
+    (void) xq_; (void) part_; (void) n_in; (void) T;
+#endif
+}
+
+// Exact 0-ULP 4-slice Split-K Stage 2 fold: per-lane (((w0+w1)+w2)+w3) then exact 32-lane warp_sum.
+// Grid: dim3((total_out + 7) / 8, T), Block: 256 (8 warps, 0 division, 0 SMEM, STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(256, 4)
+q8_0_tc_exact_v2_splitk_s2_kernel(const float* part_,
+                                  float* y0_, int n0,
+                                  float* y1_, int n1,
+                                  float* y2_, int n2,
+                                  int total_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    pdl_wait();
+    pdl_trigger();
+    const float* STRATA_PDL_RESTRICT part = part_;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int g_row = int(blockIdx.x) * 8 + warp;
+    const int col = int(blockIdx.y);
+    if (g_row >= total_out) return;
+
+    const size_t base = (size_t(col) * size_t(total_out) + size_t(g_row)) * 128u + size_t(lane);
+    const float v0 = part[base + 0u];
+    const float v1 = part[base + 32u];
+    const float v2 = part[base + 64u];
+    const float v3 = part[base + 96u];
+    float s = ((v0 + v1) + v2) + v3;
+    s = warp_sum(s);
+    if (lane == 0) {
+        if (g_row >= n0 + n1) {
+            float* STRATA_PDL_RESTRICT y2 = y2_;
+            y2[size_t(col) * size_t(n2) + size_t(g_row - (n0 + n1))] = s;
+        } else if (g_row >= n0) {
+            float* STRATA_PDL_RESTRICT y1 = y1_;
+            y1[size_t(col) * size_t(n1) + size_t(g_row - n0)] = s;
+        } else {
+            float* STRATA_PDL_RESTRICT y0 = y0_;
+            y0[size_t(col) * size_t(n0) + size_t(g_row)] = s;
+        }
+    }
+#else
+    (void) part_; (void) y0_; (void) n0; (void) y1_; (void) n1; (void) y2_; (void) n2; (void) total_out;
+#endif
+}
+
+// Per-device CUDA-Graph-safe scratch allocator for exact 4-slice Split-K (allocated outside capture).
+static float* q8_v2_splitk_scratch(int dev, size_t need_bytes, cudaStream_t stream) {
+    if (dev < 0 || dev >= 64 || need_bytes == 0u) return nullptr;
+    struct DevBuf {
+        std::atomic<float*> ptr{nullptr};
+        std::atomic<size_t> cap{0};
+    };
+    static DevBuf bufs[64];
+    size_t cur_cap = bufs[dev].cap.load(std::memory_order_acquire);
+    if (cur_cap >= need_bytes) {
+        return bufs[dev].ptr.load(std::memory_order_relaxed);
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    cur_cap = bufs[dev].cap.load(std::memory_order_acquire);
+    if (cur_cap >= need_bytes) {
+        return bufs[dev].ptr.load(std::memory_order_relaxed);
+    }
+    // Allocate upfront to max cap for the configured ring3 mode so we never reallocate during capture.
+    const int r3 = q8_tc_exact_v2_ring3_mode();
+    const size_t max_rows = (r3 == 3) ? 2048u : 1024u;
+    const size_t max_cols = size_t(MAX_NCOLS < 16 ? MAX_NCOLS : 16);
+    const size_t alloc_bytes = std::max(need_bytes, max_rows * max_cols * 128u * sizeof(float));
+    float* p = nullptr;
+    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    bufs[dev].ptr.store(p, std::memory_order_relaxed);
+    bufs[dev].cap.store(alloc_bytes, std::memory_order_release);
+    return p;
+}
 
 // Plain y0/y1/y2/xq_ pointer parameters for PDL (pdl.hpp: STRATA_PDL_RESTRICT bound after pdl_wait()).
 template<int BM, int TW, int ExactK = 0>
@@ -541,9 +1270,17 @@ static bool q8_tc_exact_v2_arch_ok(int& dev_out, cudaStream_t stream) {
         if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
             (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_kernel<16, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_ring3_kernel<16, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_ring3_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_splitk_s1_kernel<16, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_splitk_s1_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 #if STRATA_VERIFY_MAX_T > 8
             (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_kernel<16, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_kernel<8, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_ring3_kernel<16, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_ring3_kernel<8, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_splitk_s1_kernel<16, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_exact_v2_splitk_s1_kernel<8, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 #endif
             (void) cudaGetLastError();
             carveout[dev].store(1, std::memory_order_release);
@@ -633,6 +1370,85 @@ static bool q8_tc_exact_v2_launch_impl(
     const auto* px = static_cast<const Q81Block*>(x_q8_1);
     const dim3 grid(static_cast<unsigned>(total_blocks));
 
+    const int r3 = q8_tc_exact_v2_ring3_mode();
+    if (r3 > 0) {
+        const int chunks = n_in / q8_tc_exact_v2::kSubChunkElems;
+        const bool want_splitk =
+            ((r3 == 1 || r3 == 3) && total_out <= 1024 && chunks >= 8) ||
+            (r3 == 3 && total_out <= 2048 && chunks >= 16);
+        if (want_splitk) {
+            const size_t need_bytes = size_t(total_out) * size_t(ncols) * 128u * sizeof(float);
+            float* part = q8_v2_splitk_scratch(dev, need_bytes, s);
+            if (part != nullptr) {
+                const dim3 grid_sk(static_cast<unsigned>(total_blocks), 4u);
+                const dim3 grid_s2(static_cast<unsigned>((total_out + 7) / 8), static_cast<unsigned>(ncols));
+                if (ncols <= q8_tc_exact_v2::kMaxColsT8) {
+                    if (bm8) {
+                        const dim3 block(q8_tc_exact_v2::Layout<8, 1>::kThreads);
+                        launch_pdl(q8_0_tc_exact_v2_splitk_s1_kernel<8, 1>, grid_sk, block, 0, s,
+                                   pw0, n0, b0, pw1, n1, b1, pw2, n2, px, part, n_in, ncols);
+                    } else {
+                        const dim3 block(q8_tc_exact_v2::Layout<16, 1>::kThreads);
+                        launch_pdl(q8_0_tc_exact_v2_splitk_s1_kernel<16, 1>, grid_sk, block, 0, s,
+                                   pw0, n0, b0, pw1, n1, b1, pw2, n2, px, part, n_in, ncols);
+                    }
+                    launch_pdl(q8_0_tc_exact_v2_splitk_s2_kernel, grid_s2, dim3(256), 0, s,
+                               part, y0, n0, y1, n1, y2, n2, total_out);
+                    launch_check();
+                    strata::dispatch::note(n1 > 0 ? "q8_tc_exact_v2_ring3_sk4_multi_t8" : "q8_tc_exact_v2_ring3_sk4_t8");
+                    return true;
+                }
+#if STRATA_VERIFY_MAX_T > 8
+                if (bm8) {
+                    const dim3 block(q8_tc_exact_v2::Layout<8, 2>::kThreads);
+                    launch_pdl(q8_0_tc_exact_v2_splitk_s1_kernel<8, 2>, grid_sk, block, 0, s,
+                               pw0, n0, b0, pw1, n1, b1, pw2, n2, px, part, n_in, ncols);
+                } else {
+                    const dim3 block(q8_tc_exact_v2::Layout<16, 2>::kThreads);
+                    launch_pdl(q8_0_tc_exact_v2_splitk_s1_kernel<16, 2>, grid_sk, block, 0, s,
+                               pw0, n0, b0, pw1, n1, b1, pw2, n2, px, part, n_in, ncols);
+                }
+                launch_pdl(q8_0_tc_exact_v2_splitk_s2_kernel, grid_s2, dim3(256), 0, s,
+                           part, y0, n0, y1, n1, y2, n2, total_out);
+                launch_check();
+                strata::dispatch::note(n1 > 0 ? "q8_tc_exact_v2_ring3_sk4_multi_t16" : "q8_tc_exact_v2_ring3_sk4_t16");
+                return true;
+#endif
+            }
+        }
+
+        if (ncols <= q8_tc_exact_v2::kMaxColsT8) {
+            if (bm8) {
+                const dim3 block(q8_tc_exact_v2::Layout<8, 1>::kThreads);
+                launch_pdl(q8_0_tc_exact_v2_ring3_kernel<8, 1>, grid, block, 0, s,
+                           pw0, y0, n0, b0, pw1, y1, n1, b1, pw2, y2, n2, px, n_in, ncols);
+            } else {
+                const dim3 block(q8_tc_exact_v2::Layout<16, 1>::kThreads);
+                launch_pdl(q8_0_tc_exact_v2_ring3_kernel<16, 1>, grid, block, 0, s,
+                           pw0, y0, n0, b0, pw1, y1, n1, b1, pw2, y2, n2, px, n_in, ncols);
+            }
+            launch_check();
+            strata::dispatch::note(n1 > 0 ? "q8_tc_exact_v2_ring3_multi_t8" : "q8_tc_exact_v2_ring3_t8");
+            return true;
+        }
+#if STRATA_VERIFY_MAX_T > 8
+        if (bm8) {
+            const dim3 block(q8_tc_exact_v2::Layout<8, 2>::kThreads);
+            launch_pdl(q8_0_tc_exact_v2_ring3_kernel<8, 2>, grid, block, 0, s,
+                       pw0, y0, n0, b0, pw1, y1, n1, b1, pw2, y2, n2, px, n_in, ncols);
+        } else {
+            const dim3 block(q8_tc_exact_v2::Layout<16, 2>::kThreads);
+            launch_pdl(q8_0_tc_exact_v2_ring3_kernel<16, 2>, grid, block, 0, s,
+                       pw0, y0, n0, b0, pw1, y1, n1, b1, pw2, y2, n2, px, n_in, ncols);
+        }
+        launch_check();
+        strata::dispatch::note(n1 > 0 ? "q8_tc_exact_v2_ring3_multi_t16" : "q8_tc_exact_v2_ring3_t16");
+        return true;
+#else
+        return false;
+#endif
+    }
+
     if (ncols <= q8_tc_exact_v2::kMaxColsT8) {
         if (bm8) {
             const dim3 block(q8_tc_exact_v2::Layout<8, 1>::kThreads);
@@ -672,7 +1488,14 @@ static bool q8_tc_exact_v2_launch_impl(
 static void q8_tc_exact_v2_prepare_impl(void* stream) {
     if (stream == nullptr) return;
     int dev = -1;
-    (void) q8_tc_exact_v2_arch_ok(dev, static_cast<cudaStream_t>(stream));
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (!q8_tc_exact_v2_arch_ok(dev, s)) return;
+    const int r3 = q8_tc_exact_v2_ring3_mode();
+    if (r3 == 1 || r3 == 3) {
+        const size_t max_rows = (r3 == 3) ? 2048u : 1024u;
+        const size_t max_cols = size_t(MAX_NCOLS < 16 ? MAX_NCOLS : 16);
+        (void) q8_v2_splitk_scratch(dev, max_rows * max_cols * 128u * sizeof(float), s);
+    }
 }
 
 static bool q8_tc_exact_v2_launch(const void* weights, const void* x_q8_1, float* y,
@@ -682,6 +1505,8 @@ static bool q8_tc_exact_v2_launch(const void* weights, const void* x_q8_1, float
 }
 
 #else
+
+[[maybe_unused]] static int q8_tc_exact_v2_ring3_mode() { return 0; }
 
 [[maybe_unused]] static int q8_tc_exact_v2_mode() { return 0; }
 
