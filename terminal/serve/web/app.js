@@ -1324,22 +1324,28 @@ function codeBlock(lang, code, complete) {
 // Swap each code block for one line, "\0n\0", before the lists are read, so that they cannot cut its code. Models also put the
 // fence after a list marker ("- ```", "1. Install: ```", "1. Install ```bash") and the code left of its fence.
 function takeCode(lines, boxes) {
-  const out = [], items = [];  // items: the indentation of the list items around a line
+  const column = line => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+  const out = [], items = [], texts = [];  // items: the indentation of the list items around a line; texts: the column their text starts in
   const marker = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
   const open = /^([ \t]*)(?:((?:[-*+]|\d{1,9}[.)])[ \t]+)(?![ \t])((?:[^`]|`[^`]+`)*(?:[:：][*_]*[ \t]*|[ \t](?=`{3,}\w))|))?(`{3,}(?!.*`)|~{3,})(.*)$/;
   for (let i = 0; i < lines.length; i++) {
     const offset = lines[i].search(/\S/), m = lines[i].match(open);
     while (offset >= 0 && offset <= items.at(-1)) items.pop();
-    if (marker.test(lines[i])) items.push(offset);
+    if (marker.test(lines[i])) {
+      texts[items.length] = column(lines[i].replace(/[-*+]|\d{1,9}[.)]/, mark => " ".repeat(mark.length)));
+      items.push(offset);
+    }
     if (!m) { out.push(lines[i]); continue; }
     const [, space, mark = "", text, fence, lang] = m, width = (space + mark).length, item = items.at(-1) ?? -1;
+    // How far to the right the closing fence may be: 3 more than the item's text. A fence further right belongs to the code.
+    const right = 3 + (mark ? column(lines[i]) + mark.length : Math.min(column(lines[i]), texts[items.length - 1] ?? Infinity));
     let end = i + 1, least = Infinity, inner = false, closed = false, left;  // left: the code starts left of its list item
     for (; end < lines.length; end++) {
       const at = lines[end].search(/\S/), f = lines[end].match(open);
       if (at < 0) continue;
       const opens = f && (f[2] || f[5].trim());
       // Only the same marker, at least as wide as the opener, can finish a code block.
-      if (f && f[4][0] === fence[0] && f[4].length >= fence.length && at <= (width ? Math.max(width + 3, least) : 3)) {
+      if (f && f[4][0] === fence[0] && f[4].length >= fence.length && column(lines[end]) <= (mark ? Math.max(right, least) : right)) {
         closed = !opens && !(inner && at > width);
         if (closed) break;
         inner = !!opens && (at > width || !!f[2]);  // a block inside this one, as in a README: its closing fence is not ours

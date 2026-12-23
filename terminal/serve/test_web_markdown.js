@@ -48,6 +48,12 @@ const cases = {
     assert.deepEqual(code("```markdown\n" + line + "\n```\nafter"), [line]);
     assert.deepEqual(code("- ```markdown\n  " + text.replace(/\n/g, "\n  ") + "\n  ```"), [text]);
   },
+  a_bare_fence_inside_the_code_does_not_close_it() {
+    const doc = 'def add(a, b):\n\t"""\n\tExample:\n\t```\n\tadd(1, 2)\n\t```\n\t"""\n\treturn a + b';
+    assert.deepEqual(code("```python\n" + doc + "\n```"), [doc.replace(/"/g, "&quot;")], "a tab counts as 4 columns");
+    const readme = "# App\n1. Install:\n   ```\n   npm i\n   ```\n2. Run it";
+    assert.deepEqual(code("1. Create README.md:\n\n    ```markdown\n    " + readme.replace(/\n/g, "\n    ") + "\n    ```\n\n2. **Push** it."), [readme]);
+  },
   fence_on_the_list_line() {
     for (const [first, shown] of [["- ```bash", ""], ["1. ```bash", ""], ["1. Install: ```bash", "Install: "], ["* **Install:** ```", "<strong>Install:</strong> "],
       ["1. 安装：```bash", "安装："], ["1. Install ```bash", "Install "], ["- **Install** ```bash", "<strong>Install</strong> "],
