@@ -1111,7 +1111,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         from strata_control import intel_spec                # own choices (user_args, an extra option below) come after it and win
         intel_spec.apply_for_launch(cfg)
     # #6469: match app/host's --prompt-cache-spread default on Flash-Next/Gyro engines so all entry points agree and CLI/TUI gets spread cache compaction.
-    if not is_native_strata and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
+    # #10827: strata-glimmer / strata-muse do not take --prompt-cache-spread.
+    is_muse = (cfg.get("arch") == "muse-glimmer" or cfg.get("exe") in ("component:strata-glimmer", "component:strata-muse")
+               or exe_low.startswith(("strata-glimmer", "strata-muse")) or s.family in ("muse-glimmer", "glimmer"))
+    if not is_native_strata and not is_muse and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
         if cfg.get("prompt_cache_spread") is False:
             cfg["args"] = [a for a in cfg["args"] if a != "--prompt-cache-spread"]
         elif "--prompt-cache-spread" not in cfg["args"]:

@@ -128,10 +128,10 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_kind_auto_wires_engram_dspark_and_vision_mode(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            m = root / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf"
+            m = root / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf"
             eg = root / "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
-            ds = root / "dspark.gguf"
-            mm = root / "mmproj-Q8_0.gguf"
+            ds = root / "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
+            mm = root / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
             for f in (m, eg, ds, mm):
                 f.write_bytes(b"GGUF")
             cfg = {

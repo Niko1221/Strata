@@ -28,6 +28,7 @@
 #include <mach-o/dyld.h>
 #include <map>
 #include <sstream>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1105,9 +1106,17 @@ struct Engine {
         return true;
     }
 
+    std::vector<id<MTLBuffer>> on_boundary;  // see nb()
     id<MTLBuffer> nb(size_t bytes) {
         if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
         id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        // On M1, MPSMatrixMultiplication writes wrong rows where its result buffer crosses a 2 GiB boundary of the GPU address space.
+        // Take another buffer then, and keep the rejected (never touched) one, so that nothing else is placed on the boundary.
+        const bool m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
+        for (int i = 0; m1 && b && i < 8 && bytes <= (size_t(1) << 30) && ([b gpuAddress] >> 31) != (([b gpuAddress] + bytes - 1) >> 31); ++i) {
+            on_boundary.push_back(b);
+            b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
         // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
         // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
         if (b && bytes <= (4u << 20)) memset([b contents], 0, bytes);
@@ -1176,6 +1185,16 @@ struct Engine {
         if (!f) { fprintf(stderr, "missing kernel %s\n", name); exit(2); }
         NSError* ne = nil;
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&ne];
+        // These kernels are dispatched with 1024 threads per threadgroup, but on M1 (Apple7) they compile to a lower limit (512 to 896),
+        // and dispatching above it gives undefined results. Ask the compiler for a 1024-thread build when the default one is smaller.
+        static const std::set<std::string> tg1024 = {"nc_gdp_step", "nc_expert_s1", "nc_gemv_act_rot_1", "nc_gemv_act_rot_2",
+                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8"};
+        if (p && [p maxTotalThreadsPerThreadgroup] < 1024 && tg1024.count(name)) {
+            MTLComputePipelineDescriptor* pd = [[MTLComputePipelineDescriptor alloc] init];
+            pd.computeFunction = f;
+            pd.maxTotalThreadsPerThreadgroup = 1024;
+            p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&ne];
+        }
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
         pso_ptr.emplace(name, p);

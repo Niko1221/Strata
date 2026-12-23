@@ -7,6 +7,8 @@
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
 #include "hip/glimmer_hip_compat.hpp"
 #else
+#include "glimmer_tiles70.hpp"
+#include "glimmer_v70.hpp"
 #include <cuda_runtime.h>
 #endif
 #include <algorithm>
@@ -83,6 +85,10 @@ struct GpuMatrix {
     void*  d_repack = nullptr;      // Optional evictable GPU shadow tile (RepackR4Block) for lossless IQ* acceleration
     size_t repack_bytes = 0;
     int    repack_mode = -1;        // -1 = none, 0..5 = r4::RepackR4Mode
+    bool   packed = false;          // Volta (sm_70) 16-row tiles: Q4_K (glimmer_v70) or low-bit (glimmer_tiles70)
+    int    tiles_kind = 0;          // tiles70::Kind (0 = kNone -> Q4_K when packed == true)
+    int    sm86_tiled_kind = 0;     // tiled86::TiledKind (0=none, 1=Q4_K 144B, 2=Q6_K 210B lossless MMA tiles)
+    bool packed_q4k() const noexcept { return packed && tiles_kind == 0; }
 };
 
 struct GpuVec {
@@ -140,6 +146,8 @@ struct HostEmbedding {
 struct GlimmerLoadOptions {
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
+    bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
+    bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
     // Optional load-time direct GPU repack callback (e.g. IQ* -> RP_Q* via a single staging buffer,
     // avoiding hundreds of post-load hipMalloc+hipFree cycles and WDDM suballocator heap retention).
     using DirectRepackFn = std::function<bool(int dev, const std::string& name, int src_qt,
@@ -306,7 +314,9 @@ public:
     }
 
     GpuMatrix load_mat(const GgufReader& gm, const std::string& name, int dev,
-                       int expected_in = 0, int expected_out = 0) {
+                       int expected_in = 0, int expected_out = 0,
+                       bool allow_volta_pack = true, size_t max_pack_elems = 0,
+                       bool pack_q4k_on = true, bool tiles70_on = true) {
         std::vector<uint8_t> raw;
         const GgufTensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
@@ -325,10 +335,42 @@ public:
         m.qtype = qt;
         m.n_in = n_in;
         m.n_out = n_out;
-        m.bytes = raw.size();
         m.device = dev;
         m.owns_mem = true;
         if (qt == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GLIMMER_HIP)
+        const bool within_pack_cap =
+            allow_volta_pack &&
+            (max_pack_elems == 0 ||
+             static_cast<size_t>(n_in) * static_cast<size_t>(n_out) <= max_pack_elems);
+        if (within_pack_cap) {
+            if (v70::pack_supported(dev, qt, n_in, n_out, pack_q4k_on)) {
+                std::vector<uint8_t> tiles(raw.size());
+                if (v70::pack_q4k(raw.data(), tiles.data(), n_in, n_out)) {
+                    m.packed = true;
+                    m.tiles_kind = 0;
+                    m.bytes = tiles.size();
+                    m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                    return m;
+                }
+            } else if (const auto kind = tiles70::kind_of(dev, qt, n_in, n_out, tiles70_on);
+                       kind != tiles70::kNone) {
+                std::vector<uint8_t> tiles(tiles70::packed_bytes(kind, n_in, n_out));
+                if (tiles70::pack(kind, qt, raw.data(), tiles.data(), n_in, n_out)) {
+                    m.packed = true;
+                    m.tiles_kind = static_cast<int>(kind);
+                    m.bytes = tiles.size();
+                    m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                    return m;
+                }
+            }
+        }
+#else
+        (void)allow_volta_pack;
+        (void)max_pack_elems;
+        (void)pack_q4k_on;
+        (void)tiles70_on;
+#endif
         if (active_direct_repack_ && qt != 40) {
             void* rep_ptr = nullptr;
             int rep_qt = 0;
@@ -345,6 +387,7 @@ public:
                 return m;
             }
         }
+        m.bytes = raw.size();
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
     }
@@ -768,6 +811,7 @@ public:
         layers.resize(static_cast<size_t>(cfg.n_layers));
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
+        const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
         for (int l = 0; l < cfg.n_layers; ++l) {
             const int dev = (l < split_layer) ? 0 : 1;
             auto& lw = layers[l];
@@ -779,29 +823,35 @@ public:
             lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", dev);
             lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", dev);
             lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", dev);
-            lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim);
+            lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
+                                         opts.pack_q4k_sm70, opts.tiles70_sm70);
             load_kv_stacked_or_split(gm, p + "attn_k.weight", p + "attn_v.weight",
                                      dev, cfg.n_embd, kv_dim, lw.wk, lw.wv, lw.wkv);
-            lw.wgate          = load_mat(gm, p + "attn_gate.weight", dev, cfg.n_embd, q_dim);
-            lw.wo             = load_mat(gm, p + "attn_output.weight", dev, q_dim, cfg.n_embd);
+            lw.wgate          = load_mat(gm, p + "attn_gate.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
+                                         opts.pack_q4k_sm70, opts.tiles70_sm70);
+            lw.wo             = load_mat(gm, p + "attn_output.weight", dev, q_dim, cfg.n_embd, true, max_pack_elems,
+                                         opts.pack_q4k_sm70, opts.tiles70_sm70);
             const int cpu_grp = (l < 52) ? opts.cpu_ffn_groups[l] : 0;
             load_ffn_sliced(gm, l, dev, cfg.n_embd, cfg.n_ff, cpu_grp, lw);
         }
 
         output_norm = load_vec(gm, "output_norm.weight", tail_dev);
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
-        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size);
+        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
+                                 opts.pack_q4k_sm70, opts.tiles70_sm70);
         active_direct_repack_ = nullptr;
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
             if (chosen_draft_dev != tail_dev) {
-                output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size);
+                output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size,
+                                               true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
             } else {
                 output_weight_draft = output_weight;
                 output_weight_draft.owns_mem = false;
             }
-            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector);
+            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, max_pack_elems,
+                       opts.pack_q4k_sm70, opts.tiles70_sm70);
         }
     }
 
@@ -839,7 +889,8 @@ public:
         return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
-    void load_draft(const std::string& path, int dev, bool host_selector = false) {
+    void load_draft(const std::string& path, int dev, bool host_selector = false,
+                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true) {
         auto dm = GgufReader::open(path);
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
@@ -873,10 +924,13 @@ public:
         draft_device = dev;
         selector_on_host = host_selector;
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
-        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
+        // Exclude df_fc from Volta packing: shape [5*H, H] can exceed scratch and tap paths expect raw layout.
+        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd,
+                                  /*allow_volta_pack=*/false, max_pack_elems, pack_q4k_on, tiles70_on);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
-        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
+        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank,
+                                  true, max_pack_elems, pack_q4k_on, tiles70_on);
         df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev,
                                             df_cfg.selector_rank, cfg.vocab_size,
                                             host_selector, &h_sel_pred, &h_sel_pred_bytes);
@@ -894,17 +948,26 @@ public:
             dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev);
             dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev);
             dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev);
-            dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim);
-            dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd);
-            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
+            dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
-            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
-            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
         }
     }
 
