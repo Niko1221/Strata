@@ -149,22 +149,42 @@ public:
     void ingest_embeddings(const float* emb_f32, int T, int pos0,
                            const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
+    // Read one immutable byte snapshot of an image, resolve its content+vision-config hash and token
+    // count without touching KV state, and return an owned canonical BF16 embedding snapshot in out_bf16
+    // (on both cache hit and cache miss) so ingestion never re-reads disk or diverges from planned identity.
+    // If `should_cancel` returns true while encoding, returns false with err="cancelled" and caches nothing.
+    bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                       std::vector<uint16_t>* out_bf16, std::string& err,
+                       const std::function<bool()>& should_cancel = nullptr);
+
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
                                  const std::function<bool(int done, int total)>& on_chunk = nullptr,
                                  const std::function<bool()>& should_cancel = nullptr);
 
+    // Compute the safe reusable prefix length against the currently cached solo KV sequence
+    // (including SWA and DFlash-2 ring bounds). Does not modify KV state.
+    int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                            const std::function<int(int)>& clamp_fn = nullptr) const;
+
     // Invalidate cached prompt prefix.
     void invalidate_cache();
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
+    // - reuse_prefix=false skips prefix lookup (cold prefill from pos0=0) while still publishing this turn's KV prefix
+    //   for subsequent reuse_prefix=true requests (the content-addressed image embedding cache stays independent).
+    // - When cache_prefix_override is provided alongside pos0_override >= 0 with size == pos0_override + prompt_ids.size(),
+    //   the engine records (*cache_prefix_override + generated[:-1]) as the cached prefix for subsequent turns.
+    // - Explicit pos0_override >= 0 without cache_prefix_override terminates the solo continuation chain (clearing
+    //   cached_prompt and kv_valid_end on completion).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
                                   int pos0_override = -1,
                                   const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
-                                  const std::vector<int32_t>* penalty_prompt_override = nullptr);
+                                  const std::vector<int32_t>* penalty_prompt_override = nullptr,
+                                  const std::vector<int32_t>* cache_prefix_override = nullptr);
 
     // Golden-36 teacher-forcing evaluator matching engine/tests/ling32/golden_compare.py exact binary contract:
     // Feeds prompt_ids, then cont_ids[0..tf_count-1] one decode step at a time, recording top_k sorted token IDs,

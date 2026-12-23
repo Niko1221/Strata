@@ -4044,6 +4044,12 @@ static void test_image_placeholder_policy() {
     CHECK_TRUE(image_placeholder_error(0, 2) != nullptr, "0,2 must fail");
     CHECK_TRUE(image_placeholder_error(1, 2) != nullptr, "1,2 must fail");
     CHECK_TRUE(image_placeholder_error(2, 1) != nullptr, "2,1 must fail");
+    const uint64_t h1 = mix_vision_config_hash(0x214ec08cf4176983ULL, 896, 14, 2, 6656);
+    const std::vector<int32_t> mm_ids = {10, 11, kImageStartTokenId, kPatchTokenId, kImageEndTokenId, 12, 13};
+    const MultimodalPlan plan = build_multimodal_plan(mm_ids, {h1}, {16}, 201088, 0);
+    CHECK_EQ(plan.total_tokens, 22, "multimodal plan expanded length");
+    CHECK_EQ(clamp_multimodal_prefix_reuse(plan, 10), 3, "mid-image clamp rounds to image start");
+    CHECK_EQ(clamp_multimodal_prefix_reuse(plan, 22), 21, "clamp leaves >=1 tail text token");
     std::printf("[PASS] test_image_placeholder_policy\n");
 }
 

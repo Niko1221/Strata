@@ -132,6 +132,11 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
+    // Encode an in-memory PNG/JPEG/BMP byte buffer into [n_tokens, proj_dim] float32 embeddings.
+    // `should_cancel` works as in encode_image_file, `trace` as in encode_image_file_traced.
+    bool encode_image_bytes(const uint8_t* data, size_t size, VisionImageResult& out, std::string& err,
+                            const std::function<bool()>& should_cancel = nullptr, VisionTrace* trace = nullptr) const;
+
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     // Optional `should_cancel` callback is polled periodically; if it returns true, encoding
     // aborts cleanly with err="cancelled" and returns false.
