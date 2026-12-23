@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import types
@@ -150,6 +151,90 @@ class TestGlimmerNonAsciiTokenizerExport(unittest.TestCase):
             self.assertEqual(len(seen_cmd), 1)
             # Temporary hardlink alias was cleaned up
             self.assertFalse(Path(seen_cmd[0][2]).exists())
+
+
+class TestPinnedEngineDeclares11270(unittest.TestCase):
+    """#11270: engine_declares() and qwen4_kind read features from the pinned/selected engine, not have[-1]."""
+
+    def _make_pkg(self, comps: Path, folder: str, version: str, features: list[str]) -> Path:
+        import hashlib
+        from strata_control import shape_engine
+        pkg_dir = shape_engine.root("q4_lite", comps) / "engine" / folder
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        exe_name = shape_engine.exe_name("q4_lite")
+        exe_path = pkg_dir / exe_name
+        data = b"stub"
+        exe_path.write_bytes(data)
+        manifest = {
+            "schema_version": 2,
+            "id": shape_engine.component_id("q4_lite"),
+            "shape": "q4_lite",
+            "version": version,
+            "platform": "windows-x86_64" if os.name == "nt" else "linux-x86_64",
+            "backend": "cuda",
+            "variant": "cuda13",
+            "entrypoint": exe_name,
+            "build_id": f"q4_lite-{version}",
+            "archs": ["sm_86"],
+            "files": [{"path": exe_name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}],
+            "features": features,
+        }
+        (pkg_dir / "engine-component.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return exe_path
+
+    def test_pinned_and_exe_manifest_beat_newest_installed(self):
+        from strata_control import engine_component as ec, qwen4_family as F, shape_engine
+        from serve import qwen4_kind
+
+        with tempfile.TemporaryDirectory() as td:
+            comps = Path(td)
+            exe_79 = self._make_pkg(comps, "0.1.79-cuda", "0.1.79", ["strata_on_main"])
+            exe_89 = self._make_pkg(comps, "0.1.89-cuda", "0.1.89", ["strata_on_main", "strata_spec_long_ctx"])
+            shape_root = shape_engine.root("q4_lite", comps)
+            state_path = shape_root / ec.UPDATE_STATE
+
+            # Without pin: newest (0.1.89) wins -> strata_spec_long_ctx is True.
+            self.assertTrue(F.engine_declares("strata_spec_long_ctx", comps))
+            self.assertEqual(F.main_spec_deep_backend("cuda", comps), "cuda")
+
+            # Pin 0.1.79 while 0.1.89 stays installed: must read 0.1.79 manifest -> False!
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({"engine": {"pinned": "0.1.79-cuda"}}), encoding="utf-8")
+            self.assertFalse(F.engine_declares("strata_spec_long_ctx", comps))
+            self.assertIsNone(F.main_spec_deep_backend("cuda", comps))
+
+            # Explicit exe pointing at 0.1.79 (even unpinned): must read 0.1.79 -> False.
+            state_path.unlink()
+            self.assertFalse(F.engine_declares("strata_spec_long_ctx", comps, exe=str(exe_79)))
+            self.assertIsNone(F.main_spec_deep_backend("cuda", comps, exe=str(exe_79)))
+            self.assertTrue(F.engine_declares("strata_spec_long_ctx", comps, exe=str(exe_89)))
+            self.assertEqual(F.main_spec_deep_backend("cuda", comps, exe=str(exe_89)), "cuda")
+
+            # qwen4_kind.extra_args passes resolved exe so 0.1.79 gets --spec 2 (no --spec-long-ctx) and 0.1.89 gets --spec-long-ctx.
+            mtp = comps / "mtp" / "rt"
+            mtp.mkdir(parents=True)
+            pack_dir = comps / "pack"
+            pack_dir.mkdir()
+            cfg = {
+                "arch": F.ARCH,
+                "backend": "cuda",
+                "model_name": "qwen4-35b-a3b-compact",
+                "exe": "component:strata-q4-lite",
+                "qwen4_build": "Compact",
+                "qwen4_source": "strata",
+                F.MTP_CONFIG_KEY: str(mtp),
+                F.MTP_MODE_KEY: "on",
+                "args": ["--pack", str(pack_dir)],
+            }
+            with mock.patch.object(qwen4_kind, "probe", return_value=None), \
+                    mock.patch.object(F, "is_main_converted_config", return_value=True), \
+                    mock.patch.object(F, "mtp_files_missing", return_value=None):
+                args_79 = qwen4_kind.extra_args(cfg, list(cfg["args"]), exe=str(exe_79), announce=False)
+                args_89 = qwen4_kind.extra_args(cfg, list(cfg["args"]), exe=str(exe_89), announce=False)
+            self.assertNotIn("--spec-long-ctx", args_79)
+            self.assertEqual(args_79[args_79.index("--spec") + 1], "2")
+            self.assertIn("--spec-long-ctx", args_89)
+            self.assertEqual(args_89[args_89.index("--spec") + 1], "3")
 
 
 if __name__ == "__main__":
