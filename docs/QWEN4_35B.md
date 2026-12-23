@@ -51,6 +51,13 @@ order.  A quantized row is self-contained, so the parts are byte-exact slices of
 bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
 original shard 2 and is read with `--ple-gguf`.
 
+A third-party Qwen4-35B-A3B GGUF can give one layer's routed `ffn_gate_exps` and `ffn_up_exps` different
+quantization types (the published QUASAR-QAT GGUFs do on a few layers).  The engine's expert kernels take ONE
+type for the pair - the fused `[gate | up]` blob has one row size and one kernel - so `tools/iq_pack.py` and the
+engine refuse such a file with `layer N: gate and up differ in type`.  `qwen4_split_gguf.py --align-gate-up`
+requantizes the gate, up and down of such a layer to one type (`--align-target`, Q8_0 by default), with the
+values of the file's own bytes; without the flag every tensor is copied as it is.
+
 ## 3. Run
 
 ```JSON
