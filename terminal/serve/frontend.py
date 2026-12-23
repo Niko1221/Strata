@@ -4477,6 +4477,9 @@ class MuseOutputParser(JsonOutputParser):
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
             elif kind == "literal":
+                if self.state == "content" and self.buf:
+                    out.append(Event("content", self._track(self.buf)))
+                    self.buf = ""
                 out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
             elif kind == "boundary":
                 self._reset_track()                                  # clear markdown fence state at EOM/EOT

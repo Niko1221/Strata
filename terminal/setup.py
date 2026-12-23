@@ -16540,7 +16540,9 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
             sm_major = int(arch_s) // 10 if int(arch_s) >= 50 else int(arch_s)
     except (TypeError, ValueError):
         pass
-    n_gpus = 2 if (isinstance(multi, (list, tuple)) and len(multi) >= 2) else 1
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not is_uma else []
+    glimmer_gpus = multi_cards[:2] if len(multi_cards) >= 2 else []
+    n_gpus = 2 if len(glimmer_gpus) >= 2 else 1
     folder = glimmer_folder(a)
     own = bool(getattr(a, "gguf_dir", None))
     local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
@@ -16640,7 +16642,16 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)
     cfg["sampling"] = dict(glimmer_family.SAMPLING_DEFAULTS)
-    if gpu.get("count", 1) > 1 or a.gpu is not None:
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or (glimmer_gpus if len(glimmer_gpus) >= 2 else [gpu])
+        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif len(glimmer_gpus) >= 2:
+        cfg["gpu"] = [int(c["index"]) for c in glimmer_gpus]
+        cfg["gpu_order"] = "as_given"
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
     if a.host:

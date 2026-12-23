@@ -334,7 +334,7 @@ def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None
 
 
 def encode_path(path: str) -> str:
-    return str(path)
+    return str(path).replace("%", "%25").replace(" ", "%20")
 
 
 def write_images(sources, load, normalize, cancel=None) -> list[str]:
