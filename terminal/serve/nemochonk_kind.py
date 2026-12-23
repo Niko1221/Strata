@@ -464,6 +464,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    out = [a for a in out if a != "--prompt-cache-spread"]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

@@ -138,6 +138,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             if vdev == "gpu" and "--vision-resident" not in args:
                 args += ["--vision-resident"]
 
+    # #11095 / #11110: strata-dsv41 rejects --prompt-cache-spread as an unknown option; strip it from saved configs too.
+    args = [a for a in args if a != "--prompt-cache-spread"]
+
     return args
 
 

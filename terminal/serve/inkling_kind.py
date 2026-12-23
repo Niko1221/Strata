@@ -325,6 +325,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = fit_vision_reader(args, cfg, info, announce)
     args = slot_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 
