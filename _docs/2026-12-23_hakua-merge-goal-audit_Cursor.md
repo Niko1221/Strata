@@ -10,7 +10,7 @@ Snapshot after `85f5c810e` on `zapabob/Strata` `main`. Evidence-based; not a com
 | GUI advanced panel official + Hakua extras | `app/host/server/catalog.mjs` Advanced group (`adv.*`) | **Present** (full UX parity vs upstream not re-diffed this session) |
 | Qwen4/DSV41 splitters + ngram | `tools/hakua/dsv41_split_gguf.py`, `tools/ds4_to_qwen4_engram/`, `pack_gguf` `--engram-extra` @ `be185ec9e` | **Pack + splitter in tree; judge bridge separate** |
 | README rewrite | `a40f3c3a5` EN/JA fork table + DSV41 quick start + HTML fix; locale installer names `0.13.6a` | **Partial; full narrative pass still open** |
-| Build + overwrite install | Stage `C:\Strata\Apps\Strata-app-0.13.1-stage97`; Control synced @ `be185ec` | **Control synced; Host still 0.13.6a build on stage** |
+| Build + overwrite install | Stage97: `npm run build` + robocopy `host/dist`+`server` @ `1d67d6cac`; Control @ `85f5c8` | **Stage host `package.json` 0.13.6a; installer/nsis rebuild not run** |
 | commit+push main | `origin/main` @ `d97879423` | **Done** |
 | tag + GitHub release for latest fixes | Tag `v0.13.6b`; published release https://github.com/zapabob/Strata/releases/tag/v0.13.6b | **Done for Control-focused 0.13.6b** |
 
