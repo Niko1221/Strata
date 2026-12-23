@@ -109,6 +109,14 @@ if(APPLE)
   set(_glimmer_metal_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
   file(MAKE_DIRECTORY "${_glimmer_metal_gen_dir}")
 
+  # The offline Metal compile must target the same minimum macOS as the C++ build. Without
+  # -mmacosx-version-min it follows the build Mac's SDK (macosx27.3.0 / AIR v29 on Xcode 27),
+  # and macOS 26 rejects the loaded metallib even though the Mach-O minos is 15.0.
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0")
+  endif()
+  set(_glimmer_metal_min_flag "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+
   set(_glimmer_metal_quant_air "${_glimmer_metal_gen_dir}/glimmer_quant.air")
   set(_glimmer_metal_ops_air   "${_glimmer_metal_gen_dir}/glimmer_ops.air")
   set(_glimmer_metallib        "${_glimmer_metal_gen_dir}/glimmer_kernels.metallib")
@@ -116,7 +124,7 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 ${_glimmer_metal_min_flag}
             -I "${_glimmer_engine_root}/include"
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
             -o "${_glimmer_metal_quant_air}"
@@ -129,7 +137,7 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 ${_glimmer_metal_min_flag}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
             -o "${_glimmer_metal_ops_air}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
