@@ -1,11 +1,13 @@
 # Install Hakua / Strata on Windows
 
-## Current test candidate (0.13.6a Host / Control v0.13.6b)
+## Current release (Hakua 0.13.7 / upstream v0.2.40)
 
-- **Releases:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (prepare / DSV41 Engram pack / Hakua memory) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) (Playwright gate).
-- **Unsigned installer name:** `Strata-0.13.6a-windows-x64-setup.exe` (not published until rebuilt; see [README](../README.md)).
-- **Developer stage on this PC:** `C:\Strata\Apps\Strata-app-0.13.1-stage97` — sync `control/` and `host/dist` from a `zapabob/Strata` checkout (`_docs/2026-12-24_stage-*.md`).
+- **Release:** [v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7) (unsigned manual Windows build; see [release notes](../_docs/RELEASE_NOTES_v0.13.7.md)).
+- **Installer name reserved for this release:** `Strata-0.13.7-windows-x64-setup.exe` (unsigned; no signed installer is published until an installer is built and verified from this tree).
+- **Built on this PC:** Host, Control and desktop shell (`strata-desktop.exe`) are built from `zapabob/Strata` `main` and overwritten into `C:\Strata\Apps\Strata-app-0.13.1-stage97`. Restart Strata from the desktop shortcut after the overwrite.
+- **What is included:** upstream v0.2.40 catalog list, model picker and Advanced-mode settings, merged without losing Hakua-only features and settings.
 - **Terminal path:** install `strata` from [zapabob/Strata](https://github.com/zapabob/Strata), then `strata launch --plan --family deepseek41 --model IQ2_XXS-1214` before downloading.
+- **Verification:** before running any downloaded build, compare its SHA-256 with the published `SHA256SUMS` using `Get-FileHash -Algorithm SHA256`.
 
 Upstream Strata installers remain on [Niko1221/Strata](https://github.com/Niko1221/Strata/releases); this fork adds Muse-Glimmer, DSV41 split packs, RustXNG, and local Hakua Memory on top of merged Control/Serve through **v0.2.40**.
 

@@ -1,9 +1,9 @@
 {
-  "_about": "Hakua 0.13.6a unsigned Windows x64 test candidate (Playwright GUI regression gate). Published v0.13.6b is Control-only on top of this Host. Upstream and historical records are independent.",
-  "tag": "v0.13.6a",
-  "product_version": "0.13.6a",
-  "control_version": "0.13.6",
-  "engine_version": "0.13.6",
+  "_about": "Hakua 0.13.7 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
+  "tag": "v0.13.7",
+  "product_version": "0.13.7",
+  "control_version": "0.13.7",
+  "engine_version": "0.13.7",
   "planned_families": [
     "ling32"
   ],
@@ -16,11 +16,11 @@
   ],
   "additional_assets_qualified": false,
   "installer_names": [
-    "Strata-0.13.6a-windows-x64-setup.exe"
+    "Strata-0.13.7-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.13.6a-windows-x64-setup.exe",
-    "Strata-0.13.6a-windows-x64-portable.zip",
+    "Strata-0.13.7-windows-x64-setup.exe",
+    "Strata-0.13.7-windows-x64-portable.zip",
     "SHA256SUMS"
   ],
   "upstream": {
@@ -571,10 +571,17 @@
       "assets": [
         "Strata-0.13.0-windows-x64-setup.exe"
       ]
+    },
+    {
+      "tag": "v0.13.6a",
+      "product_version": "0.13.6a",
+      "assets": [
+        "Strata-0.13.6a-windows-x64-setup.exe"
+      ]
     }
   ],
-  "terminal_version": "0.13.6a",
-  "engine_source_version": "0.13.6",
+  "terminal_version": "0.13.7",
+  "engine_source_version": "0.13.7",
   "status": "unreleased",
   "upstream_patch": {
     "tag": "v0.2.40",

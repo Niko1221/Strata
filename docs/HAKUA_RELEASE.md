@@ -1,12 +1,16 @@
-## Hakua 0.13.6 Windows (integration candidate)
+## Hakua 0.13.7 Windows (release)
 
-Current upstream documentation reference (app and Terminal 0.2.40, Control 0.1.92, engines 0.1.92). Hakua product, Control and CUDA engine versions come from `VERSION` (currently **0.13.6**).
+Current upstream documentation reference (app and Terminal 0.2.40, Control 0.1.92, engines 0.1.92). Hakua product, Control and CUDA engine versions come from `VERSION` (currently **0.13.7**).
 
-This line merges upstream v0.2.40 with Hakua-only engine and app features: unified `strata.exe` families (Muse-Glimmer, DSV41, Qwen4, …), Hakua runtime defaults (Pseudo-P2P/SI, batch relay, native QSA indexer), DSV41 tree under `engine/src/dsv41`, RustXNG **1.2.0**, CPU TTS via **speech.cpp 0.20.0** and **Irodori CPU Windows 0.2.0** (WAV to the browser), and eight-language README splitters (`tools/hakua/dsv41_split_gguf.py`, `qwen4_split_fast.py`, n-gram map tools).
+This release merges upstream v0.2.40 (`715c2c3b1`) catalog list, model picker and Advanced-mode feature settings while keeping every Hakua-only feature and setting. DeepSeek-V4.1-Flash-1214 uses the official 5-shard GSQ-RCO builds (`IQ1_S`, `IQ1_M`, `IQ2_XXS`); the shared model picker opens the selected Models row; `adv.rope`, `adv.ropeBase`, `adv.tensorSplit`, `adv.numa`, `adv.grammar` and `adv.logLevel` stay beside Hakua GPU-role, serving-policy, QSA/Engram, steering and local-memory settings.
+
+Release notes and this-PC verification: [`_docs/RELEASE_NOTES_v0.13.7.md`](../_docs/RELEASE_NOTES_v0.13.7.md), [`_docs/2026-12-24_hakua-0137-release_Cursor.md`](../_docs/2026-12-24_hakua-0137-release_Cursor.md). The Windows build is unsigned and manual; installer assets are published only after they are built and verified.
+
+## Hakua 0.13.6 Windows (historical candidate)
+
+Hakua 0.13.6 merged upstream v0.2.40 with Hakua-only engine and app features: unified `strata.exe` families (Muse-Glimmer, DSV41, Qwen4, …), Hakua runtime defaults (Pseudo-P2P/SI, batch relay, native QSA indexer), DSV41 tree under `engine/src/dsv41`, RustXNG **1.2.0**, CPU TTS via **speech.cpp 0.20.0** and **Irodori CPU Windows 0.2.0** (WAV to the browser), and eight-language README splitters (`tools/hakua/dsv41_split_gguf.py`, `qwen4_split_fast.py`, n-gram map tools).
 
 Git history on `main` includes the three-way merge (`66d1d7df9`), post-merge GUI fixes, and engine unify commit `9b2c6a251`. Installer and portable assets are **unsigned** until `docs/data/release.json` marks them qualified.
-
-Publication: tag **v0.13.6**, `verify-release.mjs`, frozen `release.json` draft, then [hakua-tag workflow](../.github/workflows/hakua-tag.yml). See also `_docs/2026-12-23_dsv41-unified-tree-merge_Cursor.md` and `_docs/2026-12-23_native-qsa-indexer-all-engines_Cursor.md`.
 
 ## Hakua 0.13.1 Windows (historical)
 
