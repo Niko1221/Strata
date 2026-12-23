@@ -33,6 +33,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <cstdio>
 #include <filesystem>
@@ -383,6 +384,7 @@ public:
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
     }
+    bool holds(uint64_t serial) const { std::lock_guard<std::mutex> lk(mu_); return index_locked(serial) != SIZE_MAX; }
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
@@ -392,8 +394,9 @@ public:
     /// ones in flight.  What the cap evicts for it counts as free, and is
     /// evicted only after this check passed (the file write checks once more: the disk can fill up in between).
     /// `*kind`: storage (no disk space) or another file error, which a later try may pass; none when the tier refused it.
+    /// `keep`: the serial of an entry that is never evicted for this write (0: none).
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
-             const SessionWriteOptions& options = {}, SessionError* kind = nullptr) {
+             const SessionWriteOptions& options = {}, SessionError* kind = nullptr, uint64_t keep = 0) {
         if (kind) *kind = SessionError::none;
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t beside = index_bytes(image);   // disk this write needs beside its file: its index, the writes in flight
@@ -406,7 +409,7 @@ public:
             std::vector<char> go(entries_.size(), 0);   // chosen first, deleted only once the disk has the room
             uint64_t freed = 0;
             while (budget_.used - freed + budget_.reserved > budget_.cap - need) {
-                const size_t victim = victim_locked(image, go);
+                const size_t victim = victim_locked(image, go, keep);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 go[victim] = 1;
                 freed += entries_[victim].bytes;
@@ -416,7 +419,7 @@ public:
             SessionError why = SessionError::none;
             uint64_t avail = 0;
             while (!session_space_ok(ns_.file_for(next_serial_).string(), want > freed ? want - freed : 0, options, error, &why, &avail)) {
-                const size_t victim = why == SessionError::storage ? victim_locked(image, go) : SIZE_MAX;
+                const size_t victim = why == SessionError::storage ? victim_locked(image, go, keep) : SIZE_MAX;
                 if (victim == SIZE_MAX) {
                     auto mib = [](uint64_t n) { return std::to_string(n >> 20) + " MiB"; };
                     if (why == SessionError::storage)   // (session_space_ok names only what is missing beside the entries that would go)
@@ -470,8 +473,8 @@ public:
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
         while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
-            const size_t victim = lru_locked();
-            if (victim == SIZE_MAX) break;
+            const size_t victim = lru_locked(keep);
+            if (victim == SIZE_MAX || victim + 1 == entries_.size()) break;   // (never the new one)
             drop_locked(victim);
         }
         if (serial_out) *serial_out = serial;
@@ -719,20 +722,20 @@ private:
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
-    size_t lru_locked() const {
+    size_t lru_locked(uint64_t keep = 0) const {
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].peer) continue;
+            if (entries_[i].peer || (keep != 0 && entries_[i].serial == keep)) continue;
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
         return b;
     }
-    /// the own entry the cap evicts next for `image`, beside those chosen (`go`): one it extends (it would go anyway), then the
+    /// the own entry the cap evicts next for `image`, beside those chosen (`go`) and never `keep`: one it extends (it would go anyway), then the
     /// least recently used; SIZE_MAX: none left
-    size_t victim_locked(const SavedConversation& image, const std::vector<char>& go) const {
+    size_t victim_locked(const SavedConversation& image, const std::vector<char>& go, uint64_t keep) const {
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (go[i] || entries_[i].peer) continue;
+            if (go[i] || entries_[i].peer || entries_[i].serial == keep) continue;
             if (superseded_by(entries_[i], image)) return i;
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
@@ -1085,6 +1088,46 @@ private:
     std::vector<Done> done_;
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
+};
+
+/// What the idle and stop writers of a persistent tier did, by conversation state (`key`: the same tokens, pictures and
+/// adapters), so one pass over the parked conversations writes each at most once.  An entry gone from the tier was pushed out
+/// for room (a read leaves it there): writing it again would push out the next one, without end when the tier is smaller than
+/// the parked set.  So it is not written again until the conversation changes.  `rewrite`: except the live conversation, whose
+/// entry the pass itself never pushes out (put's `keep`).  The serve loop's thread only.
+class SpillWriteGuard {
+public:
+    /// `on_tier`: whether the tier still holds a serial
+    explicit SpillWriteGuard(std::function<bool(uint64_t serial)> on_tier) : on_tier_(std::move(on_tier)) {}
+    /// the serial `key` was written under, while the tier still holds it; else 0
+    uint64_t held(uint64_t key, bool rewrite = false) {
+        const auto it = done_.find(key);
+        if (it == done_.end()) return 0;
+        if (on_tier_(it->second)) return it->second;
+        done_.erase(it);
+        if (!rewrite) skip_[key] = kForGood;
+        return 0;
+    }
+    /// true: not to be written now
+    bool skip(uint64_t key, bool rewrite = false) {
+        if (held(key, rewrite) != 0) return true;
+        const auto it = skip_.find(key);
+        return it != skip_.end() && (it->second == kForGood || it->second == period_);
+    }
+    void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
+    /// not written.  No disk space or a file error: tried again in the next period; anything else: not in this state.
+    void refused(uint64_t key, SessionError why) {
+        skip_[key] = why == SessionError::storage || why == SessionError::io ? period_ : kForGood;
+    }
+    void next_period() { ++period_; }   // a new idle period, or the stop
+    void clear() { done_.clear(); skip_.clear(); }
+
+private:
+    static constexpr uint64_t kForGood = UINT64_MAX;
+    std::function<bool(uint64_t)> on_tier_;
+    std::unordered_map<uint64_t, uint64_t> done_;   // key -> its serial on the tier
+    std::unordered_map<uint64_t, uint64_t> skip_;   // key -> the period it was refused in, or kForGood
+    uint64_t period_ = 0;
 };
 
 /// The SSD tier's start (generate.cpp and its test): the cap from `avail` free bytes (spill_start_cap), off under kSpillMinCap.
