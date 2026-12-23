@@ -10,11 +10,20 @@
 #include "ds4_iq.cuh"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/dot_product.hpp>
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #define DS4_GG_GRF_PROP 1
 #else
 #define DS4_GG_GRF_PROP 0
+#endif
+// Q5_K sub-block dot (the trunk's GEMVs at decode) with 16-byte loads and dp4a; 0 = the byte loop (same results).
+#ifndef DS4_SYCL_Q5K_VEC
+#define DS4_SYCL_Q5K_VEC 1
+#endif
+// Q8_0 GEMV (launch_q8_mv) with 4-byte-aligned weight loads (shifted into place) and dp4a; 0 = the byte loop (same results).
+#ifndef DS4_SYCL_Q8_VEC
+#define DS4_SYCL_Q8_VEC 1
 #endif
 
 #include <algorithm>
@@ -620,12 +629,30 @@ inline float direct_dot_sub32(const uint8_t* row, int kb, const sycl_rt::Ds4IqTa
         const uint8_t* qh = b + 16;
         const int sh = 4 * (ib & 1);
         int isum = 0, qsum = 0;
+#if DS4_SYCL_Q5K_VEC
+        // 16-byte loads (a block is 176 = 11 x 16 bytes; qs, qh and the activations' sub-block start 16-aligned) and
+        // dp4a on 4 values at a time: the weights are 0..31, so the integer sums are the byte loop's exactly
+        const sycl::uint4* q16 = reinterpret_cast<const sycl::uint4*>(qs);
+        const sycl::uint4* h16 = reinterpret_cast<const sycl::uint4*>(qh);
+        const sycl::uint4* x16 = reinterpret_cast<const sycl::uint4*>(xq);
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+            const sycl::uint4 qv = q16[v], hv = h16[v], xv = x16[v];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t w4 = ((qv[g] >> sh) & 0x0F0F0F0Fu) | (((hv[g] >> ib) & 0x01010101u) << 4);
+                isum = sycl::ext::oneapi::dot_acc(static_cast<int32_t>(w4), static_cast<int32_t>(xv[g]), isum);
+                qsum = sycl::ext::oneapi::dot_acc(static_cast<int32_t>(0x01010101), static_cast<int32_t>(xv[g]), qsum);
+            }
+        }
+#else
         for (int j = 0; j < 32; ++j) {
             const int xv = static_cast<int>(xq[j]);
             const int wv = static_cast<int>(((qs[j] >> sh) & 0x0Fu) | (((qh[j] >> ib) & 1u) << 4));
             isum += wv * xv;
             qsum += xv;
         }
+#endif
         return (h2f(b) * static_cast<float>(sc)) * static_cast<float>(isum) -
                (h2f(b + 2) * static_cast<float>(mn)) * static_cast<float>(qsum);
     } else if constexpr (T == iq::kQ6_K) {
@@ -912,13 +939,42 @@ void launch_q8_mv(sycl::queue& q, const BfJobs& J, int nj, int max_n) {
                     const uint8_t* blk = w + static_cast<size_t>(kb) * kQ8Bytes;
                     const float dw = h2f(blk);
                     const int8_t* wq = reinterpret_cast<const int8_t*>(blk + 2);
+#if DS4_SYCL_Q8_VEC
+                    // the 32 quants start 2 bytes into a 34-byte block: 2-byte loads packed into 4-byte words, then dp4a
+                    // (the integer sum is the byte loop's exactly)
+                    int32_t w4[8];
+                    {
+                        // the 4-byte words that hold the quants, shifted into place (a 9th word only when they are not
+                        // 4-aligned: never past the row's end)
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(wq);
+                        const uint32_t* p = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+                        const uint32_t sh = static_cast<uint32_t>(a & 3u) * 8u;
+                        uint32_t v[9];
+#pragma unroll
+                        for (int g = 0; g < 8; ++g) v[g] = p[g];
+                        v[8] = sh ? p[8] : 0u;
+#pragma unroll
+                        for (int g = 0; g < 8; ++g)
+                            w4[g] = static_cast<int32_t>(sh ? ((v[g] >> sh) | (v[g + 1] << (32u - sh))) : v[g]);
+                    }
+#endif
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
                         if (c < b.ncol) {
                             const int8_t* xq = b.xq + static_cast<size_t>(c) * b.k + static_cast<size_t>(kb) * 32;
                             int sum = 0;
+#if DS4_SYCL_Q8_VEC
+                            const sycl::int4* x16 = reinterpret_cast<const sycl::int4*>(xq);
+#pragma unroll
+                            for (int v = 0; v < 2; ++v) {
+                                const sycl::int4 xv = x16[v];
+#pragma unroll
+                                for (int g = 0; g < 4; ++g) sum = sycl::ext::oneapi::dot_acc(w4[4 * v + g], xv[g], sum);
+                            }
+#else
 #pragma unroll
                             for (int j = 0; j < 32; ++j) sum += static_cast<int>(wq[j]) * static_cast<int>(xq[j]);
+#endif
                             acc[c] = sycl::fma(dw * b.xd[static_cast<size_t>(c) * nb + kb], static_cast<float>(sum), acc[c]);
                         }
                     }
