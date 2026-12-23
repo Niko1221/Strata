@@ -223,9 +223,9 @@ static bool pp_dp4a_requested(bool arch_default = false) {
 #endif
 }
 
-static bool pp_x16_requested(int arch_default) {
+static bool pp_x16_requested(ncx::ArchClass cls) {
     const char* value = std::getenv("NCX_PP_X16");
-    return value ? std::atoi(value) != 0 : arch_default != 0;
+    return value ? std::atoi(value) != 0 : cls != ncx::ArchClass::PASCAL;
 }
 
 // DP4A reuses the BF16 dequant buffer. Size it for the widest input.
@@ -747,16 +747,6 @@ struct Engine {
     int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
-
-    bool gdp_fast_enabled() const {
-        if (const char* v = std::getenv("NCX_GDP_FAST")) return std::atoi(v) != 0;
-#if defined(STRATA_USE_HIP)
-        return true;
-#else
-        return arch.sm >= 70;
-#endif
-    }
-
     bool arch_ready = false;
     bool img_active = false;
     std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
@@ -1473,7 +1463,7 @@ struct Engine {
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
 #if !defined(STRATA_USE_HIP)
         const bool will_dp4a = Tmax >= 32 && pp_dp4a_requested(arch_ready && acfg.pp_dp4a);
-        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested(acfg.pp_x16)));
+        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested(arch.cls)));
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const bool will_pp = !will_dp4a && Tmax >= 32 && !(ppe && std::atoi(ppe) == 0) && (!arch_ready || arch.sm >= 75);
         if (will_pp) sc += 2.0 * T * 12288 + (double)T * 12288 / 128 * 4;
@@ -1927,7 +1917,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
 #if !defined(STRATA_USE_HIP)
     use_pp_dp4a = Tmax >= 32 && arch.sm >= 61 && pp_dp4a_requested(acfg.pp_dp4a);
-    pp_dp4a_x16 = pp_x16_requested(acfg.pp_x16);
+    pp_dp4a_x16 = pp_x16_requested(arch.cls);
     if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
     bf16_f32_stream = (arch.sm < 70 && acfg.bf16_f32) ? st : nullptr;
     if (f16tc) {
@@ -1995,9 +1985,10 @@ void Engine::alloc_row_scratch(size_t T) {
     d_shared_out = dalloc<bf16>(T * H);
     d_routed_out = dalloc<bf16>(T * H);
     const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
+    static const bool gdp_fast_env = (!std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0) && !std::getenv("NCX_NO_WY");
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
-    const bool skip_gdp_split = !pack.is_gguf && pp_aliasing && gdp_fast_enabled() && !std::getenv("NCX_NO_WY") && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+    const bool skip_gdp_split = !pack.is_gguf && pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
     const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
     const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
@@ -4488,7 +4479,8 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     }
 #endif
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
-    if (T > 1 && gdp_fast_enabled() && !rec && !sub_cb && !no_wy && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+    static const bool gdp_fast = !std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0;
+    if (gdp_fast && T > 1 && !rec && !sub_cb && !no_wy && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
         ncx::launch_gdp_prefill_fused(d_gdp_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias,
                                       g.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, d_gdp_wy, gdp_wy_bytes,
                                       T, GDP_HEADS, -1e30f, EPS, st);
