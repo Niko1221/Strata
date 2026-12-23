@@ -1,49 +1,52 @@
-__global__ void __launch_bounds__(128) range_values(const float* __restrict__ hist, const float* __restrict__ qkv,
+__global__ void __launch_bounds__(128, 4) range_values(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
-                                                         float eps,int64_t offset) {
+                                                         float eps, int64_t offset) {
+    (void) eps;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t by = (int64_t) (gridDim.y - 1 - blockIdx.y);
-    const int64_t tb = offset+(by * 4 + warp) * CONVW_TOK;
+    const int64_t tb = offset + (by * 4 + warp) * CONVW_TOK;
     if (tb >= T) return;
-    const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
-    const int c0 = (blockIdx.x + 2*HK) * 128 + lane * 4;
-    const bool norm = false;   // q / k heads
+    const int n = (int) ((tb + CONVW_TOK < T ? tb + CONVW_TOK : T) - tb);
+    const int c0 = (blockIdx.x + 2 * HK) * 128 + lane * 4;
     float wr[4][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-        for (int k = 0; k < 4; ++k) wr[i][k] = w[(c0 + i) * 4 + k];
-    float4 p0, p1, p2;   // inputs t - 3, t - 2, t - 1
+    for (int i = 0; i < 4; ++i) {
+        const float4 wi = __ldg(reinterpret_cast<const float4*>(w + (c0 + i) * 4));
+        wr[i][0] = wi.x; wr[i][1] = wi.y; wr[i][2] = wi.z; wr[i][3] = wi.w;
+    }
     auto input = [&](int64_t t) -> float4 {
         if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
         return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
                            hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
     };
-    p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
-#pragma unroll 4
-    for (int64_t t = tb; t < te; ++t) {
-        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+    float4 p0 = input(tb - 3), p1 = input(tb - 2), p2 = input(tb - 1);   // inputs t - 3, t - 2, t - 1
+    const float* qkv_b = qkv + tb * C + c0;
+    float* h_b = h + tb * C + c0;
+#pragma unroll 1
+    for (int k = 0; k < n; ++k) {
+        const float4 x = *reinterpret_cast<const float4*>(qkv_b + k * C);
         const float xv[4] = {x.x, x.y, x.z, x.w}, a0[4] = {p0.x, p0.y, p0.z, p0.w}, a1[4] = {p1.x, p1.y, p1.z, p1.w},
                     a2[4] = {p2.x, p2.y, p2.z, p2.w};
         float o[4];
-        float sq = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float s = a0[i] * wr[i][0] + a1[i] * wr[i][1] + a2[i] * wr[i][2] + xv[i] * wr[i][3];
             o[i] = s / (1.0f + __expf(-s));
-            if (norm) sq = fmaf(o[i], o[i], sq);
         }
-        if (norm) {
-#pragma unroll
-            for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
-            const float rn = rsqrtf(sq + eps);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) o[i] *= rn;
-        }
-        *reinterpret_cast<float4*>(h + t * C + c0) = make_float4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<float4*>(h_b + k * C) = make_float4(o[0], o[1], o[2], o[3]);
         p0 = p1; p1 = p2; p2 = x;
     }
 }
+template <int NTL, int NP>
+constexpr size_t kGdnDoubleSmem =
+    (size_t) (NP == 3 ? 4 : (NP == 2 ? 3 : 2)) * 2 * GCH * GTC_KP * sizeof(uint16_t) +
+    (size_t) 2 * GCH * 36 * sizeof(float) +
+    (size_t) (NP == 2 ? 6 : (NP == 1 ? 6 : 8)) * GCH * GTC_PP * sizeof(uint16_t) +
+    (size_t) 2 * GCH * sizeof(float4) +
+    (size_t) 4 * sizeof(float) +
+    (size_t) (NP == 1 ? 0 : 2 * 3 * (GTC_CW8 / NTL)) * sizeof(float);
+static_assert(kGdnDoubleSmem<4, 3> == 100464 && kGdnDoubleSmem<4, 2> == 77936,
+              "gdn_double.cuh: double-stage SMEM plan");
 template <int NTL = 4, int NP = 3>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
@@ -56,17 +59,18 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
     constexpr int VP = 36;
     static_assert((4 * GCH * S / 8) % NT == 0 && (GCH * (S / NTL) / 4) % NT == 0 && (2 * GCH * GCH / 8) % NT == 0,
                   "gdn_scan_double: even cp.async staging");
+    constexpr int kTpBuf = (NP == 2) ? 3 : 4;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]
     uint16_t* kl = (NP == 1) ? nullptr : (kh + 2 * GCH * GTC_KP);
     uint16_t* qh = (NP == 1) ? (kh + 2 * GCH * GTC_KP) : (kl + 2 * GCH * GTC_KP);
-    uint16_t* ql = (NP == 1) ? nullptr : (qh + 2 * GCH * GTC_KP);
-    float* sv = reinterpret_cast<float*>((NP == 1 ? qh : ql) + 2 * GCH * GTC_KP);   // [GCH][VP]  v (single-buffered, SPLIT)
+    uint16_t* ql = (NP == 3) ? (qh + 2 * GCH * GTC_KP) : nullptr;
+    float* sv = reinterpret_cast<float*>(((NP == 3) ? ql : qh) + 2 * GCH * GTC_KP);   // [2][GCH][VP]  v (double-buffered)
     uint16_t* th = reinterpret_cast<uint16_t*>(sv + 2 * GCH * VP);          // [GCH][GTC_PP]
     uint16_t* tl = (NP == 1) ? nullptr : (th + GCH * GTC_PP);
     uint16_t* ph = (NP == 1) ? (th + GCH * GTC_PP) : (tl + GCH * GTC_PP);
-    uint16_t* pl = (NP == 1) ? nullptr : (ph + GCH * GTC_PP);
-    float4* sc = reinterpret_cast<float4*>((NP == 1 ? ph : pl) + 5 * GCH * GTC_PP);     // [2][GCH]
+    uint16_t* pl = (NP == 3) ? (ph + GCH * GTC_PP) : nullptr;
+    float4* sc = reinterpret_cast<float4*>(((NP == 3) ? pl : ph) + (NP == 2 ? 4 : 5) * GCH * GTC_PP);     // [2][GCH]
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2] (+ 2 pad floats for 16-B align)
     float* smax = (NP == 1) ? nullptr : (ste + 4);                      // [2][3][NW]  warp-pair max scratch (es, ey, ed)
     const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);
@@ -127,7 +131,7 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
                 for (int m = 0; m < GCH * GCH / 8 / NT; ++m) {
                     const int pc = tid + NT * m, t = pc / (GCH / 8), i = (pc % (GCH / 8)) * 8;
                     const int64_t src = (((int64_t) ch * HV + vh) * 2 * GCH + t) * GCH + i;
-                    const int dst = (4 * b * GCH + t) * GTC_PP + i;
+                    const int dst = (kTpBuf * b * GCH + t) * GTC_PP + i;
                     gdn_cp16(reinterpret_cast<float*>(th + dst), reinterpret_cast<const float*>(tig_ + src));
                     gdn_cp16(reinterpret_cast<float*>(ph + dst), reinterpret_cast<const float*>(pig + src));
                 }
@@ -136,7 +140,7 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
                 for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
                     const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
                     const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
-                    const int dst = (4 * b * GCH + t) * GTC_PP + i;
+                    const int dst = (kTpBuf * b * GCH + t) * GTC_PP + i;
                     if (im == 0 || NP >= 2) gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
                     if (im == 0 || NP == 3) gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
                 }
@@ -178,7 +182,7 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
-        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
+        const uint16_t* bql = (NP == 3) ? (ql + b * GCH * GTC_KP) : nullptr;
         const float4* bsc = sc + b * GCH;
         // (a) X = K . S and QS = Q . S (pair_max matches 16-col warp max bit-for-bit)
         float m4[4] = {};
@@ -213,7 +217,8 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
             for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(y[mt][q]));
         const int ey = gtc_scale_exp(pair_max(1, gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3])))));
         float d[2][4] = {};
-        gtc_prod_dt_8c<true, (NP == 1 ? 1 : 3)>(y, gtc_pow2(ey), th + b*4*GCH*GTC_PP, tl + b*4*GCH*GTC_PP, d);
+        gtc_prod_dt_8c<true, (NP == 1 ? 1 : 3)>(y, gtc_pow2(ey), th + b * kTpBuf * GCH * GTC_PP,
+                                                (NP == 1) ? nullptr : (tl + b * kTpBuf * GCH * GTC_PP), d);
         const float sYT = gtc_pow2(-ey) * ste[b];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
@@ -235,7 +240,8 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
             o[mt][0] = qs[mt][0] * e0; o[mt][1] = qs[mt][1] * e0;
             o[mt][2] = qs[mt][2] * e1; o[mt][3] = qs[mt][3] * e1;
         }
-        gtc_prod_dt_8c<true, (NP == 3 ? 3 : 1)>(d, sD, ph + b*4*GCH*GTC_PP, pl + b*4*GCH*GTC_PP, o);
+        gtc_prod_dt_8c<true, (NP == 3 ? 3 : 1)>(d, sD, ph + b * kTpBuf * GCH * GTC_PP,
+                                                (NP == 3) ? (pl + b * kTpBuf * GCH * GTC_PP) : nullptr, o);
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int t0_ = 16 * mt + gid;

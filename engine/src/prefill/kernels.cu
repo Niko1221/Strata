@@ -954,7 +954,11 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
     int64_t T_al_up = 0) {
     static_assert((N & 3) == 0, "gr_write_norm_rs_r16_tok_kernel requires N % 4 == 0");
     constexpr int N4 = N / 4;
+    constexpr int N8 = N / 8;
     __shared__ float sh[32];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint2 s_R16[2][N4];
+#endif
     __shared__ float s_sc[HC];
     __shared__ int64_t s_row[FUSE_COMBINE ? KU : 1];
     __shared__ float s_w[FUSE_COMBINE ? KU : 1];
@@ -985,40 +989,116 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
     }
     __syncthreads();
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const bool use_cp = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(R16) & 15u) == 0);
+    auto cp_stage_r16 = [&](int c_idx, int buf) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(R16 + (t * HC + c_idx) * N);
+        uint4* dst4 = reinterpret_cast<uint4*>(s_R16[buf]);
+        for (int i = tid; i < N8; i += 256) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::
+                         "r"((unsigned) __cvta_generic_to_shared(dst4 + i)), "l"(src4 + i));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    if (use_cp) {
+        cp_stage_r16(0, 0);
+    } else {
+        const uint2* r0 = reinterpret_cast<const uint2*>(R16 + (t * HC) * N);
+#pragma unroll
+        for (int k = 0; k < GRW_PER4; ++k) {
+            const int d4 = tid + k * 256;
+            if (d4 < N4) asm volatile("prefetch.global.L2 [%0];" :: "l"(r0 + d4));
+        }
+    }
+    if constexpr (FUSE_COMBINE) {
+        for (int off_b = tid * 128; off_b < N * 4; off_b += 256 * 128) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(
+                reinterpret_cast<const uint8_t*>(shared + t * N) + off_b));
+        }
+        if constexpr (DM16) {
+            constexpr int LINES_PER_ROW = (N * 2 + 127) / 128;
+            for (int idx = tid; idx < KU * LINES_PER_ROW; idx += 256) {
+                const int e_pf = idx / LINES_PER_ROW;
+                const int off_b = (idx % LINES_PER_ROW) * 128;
+                if (off_b < N * 2) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(
+                        reinterpret_cast<const uint8_t*>(dm_ptr) + s_row[e_pf] * (int64_t) (N * 2) + off_b));
+                }
+            }
+        }
+    }
+#else
+    constexpr bool use_cp = false;
+#endif
+
     float4 bo_v[GRW_PER4];
     if constexpr (FUSE_COMBINE) {
 #pragma unroll
         for (int k = 0; k < GRW_PER4; ++k) bo_v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll 2
-        for (int e = 0; e < KU; ++e) {
-            const float we = s_w[e];
-            const int64_t r = s_row[e];
-            if constexpr (DM16) {
-                const uint2* dm2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(dm_ptr) + r * N);
+        if constexpr (DM16 && (KU % 4) == 0) {
+            for (int e0 = 0; e0 < KU; e0 += 4) {
+                uint2 u4[4][GRW_PER4];
+                float we4[4];
 #pragma unroll
-                for (int k = 0; k < GRW_PER4; ++k) {
-                    const int d4 = tid + k * 256;
-                    if (d4 < N4) {
-                        const uint2 u = r16_ld_u2_nc256(dm2 + d4);
-                        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-                        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-                        bo_v[k].x = fmaf(we, lo.x, bo_v[k].x);
-                        bo_v[k].y = fmaf(we, lo.y, bo_v[k].y);
-                        bo_v[k].z = fmaf(we, hi.x, bo_v[k].z);
-                        bo_v[k].w = fmaf(we, hi.y, bo_v[k].w);
+                for (int j = 0; j < 4; ++j) {
+                    we4[j] = s_w[e0 + j];
+                    const uint2* dm2 = reinterpret_cast<const uint2*>(
+                        reinterpret_cast<const uint16_t*>(dm_ptr) + s_row[e0 + j] * N);
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        u4[j][k] = (d4 < N4) ? r16_ld_u2_nc256(dm2 + d4) : make_uint2(0u, 0u);
                     }
                 }
-            } else {
-                const float4* dm4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(dm_ptr) + r * N);
 #pragma unroll
-                for (int k = 0; k < GRW_PER4; ++k) {
-                    const int d4 = tid + k * 256;
-                    if (d4 < N4) {
-                        const float4 v = __ldg(dm4 + d4);
-                        bo_v[k].x = fmaf(we, v.x, bo_v[k].x);
-                        bo_v[k].y = fmaf(we, v.y, bo_v[k].y);
-                        bo_v[k].z = fmaf(we, v.z, bo_v[k].z);
-                        bo_v[k].w = fmaf(we, v.w, bo_v[k].w);
+                for (int j = 0; j < 4; ++j) {
+                    const float we = we4[j];
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        if (d4 < N4) {
+                            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u4[j][k].x));
+                            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u4[j][k].y));
+                            bo_v[k].x = fmaf(we, lo.x, bo_v[k].x);
+                            bo_v[k].y = fmaf(we, lo.y, bo_v[k].y);
+                            bo_v[k].z = fmaf(we, hi.x, bo_v[k].z);
+                            bo_v[k].w = fmaf(we, hi.y, bo_v[k].w);
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll 2
+            for (int e = 0; e < KU; ++e) {
+                const float we = s_w[e];
+                const int64_t r = s_row[e];
+                if constexpr (DM16) {
+                    const uint2* dm2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(dm_ptr) + r * N);
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        if (d4 < N4) {
+                            const uint2 u = r16_ld_u2_nc256(dm2 + d4);
+                            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+                            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+                            bo_v[k].x = fmaf(we, lo.x, bo_v[k].x);
+                            bo_v[k].y = fmaf(we, lo.y, bo_v[k].y);
+                            bo_v[k].z = fmaf(we, hi.x, bo_v[k].z);
+                            bo_v[k].w = fmaf(we, hi.y, bo_v[k].w);
+                        }
+                    }
+                } else {
+                    const float4* dm4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(dm_ptr) + r * N);
+#pragma unroll
+                    for (int k = 0; k < GRW_PER4; ++k) {
+                        const int d4 = tid + k * 256;
+                        if (d4 < N4) {
+                            const float4 v = __ldg(dm4 + d4);
+                            bo_v[k].x = fmaf(we, v.x, bo_v[k].x);
+                            bo_v[k].y = fmaf(we, v.y, bo_v[k].y);
+                            bo_v[k].z = fmaf(we, v.z, bo_v[k].z);
+                            bo_v[k].w = fmaf(we, v.w, bo_v[k].w);
+                        }
                     }
                 }
             }
@@ -1052,13 +1132,9 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if (c + 1 < HC) {
-            const uint2* rn = reinterpret_cast<const uint2*>(R16 + (t * HC + c + 1) * N);
-#pragma unroll
-            for (int k = 0; k < GRW_PER4; ++k) {
-                const int d4 = tid + k * 256;
-                if (d4 < N4) asm volatile("prefetch.global.L2 [%0];" :: "l"(rn + d4));
-            }
+        if (use_cp) {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
         }
 #endif
         const int64_t row = t * HC + c;
@@ -1073,7 +1149,11 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
         for (int k = 0; k < GRW_PER4; ++k) {
             const int d4 = tid + k * 256;
             if (d4 < N4) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint2 ru = use_cp ? s_R16[c & 1][d4] : r16_ld_u2_nc256(r2 + d4);
+#else
                 const uint2 ru = r16_ld_u2_nc256(r2 + d4);
+#endif
                 const float2 rlo = __half22float2(*reinterpret_cast<const __half2*>(&ru.x));
                 const float2 rhi = __half22float2(*reinterpret_cast<const __half2*>(&ru.y));
                 const float4 cur = make_float4(fmaf(bo_v[k].x, sc, rlo.x * 4.0f), fmaf(bo_v[k].y, sc, rlo.y * 4.0f),
@@ -1086,6 +1166,20 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
                 ss += cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (c + 1 < HC) {
+            if (use_cp) {
+                cp_stage_r16(c + 1, (c & 1) ^ 1);
+            } else {
+                const uint2* rn = reinterpret_cast<const uint2*>(R16 + (t * HC + c + 1) * N);
+#pragma unroll
+                for (int k = 0; k < GRW_PER4; ++k) {
+                    const int d4 = tid + k * 256;
+                    if (d4 < N4) asm volatile("prefetch.global.L2 [%0];" :: "l"(rn + d4));
+                }
+            }
+        }
+#endif
         const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
         if (tid == 0) rs_out[row] = rs;
 #pragma unroll
@@ -3833,14 +3927,14 @@ __global__ void __launch_bounds__(S) gdn_out_norm_warp4_kernel(const float* __re
     const int head = (int) blockIdx.y * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const size_t base = (size_t) t * HV * S + (size_t) head * S + lane;
-    const float o0 = y[base];
-    const float o1 = y[base + 32];
-    const float o2 = y[base + 64];
-    const float o3 = y[base + 96];
-    const float z0 = z[base];
-    const float z1 = z[base + 32];
-    const float z2 = z[base + 64];
-    const float z3 = z[base + 96];
+    const float o0 = __ldg(&y[base]);
+    const float o1 = __ldg(&y[base + 32]);
+    const float o2 = __ldg(&y[base + 64]);
+    const float o3 = __ldg(&y[base + 96]);
+    const float z0 = __ldg(&z[base]);
+    const float z1 = __ldg(&z[base + 32]);
+    const float z2 = __ldg(&z[base + 64]);
+    const float z3 = __ldg(&z[base + 96]);
     const float sp0 = warp_sum(o0 * o0);
     const float sp1 = warp_sum(o1 * o1);
     const float sp2 = warp_sum(o2 * o2);
@@ -3848,10 +3942,10 @@ __global__ void __launch_bounds__(S) gdn_out_norm_warp4_kernel(const float* __re
     const float ss = sp0 + sp1 + sp2 + sp3;
     const float rn = rsqrtf(ss / (float) S + eps);
     const size_t o16 = (size_t) t * ld16 + (size_t) head * S + lane;
-    y16[o16]      = hf(o0 * rn * gamma[lane]      * sigm(z0));
-    y16[o16 + 32] = hf(o1 * rn * gamma[lane + 32] * sigm(z1));
-    y16[o16 + 64] = hf(o2 * rn * gamma[lane + 64] * sigm(z2));
-    y16[o16 + 96] = hf(o3 * rn * gamma[lane + 96] * sigm(z3));
+    y16[o16]      = hf(o0 * rn * __ldg(&gamma[lane])      * sigm(z0));
+    y16[o16 + 32] = hf(o1 * rn * __ldg(&gamma[lane + 32]) * sigm(z1));
+    y16[o16 + 64] = hf(o2 * rn * __ldg(&gamma[lane + 64]) * sigm(z2));
+    y16[o16 + 96] = hf(o3 * rn * __ldg(&gamma[lane + 96]) * sigm(z3));
 }
 static bool gdn_norm_warp_ok() {
     static const int env = [] {
@@ -6342,11 +6436,19 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 #else
     const auto& schedule = cuda_provider::active_schedule;
     if ((schedule.gdn_inline || schedule.gdn_inline_double_stage) && y16) {
+        static const int double_np = [] {
+            const char* v = std::getenv("STRATA_PF_GDN_DOUBLE_NP");
+            if (!v || !v[0]) return 3;
+            const int x = std::atoi(v);
+            return (x == 2 || x == 3) ? x : 0;
+        }();
         static const bool eligible=[]{
             const auto* tc=std::getenv("STRATA_GDN_TC");
             const auto* mode=std::getenv("STRATA_GDN_CONVL2");
             const auto* np=std::getenv("STRATA_GDN_TC_NP");
-            return tc && std::atoi(tc)!=0 && mode && std::atoi(mode)==2 && (!np || std::atoi(np)==3)
+            return tc && std::atoi(tc)!=0 && mode && std::atoi(mode)==2
+                && (!np || !np[0] || std::atoi(np)==3)
+                && (double_np == 2 || double_np == 3)
                 && !std::getenv("STRATA_GDN_CONV_SERIAL") && !std::getenv("STRATA_GDN_REC_HEADS");
         }();
         if (eligible && T>=2048 && T<=32768 && !qkv_ld && !z_ld && !qkv_bf16 && !z_bf16 && eps==1e-6f &&
@@ -6359,26 +6461,49 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                 major==12 && minor==0) {
                 if (schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
                     qkv!=y && ((uintptr_t)y & 7u)==0) {
-                    static thread_local const bool enabled=[] {
+                    const bool use_np2 = (double_np == 2);
+                    static thread_local const bool enabled = [use_np2] {
                         cudaFuncAttributes attributes{};
-                        if (cudaFuncGetAttributes(&attributes, gdn_scan_double<4,3>) != cudaSuccess) {
+                        const auto fn = use_np2 ? gdn_scan_double<4,2> : gdn_scan_double<4,3>;
+                        const int smem = (int) (use_np2 ? kGdnDoubleSmem<4,2> : kGdnDoubleSmem<4,3>);
+                        if (cudaFuncGetAttributes(&attributes, fn) != cudaSuccess) {
                             (void) cudaGetLastError();
                             return false;
                         }
                         if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return false;
-                        auto e=cudaFuncSetAttribute(gdn_scan_double<4,3>,cudaFuncAttributeMaxDynamicSharedMemorySize,100464);
+                        auto e=cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,smem);
                         if(e!=cudaSuccess)cudaGetLastError();
                         return e==cudaSuccess;
                     }();
                     auto sc=gdn_tc_scratch();
                     if(enabled && sc.ti){
+                        static const bool use_conv_prep = [] {
+                            const char* v = std::getenv("STRATA_GDN_DOUBLE_CONV_PREP");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        const bool use_norm_warp = gdn_norm_warp_ok();
                         const auto stride=ld16>0?ld16:HV*S;
+                        const size_t ds_smem = use_np2 ? kGdnDoubleSmem<4,2> : kGdnDoubleSmem<4,3>;
                         for(int i=0;i<T;i+=2048){
                             const int t=(int)std::min<int64_t>(2048,T-i), count=(t+31)/32;
                             range_values<<<dim3(HV,(t+127)/128),128,0,cs>>>(history,qkv,conv_w,hbuf,T,eps,i);
-                            conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
-                            gdn_scan_double<4,3><<<HV*4,128,100464,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
-                            gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y,y16+i*stride,stride);
+                            if (use_np2) {
+                                if (use_conv_prep)
+                                    conv_prep<2><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
+                                else
+                                    gdn_tc_prep_fused_qk_kernel<2><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T,qkv,conv_w,history,l2eps);
+                                gdn_scan_double<4,2><<<HV*4,128,ds_smem,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
+                            } else {
+                                if (use_conv_prep)
+                                    conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
+                                else
+                                    gdn_tc_prep_fused_qk_kernel<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T,qkv,conv_w,history,l2eps);
+                                gdn_scan_double<4,3><<<HV*4,128,ds_smem,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
+                            }
+                            if (use_norm_warp)
+                                gdn_out_norm_warp4_kernel<<<dim3(t,HV/4),S,0,cs>>>(z+i*HV*S,gamma,eps,y,y16+i*stride,stride);
+                            else
+                                gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y,y16+i*stride,stride);
                         }
                         gdn_conv_hist_kernel<<<C/128,128,0,cs>>>(history,qkv,T);
                         check("ordered double-stage GDN");

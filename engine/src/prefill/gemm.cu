@@ -1154,27 +1154,30 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
-#ifdef STRATA_RTX30_CUDA
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 void Gemm::invalidate_x_cache() {
     ++x_epoch_;
+#ifdef STRATA_RTX30_CUDA
     q81_x_ = nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#endif  // STRATA_RTX30_CUDA
     w8a8_x_ptr_ = nullptr;
-#endif
-#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+#if defined(STRATA_CUBLASLT_MXFP8)
+#ifdef STRATA_RTX30_CUDA
     if (ampere_i8_state_) {
         static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
     }
+#endif  // STRATA_RTX30_CUDA
+    if (mxfp8_state_) {
+        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->invalidate_x();
+    }
 #endif
 }
+#endif
 
-#endif  // STRATA_RTX30_CUDA
 void Gemm::set_stream(void* stream, void* side_override) {
     stream_ = stream;
     side_stream_override_ = side_override;
-#ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (handle_ != nullptr) {
         auto h = (cublasHandle_t) handle_;
@@ -1190,9 +1193,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-#ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -2291,7 +2292,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         };
         if (ms->init(workspace_, ws_bytes_) &&
             ms->run_16(X, false, W_blocks, ggml_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
-                       deq_fn, &dctx, scratch_)) {
+                       deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
             return;
@@ -2490,7 +2491,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         float* x_sc_ptr = nullptr;
         constexpr size_t kMaxW8A8XCache = 48ull << 20;
         if (x_need <= kMaxW8A8XCache) {
-#ifdef STRATA_RTX30_CUDA
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
             const uint64_t cur_epoch = x_epoch_;
 #else
             const uint64_t cur_epoch = 0;

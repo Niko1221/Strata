@@ -444,9 +444,20 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
                 p0 = p1; p1 = p2; p2 = x;
             }
             const int o_im = im_base + t * GTC_KP + r;
-            gtc_split_store4(im + o_im, im + o_im + GCH * GTC_KP, fv, 256.0f);
+            if constexpr (NP_PREP == 1) {
+                gtc_hi_store4(im + o_im, fv, 256.0f);
+            } else {
+                gtc_split_store4(im + o_im, im + o_im + GCH * GTC_KP, fv, 256.0f);
+            }
             const int o_img = img_base + t * S + r;
-            gtc_split_store4(img + o_img, img + o_img + GCH * S, fv, 256.0f);
+            if constexpr (NP_PREP == 1) {
+                gtc_hi_store4(img + o_img, fv, 256.0f);
+            } else if constexpr (NP_PREP == 3) {
+                gtc_split_store4(img + o_img, img + o_img + GCH * S, fv, 256.0f);
+            } else {
+                if (is_k) gtc_split_store4(img + o_img, img + o_img + GCH * S, fv, 256.0f);
+                else gtc_hi_store4(img + o_img, fv, 256.0f);
+            }
         }
     } else {   // k and q as float4, every load issued before the first store; the images to shared and to global
         (void) qkv; (void) conv_w; (void) hist; (void) l2eps;

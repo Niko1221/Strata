@@ -19,6 +19,7 @@
 #include "strata/prefill/kernels.hpp"
 
 #include "strata/core/geometry.hpp"
+#include "../backends/cuda/schedule_scope.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -85,9 +86,7 @@ void check(cudaError_t e, const char* what) {
 
 // the FP16 store's value back as FP32, for the one normalized-output comparison
 float half_to_float(uint16_t u) {
-    __half h;
-    std::memcpy(&h, &u, 2);
-    return __half2float(h);
+    return __half2float(__ushort_as_half(u));
 }
 
 // deterministic LCG - the same inputs on every machine and every run
@@ -293,6 +292,209 @@ void run_case(int64_t T, uint64_t seed) {
     cudaFree(d_ga); cudaFree(d_y); cudaFree(d_y16);
 }
 
+// Verify gdn_double_stage (range_values + gdn_tc_prep_fused_qk_kernel<3>/conv_prep<3> + gdn_scan_double<4,3> +
+// gdn_out_norm_warp4_kernel + gdn_conv_hist_kernel) against gdn_inline (only_values + conv_prep<3> +
+// gdn_tc_scan_8c_kernel<4,3> + gdn_out_norm_kernel + gdn_conv_hist_kernel) across T in {2048, 4096, 8192, 16384}.
+// Track A (STRATA_PF_GDN_DOUBLE_NP=3 / unset) requires bitwise memcmp == 0; Track C (NP=2) requires bitwise hist
+// and bounded FP accuracy with zero NaN/Inf.
+void run_double_stage_parity() {
+    if constexpr (C != 8192 || HV != 32 || S != 128) {
+        std::printf("\ngdn_double_stage parity: skipped (compiled geometry C=%d HV=%d S=%d != q4_lite 8192/32/128)\n",
+                    C, HV, S);
+        return;
+    }
+    int dev = 0, major = 0, minor = 0, smem = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (major != 12 || minor != 0 || smem < 100464) {
+        std::printf("\ngdn_double_stage parity: skipped (requires sm_120 with >= 100464 B opt-in SMEM, got sm_%d%d smem=%d)\n",
+                    major, minor, smem);
+        return;
+    }
+    if (std::getenv("STRATA_GDN_CONV_SERIAL") || std::getenv("STRATA_GDN_REC_HEADS")) {
+        std::printf("\ngdn_double_stage parity: skipped (STRATA_GDN_CONV_SERIAL / STRATA_GDN_REC_HEADS set)\n");
+        return;
+    }
+    if (!std::getenv("STRATA_GDN_TC")) setenv("STRATA_GDN_TC", "1", 1);
+    if (!std::getenv("STRATA_GDN_CONVL2")) setenv("STRATA_GDN_CONVL2", "2", 1);
+
+    const char* ds_np_e = std::getenv("STRATA_PF_GDN_DOUBLE_NP");
+    const int ds_np = (ds_np_e && ds_np_e[0]) ? std::atoi(ds_np_e) : 3;
+    const char* conv_prep_e = std::getenv("STRATA_GDN_DOUBLE_CONV_PREP");
+    const bool conv_prep_on = conv_prep_e && std::atoi(conv_prep_e) != 0;
+    std::printf("\ngdn_double_stage parity (sm_120, q4_lite, double_np=%d, conv_prep=%d)\n",
+                ds_np, (int) conv_prep_on);
+
+    constexpr int64_t MAX_T = 16384;
+    constexpr int64_t ZV = (int64_t) HV * S;
+    constexpr int64_t PAD_STRIDE = ZV + 64;
+    const size_t state_n = (size_t) S * HV * S;
+    const size_t hist_n = (size_t) C * 3;
+    const size_t qkv_n = (size_t) MAX_T * C;
+    const size_t z_n = (size_t) MAX_T * ZV;
+    const size_t gb_n = (size_t) MAX_T * HV;
+
+    Rng rng(20261223ULL);
+    std::vector<float> h_qkv(qkv_n), h_cw((size_t) C * 4), h_gate(gb_n), h_beta(gb_n), h_z(z_n),
+        h_gamma(S), h_state0(state_n), h_hist0(hist_n);
+    for (size_t i = 0; i < qkv_n; ++i) h_qkv[i] = 0.5f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = 0.25f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < gb_n; ++i) {
+        h_gate[i] = -0.02f - 0.30f * rng.uni();
+        h_beta[i] = 1.0f / (1.0f + std::exp(-(4.0f * rng.uni() - 2.0f)));
+    }
+    for (size_t i = 0; i < z_n; ++i) h_z[i] = 2.0f * rng.uni() - 1.0f;
+    for (int j = 0; j < S; ++j) h_gamma[j] = 0.5f + 1.5f * rng.uni();
+    for (size_t i = 0; i < state_n; ++i) h_state0[i] = 0.1f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < hist_n; ++i) h_hist0[i] = 0.5f * (rng.uni() - 0.5f);
+
+    float *d_qkv = nullptr, *d_cw = nullptr, *d_hbuf = nullptr, *d_gate = nullptr, *d_beta = nullptr,
+          *d_z = nullptr, *d_gamma = nullptr, *d_state_ref = nullptr, *d_state_ds = nullptr,
+          *d_hist_ref = nullptr, *d_hist_ds = nullptr, *d_y_ref = nullptr, *d_y_ds = nullptr;
+    uint16_t *d_y16_ref = nullptr, *d_y16_ds = nullptr;
+    check(cudaMalloc(&d_qkv, qkv_n * sizeof(float)), "ds qkv");
+    check(cudaMalloc(&d_cw, h_cw.size() * sizeof(float)), "ds cw");
+    check(cudaMalloc(&d_hbuf, qkv_n * sizeof(float)), "ds hbuf");
+    check(cudaMalloc(&d_gate, gb_n * sizeof(float)), "ds gate");
+    check(cudaMalloc(&d_beta, gb_n * sizeof(float)), "ds beta");
+    check(cudaMalloc(&d_z, z_n * sizeof(float)), "ds z");
+    check(cudaMalloc(&d_gamma, (size_t) S * sizeof(float)), "ds gamma");
+    check(cudaMalloc(&d_state_ref, state_n * sizeof(float)), "ds st_ref");
+    check(cudaMalloc(&d_state_ds, state_n * sizeof(float)), "ds st_ds");
+    check(cudaMalloc(&d_hist_ref, hist_n * sizeof(float)), "ds hist_ref");
+    check(cudaMalloc(&d_hist_ds, hist_n * sizeof(float)), "ds hist_ds");
+    check(cudaMalloc(&d_y_ref, z_n * sizeof(float)), "ds y_ref");
+    check(cudaMalloc(&d_y_ds, z_n * sizeof(float)), "ds y_ds");
+    check(cudaMalloc(&d_y16_ref, (size_t) MAX_T * PAD_STRIDE * sizeof(uint16_t)), "ds y16_ref");
+    check(cudaMalloc(&d_y16_ds, (size_t) MAX_T * PAD_STRIDE * sizeof(uint16_t)), "ds y16_ds");
+
+    check(cudaMemcpy(d_qkv, h_qkv.data(), qkv_n * sizeof(float), cudaMemcpyHostToDevice), "ds up qkv");
+    check(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice), "ds up cw");
+    check(cudaMemcpy(d_gate, h_gate.data(), gb_n * sizeof(float), cudaMemcpyHostToDevice), "ds up gate");
+    check(cudaMemcpy(d_beta, h_beta.data(), gb_n * sizeof(float), cudaMemcpyHostToDevice), "ds up beta");
+    check(cudaMemcpy(d_z, h_z.data(), z_n * sizeof(float), cudaMemcpyHostToDevice), "ds up z");
+    check(cudaMemcpy(d_gamma, h_gamma.data(), (size_t) S * sizeof(float), cudaMemcpyHostToDevice), "ds up gamma");
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreate(&stream), "ds stream");
+    constexpr float eps = 1e-6f;
+
+    struct Case { int64_t T; int64_t ld16; };
+    const Case cases[] = {
+        {2048, 0},
+        {2048, PAD_STRIDE},
+        {4096, 0},
+        {8192, 0},
+        {16384, 0},
+    };
+    for (const Case& tc : cases) {
+        const int64_t T = tc.T;
+        const int64_t stride = tc.ld16 > 0 ? tc.ld16 : ZV;
+        const int64_t last_t = ((T - 1) % 2048) + 1;
+        const int64_t last_off = T - last_t;
+        const size_t y16_elems = (size_t) T * (size_t) stride;
+        const size_t last_y_elems = (size_t) last_t * (size_t) ZV;
+
+        bool out_bf16_ref = true, out_bf16_ds = true;
+        bool ok_ref = false, ok_ds = false;
+        {
+            strata::cuda_provider::ScheduleScope inline_scope({false, false, false, true, false});
+            check(cudaMemcpyAsync(d_state_ref, h_state0.data(), state_n * sizeof(float), cudaMemcpyHostToDevice, stream), "ds r st");
+            check(cudaMemcpyAsync(d_hist_ref, h_hist0.data(), hist_n * sizeof(float), cudaMemcpyHostToDevice, stream), "ds r hist");
+            check(cudaMemsetAsync(d_hbuf, 0x5a, (size_t) T * C * sizeof(float), stream), "ds r ph");
+            check(cudaMemsetAsync(d_y_ref, 0x5a, (size_t) T * ZV * sizeof(float), stream), "ds r py");
+            check(cudaMemsetAsync(d_y16_ref, 0x5a, y16_elems * sizeof(uint16_t), stream), "ds r py16");
+            ok_ref = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_ref, d_qkv, d_cw, d_hbuf, d_state_ref, d_gate, d_beta, d_z, d_gamma,
+                eps, eps, d_y_ref, d_y16_ref, T, stream, tc.ld16, &out_bf16_ref);
+        }
+        {
+            strata::cuda_provider::ScheduleScope ds_scope({false, true, true, true, true});
+            check(cudaMemcpyAsync(d_state_ds, h_state0.data(), state_n * sizeof(float), cudaMemcpyHostToDevice, stream), "ds d st");
+            check(cudaMemcpyAsync(d_hist_ds, h_hist0.data(), hist_n * sizeof(float), cudaMemcpyHostToDevice, stream), "ds d hist");
+            check(cudaMemsetAsync(d_hbuf, 0x5a, (size_t) T * C * sizeof(float), stream), "ds d ph");
+            check(cudaMemsetAsync(d_y_ds, 0x5a, (size_t) T * ZV * sizeof(float), stream), "ds d py");
+            check(cudaMemsetAsync(d_y16_ds, 0x5a, y16_elems * sizeof(uint16_t), stream), "ds d py16");
+            ok_ds = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_ds, d_qkv, d_cw, d_hbuf, d_state_ds, d_gate, d_beta, d_z, d_gamma,
+                eps, eps, d_y_ds, d_y16_ds, T, stream, tc.ld16, &out_bf16_ds);
+        }
+        check(cudaStreamSynchronize(stream), "ds sync");
+
+        if (!ok_ref || !ok_ds || out_bf16_ref || out_bf16_ds) {
+            std::printf("  T=%5lld ld16=%4lld: gdn_conv_recurrence_fused dispatch failed (ok_ref=%d ok_ds=%d bf16=%d/%d)\n",
+                        (long long) T, (long long) tc.ld16, (int) ok_ref, (int) ok_ds,
+                        (int) out_bf16_ref, (int) out_bf16_ds);
+            ++failures;
+            continue;
+        }
+
+        std::vector<float> st_ref(state_n), st_ds(state_n), hi_ref(hist_n), hi_ds(hist_n),
+            y_ref(last_y_elems), y_ds(last_y_elems);
+        std::vector<uint16_t> y16_ref(y16_elems), y16_ds(y16_elems);
+        check(cudaMemcpy(st_ref.data(), d_state_ref, state_n * sizeof(float), cudaMemcpyDeviceToHost), "ds h st_r");
+        check(cudaMemcpy(st_ds.data(), d_state_ds, state_n * sizeof(float), cudaMemcpyDeviceToHost), "ds h st_d");
+        check(cudaMemcpy(hi_ref.data(), d_hist_ref, hist_n * sizeof(float), cudaMemcpyDeviceToHost), "ds h hi_r");
+        check(cudaMemcpy(hi_ds.data(), d_hist_ds, hist_n * sizeof(float), cudaMemcpyDeviceToHost), "ds h hi_d");
+        check(cudaMemcpy(y_ref.data(), d_y_ref + (size_t) last_off * ZV, last_y_elems * sizeof(float), cudaMemcpyDeviceToHost), "ds h y_r");
+        check(cudaMemcpy(y_ds.data(), d_y_ds, last_y_elems * sizeof(float), cudaMemcpyDeviceToHost), "ds h y_d");
+        check(cudaMemcpy(y16_ref.data(), d_y16_ref, y16_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ds h y16_r");
+        check(cudaMemcpy(y16_ds.data(), d_y16_ds, y16_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ds h y16_d");
+
+        const bool hist_eq = (std::memcmp(hi_ref.data(), hi_ds.data(), hist_n * sizeof(float)) == 0);
+        bool pad_ok = true;
+        if (stride > ZV) {
+            for (int64_t t = 0; t < T && pad_ok; ++t) {
+                for (int64_t c = ZV; c < stride; ++c) {
+                    if (y16_ds[(size_t) t * stride + c] != 0x5a5au) { pad_ok = false; break; }
+                }
+            }
+        }
+
+        if (ds_np == 3) {
+            const bool st_eq = (std::memcmp(st_ref.data(), st_ds.data(), state_n * sizeof(float)) == 0);
+            const bool y_eq = (std::memcmp(y_ref.data(), y_ds.data(), last_y_elems * sizeof(float)) == 0);
+            bool y16_eq = true;
+            for (int64_t t = 0; t < T && y16_eq; ++t) {
+                if (std::memcmp(&y16_ref[(size_t) t * stride], &y16_ds[(size_t) t * stride], (size_t) ZV * sizeof(uint16_t)) != 0) {
+                    y16_eq = false;
+                }
+            }
+            const bool ok = hist_eq && st_eq && y_eq && y16_eq && pad_ok;
+            std::printf("  T=%5lld ld16=%4lld double_stage vs inline_tc: %s (hist=%d state=%d y_slice=%d y16=%d pad=%d)\n",
+                        (long long) T, (long long) tc.ld16, ok ? "bit-exact" : "FAIL",
+                        (int) hist_eq, (int) st_eq, (int) y_eq, (int) y16_eq, (int) pad_ok);
+            if (!ok) ++failures;
+        } else {
+            Err e_st, e_y, e_y16;
+            for (size_t i = 0; i < state_n; ++i) e_st.see(st_ds[i], st_ref[i]);
+            for (size_t i = 0; i < last_y_elems; ++i) e_y.see(y_ds[i], y_ref[i]);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t c = 0; c < ZV; ++c) {
+                    const size_t idx = (size_t) t * stride + c;
+                    e_y16.see(half_to_float(y16_ds[idx]), half_to_float(y16_ref[idx]));
+                }
+            }
+            const bool b_ok = hist_eq && pad_ok &&
+                              e_st.abs_ <= 5e-3f && e_st.rel_ <= 5e-2f &&
+                              e_y.abs_ <= 2e-2f && e_y.rel_ <= 1e-1f &&
+                              e_y16.abs_ <= 2e-2f && e_y16.rel_ <= 1e-1f;
+            std::printf("  T=%5lld ld16=%4lld double_stage NP=%d vs NP=3: %s (hist=%d pad=%d st=%.2e/%.2e y=%.2e/%.2e y16=%.2e/%.2e)\n",
+                        (long long) T, (long long) tc.ld16, ds_np, b_ok ? "ok" : "FAIL",
+                        (int) hist_eq, (int) pad_ok, e_st.abs_, e_st.rel_, e_y.abs_, e_y.rel_, e_y16.abs_, e_y16.rel_);
+            if (!b_ok) ++failures;
+        }
+    }
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_qkv); cudaFree(d_cw); cudaFree(d_hbuf); cudaFree(d_gate); cudaFree(d_beta);
+    cudaFree(d_z); cudaFree(d_gamma); cudaFree(d_state_ref); cudaFree(d_state_ds);
+    cudaFree(d_hist_ref); cudaFree(d_hist_ds); cudaFree(d_y_ref); cudaFree(d_y_ds);
+    cudaFree(d_y16_ref); cudaFree(d_y16_ds);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -325,10 +527,14 @@ int main(int argc, char** argv) {
     }
     if (!strata::prefill::gdn_chunk_available())
         std::printf("note: not a V100 (cc 7.0) - the parity still runs; the engine dispatch keeps the recurrence\n");
+    if (!std::getenv("STRATA_EXP_MODE")) setenv("STRATA_EXP_MODE", "8", 0);
+    if (!std::getenv("STRATA_GDN_TC_TILES")) setenv("STRATA_GDN_TC_TILES", "4", 0);
+    if (!std::getenv("STRATA_GDN_FUSE_QK")) setenv("STRATA_GDN_FUSE_QK", "1", 0);
     run_case(64, 1);
     run_case(128, 2);
     run_case(200, 3);  // tail: T % 64 = 8
     run_case(320, 4);
+    run_double_stage_parity();
     std::printf("\ngdn_chunk: %d failures\n", failures);
     if (selftest && failures == 0) std::printf("gdn_chunk_parity OK\n");
     return failures ? 1 : 0;
