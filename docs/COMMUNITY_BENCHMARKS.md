@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-23: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 7 7700X, 32 GB RAM, Windows 11](bench-results/2026-12-23-community-moongate-deepseek1214-iq1s-strata/README.md):
+  Control `0.1.92`, DeepSeek engine **dsv41 `0.1.91`**, **DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ1_S** (official 5-shard GGUF, 223.5 GB) + Engram IQ4_NL, 131,072-token context, fp4 KV resident; 945 of 15,360 experts in VRAM and 14,415 on the CPU lane with a 13 GB RAM store; 14/14 clean including the 96K and 120K cells, prefill 507–557 tok/s from 23K to 111K and decode peaking at **17.0 tok/s around 59K**, falling to 7.8 at 89K and 6.5 at 111K (a RAM-store capacity wall, not a cold start); averages 462.6 prefill / 9.49 decode, which is **+27.5% / +24.5%** over the Basalt IQ1_M pack on the same card, with 128K instead of 64K.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
