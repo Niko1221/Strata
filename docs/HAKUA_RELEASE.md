@@ -1,6 +1,6 @@
 ## Hakua 0.13.6 Windows (integration candidate)
 
-Upstream reference in docs: Niko1221/Strata **v0.2.40** (app/Terminal 0.2.40, Control 0.1.92, engine 0.1.92). Hakua product, Control and CUDA engine versions come from `VERSION` (currently **0.13.6**).
+Current upstream documentation reference (app and Terminal 0.2.40, Control 0.1.92, engines 0.1.92). Hakua product, Control and CUDA engine versions come from `VERSION` (currently **0.13.6**).
 
 This line merges upstream v0.2.40 with Hakua-only engine and app features: unified `strata.exe` families (Muse-Glimmer, DSV41, Qwen4, …), Hakua runtime defaults (Pseudo-P2P/SI, batch relay, native QSA indexer), DSV41 tree under `engine/src/dsv41`, RustXNG **1.2.0**, CPU TTS via **speech.cpp 0.20.0** and **Irodori CPU Windows 0.2.0** (WAV to the browser), and eight-language README splitters (`tools/hakua/dsv41_split_gguf.py`, `qwen4_split_fast.py`, n-gram map tools).
 

@@ -6,7 +6,7 @@
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.6 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 Cześć, jestem Hakua (はくあ), twoja przewodniczka z kocimi uszami. Ta odmiana Strata powstaje głównie z myślą o Windows. Do lokalnego czatu lub pracy z asystentem programowania wybierz najpierw model, który zmieści się w pamięci komputera.
 
