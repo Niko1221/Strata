@@ -141,6 +141,17 @@ FALLBACK_FAMILIES = {
     "nvfp4": {"title": "Qwen3.8-Flash-Next (NVFP4)", "about": "4-bit NVFP4 experts, NVIDIA cards; a 128 GB download, "
                                                               "~80 GB of RAM to keep every expert in RAM",
               "tag": "nvfp4-"},
+    # Own-path and local-import families must validate in the desktop Control process when setup.py did not load.
+    "deepseek41": {"title": "DeepSeek-V4.1-Flash", "about": "GSQ-RCO and splitter-split GGUF sets", "tag": "deepseek-v4.1-flash-", "multi_file": True},
+    "glimmer": {"title": "Meta Muse-Glimmer 1.5 30B", "about": "strata-glimmer and strata-muse-glimmer native GGUF", "tag": "glimmer-", "own_path": True, "vision": True},
+    "muse-glimmer": {"title": "Muse-Glimmer 1.5 30B (native)", "about": "MoE-4 and native Muse-Glimmer GGUF", "tag": "muse-glimmer-", "own_path": True},
+    "universal": {"title": "Strata Universal Native GGUF", "about": "strata-universal: supported standard architectures and quant mixes", "tag": "universal-", "own_path": True, "universal": True},
+    "hy4-flash": {"title": "HY-4 Flash", "tag": "hy4-flash-", "own_path": True},
+    "inkling-2-mini": {"title": "Inkling-2-Mini", "tag": "inkling-2-mini-", "own_path": True, "vision": True},
+    "ling-3.2-air": {"title": "Ling-3.2-Air", "tag": "ling-3.2-air-", "own_path": True},
+    "nemochonk": {"title": "NemoChonk-Nano-95B-A7B", "tag": "nemochonk-", "own_path": True},
+    "qwen4-35b-a3b": {"title": "Qwen4-35B-A3B", "tag": "qwen4-35b-a3b-", "own_path": True, "vision": True},
+    "qwen4exp_q4_lite": {"title": "Qwen4-35B-A3B", "tag": "qwen4-35b-a3b-", "own_path": True, "vision": True},
 }
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers
@@ -667,8 +678,15 @@ class Strata:
     def tables(self):
         s = self.setup_module()
         if s is not None:
-            return s.MODELS, {**s.FAMILIES, **self.own_families()}, list(s.CONTEXTS), "setup.py"
-        return FALLBACK_MODELS, FALLBACK_FAMILIES, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
+            return (dict(s.MODELS), {**s.FAMILIES, **self.own_families()}, list(s.CONTEXTS), "setup.py")
+        extra_fam, extra_mod = install_catalog_extras(self)
+        return ({**FALLBACK_MODELS, **extra_mod}, {**FALLBACK_FAMILIES, **extra_fam}, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)")
+
+    def install_tool_tables(self):
+        """Model/family lists for strata_install JSON schema and install_plan (includes local-import ids setup may omit)."""
+        models, families, contexts, src = self.tables()
+        extra_fam, extra_mod = install_catalog_extras(self)
+        return ({**models, **extra_mod}, {**families, **extra_fam}, contexts, src)
 
     def own_families(self) -> dict:
         """setup.py's OWN_PATH_FAMILIES (Qwen3.6-35B-A3B): families with an engine path of their own.  They are not in FAMILIES
@@ -1413,8 +1431,27 @@ class Strata:
         except ImportError:
             return None
 
+    def _native_family_builds(self, family: str) -> list[str] | None:
+        """When setup.py did not load, list builds from strata_control family modules."""
+        if self.setup_module() is not None:
+            return None
+        try:
+            from strata_control import dsv41_family, glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family, muse_glimmer_family, universal_family
+            for module in (dsv41_family, glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family, muse_glimmer_family, universal_family):
+                if family == module.FAMILY:
+                    builds = getattr(module, "ALL_BUILDS", None) or getattr(module, "BUILDS", ()) or ()
+                    return list(builds) or ["LOCAL"]
+        except Exception:                               # noqa: BLE001
+            pass
+        return None
+
     def sizes_of(self, models, family) -> list:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
+        s = self.setup_module()
+        feed_fam = (getattr(s, "FAMILIES", None) or {}).get(family) if s else None
+        if feed_fam and feed_fam.get("feed"):
+            raw = feed_fam.get("models") or {}
+            return list(raw) if isinstance(raw, dict) else list(raw)
         own = ((getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
                or self.multi_family(family)
                or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
@@ -1425,11 +1462,15 @@ class Strata:
                or (getattr(self.setup_module(), "GLIMMER_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "DSV41_FAMILIES", None) or {}).get(family))
         if own:
-            out = list(own["models"])
+            raw = own["models"]
+            out = list(raw) if isinstance(raw, (list, tuple)) else list(raw)
             if own.get("legacy_models"):                # Inkling-2-Mini: a quant that is no longer offered stays in the list while it is installed (never deleted, never recommended)
                 have = {c.stem[len("strata-"):] for c in self.configs()}
                 out += [m for m in own["legacy_models"] if (own.get("tag", "") + m).lower() in have]
             return out
+        native = self._native_family_builds(family)
+        if native is not None:
+            return native
         return sorted((m for m in models if family in models[m].get("families", ("qwen", "swift"))),
                       key=lambda m: bool(models[m].get("experimental")))
 
@@ -3592,6 +3633,41 @@ GPUS_PATTERN = r"all|\d{1,2}(,\d{1,2}){1,7}"
 MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 
 
+def _install_extra_model(family: str, *, multi_file: bool = False) -> dict:
+    """Minimal MODELS row so fallbacks do not break model_table (ram_gb, families, …)."""
+    return {"families": (family,), "format": "gguf", "ram_gb": 48.0, "download_gb": 0.0, "arena_gb": 40.0, "about": "",
+            **({"multi_file": True} if multi_file else {})}
+
+
+def install_catalog_extras(strata: "Strata") -> tuple[dict, dict]:
+    """Families and model ids strata_install must accept when setup.py's tables are missing or incomplete (local GGUF scan paths)."""
+    fam: dict[str, dict] = {}
+    mod: dict[str, dict] = {}
+    try:
+        from strata_control import dsv41_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family, glimmer_family, muse_glimmer_family, universal_family
+        for module in (dsv41_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family, glimmer_family, muse_glimmer_family, universal_family):
+            fid = module.FAMILY
+            fam[fid] = {"title": module.TITLE, "about": getattr(module, "ABOUT", ""), "tag": getattr(module, "TAG", ""), "own_path": True}
+            builds = getattr(module, "ALL_BUILDS", None) or getattr(module, "BUILDS", ()) or ()
+            multi = fid == dsv41_family.FAMILY
+            for b in builds:
+                mod.setdefault(str(b), _install_extra_model(fid, multi_file=multi))
+        mod.setdefault(universal_family.infer_local_build(None), _install_extra_model(universal_family.FAMILY))
+    except Exception:                              # noqa: BLE001 - optional modules; extras stay partial
+        pass
+    mod.setdefault("IQ2_XXS-1214", _install_extra_model("deepseek41", multi_file=True))
+    try:
+        from strata_control import qwen4_35b
+        fam.setdefault(qwen4_35b.FAMILY, {"title": "Qwen4-35B-A3B", "tag": "", "own_path": True})
+    except Exception:                              # noqa: BLE001
+        pass
+    for f, d in strata.own_families().items():
+        fam.setdefault(f, d)
+    for name in strata.own_size_names():
+        mod.setdefault(name, _install_extra_model("qwen36"))
+    return fam, mod
+
+
 def tool_defs(models: dict, families: dict, contexts: list) -> list:
     port = {"type": "integer", "minimum": 1024, "maximum": 65535,
             "description": "the server's port (default: the installed model's port, usually 8080)"}
@@ -3776,8 +3852,8 @@ class Tools:
         self.s = strata
 
     def defs(self) -> list:
-        models, families, contexts = self.s.tables()[:3]
-        return tool_defs({**{name: {} for name in self.s.own_size_names() if name not in models}, **models}, families, contexts)
+        models, families, contexts = self.s.install_tool_tables()[:3]
+        return tool_defs(models, families, contexts)
 
     def call(self, name: str, args) -> dict:
         defs = {d["name"]: d for d in self.defs()}
@@ -4027,7 +4103,8 @@ class Tools:
 
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
-        models, families, contexts, _src = s.tables()
+        models, families, contexts, _src = s.install_tool_tables()
+        preview = {}
         if gguf_dir:
             from strata_control import models as local_models
             from strata_control.profiles import ProfileError
@@ -4037,7 +4114,6 @@ class Tools:
             if not local.is_absolute() or (not local.is_dir() and not is_model_file) or ".." in local.parts:
                 raise ToolError("gguf_dir must be an existing absolute folder or .gguf/.strata file")
             # Empty acquisition folders retain the existing setup behavior.
-            preview = {}
             if is_model_file or any(local.glob("*.gguf")):
                 try:
                     preview = local_models.plan_import(str(local))
@@ -4070,6 +4146,11 @@ class Tools:
         elif family is None:
             fams = [f for f in families if model in s.sizes_of(models, f)]
             family = "qwen" if "qwen" in fams else fams[0]
+        import_sel = (preview or {}).get("candidate_selection") or {}
+        if gguf_dir and import_sel.get("family") and family is None:
+            family = import_sel["family"]
+        if gguf_dir and import_sel.get("model") and model is None:
+            model = import_sel["model"]
         if family == "muse-glimmer" and "glimmer" in families:
             family = "glimmer"
             if model == "local" or not model:
@@ -4091,9 +4172,17 @@ class Tools:
         if family == "universal" and (not model or model not in sizes):
             model = model or "LOCAL"
             sizes = list(sizes) + [model]
+        if model not in sizes and gguf_dir and import_sel.get("family") == family and import_sel.get("model") == model:
+            sizes = list(sizes) + [model]
+        elif model not in sizes and family in ("deepseek41", "glimmer", "universal") and gguf_dir and model:
+            sizes = list(sizes) + [model]
         if model not in sizes:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
         md = s.own_size(family, model) or models.get(model) or {"format": "gguf", "ram_gb": 4, "download_gb": 0.0, "vision": False, "universal": family == "universal"}   # Qwen3.6 / universal local GGUF: sizes not in setup's MODELS
+        if family == "deepseek41" and gguf_dir and not md.get("multi_file"):
+            md = s.dsv41_size(family, model) or {**md, "multi_file": True, "dsv41": True, "vision": True}
+        if family == "glimmer" and gguf_dir and not md.get("glimmer"):
+            md = s.glimmer_size(family, model) or {**md, "glimmer": True, "format": "gguf", "vision": True}
         mac = bool(hw.get("mac"))
         if mac:                                         # a Mac: no card to pick, no KV choice, no RAM mode: unified memory decides
             if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("universal") and rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:

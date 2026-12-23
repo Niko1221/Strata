@@ -17270,6 +17270,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
                     fail("splitter-split DeepSeek-V4.1 set is missing its Engram GGUF",
                          f"put dsv41-engram-main.gguf or shard 00003-of-00007.gguf in {split_set['root']}")
                 cmd = dsv41_pack_cmd(split_set["src_dir"], [f.name for f in shards], engram_src, meta_src, None, pack, mmproj_file)
+                cmd += ["--split-count", str(len(shards) + 1)]
                 if split_set["engram_small"] is not None and split_set["engram_small"] != engram_src:
                     cmd += ["--engram-extra", str(split_set["engram_small"])]
                 run(cmd)

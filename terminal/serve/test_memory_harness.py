@@ -398,6 +398,10 @@ class HarnessTests(unittest.TestCase):
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("INSERT INTO memories(content,state) VALUES ('blue private archived','archived')")
             conn.execute("INSERT INTO memories(content,access_state) VALUES ('blue private hidden','blocked')")
+            conn.execute(
+                "INSERT INTO memories(content,state,access_state,belief_status) "
+                "VALUES ('blue contested false belief','active','accessible','contested')"
+            )
         before = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in turn.principal.root.iterdir()}
         self.assertEqual(len(self.h.recall(turn.principal, "blue")), 1)
         after = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in turn.principal.root.iterdir()}
@@ -406,6 +410,30 @@ class HarnessTests(unittest.TestCase):
         with closing(mh._read_db(db)) as conn:
             with self.assertRaises(sqlite3.OperationalError):
                 conn.execute("DELETE FROM memories")
+
+    def test_begin_injects_hakua_epistemic_policy(self):
+        turn, messages = self.begin()
+        self.assertEqual(messages[0]["role"], "system")
+        body = messages[0]["content"]
+        self.assertIn("hakua_epistemic_policy", body)
+        self.assertIn("わかりません", body)
+        self.assertIn("memory_signals", body)
+
+    def test_contradictory_summary_is_not_stored(self):
+        turn, _ = self.begin()
+
+        class GuardStore(FakeStore):
+            def recall(self, query, *, limit=5, min_score=0.12, reinforce=False, include_archived=False):
+                return [{"memory_id": 1, "content": "User likes blue tea.", "belief_status": "current", "score": 0.9}]
+
+            def record_prediction_error(self, memory_id, **kwargs):
+                self.last_error = (memory_id, kwargs)
+
+        with patch.object(sys.modules["hakua_memory.ebbinghaus.store"], "EbbinghausMemoryStore", GuardStore):
+            status = self.h.complete(turn, "answer", lambda *args: "User likes red coffee every morning.")
+        self.assertEqual(status, "contradiction")
+        with closing(sqlite3.connect(turn.principal.root / "ebbinghaus.db")) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 0)
 
     def test_japanese_partial_match_and_english_word_recall(self):
         """F09: space-less Japanese n-grams hit; English words still work; empty query is inert."""

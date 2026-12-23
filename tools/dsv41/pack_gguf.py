@@ -402,9 +402,39 @@ def find_mmproj(model: pathlib.Path):
 
 
 def is_engram_file(g) -> bool:
-    """The Engram table's GGUF: general.architecture 'engram' (the first release) or 'deepseek41-engram' (ISTA-DASLab's final files)."""
+    """The Engram table's GGUF: general.architecture 'engram' (the first release) or 'deepseek41-engram' (ISTA-DASLab's final files),
+    or Hakua's splitter output (strata.split_role engram on a deepseek41 GGUF)."""
+    if str(g.kv.get("strata.split_role") or "") == "engram":
+        return True
     arch = str(g.kv.get("general.architecture") or "")
     return arch == "engram" or arch.endswith("-engram")
+
+
+def is_sidecar_gguf(g) -> bool:
+    """Hakua split trunk/mtp/engram files that must not be treated as model shards when globbing a folder."""
+    role = str(g.kv.get("strata.split_role") or "")
+    return role in ("engram", "mtp") or is_engram_file(g)
+
+
+def absorb_engram_ggufs(paths: list, kv: dict, have: set, eg_from: dict, has_part) -> None:
+    """Merge Engram metadata and tensors from one or more Engram GGUF paths into kv / eg_from."""
+    for p in paths:
+        g = Gguf(p)
+        if not is_engram_file(g):
+            raise SystemExit("%s: not an Engram GGUF (pass a Hakua engram split or ISTA-DAS engram file)" % p)
+        for k, v in g.kv.items():
+            if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input"):
+                kv.setdefault(k, v)
+        ple_to_engram(kv)
+        int_tensors_to_engram([g], kv)
+        split_ple(g, kv)
+        picked = [t for t in g.tensors if re.match(r"blk\.\d+\.engram_", t[0]) and t[0] not in have]
+        picked = [t for t in picked if t[0].endswith("engram_embd.weight") or not has_part(
+            int(t[0].split(".")[1]), "engram_kv" if t[0].endswith("engram_kv.weight") else "engram_gate", have)]
+        picked += [t for t in g.tensors if t[0] == "per_layer_token_embd.weight" and t[0] not in have]
+        if picked:
+            g.tensors = picked
+            eg_from[p] = g
 
 
 def engram_is_last_shard(explicit: str | None, split: int, shards: list) -> int:
@@ -413,14 +443,21 @@ def engram_is_last_shard(explicit: str | None, split: int, shards: list) -> int:
     when it is one file that is not already among the shards and is either the Engram of the pinned four-shard release (general.architecture
     deepseek41-engram: the same tables, so it serves the six-shard shards too) or the converted one: no general.architecture, the same split as number
     count-1, exactly one tensor, per_layer_token_embd.weight.  Else 0."""
-    if not explicit or len(shards) != split - 1:
+    if not explicit:
         return 0
     path = pathlib.Path(explicit).expanduser().resolve()
     if not path.is_file() or any(os.path.samefile(path, p) for p in shards):
         return 0
     g = Gguf(path)
     if is_engram_file(g):
-        return 1
+        # Hakua splitter: trunk/meta shards + external engram (--split-count names all parts).
+        if str(g.kv.get("strata.split_role") or "") == "engram":
+            return 1
+        if len(shards) == split - 1:
+            return 1
+        return 0
+    if len(shards) != split - 1:
+        return 0
     return int(int(g.kv.get("split.count", 0)) == split and int(g.kv.get("split.no", -1)) == split - 1
                and [t[0] for t in g.tensors] == ["per_layer_token_embd.weight"])
 
@@ -533,6 +570,9 @@ def main() -> int:
                                           "engram.*: layers, head offsets, vocab sizes, multipliers, token map), for a quant whose own "
                                           "shards leave them out (the ISTA-DAS sets name the Engram only in deepseek41.engram_* keys and "
                                           "carry no token map); the tables themselves still come from --engram")
+    ap.add_argument("--engram-extra", action="append", default=[], metavar="PATH",
+                    help="another Engram GGUF (Hakua splitter: dsv41-engram.gguf beside dsv41-engram-main.gguf): metadata and tables "
+                         "are merged after --engram")
     ap.add_argument("--split-count", type=int, help="the model's shard count when the files were re-packed (default: the GGUF's own split.count)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
@@ -545,7 +585,7 @@ def main() -> int:
                          "%s: not there" % next(p for p in shards if not p.is_file()))
     gs = [Gguf(p) for p in shards]
     if not a.shards:                       # a folder's *.gguf: the Engram table (architecture 'engram', today 'deepseek41-engram') is not a model shard
-        keep = [i for i, g in enumerate(gs) if not is_engram_file(g)]
+        keep = [i for i, g in enumerate(gs) if not is_sidecar_gguf(g)]
         shards, gs = [shards[i] for i in keep], [gs[i] for i in keep]
         if not gs:
             raise SystemExit("%s: no model shards (only an Engram table)" % model)
@@ -603,22 +643,13 @@ def main() -> int:
     eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
     if eg_dir is not None:
-        eshards = [g.path for g in egs]
-        for g in egs:
-            for k, v in g.kv.items():
-                if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input"):
-                    kv.setdefault(k, v)
-        ple_to_engram(kv)
-        for g in egs:
-            split_ple(g, kv)
-        for p, g in zip(eshards, egs):
-            picked = [t for t in g.tensors if re.match(r"blk\.\d+\.engram_", t[0]) and t[0] not in have]
-            picked = [t for t in picked if t[0].endswith("engram_embd.weight") or not has_part(
-                int(t[0].split(".")[1]), "engram_kv" if t[0].endswith("engram_kv.weight") else "engram_gate", have)]
-
-            if picked:
-                g.tensors = picked
-                eg_from[p] = g
+        absorb_engram_ggufs([g.path for g in egs], kv, have, eg_from, has_part)
+    extra_engram = [pathlib.Path(p).expanduser().resolve() for p in (a.engram_extra or [])]
+    for p in extra_engram:
+        if p.is_file():
+            absorb_engram_ggufs([p], kv, have, eg_from, has_part)
+        else:
+            raise SystemExit("%s: not there (--engram-extra)" % p)
     # what the --dense-override folders supply: a tensor they provide is not "missing" here even though neither the quant's
     # shards nor an Engram set carry it (engram_fold.py supplies the Engram gate and kv from the quant's own k/q/wkv, 2026-10-23)
     # the GGUF part names -> the engine's names (LAYER maps "engram_kv.weight" -> "engram.kv.weight")

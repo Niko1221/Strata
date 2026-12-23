@@ -59,9 +59,9 @@ Each request independently supplies:
 
 The direct profile key authenticates the request. The distinct Host key is not mapped to a memory principal, and shared gateway traffic cannot carry `strata_memory`. Authentication, profile-root and cache-policy checks run before native model/GPU startup.
 
-Read consent opens existing profile files without constructing a Hakua store. SQLite reads use immutable read-only connections and omit databases with outstanding WAL/SHM sidecars. A read-only operation must not create, migrate or repair a database.
+Read consent opens existing profile files without constructing a Hakua store. SQLite reads use immutable read-only connections and omit databases with outstanding WAL/SHM sidecars. A read-only operation must not create, migrate or repair a database. Recalled rows are limited to `belief_status` of `current` or `context_dependent`; contested or superseded beliefs are withheld. The injected context includes a Hakua epistemic policy: answer user-specific questions with “I don’t know” / 「わかりません」 when recall is weak or silent, instead of guessing.
 
-Only successful normal text turns may produce a remembered summary. Tool continuations, cancelled/failed turns and requests without save consent do not invoke the writer. The per-profile `strata-turns.db` ledger records an attempt before calling Hakua. A retry with the same ID and content does not write again; the same ID with different content is refused. A crash after the attempt can leave persistence uncertain, and that attempt is not replayed. This is at-most-once writer invocation.
+Only successful normal text turns may produce a remembered summary. Before writing, the harness recalls similar active memories; a high-similarity contradiction records a prediction error in Hakua and skips storing the new summary (status `contradiction` in the writer path). Tool continuations, cancelled/failed turns and requests without save consent do not invoke the writer. The per-profile `strata-turns.db` ledger records an attempt before calling Hakua. A retry with the same ID and content does not write again; the same ID with different content is refused. A crash after the attempt can leave persistence uncertain, and that attempt is not replayed. This is at-most-once writer invocation.
 
 ## Optional persona context
 

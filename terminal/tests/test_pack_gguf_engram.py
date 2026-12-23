@@ -11,10 +11,11 @@ import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "dsv41"
 sys.path.insert(0, str(ROOT / "tools" / "dsv41"))
 import pack_gguf as PG  # noqa: E402
 
-FIXTURE = ROOT / "tests" / "fixtures" / "dsv41" / "engram-final-header.gguf"
+FIXTURE = _FIXTURES / "engram-final-header.gguf"
 
 
 def tiny_gguf(path: Path, arch: str | None, extra: dict | None = None, tensors: tuple = ()) -> Path:
@@ -57,9 +58,11 @@ class EngramHeader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertTrue(PG.is_engram_file(PG.Gguf(tiny_gguf(Path(d) / "e.gguf", "engram"))))
             self.assertFalse(PG.is_engram_file(PG.Gguf(tiny_gguf(Path(d) / "m.gguf", "deepseek41"))))
+            self.assertTrue(PG.is_engram_file(PG.Gguf(tiny_gguf(
+                Path(d) / "hakua-engram.gguf", "deepseek41", {"strata.split_role": "engram"}))))
 
 
-CONVERTED = ROOT / "tests" / "fixtures" / "dsv41" / "engram-converted-27oct-header.gguf"
+CONVERTED = _FIXTURES / "engram-converted-27oct-header.gguf"
 SPLIT = {"split.count": 6, "split.no": 5}
 PLE = ("per_layer_token_embd.weight",)
 
@@ -71,6 +74,13 @@ class SixShardSplit(unittest.TestCase):
 
     def model_shards(self, d: Path, n: int = 5, count: int = 6) -> list:
         return [tiny_gguf(d / ("m-%05d-of-%05d.gguf" % (i, count)), "deepseek41", {"split.count": count, "split.no": i - 1}) for i in range(1, n + 1)]
+
+    def test_hakua_split_engram_counts_with_explicit_split_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            shards = self.model_shards(d, 2, 7)
+            hakua = tiny_gguf(d / "dsv41-engram-main.gguf", "deepseek41", {"strata.split_role": "engram"})
+            self.assertEqual(PG.engram_is_last_shard(str(hakua), 3, shards), 1)
 
     def test_the_real_converted_header_is_what_the_check_expects(self):
         g = PG.Gguf(CONVERTED)

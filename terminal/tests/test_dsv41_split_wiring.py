@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -159,6 +160,46 @@ class TestDsv41SplitWiring(unittest.TestCase):
             self.assertEqual(info["root"], paths["root"])
             self.assertEqual(info["ready_pack"], paths["pack"])
             self.assertEqual(info["meta"], paths["meta"])
+
+    def test_strata_mcp_fallback_includes_glimmer_and_universal(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_mcp
+
+        install_dir = Path(tempfile.mkdtemp()) / "mcp-install"
+        install_dir.mkdir(parents=True)
+        strata = strata_mcp.Strata(install_dir, ROOT)
+        strata._setup = None
+        install_def = next(d for d in strata_mcp.Tools(strata).defs() if d["name"] == "strata_install")  # install_tool_tables when setup is missing
+        enum = install_def["inputSchema"]["properties"]["family"]["enum"]
+        self.assertIn("glimmer", enum)
+        self.assertIn("universal", enum)
+
+    def test_strata_mcp_accepts_deepseek41_split_without_setup_tables(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = _make_split_tree(Path(tmp))
+            install_dir = Path(tmp) / "mcp-install"
+            install_dir.mkdir()
+            strata = strata_mcp.Strata(install_dir, ROOT)
+            strata._setup = None
+            tools = strata_mcp.Tools(strata)
+            install_def = next(d for d in tools.defs() if d["name"] == "strata_install")
+            self.assertIn("deepseek41", install_def["inputSchema"]["properties"]["family"]["enum"])
+            self.assertIn("IQ2_XXS-1214", install_def["inputSchema"]["properties"]["model"]["enum"])
+            hw = {"ram_gb": 128, "mac": False, "gpus": [{"index": 0, "name": "RTX 5090", "vram_gb": 32.0, "usable": True, "vendor": "nvidia"}]}
+            with mock.patch.object(strata, "hardware", return_value=hw), \
+                 mock.patch.object(strata, "dsv41_visible", return_value=True), \
+                 mock.patch.object(strata, "recommend", return_value={"family": "qwen", "model": "IQ2_0", "why": ""}):
+                plan, argv = tools.install_plan(
+                    "deepseek41", "IQ2_XXS-1214", 8192, "no", "int8",
+                    None, None, None, None, None, None,
+                    str(paths["root"]), prepared_beside=True,
+                )
+            self.assertEqual(plan["download_gb"], 0.0)
+            self.assertIn("--prepared-beside-files", argv)
+            self.assertEqual(argv[argv.index("--gguf-dir") + 1], str(paths["root"]))
 
 
 if __name__ == "__main__":
