@@ -472,6 +472,20 @@ int main(int argc, char** argv) {
         strata::glimmer::VisionImageResult res_restored;
         assert(vis.encode_image_file(img_path.string(), res_restored, cpu_err));
         assert_bitwise_eq(res_default.emb, res_restored.emb);
+
+        // Stop cancellation must return err == "cancelled" on both CPU and opt-in GPU-fast modes.
+        for (strata::glimmer::VisionGpuMode m : {
+                 strata::glimmer::VisionGpuMode::Off,
+                 strata::glimmer::VisionGpuMode::Stream2Slot}) {
+            vis.set_gpu_mode(m);
+            strata::glimmer::VisionImageResult res_cancel;
+            std::string cancel_err;
+            const bool ok_cancel = vis.encode_image_file(
+                img_path.string(), res_cancel, cancel_err, []() { return true; });
+            assert(!ok_cancel);
+            assert(cancel_err == "cancelled");
+        }
+        vis.set_gpu_mode(strata::glimmer::VisionGpuMode::Off);
     }
 
     if (keep_dir) {

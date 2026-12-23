@@ -1637,9 +1637,14 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
 
         vision_detail::GpuResult gres;
         {
+            if (should_cancel && should_cancel()) {
+                err = "cancelled";
+                return false;
+            }
             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
             if (!vision_detail::cuda_vision_encode(mv, x.data(), grid, mode,
-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+                                                   trace != nullptr, impl_->gpu_state, gres, err,
+                                                   should_cancel)) {
                 return false;
             }
         }
@@ -1858,7 +1863,8 @@ bool cuda_vision_available() noexcept {
 }
 
 bool cuda_vision_encode(const ModelView&, const float*, int, VisionGpuMode, bool,
-                        CudaVisionStatePtr&, GpuResult&, std::string& err) {
+                        CudaVisionStatePtr&, GpuResult&, std::string& err,
+                        const std::function<bool()>&) {
     err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
     return false;
 }

@@ -107,7 +107,8 @@ using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDelet
 bool cuda_vision_available() noexcept;
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
                         VisionGpuMode mode, bool capture_trace,
-                        CudaVisionStatePtr& state, GpuResult& out, std::string& err);
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err,
+                        const std::function<bool()>& should_cancel = nullptr);
 
 } // namespace vision_detail
 

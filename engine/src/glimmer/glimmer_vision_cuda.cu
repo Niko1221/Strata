@@ -1370,7 +1370,16 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
 
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
                         VisionGpuMode mode, bool capture_trace,
-                        CudaVisionStatePtr& state, GpuResult& out, std::string& err) {
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err,
+                        const std::function<bool()>& should_cancel) {
+    auto is_cancelled = [&]() -> bool {
+        if (should_cancel && should_cancel()) {
+            err = "cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (is_cancelled()) return false;
     if (mode == VisionGpuMode::Off) {
         err = "glimmer_vision_cuda: called with VisionGpuMode::Off";
         return false;
@@ -1592,6 +1601,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                                     static_cast<size_t>(qtr_d);
 
     for (int l = 0; l < L; ++l) {
+        if (is_cancelled()) return false;
         const uint16_t* lw_base = nullptr;
         const int cur = l & 1;
         if (resident) {
@@ -1749,6 +1759,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         return false;
     }
 
+    if (is_cancelled()) return false;
     // Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2 (FP32) -> perception_emb_norm (RMSNorm eps=1e-5)
     const size_t h0_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm0.n_out);
     const size_t h1_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm1.n_out);
