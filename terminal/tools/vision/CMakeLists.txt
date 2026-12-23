@@ -104,10 +104,17 @@ if(STRATA_VISION_SYCL)
   target_compile_definitions(strata-vision PRIVATE STRATA_VISION_SYCL)
 endif()
 if(WIN32 AND STRATA_VISION_HIP)
-  # hipblas.dll (and rocblas.dll behind it) live in rocm\bin of the engine package: loaded on first use, after main() has put that folder on
-  # the DLL search path, so the reader starts from any PATH and says "no GPU" itself where there is none
+  # hipblas.dll, libhipblaslt.dll and rocblas.dll live in rocm\bin of the engine package: loaded on first use, after main() has put that
+  # folder on the DLL search path via SetDllDirectoryW, so the reader starts from any PATH without loading a mismatched system libhipblaslt.dll
+  # or failing before main() (#11129).
   target_link_libraries(strata-vision PRIVATE delayimp)
-  target_link_options(strata-vision PRIVATE -Wl,/delayload:hipblas.dll)
+  target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:hipblas.dll")
+  if(TARGET roc::hipblaslt)
+    target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:libhipblaslt.dll")
+  endif()
+  if(TARGET roc::rocblas)
+    target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
 endif()
 if(UNIX AND NOT APPLE)
   # the libraries it needs are the ones in its own folder (a component folder is relocatable): RUNPATH $ORIGIN
