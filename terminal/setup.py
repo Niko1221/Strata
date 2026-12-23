@@ -1334,6 +1334,8 @@ if DSV41_1214_FILES and DSV41_1214_REPO and DSV41_1214_SHARDS:
         "local_only": True, "shared": [n for n in (DSV41_1214_DSPARK,) if n],   # the n-gram and metadata shards are shards of the set itself
     }
 
+MULTI_FILE_MODELS = tuple(dict.fromkeys(m for spec in MULTI_FILE_FAMILIES.values() for m in spec.get("models", {})))
+
 
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
@@ -18965,7 +18967,7 @@ def main() -> int:
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
                          "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K), "
                          "deepseek41 = DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ1_S..IQ2_XXS 5-shard GGUF + Engram + DSpark-3 + Vision)")
-    ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
+    ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *MULTI_FILE_MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),

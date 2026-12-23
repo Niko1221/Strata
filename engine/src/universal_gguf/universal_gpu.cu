@@ -55,6 +55,7 @@ struct GpuWorkspace {
     cudaStream_t stream = nullptr;
     float* x = nullptr;
     float* xn = nullptr;
+    float* x_pre_block = nullptr;  // gptneox parallel-residual snapshot (pre-mixer x)
     float* delta = nullptr;
     float* scratch_a = nullptr; // large scratch for QKV / gate / zxbcdt / logits
     float* scratch_b = nullptr; // up / K / xbc_act
@@ -176,6 +177,7 @@ struct GpuUniversalRunner::Impl {
             auto& g = gpus_[i];
             g.x           = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.xn          = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
+            g.x_pre_block = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.delta       = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.scratch_a   = alloc_dev<float>(i, static_cast<size_t>(scratch_a_n));
             g.scratch_b   = alloc_dev<float>(i, static_cast<size_t>(scratch_b_n));
@@ -526,17 +528,27 @@ struct GpuUniversalRunner::Impl {
             auto& g = gpus_[static_cast<size_t>(cur_gpu)];
             ck(cudaSetDevice(g.gpu_id), "layer setDevice");
 
-            // Mixer (Attention / QSA / Mamba-2)
+            // gptneox parallel residual: attention & FFN deltas both read the same pre-block x.
+            const bool parallel_residual = (cfg_.use_parallel_residual && ls.mixer == LayerMixer::Attention &&
+                                            ls.has_ffn && !ls.has_moe);
+            if (parallel_residual) {
+                ck(cudaMemcpyAsync(g.x_pre_block, g.x, static_cast<size_t>(cfg_.n_embd) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, g.stream),
+                   "parallel residual snapshot");
+            }
+
+            // Mixer (Attention / QSA / Mamba-2 / GDN)
             if (ls.mixer != LayerMixer::None) {
                 apply_norm(cur_gpu, g.x, lw.attn_norm_w, lw.attn_norm_b, g.xn, cfg_.n_embd);
+                ck(cudaMemsetAsync(g.delta, 0, static_cast<size_t>(cfg_.n_embd) * sizeof(float), g.stream), "zero mixer delta");
                 if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
                     run_attention_gpu(cur_gpu, ls, lw, pos);
                 } else if (ls.mixer == LayerMixer::Mamba2) {
                     run_mamba2_gpu(cur_gpu, ls, lw);
+                } else if (ls.mixer == LayerMixer::GDN) {
+                    throw std::runtime_error("universal_gguf CUDA: GDN layers require --cpu (mirror in progress)");
                 }
-                if (ls.has_post_attn_norm && lw.post_attn_norm_w.d_ptr) {
-                    apply_norm(cur_gpu, g.delta, lw.post_attn_norm_w, {}, g.delta, cfg_.n_embd);
-                }
+                // Residual FIRST: post_attention_norm (below) normalizes this sum for the FFN block.
                 cuda::add_residual_f32(g.x, g.delta, cfg_.residual_scale, cfg_.n_embd, g.stream);
             }
 
@@ -544,7 +556,12 @@ struct GpuUniversalRunner::Impl {
             if (ls.has_ffn) {
                 const DevVec& nw = ls.has_ffn_norm ? lw.ffn_norm_w : lw.attn_norm_w;
                 const DevVec& nb = ls.has_ffn_norm ? lw.ffn_norm_b : lw.attn_norm_b;
-                apply_norm(cur_gpu, g.x, nw, nb, g.xn, cfg_.n_embd);
+                if (ls.has_post_attn_norm && lw.post_attn_norm_w.d_ptr) {
+                    apply_norm(cur_gpu, g.x, lw.post_attn_norm_w, {}, g.xn, cfg_.n_embd);
+                } else {
+                    const float* ffn_in = parallel_residual ? g.x_pre_block : g.x;
+                    apply_norm(cur_gpu, ffn_in, nw, nb, g.xn, cfg_.n_embd);
+                }
                 if (ls.has_moe) {
                     run_moe_gpu(cur_gpu, ls, lw);
                 } else {
