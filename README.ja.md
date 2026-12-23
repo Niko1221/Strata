@@ -2,7 +2,7 @@
 
 ![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> Windows 版の `Strata-0.13.5-windows-x64-setup.exe` は未公開のテスト候補です。
+> Windows 版の `Strata-0.13.6-windows-x64-setup.exe` は未公開のテスト候補です。
 
 
 ### v0.13.5 の主なアップデート（Universal Runner オラクル・パリティ達成＋統合エンジン再ビルド）

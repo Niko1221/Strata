@@ -1538,9 +1538,9 @@ if(STRATA_UNIFIED_FAMILIES)
   endforeach()
 endif()
 
-option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash CUDA engine with Hakua mHC + Light-Cone v2.3" OFF)
-if(STRATA_BUILD_DSV41 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41/CMakeLists.txt")
-  add_subdirectory(dsv41)
+option(STRATA_BUILD_DSV41 "Build strata-dsv41: upstream DSV4.1-1214 cleanroom engine with Hakua mHC + Light-Cone" OFF)
+if(STRATA_BUILD_DSV41 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
+  add_subdirectory(src/dsv41 dsv41)
   if(TARGET strata AND TARGET strata_dsv41)
     target_link_libraries(strata PRIVATE strata_dsv41)
     target_compile_definitions(strata PRIVATE STRATA_HAVE_DSV41=1)
@@ -1737,9 +1737,3 @@ if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMak
   add_subdirectory(src/glimmer glimmer)
 endif()
 
-# ---- strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA + HIP + AVX2/AVX-512 engine (src/dsv41) ----
-# OFF by default so existing CI presets stay unchanged; zero ggml / zero llama.cpp / zero MMQ dependencies.
-option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA/HIP + AVX2/AVX-512 engine" OFF)
-if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
-  add_subdirectory(src/dsv41 dsv41)
-endif()

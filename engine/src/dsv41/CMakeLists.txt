@@ -406,6 +406,20 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   endif()
 endif()
 
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/batch_relay_1214.cu")
+  add_executable(ds4_relay_1214 EXCLUDE_FROM_ALL "${_dsv41_tests_dir}/batch_relay_1214.cu")
+  target_include_directories(ds4_relay_1214 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_compile_options(ds4_relay_1214 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+  )
+  target_link_libraries(ds4_relay_1214 PRIVATE ${_dsv41_gpu_runtime})
+  set_target_properties(ds4_relay_1214 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
+
 # Host multi-vendor architecture & policy unit test (zero GPU required).
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")
   add_executable(ds4_mv_arch_test "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")
@@ -423,4 +437,10 @@ endif()
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
+endif()
+
+# Unified strata.exe links the same symbols the legacy engine/dsv41 static library provided.
+if(NOT _dsv41_standalone AND TARGET strata_dsv41_host AND TARGET strata_dsv41_kernels)
+  add_library(strata_dsv41 INTERFACE)
+  target_link_libraries(strata_dsv41 INTERFACE strata_dsv41_host strata_dsv41_kernels)
 endif()

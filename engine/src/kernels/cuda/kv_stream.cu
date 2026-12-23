@@ -357,8 +357,10 @@ struct KvCopyGroupsFlat {
 };
 static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit");
 
-__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
+__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss,
+                                               const uint8_t* skip) {
     if (b < 0 || b >= (int) m.n_blocks) return;
+    if (skip != nullptr && skip[b] != 0) return;
     const int sl = m.page_table[b];
     if (sl >= 0) {
         if (m.slot_stamp[sl] != epoch) {

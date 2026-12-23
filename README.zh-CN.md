@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata
 
-> Windows 测试候选版本 `Strata-0.13.5-windows-x64-setup.exe` 尚未发布。
+> Windows 测试候选版本 `Strata-0.13.6-windows-x64-setup.exe` 尚未发布。
 
 > **Hakua 0.13.0 已作为未签名的 Windows x64 手动发布版发布，0.13.0a All-Engines 一体化包也已发布。**
 

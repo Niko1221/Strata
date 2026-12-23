@@ -2009,9 +2009,11 @@ int main(int argc, char **argv) try {
 #endif
     }
     strata::uc_probe("start");   // test only: STRATA_UC_PROBE=1 times four kernels (uc_probe.hpp)
+    strata::kernels::hakua_apply_native_qsa_indexer_defaults();
     Options o;
     bool borrow_explicit = false;   // SYCL port: --prefill-borrow / --no-prefill-borrow given (else chosen by context)
     bool have_tokens = false;
+    bool cli_native_qsa_indexer = false, cli_native_qsa = false, cli_native_rope = false;
     bool have_logits_stride = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2090,9 +2092,9 @@ int main(int argc, char **argv) try {
         else if (a == "--native-moe-combine") o.native_moe_combine = true;
         else if (a == "--native-gdn") o.native_gdn = true;
         else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
-        else if (a == "--native-qsa-indexer") o.native_qsa_indexer = true;
-        else if (a == "--native-qsa") o.native_qsa = true;
-        else if (a == "--native-rope") o.native_rope = true;
+        else if (a == "--native-qsa-indexer") { o.native_qsa_indexer = true; cli_native_qsa_indexer = true; }
+        else if (a == "--native-qsa") { o.native_qsa = true; cli_native_qsa = true; }
+        else if (a == "--native-rope") { o.native_rope = true; cli_native_rope = true; }
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
@@ -3487,6 +3489,9 @@ int main(int argc, char **argv) try {
     strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
+    strata::kernels::hakua_apply_native_qsa_indexer_generate_defaults(o.native_qsa_indexer, o.native_qsa, o.native_rope,
+                                                                      cli_native_qsa_indexer, cli_native_qsa,
+                                                                      cli_native_rope);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);

@@ -399,7 +399,8 @@ strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_s
 add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core/gguf_expert_source.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/shared_kv_pool.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/native_qsa_indexer_defaults.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
 target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
 if(STRATA_HAVE_Q4S_BUILD)

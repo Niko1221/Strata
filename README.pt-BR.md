@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata
 
-> A versão de teste `Strata-0.13.5-windows-x64-setup.exe` para Windows ainda não foi publicada.
+> A versão de teste `Strata-0.13.6-windows-x64-setup.exe` para Windows ainda não foi publicada.
 
 > **A Hakua 0.13.0 foi publicada como uma versão manual para Windows x64, sem assinatura, e o pacote All-Engines tudo-em-um 0.13.0a também.**
 

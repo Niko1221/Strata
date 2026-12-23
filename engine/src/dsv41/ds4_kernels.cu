@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#include "strata/dsv41/ds4_hp_lightcone_mhc.cuh"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -408,13 +409,14 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
 
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
-                               float* __restrict__ out) {
+                               float* __restrict__ out, int hp_guard) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= dim * hc) return;
     const int k = i / dim, e = i - k * dim;
     const float* r = res + (size_t) t * hc * dim;
     float a = post[(size_t) t * 8 + k] * y[(size_t) t * dim + e];
     for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * r[(size_t) j * dim + e];
+    if (hp_guard) a = strata::dsv41::hp::sanitize_soft_clamp(a);
     out[(size_t) t * hc * dim + i] = a;
 }
 
@@ -652,7 +654,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
                                                                const uint8_t* __restrict__ kc, int heads, int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
-                                                               long long out_stride) {
+                                                               long long out_stride, int hp_lightcone) {
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -707,6 +709,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
         if (h >= heads) break;
         s += fmaxf(acc[h], 0.0f) * qs[heads * HD + h];
     }
+    if (hp_lightcone) s = strata::dsv41::hp::lightcone_score_guard(s);
     o[i] = s;
 }
 
@@ -1953,18 +1956,27 @@ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, cons
 
 // a thread a (token, value): every stream's value read before any is written
 __global__ void hc_post_inplace_kernel(const float* __restrict__ y, float* h, const float* __restrict__ post,
-                                       const float* __restrict__ comb, int dim, int hc) {
+                                       const float* __restrict__ comb, int dim, int hc, int hp_guard, int hp_mix_num) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (e >= dim) return;
     float* r = h + (size_t) t * hc * dim;
     float rv[8];
     for (int j = 0; j < hc; ++j) rv[j] = r[(size_t) j * dim + e];
     const float yv = y[(size_t) t * dim + e];
+    float outv[8];
     for (int k = 0; k < hc; ++k) {
         float a = post[(size_t) t * 8 + k] * yv;
         for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * rv[j];
-        r[(size_t) k * dim + e] = a;
+        outv[k] = a;
     }
+    if (hp_guard) {
+        if (hc == 4) {
+            strata::dsv41::hp::mhc_guard_4(outv[0], outv[1], outv[2], outv[3], hp_mix_num);
+        } else {
+            for (int k = 0; k < hc; ++k) outv[k] = strata::dsv41::hp::sanitize_soft_clamp(outv[k]);
+        }
+    }
+    for (int k = 0; k < hc; ++k) r[(size_t) k * dim + e] = outv[k];
 }
 
 __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __restrict__ h, int hcdim, int n_mix,
@@ -2355,7 +2367,8 @@ void hc_post(const float* y, const float* res, const float* post, const float* c
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_post_v(y, res, post, comb, dim, hc, T, out)) return;
 #endif
-    strata_ds4_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+    const int hp_guard = strata::dsv41::hp::hp_residual_enabled() ? 1 : 0;
+    strata_ds4_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out, hp_guard);
 }
 
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
@@ -2363,7 +2376,9 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_post(y, h, post, comb, dim, hc, T)) return;
 #endif
-    strata_ds4_launch(hc_post_inplace_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, y, h, post, comb, dim, hc);
+    const int hp_guard = strata::dsv41::hp::hp_residual_enabled() ? 1 : 0;
+    const int hp_mix = hp_guard ? strata::dsv41::hp::hp_residual_mix_num() : 0;
+    strata_ds4_launch(hc_post_inplace_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, y, h, post, comb, dim, hc, hp_guard, hp_mix);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -2464,12 +2479,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
+    const int hp_lc = strata::dsv41::hp::hp_lightcone_enabled() ? 1 : 0;
     if (kfmt == kKvFp4p)
         strata_ds4_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride);
+                                                                       cand_stride, blk, lim, out, out_stride, hp_lc);
     else
         strata_ds4_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride);
+                                                                       cand_stride, blk, lim, out, out_stride, hp_lc);
 }
 
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,

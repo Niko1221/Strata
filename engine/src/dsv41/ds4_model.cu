@@ -41,6 +41,11 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/dsv41/moe_win.hpp"
 #include "strata/dsv41/sampler.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+#include "ds4_batch_relay.cuh"
+#include "ds4_memory_budget.hpp"
+#include "ds4_bounded_io.hpp"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
 #endif
@@ -730,6 +735,7 @@ struct Dev {
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
+    bool batch_relay = false;
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     uint8_t* eg_rows = nullptr;
     uint16_t *emb_rows = nullptr, *ext = nullptr;   // the window's embedding rows; the window attention's rows
@@ -2864,7 +2870,43 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            {
+                int prio_lo = 0, prio_hi = 0;
+                if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess && prio_hi < prio_lo) {
+                    CK(cudaStreamCreateWithPriority(&d.st, cudaStreamNonBlocking, prio_hi));
+                } else {
+                    CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+                }
+                cudaDeviceProp l2prop{};
+                const bool have_props = cudaGetDeviceProperties(&l2prop, d.id) == cudaSuccess;
+#if defined(STRATA_DSV41_BATCH_RELAY)
+                d.batch_relay = have_props && batch_relay_enabled(10 * l2prop.major + l2prop.minor);
+#endif
+                if (have_props && l2prop.major >= 8 && l2prop.persistingL2CacheMaxSize > 0 && l2prop.l2CacheSize > 0) {
+                    const size_t l2_pin = std::min<size_t>(
+                        std::min<size_t>(static_cast<size_t>(l2prop.persistingL2CacheMaxSize) / 2u,
+                                         static_cast<size_t>(l2prop.l2CacheSize) / 2u),
+                        16u << 20);
+                    if (l2_pin > 0 && cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_pin) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                    }
+                }
+                {
+                    int mp_ok = 0;
+                    if (cudaDeviceGetAttribute(&mp_ok, cudaDevAttrMemoryPoolsSupported, d.id) == cudaSuccess && mp_ok) {
+                        cudaMemPool_t pool = nullptr;
+                        if (cudaDeviceGetDefaultMemPool(&pool, d.id) == cudaSuccess && pool != nullptr) {
+                            uint64_t thr = UINT64_MAX;
+                            (void) cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thr);
+                        }
+                    }
+                    (void) cudaGetLastError();
+                }
+            }
+#else
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+#endif
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
@@ -3025,15 +3067,50 @@ struct Model::Impl {
         if (o.vision_only) return true;
 
         // layers: roles and the sources they read
-        if (o.dspark_auto && o.dspark && g.n_mtp > 0) {   // (see Options::dspark_auto)
-            double exp_b = 0, room_b = 0;
-            for (const auto& kt : pk.t)
-                if (kt.first.rfind("layers.", 0) == 0 && kt.first.find(".ffn.experts.") != std::string::npos) exp_b += (double) kt.second.bytes;
+        {
+            double exp_b = 0, dense_b = 0, room_b = 0;
+            for (const auto& kt : pk.t) {
+                if (kt.first.rfind("layers.", 0) == 0 && kt.first.find(".ffn.experts.") != std::string::npos)
+                    exp_b += (double) kt.second.bytes;
+                else if (kt.first.find(".ffn.experts.") == std::string::npos)
+                    dense_b += (double) kt.second.bytes;
+            }
             for (const Dev& d : devs) room_b += std::max(0.0, (double) d.free0 - (double) ((size_t) o.reserve_mib << 20));
-            if (exp_b > 1.5 * room_b) {
-                o.dspark = false;
-                std::fprintf(stderr, "ds4: DSpark not loaded: the routed experts (%.0f GB) are far more than the GPU holds (%.0f GB), where its verify "
-                                     "rounds read 3.3x a token's bytes and gain nothing (--dspark on loads it anyway)\n", exp_b / 1e9, room_b / 1e9);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            const char* evolve = std::getenv("STRATA_HAKUA_EVOLVE");
+            if (!evolve || std::strcmp(evolve, "0") != 0) {
+                strata::dsv41::BoundedIoManager io_mgr;
+                if (std::getenv("STRATA_DSV41_DRAFTER_UNLOADED") &&
+                    std::strcmp(std::getenv("STRATA_DSV41_DRAFTER_UNLOADED"), "0") != 0) {
+                    io_mgr.unload_drafter();
+                    if (o.dspark_auto) o.dspark = false;
+                }
+                strata::dsv41::MemoryBudgetConfig mb_cfg;
+                if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB"))
+                    mb_cfg.engram_cache_bytes = std::strtoull(e, nullptr, 10) << 20;
+                uint64_t avail_ram = ram_avail();
+                if (avail_ram == ~uint64_t{0}) avail_ram = 32ull << 30;
+                const uint64_t scratch_b = (uint64_t) kWin * (uint64_t) g.dim * 4ull;
+                auto audit = strata::dsv41::audit_memory_plan((uint64_t) dense_b, (uint64_t) exp_b, scratch_b, avail_ram,
+                                                              mb_cfg);
+                if (!audit.within_limits) {
+                    if (std::getenv("STRATA_MEMORY_BUDGET_STRICT")) {
+                        err = audit.rejection_reason;
+                        return false;
+                    }
+                    std::fprintf(stderr, "ds4: [memory-budget] warning: %s\n", audit.rejection_reason.c_str());
+                }
+                (void) io_mgr;
+            }
+#endif
+            if (o.dspark_auto && o.dspark && g.n_mtp > 0) {   // (see Options::dspark_auto)
+                if (exp_b > 1.5 * room_b) {
+                    o.dspark = false;
+                    std::fprintf(stderr,
+                                 "ds4: DSpark not loaded: the routed experts (%.0f GB) are far more than the GPU holds (%.0f GB), where its verify "
+                                 "rounds read 3.3x a token's bytes and gain nothing (--dspark on loads it anyway)\n",
+                                 exp_b / 1e9, room_b / 1e9);
+                }
             }
         }
         if (!o.dspark) g.n_mtp = 0;
@@ -14039,6 +14116,16 @@ struct Model::Impl {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
                 cudaSetDevice(a.id);
+#if defined(STRATA_DSV41_BATCH_RELAY)
+                const bool batch = a.batch_relay && b.batch_relay;
+                const auto send = hand_xfer(a.bounce, a, T, true);
+                const auto receive = hand_xfer(a.bounce, b, T, false);
+                CK(relay_four(send.dst, send.src, send.bytes, cudaMemcpyDeviceToHost, a.st, batch));
+                CK(cudaEventRecord(a.ev_out, a.st));
+                CK(cudaSetDevice(b.id));
+                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                CK(relay_four(receive.dst, receive.src, receive.bytes, cudaMemcpyHostToDevice, b.st, batch));
+#else
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
                 uint8_t* bb = a.bounce;
@@ -14053,6 +14140,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+#endif
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;

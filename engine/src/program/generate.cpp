@@ -4520,6 +4520,26 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    {   // Hakua multi-GPU defaults for unified strata.exe (opt out with STRATA_*=0).
+        auto set_default_env = [](const char* name, const char* val) {
+            if (::strata::program::RuntimeConfig::value(name) != nullptr) return;
+            _putenv_s(name, val);
+            SetEnvironmentVariableA(name, val);
+        };
+        set_default_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        const char* evolve = ::strata::program::RuntimeConfig::value("STRATA_HAKUA_EVOLVE");
+        if (!evolve || std::strcmp(evolve, "0") != 0) {
+            set_default_env("STRATA_PSEUDO_P2P", "1");
+            set_default_env("STRATA_PSEUDO_SI", "1");
+            set_default_env("STRATA_DSV41_BATCH_RELAY", "1");
+            set_default_env("STRATA_HP_RESIDUAL", "1");
+            set_default_env("STRATA_HP_LIGHTCONE", "1");
+            set_default_env("STRATA_NATIVE_QSA_INDEXER", "1");
+        }
+    }
+#endif
+    if (!is_q4_lite_geometry()) strata::kernels::hakua_apply_native_qsa_indexer_defaults();
     // Strip the selector before calling the family's normal entry point. Preserve
     // argv[0], which is used by some engines to locate sibling resources.
     if (argc > 1 && !std::strcmp(argv[1], "--family")) {
@@ -4542,6 +4562,7 @@ int main(int argc, char** argv) {
         argv += 2;
         argc -= 2;
         if (handler && handler->run) {
+            if (!is_q4_lite_geometry()) strata::kernels::hakua_apply_native_qsa_indexer_defaults();
 #if defined(STRATA_HAVE_MUSE_GLIMMER) && defined(STRATA_HAVE_DSV41) && defined(_WIN32)
             // Calls through --dsv41 have a launcher-held guard. The explicit
             // --family route may also be used without a controlling process.
@@ -4607,10 +4628,13 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         strata::muse_glimmer::MuseIoGuard io;
         if (!io) return 75;
-        // Keep the ordinal order reported by the Muse --list-devices probe.
+        // Hakua: PCI bus order unless the caller set CUDA_DEVICE_ORDER or disabled evolve.
         if (!std::getenv("CUDA_DEVICE_ORDER")) {
-            _putenv_s("CUDA_DEVICE_ORDER", "FASTEST_FIRST");
-            SetEnvironmentVariableA("CUDA_DEVICE_ORDER", "FASTEST_FIRST");
+            const char* evolve = std::getenv("STRATA_HAKUA_EVOLVE");
+            const char* order =
+                !evolve || std::strcmp(evolve, "0") != 0 ? "PCI_BUS_ID" : "FASTEST_FIRST";
+            _putenv_s("CUDA_DEVICE_ORDER", order);
+            SetEnvironmentVariableA("CUDA_DEVICE_ORDER", order);
         }
 #endif
         args.push_back(nullptr);
@@ -4924,6 +4948,7 @@ int main(int argc, char** argv) {
     bool have_tokens = false;
     bool have_logits_stride = false;
     bool ram_keep_by_flag = false;
+    bool cli_native_qsa_indexer = false, cli_native_qsa = false, cli_native_rope = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -5011,9 +5036,9 @@ int main(int argc, char** argv) {
         else if (a == "--cache-type-k") o.cache_type_k = next("--cache-type-k");
         else if (a == "--cache-type-v") o.cache_type_v = next("--cache-type-v");
         else if (a == "--spin8-profile") o.spin8_profile = next("--spin8-profile");
-        else if (a == "--native-qsa-indexer") o.native_qsa_indexer = true;
-        else if (a == "--native-qsa") o.native_qsa = true;
-        else if (a == "--native-rope") o.native_rope = true;
+        else if (a == "--native-qsa-indexer") { o.native_qsa_indexer = true; cli_native_qsa_indexer = true; }
+        else if (a == "--native-qsa") { o.native_qsa = true; cli_native_qsa = true; }
+        else if (a == "--native-rope") { o.native_rope = true; cli_native_rope = true; }
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
@@ -7626,6 +7651,11 @@ int main(int argc, char** argv) {
                        : strata::program::stage_reserve::kDrafterMib;
     // Publish native RoPE / QSA indexer flags before split_walk's early session_bytes() calls so
     // STRATA_ROPE_TABLE_SKIP=1 estimates agree with the actual session allocation.
+    if (!is_q4_lite_geometry()) {
+        strata::kernels::hakua_apply_native_qsa_indexer_generate_defaults(o.native_qsa_indexer, o.native_qsa, o.native_rope,
+                                                                          cli_native_qsa_indexer, cli_native_qsa,
+                                                                          cli_native_rope);
+    }
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);
     if (multi_gpu && split_auto && !trim_user_asked && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr &&

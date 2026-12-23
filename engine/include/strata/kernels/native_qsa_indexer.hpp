@@ -9,6 +9,13 @@ namespace strata::kernels {
 void native_qsa_indexer_set_enabled(bool enabled);
 bool native_qsa_indexer_enabled();
 
+// Hakua: native QSA indexer (+ native QSA norms/gate and native RoPE) on unless
+// STRATA_NATIVE_QSA_INDEXER=0.  Call before session init on every engine entrypoint.
+void hakua_apply_native_qsa_indexer_defaults();
+void hakua_apply_native_qsa_indexer_generate_defaults(bool& native_qsa_indexer, bool& native_qsa, bool& native_rope,
+                                                      bool cli_native_qsa_indexer, bool cli_native_qsa,
+                                                      bool cli_native_rope);
+
 // Pinned F16 raw-key cache / F32 pooling / weighted RMSNorm / text IMRoPE.
 // Fixed single-sequence geometry: idx_dim=128, idx_block=4, n_rot=64.
 // Uses the existing buffers: tail[3,128] stores half-rounded raw values expanded
