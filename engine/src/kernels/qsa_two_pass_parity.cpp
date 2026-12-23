@@ -17,11 +17,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
 namespace k = strata::kernels;
 namespace tp = strata::kernels::two_pass;
+
+namespace strata::kernels {
+void qsa_two_pass_set_test_config(int f16_mode, int fp32_norm, int tie_fast, int f16_fast);
+}  // namespace strata::kernels
 
 namespace {
 void ck(cudaError_t e) {
@@ -31,19 +36,19 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kOverflow, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys"};
+                                 "duplicate keys", "overflow/non-finite"};
 
 struct Case { int64_t ctx, queries; Kind kind; bool time; };
 
 // stride: the score row's stride in blocks; 0 = the case's own (ctx / 4 + 2), else the engine's (--max-context 262144:
 // 65,538, so qsa_block_topk takes the engine's dispatch on this card)
-bool run(const Case& c, int64_t stride) {
+bool run(const Case& c, int64_t stride, const char* tag = nullptr, bool ref_topk_ground_truth = false) {
     const auto s = k::qsa_real_shapes();
     const int64_t D = s.idx_dim, H = s.idx_n_head, own = c.ctx / s.idx_block + 2;
     const int64_t max_blocks = stride > own ? stride : own;
-    const int64_t nq = c.queries, nq_cap = 256, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t nq = c.queries, nq_cap = std::max<int64_t>(256, nq), cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::mt19937 rng(77001 + (unsigned) c.ctx + 13 * (unsigned) c.queries + 1009 * (unsigned) c.kind);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
@@ -75,6 +80,12 @@ bool run(const Case& c, int64_t stride) {
                 else if (c.kind == kSmall) kb[i] = (float) small(rng);
                 else kb[i] = nd(rng);
             }
+            if (c.kind == kOverflow) {
+                if (b == 17) kb[0] = 65520.0f;                                        // > kF16MaxFinite
+                else if (b == 33) kb[5] = -70000.0f;                                  // negative > kF16MaxFinite
+                else if (b == 65) kb[11] = std::numeric_limits<float>::infinity();    // +inf
+                else if (b == 99) kb[13] = std::numeric_limits<float>::quiet_NaN();   // NaN
+            }
         }
     }
     for (auto& v : dead) v = nd(rng);
@@ -94,6 +105,11 @@ bool run(const Case& c, int64_t stride) {
                     else if (c.kind == kSmall) qh[j] = (float) small(rng);
                     else qh[j] = nd(rng);
                 }
+                if (c.kind == kOverflow && h == 0) {
+                    if (i == 3) qh[7] = 65505.0f;
+                    else if (i == 19) qh[9] = -std::numeric_limits<float>::infinity();
+                    else if (i == 35) qh[15] = std::numeric_limits<float>::quiet_NaN();
+                }
             }
         }
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
@@ -107,24 +123,29 @@ bool run(const Case& c, int64_t stride) {
     }
     const int64_t last_nbid = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)], active = last_nbid + 1;
     float *dp, *dd, *dq, *ref, *two;
-    int32_t *dt, *ref_ids, *two_ids;
+    int32_t *dt, *ref_ids, *two_ids, *band_ids = nullptr;
     void* scratch;
     const uint64_t sbytes = k::qsa_two_pass_scratch_bytes(nq_cap, max_blocks);
     const size_t n_sc = (size_t) (nq * max_blocks), n_id = (size_t) (nq * cap);
     ck(cudaMalloc(&dp, pooled.size() * 4)); ck(cudaMalloc(&dd, dead.size() * 4)); ck(cudaMalloc(&dq, q.size() * 4));
     ck(cudaMalloc(&dt, steps.size() * 4)); ck(cudaMalloc(&ref, n_sc * 4)); ck(cudaMalloc(&two, n_sc * 4));
-    ck(cudaMalloc(&ref_ids, n_id * 4)); ck(cudaMalloc(&two_ids, n_id * 4)); ck(cudaMalloc(&scratch, sbytes));
+    ck(cudaMalloc(&ref_ids, n_id * 4)); ck(cudaMalloc(&two_ids, n_id * 4)); ck(cudaMalloc(&band_ids, n_id * 4));
+    ck(cudaMalloc(&scratch, sbytes));
     ck(cudaMemcpy(dp, pooled.data(), pooled.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dd, dead.data(), dead.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dt, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemset(ref, 0x7f, n_sc * 4)); ck(cudaMemset(two, 0x3e, n_sc * 4));
-    ck(cudaMemset(ref_ids, 0xff, n_id * 4)); ck(cudaMemset(two_ids, 0xee, n_id * 4));
+    ck(cudaMemset(ref_ids, 0xff, n_id * 4)); ck(cudaMemset(two_ids, 0xee, n_id * 4)); ck(cudaMemset(band_ids, 0xdd, n_id * 4));
     if (!k::qsa_block_scores_tc(dp, dd, dq, dt, nq, max_blocks, s, ref, nullptr, active)) {
         std::puts("SKIP: no tensor-core scorer on this card");
         std::exit(77);
     }
-    k::qsa_block_topk(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr, active);
+    if (ref_topk_ground_truth) {
+        k::qsa_block_topk_ref(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr);
+    } else {
+        k::qsa_block_topk(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr, active);
+    }
     unsigned long long st0[tp::kStatCount];
     k::qsa_two_pass_stats(st0, true, nullptr);   // zero the counters
     if (!k::qsa_two_pass_keys(dp, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
@@ -133,34 +154,41 @@ bool run(const Case& c, int64_t stride) {
         return false;
     }
     k::qsa_block_topk(two, dt, nq, max_blocks, cap, s, two_ids, nullptr, active);
-    k::qsa_two_pass_check(two, two_ids, ref, ref_ids, dt, nq, nq_cap, max_blocks, cap, scratch, nullptr);
+    const bool tested_band_topk =
+        (k::qsa_two_pass_f16_mode() == 2) &&
+        k::qsa_block_topk_two_pass(two, dt, nq, nq_cap, max_blocks, cap, s, band_ids, scratch, sbytes, nullptr);
+    k::qsa_two_pass_check(two, tested_band_topk ? band_ids : two_ids, ref, ref_ids, dt, nq, nq_cap, max_blocks, cap, scratch, nullptr);
     ck(cudaDeviceSynchronize());
     unsigned long long st[tp::kStatCount];
     if (!k::qsa_two_pass_stats(st, true, nullptr)) { std::fprintf(stderr, "FAIL: counters\n"); return false; }
-    // the ids on the host too, every entry qsa_block_topk wrote
-    std::vector<int32_t> a(n_id), b(n_id);
+    // the ids on the host too, every entry qsa_block_topk and qsa_block_topk_two_pass wrote
+    std::vector<int32_t> a(n_id), b(n_id), bb(tested_band_topk ? n_id : 0);
     ck(cudaMemcpy(a.data(), ref_ids, n_id * 4, cudaMemcpyDeviceToHost));
     ck(cudaMemcpy(b.data(), two_ids, n_id * 4, cudaMemcpyDeviceToHost));
-    int64_t bad_q = 0, compared = 0;
+    if (tested_band_topk) ck(cudaMemcpy(bb.data(), band_ids, n_id * 4, cudaMemcpyDeviceToHost));
+    int64_t bad_q = 0, bad_band_q = 0, compared = 0;
     for (int64_t i = 0; i < nq; ++i) {
         const int64_t n_kv = steps[(size_t) (i * k::kStepCount + k::kStepNKv)];
         const int64_t w = std::min<int64_t>(n_kv, steps[(size_t) (i * k::kStepCount + k::kStepWidth)]);
         compared += w;
-        if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap)) ++bad_q;
+        if (std::memcmp(a.data() + i * cap, b.data() + i * cap, (size_t) w * sizeof(int32_t)) != 0) ++bad_q;
+        if (tested_band_topk &&
+            std::memcmp(a.data() + i * cap, bb.data() + i * cap, (size_t) w * sizeof(int32_t)) != 0)
+            ++bad_band_q;
     }
-    const bool ok = bad_q == 0 && st[tp::kChkIdQueries] == 0 && st[tp::kChkRescoredDiff] == 0 && st[tp::kChkKeptOut] == 0 &&
-                    st[tp::kChkQueries] == (unsigned long long) nq;
+    const bool ok = bad_q == 0 && bad_band_q == 0 && st[tp::kChkIdQueries] == 0 && st[tp::kChkRescoredDiff] == 0 &&
+                    st[tp::kChkKeptOut] == 0 && st[tp::kChkQueries] == (unsigned long long) nq;
     float ratio;
     const uint32_t rb = (uint32_t) st[tp::kChkRatioMax];
     std::memcpy(&ratio, &rb, 4);
     const unsigned long long kept = st[tp::kStQueries] - st[tp::kStFull];
-    std::printf("%s ctx=%7lld stride=%5lld queries=%3lld %-20s: ids %lld queries differ (%lld ids compared); scored "
+    std::printf("%s%s ctx=%7lld stride=%5lld queries=%3lld %-20s: ids %lld/%lld queries differ (%lld ids compared); scored "
                 "again %llu (%.1f per query), %llu of %llu scored-again blocks not bitwise; flagged %llu (%llu tiles in "
                 "full); kept %llu, outside the bound %llu, max |S1-S3|/eps %.4f\n",
-                ok ? "ok  " : "FAIL", (long long) c.ctx, (long long) max_blocks, (long long) nq, kKindName[c.kind],
-                (long long) bad_q, (long long) compared, st[tp::kStBand], kept ? (double) st[tp::kStBand] / kept : 0.0,
-                st[tp::kChkRescoredDiff], st[tp::kChkRescored], st[tp::kStFull], st[tp::kStFullTiles], st[tp::kChkKept],
-                st[tp::kChkKeptOut], (double) ratio);
+                ok ? "ok  " : "FAIL", tag ? tag : "", (long long) c.ctx, (long long) max_blocks, (long long) nq,
+                kKindName[c.kind], (long long) bad_q, (long long) bad_band_q, (long long) compared, st[tp::kStBand],
+                kept ? (double) st[tp::kStBand] / kept : 0.0, st[tp::kChkRescoredDiff], st[tp::kChkRescored],
+                st[tp::kStFull], st[tp::kStFullTiles], st[tp::kChkKept], st[tp::kChkKeptOut], (double) ratio);
     if (ok && c.time && stride > 0) {   // one synthetic observation of each scorer (the bench worker measures the engine)
         cudaEvent_t e0, e1, e2;
         ck(cudaEventCreate(&e0)); ck(cudaEventCreate(&e1)); ck(cudaEventCreate(&e2));
@@ -180,7 +208,38 @@ bool run(const Case& c, int64_t stride) {
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     }
     ck(cudaFree(dp)); ck(cudaFree(dd)); ck(cudaFree(dq)); ck(cudaFree(dt)); ck(cudaFree(ref)); ck(cudaFree(two));
-    ck(cudaFree(ref_ids)); ck(cudaFree(two_ids)); ck(cudaFree(scratch));
+    ck(cudaFree(ref_ids)); ck(cudaFree(two_ids)); ck(cudaFree(band_ids)); ck(cudaFree(scratch));
+    return ok;
+}
+
+bool run_f16_opt_flags_suite() {
+    struct Cfg { const char* name; int fp32_norm; int tie_fast; int f16_fast; };
+    const Cfg cfgs[] = {
+        {" [f16v2 base]     ", 0, 0, 0},
+        {" [f16v2 fp32norm] ", 1, 0, 0},
+        {" [f16v2 tiefast]  ", 0, 1, 0},
+        {" [f16v2 f16fast]  ", 0, 0, 1},
+        {" [f16v2 all3]     ", 1, 1, 1},
+    };
+    const Case f16_cases[] = {
+        {20481, 256, kSmall, false},
+        {32768, 256, kIndexer, false},
+        {32768, 512, kIndexer, false},   // triggers tp_pack_keys (nq >= 512)
+        {40000, 256, kWide, false},
+        {70000, 256, kDup, false},
+        {24576, 64, kOverflow, false},   // > 65504.0f, +inf, -inf, NaN fail-closed guard
+    };
+    bool ok = true;
+    for (const Cfg& cfg : cfgs) {
+        k::qsa_two_pass_set_test_config(2, cfg.fp32_norm, cfg.tie_fast, cfg.f16_fast);
+        for (const int64_t stride : {(int64_t) 0, (int64_t) 65538}) {
+            for (const Case& c : f16_cases) {
+                if (c.queries == 512 && stride == 65538) continue;   // keep scratch footprint modest
+                ok = run(c, stride, cfg.name, true) && ok;
+            }
+        }
+    }
+    k::qsa_two_pass_set_test_config(-1, -1, -1, -1);
     return ok;
 }
 }  // namespace
@@ -215,6 +274,7 @@ int main() {
     bool all = true;
     for (const int64_t stride : {(int64_t) 0, (int64_t) 65538})
         for (const Case& c : cases) all = run(c, stride) && all;
+    all = run_f16_opt_flags_suite() && all;
     if (!all) {
         std::puts("FAIL: the two-pass selection differs from the 3xTF32 scorer's");
         return 1;
