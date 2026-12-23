@@ -122,6 +122,10 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
+    _json_dumps_bytes,
+    _json_dumps_str,
+    _json_loads,
+    _orjson_enabled,
     _timeout_env,
     engine_frozen,
     fit_floor,
@@ -1064,7 +1068,7 @@ class StrataEngine:
         if "_slot_waiters" not in self.__dict__:   # like slot_cv, first admissions survive an engine restart
             self._slot_waiters = {}
         try:                            # a ready-made engine's BUILD.json says its version
-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+            self.info["version"] = _json_loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
         if lazy:
@@ -8583,7 +8587,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                                          "arguments": _json_dumps_str(ev.call.arguments)}}]})
                 calls += 1
         else:
             answered_done = True
@@ -8741,7 +8745,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev_kind != "tool_start":
                 used_tool = True
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
+                    "type": "input_json_delta", "partial_json": _json_dumps_str(ev.call.arguments)}}
         elif kind == "ping":
             yield None
         else:
@@ -9028,7 +9032,7 @@ def make_handler(svc: Service):
                 error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
                 obj = {"type": "error", **obj, "error": error, "request_id": request_id}
                 headers = {**(headers or {}), "request-id": request_id}
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = _json_dumps_bytes(obj)
             if self.record is not None:
                 if len(body) > 1_048_576:
                     raw = body[:1_048_576].decode("utf-8", errors="replace")
@@ -9562,7 +9566,7 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                req = _json_loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -9848,7 +9852,7 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "this server was started without a run config"}})
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = _json_loads(body or b"{}")
                 with svc.config_lock:
                     cfg = runconfig.load(svc.config_path)
                     new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
@@ -9891,7 +9895,7 @@ def make_handler(svc: Service):
             if not self._own_page("settings can be changed"):
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = _json_loads(body or b"{}")
                 if not isinstance(req, dict) or "defaults" not in req:
                     self._json(400, {"error": {"type": "invalid_request_error",
                                               "message": 'the body must be {"defaults": {...}} to set them, '
@@ -10104,9 +10108,9 @@ def make_handler(svc: Service):
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.write(b"data: " + _json_dumps_bytes(part) + b"\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + _json_dumps_bytes(c) + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError as e:
@@ -10141,7 +10145,7 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + _json_dumps_bytes({"error": error}, ensure_ascii=True) + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -10153,8 +10157,8 @@ def make_handler(svc: Service):
             self._sse()
             try:
                 for e in events:
-                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.write(f"event: {e['type']}\ndata: ".encode() +
+                                     _json_dumps_bytes(e) + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -10239,8 +10243,8 @@ def make_handler(svc: Service):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.write(f"event: {e['type']}\ndata: ".encode() +
+                                 _json_dumps_bytes(e) + b"\n\n")
 
             try:
                 for e in items:
@@ -10497,8 +10501,8 @@ def make_handler(svc: Service):
                         self.wfile.write(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(f"event: {name}\ndata: ".encode() +
+                                         _json_dumps_bytes(e) + b"\n\n")
                     self.wfile.flush()
             except OSError as e:
                 self._note(outcome="disconnected")
@@ -10507,16 +10511,16 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_dumps_bytes(err, ensure_ascii=True) + b"\n\n")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_dumps_bytes(err, ensure_ascii=True) + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_dumps_bytes(err, ensure_ascii=True) + b"\n\n")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
@@ -10528,7 +10532,7 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_dumps_bytes(err, ensure_ascii=True) + b"\n\n")
             except OSError:
                 self._note(outcome="disconnected")
 
@@ -11465,14 +11469,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+        vocab = _json_loads((tpath / "vocab.json").read_bytes() if _orjson_enabled()
+                            else (tpath / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
         merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]       # (a blank line is no merge)
-        types = json.loads((tpath / "token_type.json").read_text())
+        types = _json_loads((tpath / "token_type.json").read_bytes() if _orjson_enabled()
+                            else (tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+            tcfg = _json_loads((tpath / "tokenizer.json").read_bytes() if _orjson_enabled()
+                               else (tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
         try:

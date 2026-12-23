@@ -2,7 +2,7 @@
 so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
-import json
+from serve.server_parts.base import _json_loads
 
 #: #8535: the signature of each thinking block on /v1/messages.  Strata does not check it when a client sends the block
 #: back; it is not empty, so that strict clients (pi-ai) keep the block as thinking and do not send it back as text.
@@ -56,7 +56,7 @@ def anthropic_collect(events) -> dict:
                 raw = "".join(json_parts)
                 json_parts = None
                 try:
-                    b["input"] = json.loads(raw or "{}")
+                    b["input"] = _json_loads(raw or "{}")
                 except ValueError:                 # a call the output ended inside (#211): it has no input to give
                     blocks.pop()
         elif name == "message_delta":
