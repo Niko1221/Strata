@@ -1,6 +1,6 @@
 # Hakua merge goal audit (2026-12-23)
 
-Snapshot after `85f5c810e` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
+Snapshot after `b40f1a468` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
 
 | Requirement | Evidence | Status |
 |-------------|----------|--------|
@@ -12,7 +12,7 @@ Snapshot after `85f5c810e` on `zapabob/Strata` `main`. Evidence-based; not a com
 | README rewrite | `a40f3c3a5` EN/JA fork table + DSV41 quick start + HTML fix; locale installer names `0.13.6a` | **Partial; full narrative pass still open** |
 | Build + overwrite install | Stage97: `npm run build` + robocopy `host/dist`+`server` @ `1d67d6cac`; Control @ `85f5c8` | **Stage host `package.json` 0.13.6a; installer/nsis rebuild not run** |
 | commit+push main | `origin/main` @ `d97879423` | **Done** |
-| tag + GitHub release for latest fixes | Tag `v0.13.6b`; published release https://github.com/zapabob/Strata/releases/tag/v0.13.6b | **Done for Control-focused 0.13.6b** |
+| tag + GitHub release for latest fixes | Tag `v0.13.6b`; release notes synced @ `b40f1a468` | **Published; notes cover docs/manifest through 0b5e937** |
 
 ## Local-only / uncommitted
 
