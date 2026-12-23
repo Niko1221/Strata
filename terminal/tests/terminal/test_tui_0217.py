@@ -569,6 +569,28 @@ class StartRowAt80(Base):
             self.assertIn("last used 11-12", text_of(app))
         small(self, case, make_ctx(), size=(120, 36))
 
+    def test_long_name_and_model_use_window_width(self):
+        long_name = "Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_XXS 256K 1GPU"
+        long_model = "GSQ-RCO-IQ3_XXS"
+        store.save(S.LaunchSettings(name=long_name, family="glimmer", model=long_model, context=262144, last_used="2026-11-12 10:00"))
+
+        async def wide(app, pilot, ctx):
+            t = text_of(app)
+            self.assertIn(long_name, t)
+            self.assertIn(long_model, t)
+            self.assertIn("last used 11-12", t)
+            for ln in t.splitlines():
+                self.assertLessEqual(len(ln), 120, ln)
+
+        async def narrow(app, pilot, ctx):
+            t = text_of(app)
+            self.assertIn(long_model, t)
+            for ln in t.splitlines():
+                self.assertLessEqual(len(ln), 80, ln)
+
+        small(self, wide, make_ctx(), size=(120, 36))
+        small(self, narrow, make_ctx(), size=(80, 24))
+
 
 class AdvancedAt80(Base):
     def test_same_as_is_whole_and_the_description_has_room(self):

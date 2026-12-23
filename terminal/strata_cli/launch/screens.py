@@ -342,14 +342,24 @@ class StartScreen(Base):
         m.set_items(items, keep if keep is not None else 0)
 
     def preset_columns(self) -> tuple[list[tuple[str, int]], bool]:
-        """The preset row's columns for this window (0217 item 11: at 80 columns "tuned 10-16" and "last used 11-12" ran past the edge and ended in "not tu"): the name takes
-        what is left, and "last used" is shown only where it fits whole."""
+        """The preset row's columns for this window (0217 item 11: at 80 columns "tuned 10-16" and "last used 11-12" ran past the edge and ended in "not tu"): the name and model
+        grow to fit the saved presets using the window width, and "last used" is shown only where it fits whole."""
         room = self.width() - 2                          # (the two cells of the cursor)
-        fixed = [14, 7, 13, 13]                          # model, context, requests, tuned
+        presets = getattr(self, "presets", []) or []
+        tail = [7, 13, 13]                               # context, requests, tuned
         used = 17
-        if room - sum(fixed) - used >= 24:
-            return [("", min(34, room - sum(fixed) - used)), *[("", w) for w in fixed], ("", 0)], True
-        return [("", max(16, min(34, room - sum(fixed)))), *[("", w) for w in fixed]], False
+        tail_sum = sum(tail)
+        min_model = max(14, max((len(str(store.summary(p)["model"])) for p in presets), default=0) + 2)
+        min_name = max(16, max((len(p.name or "?") for p in presets), default=0) + 2)
+        avail_with_used = room - tail_sum - used
+        if avail_with_used >= 24 + min_model:
+            model_w = min_model
+            name_w = min(max(34, min_name), avail_with_used - model_w)
+            return [("", name_w), ("", model_w), *[("", w) for w in tail], ("", 0)], True
+        avail = room - tail_sum
+        model_w = min(min_model, max(14, avail - 16))
+        name_w = min(max(34, min_name), max(16, avail - model_w))
+        return [("", name_w), ("", model_w), *[("", w) for w in tail]], False
 
     def on_resize(self, _e) -> None:
         if getattr(self, "presets", None) is not None and self.is_mounted:
