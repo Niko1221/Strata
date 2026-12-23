@@ -976,6 +976,83 @@ def _split_groups(shards: list[Path]) -> dict:
     return groups
 
 
+def _sha256_file(path: Path, expected: str) -> bool:
+    """Streaming SHA-256 of `path`, compared to the family pin `expected`. False on any read error: a file that cannot
+    be hashed is not an alias Strata will collapse."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == expected
+
+
+def _shared_shard2_alias(members: list[Path]) -> tuple[list[Path], list[str]]:
+    """M0250 Design A. The Qwen4 family ships shard 2 -- the PLE / n-gram table -- as ONE physical file: published under
+    its canonical XL name (GGUF_PLE_SHARDS) and referenced by each split build under the shard-2 name derived from its
+    own shard 1 (the same bytes, one download). A folder holding both names of that one file -- one inode under two
+    names -- must collapse to the build's own two shards, so model-size recognition sees a complete pair and the
+    duplicate-shard scan does not reject the family's intentional alias.
+
+    Deliberately narrow. An alias collapses ONLY when ALL of these hold: the build is pinned from the set's shard-1
+    name; the canonical name is one of THIS build's family-pinned PLE files; the other path is exactly this build's
+    derived shard-2 name; both names are one physical file (same st_dev/st_ino) of the pinned size; the content is
+    PLE-only; and the SHA-256 equals the pin. Everything else is returned untouched for the duplicate scan to reject:
+    unpinned names, another build's pin, a hash mismatch, non-PLE content, an unrelated cross-family hard link, or an
+    arbitrary user-made link. No generic bypass; genuine duplicate model shards still fail."""
+    from strata_control import qwen4_family
+    notes: list[str] = []
+    build = None
+    for member in members:
+        match = SHARD.fullmatch(member.name)
+        if match and match.group(2) == "00001":
+            candidate = qwen4_family.build_of_gguf_file(member.name)
+            if candidate is not None:
+                build = candidate
+                break
+    if build is None:
+        return members, notes
+    try:
+        ple_pins = {name.rsplit("/", 1)[-1] for name, _size, _sha in qwen4_family.gguf_ple_files_of(build)}
+        files = qwen4_family.gguf_files(build)
+    except Exception:                                     # noqa: BLE001 - a build without pins collapses no alias
+        return members, notes
+    derived_shard2 = files["shard1"][0].replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
+    pinned_size = files["shard2"][1]
+    pinned_sha = files["shard2"][2]
+    by_phys: dict[tuple[int, int], list[Path]] = {}
+    for member in members:
+        try:
+            st = member.stat()
+        except OSError:
+            continue
+        by_phys.setdefault((int(st.st_dev), int(st.st_ino)), []).append(member)
+    alias_names: set[str] = set()
+    for group in by_phys.values():
+        if len(group) < 2:
+            continue
+        ples = [m for m in group if m.name in ple_pins and _is_ple_table(m)]
+        derived = [m for m in group if m.name == derived_shard2]
+        if len(ples) != 1 or len(derived) != 1:
+            continue
+        ple, shard2 = ples[0], derived[0]
+        try:
+            if ple.stat().st_size != pinned_size or shard2.stat().st_size != pinned_size:
+                continue
+        except OSError:
+            continue
+        if pinned_sha and not _sha256_file(ple, pinned_sha):
+            continue                                     # not the pinned bytes: leave it for the duplicate scan
+        alias_names.add(ple.name)
+        notes.append(f"{ple.name} is this build's canonical PLE/shard-2 file shared with {shard2.name} (one physical "
+                     f"file, SHA-256 verified against the family pin); Strata uses {shard2.name} and leaves the alias alone.")
+    if not alias_names:
+        return members, notes
+    return [m for m in members if m.name not in alias_names], notes
+
+
 def _is_ple_table(path: Path) -> bool:
     """True for a GGUF that holds ONLY the per-layer n-gram table: it has per_layer_token_embd.weight and no blk.* layers.
     Qwen4 publishers ship that table as a file of its own next to shard 1 (Unsloth's engram/ names, ISTA's -ngram-Q8_0),
@@ -1229,6 +1306,12 @@ def plan_import(raw_path: str) -> dict:
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
         shards = sorted(members, key=_member_sort_key)
+        if len(shards) > 2:
+            # M0250 Design A: collapse the Qwen4 family's canonical PLE/shard-2 alias (one physical file under its
+            # canonical XL name AND a split build's derived shard-2 name) before duplicate validation and recognition.
+            shards, _alias_notes = _shared_shard2_alias(shards)
+            notes.extend(_alias_notes)
+            members = shards
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
         # Reject duplicate physical files occupying multiple shard slots (symlink/hardlink aliasing).
         seen_phys: dict[tuple[int, int], str] = {}
