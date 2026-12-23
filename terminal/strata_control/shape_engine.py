@@ -531,20 +531,26 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     return result
 
 
-def same_build_installed(shape: str, components: Path | None, pkg) -> bool:
+def same_build_installed(shape: str, components: Path | None, pkg, *, check_files: bool = True) -> bool:
     """Is a package of the SAME version, backend, variant and archs as the feed's `pkg` installed? An engine is the right one for a PC by its card family, not only by its
     version: a PC whose first install saw only its RX 6000 card holds 0.1.84 rdna2, and when the feed now picks 0.1.84 rx9070 for the R9700 the versions are equal but the package
-    is not the one installed (QA0234 GHV-N-9290a)."""
+    is not the one installed (QA0234 GHV-N-9290a). With `check_files` a damaged package (a missing or changed file) does not count either: a start refuses it,
+    so it is fetched again (#10186)."""
     from strata_control import feed as feedmod
     want = feedmod.version_key(pkg.version)
     for item in installed(shape, components):
         if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
                 and set(item.archs) == set(pkg.archs)):
+            if check_files:
+                try:
+                    ec.verify(item, full=True)        # the check a start makes: every file's size and hash
+                except ec.ComponentProblem:
+                    continue
             return True
     return False
 
 
-def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None) -> bool:
+def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None, *, check_files: bool = True) -> bool:
     """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
     from strata_control import feed as feedmod
     if not have:
@@ -553,7 +559,14 @@ def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | N
         return True
     if feedmod.version_key(pkg.version) < feedmod.version_key(have):
         return False
-    return not same_build_installed(shape, components, pkg)
+    return not same_build_installed(shape, components, pkg, check_files=check_files)
+
+
+def not_in_use(folder: Path, name: str, version: str) -> None:
+    """Refuse to replace a package folder a running engine was started from. Not exit code 7: ensure() reads that as another update and waits for it."""
+    from strata_control import folder_use, updater
+    if folder_use.in_use(folder):
+        raise updater.UpdateError(f"The engine for {name} {version} is damaged and a running model uses it. {updater.LAUNCH_NEXT_STEP}", 6)
 
 
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
@@ -572,13 +585,16 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if not newer_or_other_build(shape, ctx.components, pkg, have):
+    # a launch (automatic) does not check the files: seconds of hashing at every start, and a download each time when a virus scanner keeps taking the same file
+    if not newer_or_other_build(shape, ctx.components, pkg, have, check_files=not ctx.automatic):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
+    target = ec.engine_dir(place) / updater.folder_name(pkg)
+    not_in_use(target, name, pkg.version)
     updater._free_space_check(place, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, comp)
     archive = updater._download(ctx, comp, pkg.url, pkg.size, pkg.sha256, f"the engine for {name} {pkg.version}", feed)
-    stage_root = None
+    stage_root = old = None
     try:
         try:
             stage_root, _staged = updater.stage_engine(ctx, feed, pkg, archive, component_id=comp)
@@ -587,25 +603,36 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
                 archive.unlink(missing_ok=True)                 # a refused package is not kept for a retry
             raise
         folder = stage_root / "engine" / updater.folder_name(pkg)
-        target = ec.engine_dir(place) / folder.name
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
-            shutil.rmtree(longpath.long_path(target), ignore_errors=True)
-        updater._move_dir(folder, target)
-        if os.name != "nt":
-            (target / exe_name(shape)).chmod(0o755)
-        ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
-        ok, why = _test_start(target / exe_name(shape), shape=shape)
-        if not ok:
+            not_in_use(target, name, pkg.version)                  # a model may have been started during the download
+            old = stage_root / "replaced"
+            try:
+                os.replace(target, old)                            # a plain rename: refused as a whole while a program holds one of the files
+            except OSError as exc:
+                raise updater.UpdateError(f"the damaged engine for {name} {pkg.version} could not be replaced, another program is using it ({longpath.describe_oserror(exc)}). "
+                                          "Nothing was changed; run `strata update` again.", 6) from None
+        try:
+            updater._move_dir(folder, target)
+            if os.name != "nt":
+                (target / exe_name(shape)).chmod(0o755)
+            ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
+            ok, why = _test_start(target / exe_name(shape), shape=shape)
+            if not ok:
+                refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
+                refused.refused_why = why                          # ensure() says the approved line as it is (never inside another line)
+                raise refused
+        except BaseException:
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
-            refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
-            refused.refused_why = why                              # ensure() says the approved line as it is (never inside another line)
-            raise refused
+            if old is not None:
+                updater._move_dir(old, target)                     # the repair did not work: the folder is as it was
+            raise
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
         same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)
         result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
+                      note=(f"Engine for {name} {pkg.version} was damaged and is installed again." if old is not None
+                            else f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
                             else WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result

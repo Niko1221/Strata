@@ -561,6 +561,58 @@ class Update(Base):
         self.assertTrue((ec.engine_dir(shape_root) / pinned / ec.MANIFEST).is_file())
         self.assertEqual(Path(ec.expand("component:strata-q4-lite", {"backend": "cuda"})), ec.engine_dir(shape_root) / pinned / EXE)
 
+    def test_a_damaged_package_is_not_current_and_is_fetched_again(self):
+        self.installed("0.1.59", "0.1.60")
+        dll = next((self.comp / "shapes" / SHAPE / "engine").glob("0.1.60*/*cudart*"))
+        good = dll.read_bytes()
+        for damage, bad in (("missing", None), ("cut off", good[:10]), ("changed, same size", bytes([good[0] ^ 1]) + good[1:])):
+            with self.subTest(damage):
+                dll.unlink(missing_ok=True)        # the packages share files by hard link: writing in place would damage 0.1.59 too
+                if bad is not None:
+                    dll.write_bytes(bad)
+                lines = []
+                with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+                    exe = self.ensure(lines)
+                self.assertEqual(dll.read_bytes(), good, lines)
+                self.assertEqual(exe.parent, dll.parent, "the start runs the repaired package, not the older one")
+
+    def damaged(self):
+        """0.1.59 whole, 0.1.60 without its DLL. Returns the DLL's path."""
+        self.installed("0.1.59", "0.1.60")
+        dll = next((self.comp / "shapes" / SHAPE / "engine").glob("0.1.60*/*cudart*"))
+        dll.unlink()
+        return dll
+
+    def test_a_launch_downloads_nothing_for_a_damaged_package(self):
+        """A virus scanner that takes the same file after every repair would cost a full download at every launch."""
+        dll = self.damaged()
+        with mock.patch("strata_control.updater._download", side_effect=updater.UpdateError("no")) as download:
+            self.assertIsNotNone(self.ensure(automatic=True))
+        download.assert_not_called()
+        self.assertFalse(dll.exists())
+
+    def test_a_repair_that_cannot_be_done_leaves_the_folder_as_it_was(self):
+        dll = self.damaged()
+        before = tree(dll.parent)
+        real = os.replace
+
+        def held(src, dst):
+            if Path(src) == dll.parent:
+                raise PermissionError(13, "held by another program")
+            return real(src, dst)
+        cases = {"a running model uses it": (mock.patch("strata_control.folder_use.in_use", return_value=True), "strata launch --stop"),
+                 "another program holds a file": (mock.patch("os.replace", side_effect=held), "could not be replaced"),
+                 "the new copy does not start": (mock.patch.object(shape_engine, "_test_start", return_value=(False, "no card")), "no card")}
+        for name, (broken, words) in cases.items():
+            with self.subTest(name):
+                lines = []
+                with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), broken:
+                    self.ensure(lines)
+                self.assertIn(words, " ".join(lines))
+                self.assertEqual(tree(dll.parent), before)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.ensure()
+        self.assertTrue(dll.exists(), "and the next update repairs it")
     def test_an_older_package_in_the_feed_changes_nothing(self):
         self.installed("0.1.60")
         self.publish("0.1.59", sequence=5)
