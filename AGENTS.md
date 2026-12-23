@@ -81,7 +81,7 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   `python tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
 - **Before a merge run the whole check, not the folder you changed:** `python tools/check` (the steps GitHub's "Checks" workflow runs; `--list`
   names them, `--only STEP` runs one). It covers `terminal/tests` (py-tests), `terminal/serve` (py-serve), `terminal/tools` and `tools`
-  (py-tools), the host's typecheck, tests and build, the config snapshot, the docs checks and the CPU CMake preset, and where the toolkit is there the engine
+  (py-tools), the host's typecheck, tests and build, the config snapshot, the docs checks, the CPU CMake preset and the Rust crates in `terminal/crates` (rust), and where the toolkit is there the engine
   builds without the Qwen4 shape (cmake-metal on macOS, cuda-compile, hip-compile: a change to shared engine code must build in them). A change to a switch or a
   default (a model's release, a table, a source) moves tests in all of those folders: running only `terminal/tests/terminal` let a red check
   through for weeks. See [CONTRIBUTING.md](.github/CONTRIBUTING.md#run-the-whole-check-before-you-merge) for the Windows and macOS side.
