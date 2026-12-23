@@ -7299,7 +7299,7 @@ struct GlimmerEngine::Impl {
                 const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                            static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
                 paged_tc_ok =
-                    (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 && B >= 2 &&
+                    (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 &&
                      w.kv_part_o != nullptr && fatc::available(w.sm_major, w.sm_minor) &&
                      fatc::supports_kv_fmt(static_cast<int>(lfmt))) &&
                     fatc::launch_gqa16_paged_splitk_tc(
