@@ -637,6 +637,7 @@ static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
 static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
+static int g_gguf_iq_experts = 0;
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
 void set_grouped_f16(bool) {}
@@ -679,7 +680,6 @@ void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
-static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 
 #if defined(STRATA_USE_HIP)

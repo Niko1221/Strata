@@ -465,3 +465,54 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     if (g_probe) g_probe("x_w2");
     return true;
 }
+
+bool launch_expert_super_i8(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* d_latent,
+                            int M_tot, int K10, int pair_cap, int max_active_exp, float clamp_scale, const uint8_t* e8p,
+                            ExpertScratch& sc, float* d_zacc, bool prep_z, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    (void)tab; (void)d_ids; (void)d_wts; (void)d_latent; (void)M_tot; (void)K10; (void)pair_cap;
+    (void)max_active_exp; (void)clamp_scale; (void)e8p; (void)sc; (void)d_zacc; (void)prep_z; (void)st;
+    return false;
+#else
+    if (!g_grouped_on || g_grouped_dp4a || g_gguf_iq_experts || g_expert_mode != 0 || g_grouped_i8 <= 0) return false;
+    if (M_tot < NCX_GROUPED_MIN_T || pair_cap < 64 || !sc.aq || !sc.as || !sc.y) return false;
+    const int dev = grouped_device();
+    const int dev_sm = grouped_device_sm(dev);
+    if (dev_sm < 80) return false;
+    if (g_bw_on && dev_sm == 120) return false;  // Blackwell keeps its dedicated sm_120 block-scaled MXFP4 path
+    const bool x16 = g_grouped_i8 >= 2;
+    const size_t zq_bytes = ((size_t)M_tot * (x16 ? 3072 : 1536) + 255) & ~(size_t)255;
+    const size_t zs_bytes = (size_t)M_tot * 16 * sizeof(float);
+    const size_t y_bytes = (size_t)pair_cap * 768 * sizeof(float);
+    if (zq_bytes + zs_bytes > y_bytes) return false;
+    const int np = M_tot * K10;
+    if (np <= 0 || np > (1 << 20)) return false;
+    static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
+    int nt = nt_env > 0 ? nt_env : 4;
+    if (x16 && nt > 4) nt = 4;
+    const int G = 8 * (nt >= 8 ? 8 : (nt >= 4 ? 4 : 2));
+    if (pair_cap < G) return false;
+    GroupedScratch& gs = g_gs[dev & 15];
+    const int need2 = 512 + (np + 15) / 16;  // generous cap2 covering NT >= 2
+    if (np > gs.cap || need2 > gs.cap2) {
+        if (gs.order) { cudaFree(gs.order); cudaFree(gs.wl); cudaFree(gs.ng); }
+        const int cap = std::max(np, 1 << 15), cap2 = 512 + (cap + 15) / 16;
+        if (cudaMalloc(&gs.order, (size_t)cap * 4) != cudaSuccess || cudaMalloc(&gs.wl, (size_t)cap2 * 12) != cudaSuccess ||
+            cudaMalloc(&gs.ng, 4) != cudaSuccess) {
+            (void)cudaGetLastError();
+            gs = GroupedScratch{};
+            return false;
+        }
+        gs.cap = cap;
+        gs.cap2 = cap2;
+    }
+    if (x16) {
+        if (nt >= 4) return launch_i8_super_chain<true, 4>(tab, d_ids, d_wts, d_latent, M_tot, K10, pair_cap, max_active_exp, clamp_scale, e8p, sc, d_zacc, prep_z, gs.order, gs.wl, gs.cap2, gs.ng, st);
+        return launch_i8_super_chain<true, 2>(tab, d_ids, d_wts, d_latent, M_tot, K10, pair_cap, max_active_exp, clamp_scale, e8p, sc, d_zacc, prep_z, gs.order, gs.wl, gs.cap2, gs.ng, st);
+    }
+    if (nt >= 8 && launch_i8_super_chain<false, 8>(tab, d_ids, d_wts, d_latent, M_tot, K10, pair_cap, max_active_exp, clamp_scale, e8p, sc, d_zacc, prep_z, gs.order, gs.wl, gs.cap2, gs.ng, st))
+        return true;
+    if (nt >= 4) return launch_i8_super_chain<false, 4>(tab, d_ids, d_wts, d_latent, M_tot, K10, pair_cap, max_active_exp, clamp_scale, e8p, sc, d_zacc, prep_z, gs.order, gs.wl, gs.cap2, gs.ng, st);
+    return launch_i8_super_chain<false, 2>(tab, d_ids, d_wts, d_latent, M_tot, K10, pair_cap, max_active_exp, clamp_scale, e8p, sc, d_zacc, prep_z, gs.order, gs.wl, gs.cap2, gs.ng, st);
+#endif
+}

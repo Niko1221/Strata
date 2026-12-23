@@ -25,9 +25,17 @@ __device__ __forceinline__ void mma_s8_m16n8k32(int (&c)[4], uint32_t a0, uint32
 #endif
 }
 
+// S3_K 4-weight decode without shared-memory LUT: 4 x 2-bit fields in lo8 + 4 high bits in hi4 -> 4 signed int8 bytes (2q - 7).
+__device__ __forceinline__ uint32_t s3_4bytes_i8(uint32_t lo8, uint32_t hi4) {
+    const uint32_t lo_b = (lo8 & 0x03u) | ((lo8 & 0x0Cu) << 6) | ((lo8 & 0x30u) << 12) | ((lo8 & 0xC0u) << 18);
+    const uint32_t hi_b = ((hi4 * 0x00204081u) & 0x01010101u) << 2;
+    const uint32_t q = lo_b | hi_b;
+    return ((q << 1) + 0x79797979u) ^ 0x80808080u;
+}
+
 // the 8 weights of one chunk -> two int8x4 words (k slots 0..3 and 4..7)
 template <int C>
-__device__ __forceinline__ void i8_dec(const SbRaw& r, const uint32_t* lut, uint32_t& w0, uint32_t& w1) {
+__device__ __forceinline__ void i8_dec(const SbRaw& r, uint32_t& w0, uint32_t& w1) {
     if constexpr (C == DC_MX) {
         w0 = (uint32_t)sm86q::mx4_i8(r.a);
         w1 = (uint32_t)sm86q::mx4_i8(r.a >> 16);
@@ -36,9 +44,13 @@ __device__ __forceinline__ void i8_dec(const SbRaw& r, const uint32_t* lut, uint
         w0 = neg_bytes(r.b, sign_mask4(sg & 0xFu));
         w1 = neg_bytes(r.c, sign_mask4((sg >> 4) & 0xFu));
     } else {
-        w0 = lut[(r.a & 0xFFu) | ((r.b & 0xFu) << 8)];
-        w1 = lut[((r.a >> 8) & 0xFFu) | ((r.b >> 4) << 8)];
+        w0 = s3_4bytes_i8(r.a & 0xFFu, r.b & 0xFu);
+        w1 = s3_4bytes_i8((r.a >> 8) & 0xFFu, (r.b >> 4) & 0xFu);
     }
+}
+template <int C>
+__device__ __forceinline__ void i8_dec(const SbRaw& r, const uint32_t*, uint32_t& w0, uint32_t& w1) {
+    i8_dec<C>(r, w0, w1);
 }
 template <int C>
 __device__ __forceinline__ float i8_wscale(const SbRaw& r) {
@@ -49,7 +61,7 @@ __device__ __forceinline__ float i8_wscale(const SbRaw& r) {
 //   xh / xl   : smem planes, row stride xs (bytes), token row = n * 8 + g, tile-local k of this superblock = kloc
 //   xsc       : smem [token][8] activation scales, block b = sblk + (r >> 2)
 template <int C, bool X16, int NT>
-__device__ __forceinline__ void i8_sb(const uint8_t* __restrict__ base, int rows, int K, int row0, int sbi, int g, int t, const uint32_t* lut,
+__device__ __forceinline__ void i8_sb(const uint8_t* __restrict__ base, int rows, int K, int row0, int sbi, int g, int t,
                                       const uint8_t* e8p, const int8_t* xh, const int8_t* xl, int xs, int kloc, const float* xsc, int sblk, int ntl,
                                       float (&acc)[NT][4]) {
     SbRaw ra[8], rb[8];
@@ -73,8 +85,8 @@ __device__ __forceinline__ void i8_sb(const uint8_t* __restrict__ base, int rows
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         uint32_t wa0, wa1, wb0, wb1;
-        i8_dec<C>(ra[r], lut, wa0, wa1);
-        i8_dec<C>(rb[r], lut, wb0, wb1);
+        i8_dec<C>(ra[r], wa0, wa1);
+        i8_dec<C>(rb[r], wb0, wb1);
         const bool first = !GRP2 || (r & 1) == 0;
         const bool last = !GRP2 || (r & 1) == 1;
         #pragma unroll
@@ -134,7 +146,6 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
     const int it = blockIdx.x >> 5;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm1[];
-    __shared__ __align__(16) uint32_t lut[4096];
     int8_t* xh = sm1;
     int8_t* xl = sm1 + (X16 ? PLANE : 0);
     float* xsc = reinterpret_cast<float*>(sm1 + (X16 ? 2 : 1) * PLANE);
@@ -142,7 +153,6 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
     const ExpDesc d = tab[wl_e[it]];
     if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    if (d.c1 == DC_S3) sm86q::init_s3_lut(lut);
     {   // the latents were quantised once per token (k_zq, both with and without the H-transform); here they are only copied
         const int var = d.flags & 1;
         for (int i = threadIdx.x; i < (8 * NT) * 48; i += 256) {
@@ -171,9 +181,9 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
         for (int j = 0; j < 4; ++j) acc[n][j] = 0.f;
     #pragma unroll 1
     for (int sbi = 0; sbi < COLS / 256; ++sbi) {
-        if (d.c1 == DC_MX) i8_sb<DC_MX, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
-        else if (d.c1 == DC_E8P) i8_sb<DC_E8P, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
-        else i8_sb<DC_S3, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        if (d.c1 == DC_MX) i8_sb<DC_MX, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else if (d.c1 == DC_E8P) i8_sb<DC_E8P, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else i8_sb<DC_S3, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
     }
     // Fused epilogue: transpose 8 tokens x 128 rows in sm1 (now free), apply clamped relu^2 + optional FWHT128 + quant128 -> aq, asc
     float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 bytes
@@ -236,7 +246,6 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     const int rtile = blockIdx.x - it * 6;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm2[];
-    __shared__ __align__(16) uint32_t lut[4096];
     int8_t* xh = sm2;
     int8_t* xl = sm2 + (X16 ? PLANE : 0);
     float* xsc = reinterpret_cast<float*>(sm2 + (X16 ? 2 : 1) * PLANE);
@@ -245,7 +254,6 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     if (d.base == nullptr) return;
     const uint8_t* base = d.base + d.w2off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    if (d.c2 == DC_S3) sm86q::init_s3_lut(lut);
     const int row0 = rtile * 128 + warp * 16 + g;
     const int ntl = (cnt + 7) >> 3;
     float acc[NT][4];
@@ -275,9 +283,9 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
         #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
             const int sbi = kt * 4 + s;
-            if (d.c2 == DC_MX) i8_sb<DC_MX, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
-            else if (d.c2 == DC_E8P) i8_sb<DC_E8P, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
-            else i8_sb<DC_S3, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+            if (d.c2 == DC_MX) i8_sb<DC_MX, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+            else if (d.c2 == DC_E8P) i8_sb<DC_E8P, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+            else i8_sb<DC_S3, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
         }
     }
     #pragma unroll
@@ -341,4 +349,217 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
     if (g_probe) g_probe("x_w1");
     k_i8_w2<X16, NT><<<6 * need2, 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
+}
+
+// Compact super-chunk latent quantisation: X16=false packs 1536 B/tok (2 x 768 B), X16=true packs 3072 B/tok (2 x 1536 B).
+template <bool X16>
+__global__ void __launch_bounds__(192) k_zq_compact(const __nv_bfloat16* __restrict__ zb, int8_t* __restrict__ zq, float* __restrict__ zs) {
+    constexpr size_t VAR_STRIDE = X16 ? 1536 : 768;
+    const int tok = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float v0[4];
+    const __nv_bfloat16* zr = zb + (size_t)tok * 768 + warp * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v0[i] = __bfloat162float(zr[i]);
+    #pragma unroll
+    for (int var = 0; var < 2; ++var) {
+        float v[4] = {v0[0], v0[1], v0[2], v0[3]};
+        if (var) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<X16>(v, sc, wh, wl);
+        int8_t* o = zq + ((size_t)tok * 2 + var) * VAR_STRIDE;
+        *reinterpret_cast<uint32_t*>(o + warp * 128 + lane * 4) = wh;
+        if constexpr (X16) *reinterpret_cast<uint32_t*>(o + 768 + warp * 128 + lane * 4) = wl;
+        if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
+    }
+}
+
+// Cross-chunk super-prefill W1: indexes compact active slots (s0 - wl_s[it0]) + q in sc.aq/sc.as (zero extra VRAM!).
+template <bool X16, int NT>
+__global__ void __launch_bounds__(256) k_i8_w1_super(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                      const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                      int it0, const int8_t* __restrict__ zq, const float* __restrict__ zs,
+                                                      const uint8_t* __restrict__ e8p, int K10, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
+    constexpr int ROWS = 4096, COLS = 768, PLANE = (8 * NT) * NCX_I8_XS1;
+    constexpr size_t VAR_STRIDE = X16 ? 1536 : 768;
+    const int rtile = blockIdx.x & 31;
+    const int it = it0 + (blockIdx.x >> 5);
+    if (it >= *ng) return;
+    extern __shared__ __align__(16) int8_t sm1[];
+    int8_t* xh = sm1;
+    int8_t* xl = sm1 + (X16 ? PLANE : 0);
+    float* xsc = reinterpret_cast<float*>(sm1 + (X16 ? 2 : 1) * PLANE);
+    const int base_s = wl_s[it0];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    {
+        const int var = d.flags & 1;
+        for (int i = threadIdx.x; i < (8 * NT) * 48; i += 256) {
+            const int q = i / 48, c16 = i - q * 48;
+            uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
+            if (q < cnt) {
+                const int8_t* zp = zq + ((size_t)(order[s0 + q] / K10) * 2 + var) * VAR_STRIDE + c16 * 16;
+                vh = *reinterpret_cast<const uint4*>(zp);
+                if constexpr (X16) vl = *reinterpret_cast<const uint4*>(zp + 768);
+            }
+            *reinterpret_cast<uint4*>(xh + q * NCX_I8_XS1 + c16 * 16) = vh;
+            if constexpr (X16) *reinterpret_cast<uint4*>(xl + q * NCX_I8_XS1 + c16 * 16) = vl;
+        }
+        for (int i = threadIdx.x; i < (8 * NT) * 8; i += 256) {
+            const int q = i >> 3, j = i & 7;
+            xsc[q * 8 + j] = q < cnt ? zs[((size_t)(order[s0 + q] / K10) * 2 + var) * 8 + j] : 1.0f;
+        }
+    }
+    __syncthreads();
+    const int row0 = rtile * 128 + warp * 16 + g;
+    const int ntl = (cnt + 7) >> 3;
+    float acc[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[n][j] = 0.f;
+    #pragma unroll 1
+    for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+        if (d.c1 == DC_MX) i8_sb<DC_MX, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else if (d.c1 == DC_E8P) i8_sb<DC_E8P, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else i8_sb<DC_S3, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+    }
+    float* sh = reinterpret_cast<float*>(sm1);
+    const int rA = warp * 16 + g, rB = rA + 8;
+    #pragma unroll 1
+    for (int n = 0; n < NT; ++n) {
+        if (n * 8 >= cnt) break;
+        __syncthreads();
+        sh[(2 * t + 0) * 128 + rA] = acc[n][0];
+        sh[(2 * t + 1) * 128 + rA] = acc[n][1];
+        sh[(2 * t + 0) * 128 + rB] = acc[n][2];
+        sh[(2 * t + 1) * 128 + rB] = acc[n][3];
+        __syncthreads();
+        const int q = n * 8 + warp;
+        if (q < cnt) {
+            const int slot = (s0 - base_s) + q;
+            const float4 hv = *reinterpret_cast<const float4*>(sh + warp * 128 + lane * 4);
+            float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+            if (d.flags & 2) warp_fwht128(v, lane);
+            float sc;
+            uint32_t wh, wl;
+            sm86q::quant128<X16>(v, sc, wh, wl);
+            int8_t* ap = aq + (size_t)slot * (X16 ? 8192 : 4096);
+            *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = wh;
+            if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + rtile * 128 + lane * 4) = wl;
+            if (lane == 0) asc[(size_t)slot * 32 + rtile] = sc;
+        }
+    }
+}
+
+// Cross-chunk super-prefill W2: reads compact slots and accumulates weighted output directly into d_zacc (eliminating sc.y + k_expert_combine_accum).
+template <bool X16, int NT>
+__global__ void __launch_bounds__(256) k_i8_w2_super(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                      const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                      int it0, const int8_t* __restrict__ aq, const float* __restrict__ asc,
+                                                      const float* __restrict__ wts, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ zacc) {
+    constexpr int ROWS = 768, COLS = 4096, PLANE = (8 * NT) * NCX_I8_XS2;
+    const int loc_it = blockIdx.x / 6;
+    const int rtile = blockIdx.x - loc_it * 6;
+    const int it = it0 + loc_it;
+    if (it >= *ng) return;
+    extern __shared__ __align__(16) int8_t sm2[];
+    int8_t* xh = sm2;
+    int8_t* xl = sm2 + (X16 ? PLANE : 0);
+    float* xsc = reinterpret_cast<float*>(sm2 + (X16 ? 2 : 1) * PLANE);
+    const int base_s = wl_s[it0];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const uint8_t* base = d.base + d.w2off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int row0 = rtile * 128 + warp * 16 + g;
+    const int ntl = (cnt + 7) >> 3;
+    float acc[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[n][j] = 0.f;
+    #pragma unroll 1
+    for (int kt = 0; kt < COLS / 1024; ++kt) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < (8 * NT) * 64; i += 256) {
+            const int q = i >> 6, c16 = i & 63;
+            uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
+            if (q < cnt) {
+                const int slot = (s0 - base_s) + q;
+                const int8_t* ap = aq + (size_t)slot * (X16 ? 8192 : 4096) + kt * 1024 + c16 * 16;
+                vh = *reinterpret_cast<const uint4*>(ap);
+                if constexpr (X16) vl = *reinterpret_cast<const uint4*>(ap + 4096);
+            }
+            *reinterpret_cast<uint4*>(xh + q * NCX_I8_XS2 + c16 * 16) = vh;
+            if constexpr (X16) *reinterpret_cast<uint4*>(xl + q * NCX_I8_XS2 + c16 * 16) = vl;
+        }
+        for (int i = threadIdx.x; i < (8 * NT) * 8; i += 256) {
+            const int q = i >> 3, j = i & 7;
+            xsc[q * 8 + j] = q < cnt ? asc[(size_t)((s0 - base_s) + q) * 32 + kt * 8 + j] : 1.0f;
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            const int sbi = kt * 4 + s;
+            if (d.c2 == DC_MX) i8_sb<DC_MX, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+            else if (d.c2 == DC_E8P) i8_sb<DC_E8P, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+            else i8_sb<DC_S3, X16, NT>(base, ROWS, COLS, row0, sbi, g, t, e8p, xh, xl, NCX_I8_XS2, s * 256, xsc, s * 2, ntl, acc);
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = n * 8 + 2 * t + (j & 1);
+            if (q < cnt) {
+                const int p = order[s0 + q];
+                const int tok = p / K10;
+                atomicAdd(&zacc[(size_t)tok * ROWS + row0 + (j >> 1) * 8], acc[n][j] * wts[p]);
+            }
+        }
+    }
+}
+
+template <bool X16, int NT>
+static bool launch_i8_super_chain(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* d_latent,
+                                  int M_tot, int K10, int pair_cap, int max_active_exp, float clamp_scale, const uint8_t* e8p,
+                                  ExpertScratch& sc, float* d_zacc, bool prep_z, int* order, int* wl, int cap2, int* ng, cudaStream_t st) {
+    const size_t smem1 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS1 + (8 * NT) * 8 * sizeof(float);
+    const size_t smem2 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS2 + (8 * NT) * 8 * sizeof(float);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 15;
+    static int attr_ok[16] = {};
+    if (attr_ok[dev] == 0) {
+        cudaError_t e1 = cudaFuncSetAttribute(k_i8_w1_super<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
+        cudaError_t e2 = cudaFuncSetAttribute(k_i8_w2_super<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) { (void)cudaGetLastError(); attr_ok[dev] = -1; }
+        else attr_ok[dev] = 1;
+    }
+    if (attr_ok[dev] < 0) return false;
+    const size_t zq_bytes = ((size_t)M_tot * (X16 ? 3072 : 1536) + 255) & ~(size_t)255;
+    int8_t* zq = reinterpret_cast<int8_t*>(sc.y);
+    float* zs = reinterpret_cast<float*>(zq + zq_bytes);
+    if (prep_z) {
+        cudaMemsetAsync(d_zacc, 0, (size_t)M_tot * 768 * sizeof(float), st);
+        k_zq_compact<X16><<<M_tot, 192, 0, st>>>(d_latent, zq, zs);
+    }
+    const int G = 8 * NT;
+    const int np = M_tot * K10;
+    int* wl_e = wl;
+    int* wl_s = wl + cap2;
+    int* wl_c = wl + 2 * cap2;
+    k_group_pairs_t<G><<<1, 1024, 0, st>>>(tab, d_ids, nullptr, np, order, wl_e, wl_s, wl_c, ng);
+    const int chunk_it = pair_cap / G;
+    const int max_it = std::min(max_active_exp + (np + G - 1) / G, np);
+    for (int it0 = 0; it0 < max_it; it0 += chunk_it) {
+        const int n_it = std::min(chunk_it, max_it - it0);
+        k_i8_w1_super<X16, NT><<<32 * n_it, 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, it0, zq, zs, e8p, K10, clamp_scale, sc.aq, sc.as);
+        k_i8_w2_super<X16, NT><<<6 * n_it, 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, it0, sc.aq, sc.as, d_wts, e8p, K10, d_zacc);
+    }
+    return true;
 }
