@@ -874,6 +874,24 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 #if !defined(STRATA_USE_HIP)
 // the same on the tensor cores (sm_70+): 8 warps each 16 rows x 32 outputs, the tiles F16 in shared memory
 constexpr int kLdT = 40;
+__device__ __forceinline__ void store_w8_half(__half* dst, const float* w8) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
+    const __half2 h0 = __float22half2_rn(make_float2(w8[0], w8[1]));
+    const __half2 h1 = __float22half2_rn(make_float2(w8[2], w8[3]));
+    const __half2 h2 = __float22half2_rn(make_float2(w8[4], w8[5]));
+    const __half2 h3 = __float22half2_rn(make_float2(w8[6], w8[7]));
+    uint4 v;
+    v.x = *reinterpret_cast<const unsigned*>(&h0);
+    v.y = *reinterpret_cast<const unsigned*>(&h1);
+    v.z = *reinterpret_cast<const unsigned*>(&h2);
+    v.w = *reinterpret_cast<const unsigned*>(&h3);
+    *reinterpret_cast<uint4*>(dst) = v;
+#else
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+#endif
+}
+
 template <int T, bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
@@ -881,14 +899,12 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
     };
-    struct Out {
-        float g[BM][BN + 4], u[GATE_UP ? BM : 1][BN + 4];
-    };
-    __shared__ __align__(32) unsigned char smem[sizeof(Tiles) > sizeof(Out) ? sizeof(Tiles) : sizeof(Out)];
+    // Per-warp 16x16 float staging inside Tiles (15 KB total SMEM instead of 34.8 KB), with in-register SwiGLU.
+    static_assert(sizeof(Tiles) >= (size_t) (kThreads / 32) * 16 * 16 * sizeof(float), "the warps' output tiles");
+    __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     __shared__ int src[BM];
     Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
-    Out& O = *reinterpret_cast<Out*>(smem);
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
@@ -909,24 +925,50 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         wm::fill_fragment(fg[j], 0.0f);
         wm::fill_fragment(fu[j], 0.0f);
     }
+    const uint16_t* x16_src = GATE_UP ? a.xf16 : a.xh;
+    const bool x16_vec = x16_src != nullptr && (((uintptr_t) x16_src & 15u) == 0u) && ((a.ldx & 7) == 0);
+    const bool xf_vec = GATE_UP && a.xf16 == nullptr && (((uintptr_t) a.xf & 15u) == 0u) && ((a.ldx & 7) == 0);
     const int tr = tid >> 2, tq = tid & 3;
     for (int kb = 0; kb < K / 32; ++kb) {
         for (int m = 0; m < (GATE_UP ? 2 : 1); ++m) {
             float w8[8];
             deq8<T>(blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
             __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+            store_w8_half(dst, w8);
         }
         const int sr = src[tr];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            __half v = __float2half_rn(0.0f);
+        if (x16_vec) {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (sr >= 0) v = *reinterpret_cast<const uint4*>(x16_src + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
+            *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = v;
+        } else if (xf_vec) {
             if (sr >= 0) {
-                const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8 + j;
-                v = GATE_UP ? __float2half_rn(a.xf[at]) : __ushort_as_half(a.xh[at]);
+                const float* p = a.xf + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
+                const float4 f0 = *reinterpret_cast<const float4*>(p);
+                const float4 f1 = *reinterpret_cast<const float4*>(p + 4);
+                const float x8[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+                store_w8_half(&Tl.x[tr][tq * 8], x8);
+            } else {
+                *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = make_uint4(0u, 0u, 0u, 0u);
             }
-            Tl.x[tr][tq * 8 + j] = v;
+        } else if (sr >= 0) {
+            const size_t base = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
+            if constexpr (GATE_UP) {
+                if (a.xf16 != nullptr) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __ushort_as_half(a.xf16[base + j]);
+                } else {
+                    float x8[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) x8[j] = a.xf[base + j];
+                    store_w8_half(&Tl.x[tr][tq * 8], x8);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __ushort_as_half(a.xh[base + j]);
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 #pragma unroll
@@ -938,7 +980,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
                 wm::load_matrix_sync(fb, &Tl.wg[(wn + j) * 16][kk], kLdT);
                 wm::mma_sync(fg[j], fa, fb, fg[j]);
-                if (GATE_UP) {
+                if constexpr (GATE_UP) {
                     wm::load_matrix_sync(fb, &Tl.wu[(wn + j) * 16][kk], kLdT);
                     wm::mma_sync(fu[j], fa, fb, fu[j]);
                 }
@@ -946,17 +988,25 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
         __syncthreads();
     }
+    float* ow = reinterpret_cast<float*>(smem) + (size_t) warp * 16 * 16;   // (the K loop's last barrier: tiles free)
+    const int lane = tid & 31;
+#pragma unroll
     for (int j = 0; j < 2; ++j) {
-        wm::store_matrix_sync(&O.g[wm_ * 16][(wn + j) * 16], fg[j], BN + 4, wm::mem_row_major);
-        if (GATE_UP) wm::store_matrix_sync(&O.u[wm_ * 16][(wn + j) * 16], fu[j], BN + 4, wm::mem_row_major);
-    }
-    __syncthreads();
-    for (int i = tid; i < BM * BN; i += kThreads) {
-        const int r = i / BN, c = i % BN;
-        if (r >= nr) continue;
-        const size_t lr = (size_t) (r0 + r);
-        if (GATE_UP) a.h[lr * a.ldo + c0 + c] = __half_as_ushort(__float2half_rn(swiglu(O.g[r][c], O.u[r][c], a.limit)));
-        else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
+        if constexpr (GATE_UP) {
+#pragma unroll
+            for (int i = 0; i < (int) fg[j].num_elements; ++i)
+                fg[j].x[i] = swiglu(fg[j].x[i], fu[j].x[i], a.limit);
+        }
+        wm::store_matrix_sync(ow, fg[j], 16, wm::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < 16 * 16; i += 32) {
+            const int r = wm_ * 16 + i / 16, c = c0 + (wn + j) * 16 + i % 16;
+            if (r >= nr) continue;
+            const size_t lr = (size_t) (r0 + r);
+            if constexpr (GATE_UP) a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(ow[i]));
+            else a.y[lr * a.ldo + c] = ow[i];
+        }
+        __syncwarp();
     }
 #else
     (void) a;
@@ -1323,11 +1373,12 @@ const IqArchTune& iq_arch_tune() {
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 86 || sm == 87) {
-            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM
+            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM.
+            // Busy experts (fat_rows=256) route high-row experts via FP16 cuBLAS TC (DS4_FAT_ROWS=0 disables).
             t.use_tc = allow_tc;
             t.wmma_dense = false;
             t.fp32_dense = false;
-            t.fat_rows_def = 0;
+            t.fat_rows_def = 256;
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 80) {

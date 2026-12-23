@@ -119,7 +119,11 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
             const size_t n16 = (m.bytes[r] + 15) / 16;
             for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+                dst[j] = __ldcs(&src[j]);
+#else
                 dst[j] = src[j];
+#endif
         }
     }
     __syncthreads();
