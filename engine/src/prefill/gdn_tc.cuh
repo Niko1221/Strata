@@ -954,6 +954,190 @@ __device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const floa
     }
 }
 
+// Cross-accumulator MMA / ldmatrix ILP variants of the 8-column products (0-ULP bit-exact: every
+// accumulator receives the identical sequence of mma.m16n8k16 instructions in the exact same order,
+// interleaved across independent accumulators to hide single-warp MMA and ldmatrix latency on sm_120).
+template <int NP_X = 3, int NP_Q = 3>
+__device__ __forceinline__ void gtc_prod_state_8c_ilp(const float (&s)[8][4], float sA, const uint16_t* kh,
+                                                      const uint16_t* kl, const uint16_t* qh, const uint16_t* ql,
+                                                      float (&x)[2][4], float (&qs)[2][4]) {
+    const int lane = threadIdx.x & 31;
+    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_KP + 8 * (lane >> 4);
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(s[kk][0] * sA, s[kk][1] * sA, h0, l0);
+        gtc_split_f16x2(s[kk][2] * sA, s[kk][3] * sA, h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l1) : 0u;
+        const int o0 = a_off + 16 * kk;
+        const int o1 = o0 + 16 * GTC_KP;
+        uint32_t kh0[4], kh1[4], qh0[4], qh1[4];
+        gtc_ldsm_x4(kh0, kh + o0);
+        gtc_ldsm_x4(kh1, kh + o1);
+        gtc_ldsm_x4(qh0, qh + o0);
+        gtc_ldsm_x4(qh1, qh + o1);
+        if constexpr (NP_X == 3 && NP_Q == 3) {
+            uint32_t kl0[4], kl1[4], ql0[4], ql1[4];
+            gtc_ldsm_x4(kl0, kl + o0);
+            gtc_mma_f16(x[0], kh0, bl0, bl1);
+            gtc_ldsm_x4(kl1, kl + o1);
+            gtc_mma_f16(x[1], kh1, bl0, bl1);
+            gtc_ldsm_x4(ql0, ql + o0);
+            gtc_mma_f16(qs[0], qh0, bl0, bl1);
+            gtc_ldsm_x4(ql1, ql + o1);
+            gtc_mma_f16(qs[1], qh1, bl0, bl1);
+            gtc_mma_f16(x[0], kl0, bh0, bh1);
+            gtc_mma_f16(x[1], kl1, bh0, bh1);
+            gtc_mma_f16(qs[0], ql0, bh0, bh1);
+            gtc_mma_f16(qs[1], ql1, bh0, bh1);
+            gtc_mma_f16(x[0], kh0, bh0, bh1);
+            gtc_mma_f16(x[1], kh1, bh0, bh1);
+            gtc_mma_f16(qs[0], qh0, bh0, bh1);
+            gtc_mma_f16(qs[1], qh1, bh0, bh1);
+        } else if constexpr (NP_X == 3 && NP_Q != 3) {
+            uint32_t kl0[4], kl1[4];
+            gtc_ldsm_x4(kl0, kl + o0);
+            gtc_mma_f16(x[0], kh0, bl0, bl1);
+            gtc_ldsm_x4(kl1, kl + o1);
+            gtc_mma_f16(x[1], kh1, bl0, bl1);
+            gtc_mma_f16(qs[0], qh0, bh0, bh1);
+            gtc_mma_f16(qs[1], qh1, bh0, bh1);
+            gtc_mma_f16(x[0], kl0, bh0, bh1);
+            gtc_mma_f16(x[1], kl1, bh0, bh1);
+            gtc_mma_f16(x[0], kh0, bh0, bh1);
+            gtc_mma_f16(x[1], kh1, bh0, bh1);
+        } else if constexpr (NP_X != 3 && NP_Q == 3) {
+            uint32_t ql0[4], ql1[4];
+            gtc_ldsm_x4(ql0, ql + o0);
+            gtc_mma_f16(qs[0], qh0, bl0, bl1);
+            gtc_ldsm_x4(ql1, ql + o1);
+            gtc_mma_f16(qs[1], qh1, bl0, bl1);
+            gtc_mma_f16(x[0], kh0, bh0, bh1);
+            gtc_mma_f16(x[1], kh1, bh0, bh1);
+            gtc_mma_f16(qs[0], ql0, bh0, bh1);
+            gtc_mma_f16(qs[1], ql1, bh0, bh1);
+            gtc_mma_f16(qs[0], qh0, bh0, bh1);
+            gtc_mma_f16(qs[1], qh1, bh0, bh1);
+        } else {
+            gtc_mma_f16(x[0], kh0, bh0, bh1);
+            gtc_mma_f16(x[1], kh1, bh0, bh1);
+            gtc_mma_f16(qs[0], qh0, bh0, bh1);
+            gtc_mma_f16(qs[1], qh1, bh0, bh1);
+        }
+    }
+}
+template <bool SKIP, int NP_P = 3>
+__device__ __forceinline__ void gtc_prod_dt_8c_ilp(const float (&dt)[2][4], float sD, const uint16_t* ph,
+                                                   const uint16_t* pl, float (&ot)[2][4]) {
+    const int lane = threadIdx.x & 31;
+    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_PP + 8 * (lane >> 4);
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(dt[ks][0] * sD, dt[ks][1] * sD, h0, l0);
+        gtc_split_f16x2(dt[ks][2] * sD, dt[ks][3] * sD, h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_P == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_P == 3) ? gtc_movm_trans(l1) : 0u;
+        if (SKIP && ks == 1) {
+            const int o1 = a_off + 16 * GTC_PP + 16 * ks;
+            uint32_t ah1[4], al1[4];
+            gtc_ldsm_x4(ah1, ph + o1);
+            if constexpr (NP_P == 3) {
+                gtc_ldsm_x4(al1, pl + o1);
+                gtc_mma3_f16_t(ot[1], ah1, al1, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(ot[1], ah1, bh0, bh1);
+            }
+        } else {
+            const int o0 = a_off + 16 * ks;
+            const int o1 = o0 + 16 * GTC_PP;
+            uint32_t ah0[4], ah1[4];
+            gtc_ldsm_x4(ah0, ph + o0);
+            gtc_ldsm_x4(ah1, ph + o1);
+            if constexpr (NP_P == 3) {
+                uint32_t al0[4], al1[4];
+                gtc_ldsm_x4(al0, pl + o0);
+                gtc_mma_f16(ot[0], ah0, bl0, bl1);
+                gtc_ldsm_x4(al1, pl + o1);
+                gtc_mma_f16(ot[1], ah1, bl0, bl1);
+                gtc_mma_f16(ot[0], al0, bh0, bh1);
+                gtc_mma_f16(ot[1], al1, bh0, bh1);
+                gtc_mma_f16(ot[0], ah0, bh0, bh1);
+                gtc_mma_f16(ot[1], ah1, bh0, bh1);
+            } else {
+                gtc_mma_f16(ot[0], ah0, bh0, bh1);
+                gtc_mma_f16(ot[1], ah1, bh0, bh1);
+            }
+        }
+    }
+}
+template <int NP_S = 3>
+__device__ __forceinline__ void gtc_update_state_8c_ilp(float (&s)[8][4], const float (&dd)[2][4], const uint16_t* kh,
+                                                        const uint16_t* kl) {
+    const int lane = threadIdx.x & 31;
+    const int at_off = (8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(dd[ks][0], dd[ks][1], h0, l0);
+        gtc_split_f16x2(dd[ks][2], dd[ks][3], h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_S == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_S == 3) ? gtc_movm_trans(l1) : 0u;
+        if constexpr ((S / 16) % 4 == 0) {
+#pragma unroll
+            for (int mt0 = 0; mt0 < S / 16; mt0 += 4) {
+                const int base = at_off + 16 * ks * GTC_KP + 16 * mt0;
+                uint32_t ah0[4], ah1[4], ah2[4], ah3[4];
+                gtc_ldsm_x4_trans(ah0, kh + base);
+                gtc_ldsm_x4_trans(ah1, kh + base + 16);
+                gtc_ldsm_x4_trans(ah2, kh + base + 32);
+                gtc_ldsm_x4_trans(ah3, kh + base + 48);
+                if constexpr (NP_S == 3) {
+                    uint32_t al0[4], al1[4], al2[4], al3[4];
+                    gtc_ldsm_x4_trans(al0, kl + base);
+                    gtc_mma_f16(s[mt0 + 0], ah0, bl0, bl1);
+                    gtc_ldsm_x4_trans(al1, kl + base + 16);
+                    gtc_mma_f16(s[mt0 + 1], ah1, bl0, bl1);
+                    gtc_ldsm_x4_trans(al2, kl + base + 32);
+                    gtc_mma_f16(s[mt0 + 2], ah2, bl0, bl1);
+                    gtc_ldsm_x4_trans(al3, kl + base + 48);
+                    gtc_mma_f16(s[mt0 + 3], ah3, bl0, bl1);
+                    gtc_mma_f16(s[mt0 + 0], al0, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 1], al1, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 2], al2, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 3], al3, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 0], ah0, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 1], ah1, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 2], ah2, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 3], ah3, bh0, bh1);
+                } else {
+                    gtc_mma_f16(s[mt0 + 0], ah0, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 1], ah1, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 2], ah2, bh0, bh1);
+                    gtc_mma_f16(s[mt0 + 3], ah3, bh0, bh1);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < S / 16; ++mt) {
+                const int o = at_off + 16 * ks * GTC_KP + 16 * mt;
+                uint32_t ah[4], al[4];
+                gtc_ldsm_x4_trans(ah, kh + o);
+                if constexpr (NP_S == 3) {
+                    gtc_ldsm_x4_trans(al, kl + o);
+                    gtc_mma3_f16_t(s[mt], ah, al, bh0, bh1, bl0, bl1);
+                } else {
+                    gtc_mma_f16(s[mt], ah, bh0, bh1);
+                }
+            }
+        }
+    }
+}
+
 template <int NTL = 4, int NP = 3>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,

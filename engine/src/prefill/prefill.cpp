@@ -1203,6 +1203,60 @@ inline bool pf_dm16() {
     return false;
 #endif
 }
+// STRATA_GDN_GSB512_PIPE (CUDA opt-in =1, default 0, 0-ULP bit-exact): 2-stream GSB_TILE=512 L2-resident
+// double-buffered GDN double-stage pipeline with conv_prep_sw and cross-accumulator ILP scan.
+[[maybe_unused]] inline bool pf_gdn_gsb512_pipe_on() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_GDN_GSB512_PIPE");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+// STRATA_PF_UPMIX_FP4_FUSE (CUDA sm_120/sm_121 opt-in =1, default 0, 0-ULP bit-exact): fuse quant_act_fp4_v5
+// directly into gr_upmix (UC_BD=64) epilogue on MoE halves, writing m.Xq and skipping dead FP32 m.mixed HBM traffic.
+[[maybe_unused]] inline bool pf_upmix_fp4_fuse_on() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_UPMIX_FP4_FUSE");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+// STRATA_PF_AUX_OVERLAP (CUDA opt-in =1, default 0, 0-ULP bit-exact): reuse single non-blocking m.aux_cs stream
+// (0 B extra VRAM, 0 extra cuBLAS handles) to overlap GDN wg || gdn_gates+conv_prep and QSA KV/Q || qsa_select.
+[[maybe_unused]] inline bool pf_aux_overlap_on() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_AUX_OVERLAP");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+}  // namespace
+bool gr_upmix_fp4(const uint16_t* lo16, const uint16_t* w_up, const void* R_raw, const float* rs, const float* w_norm,
+                  float* mixed, uint16_t* mixed16, uint16_t* mixed_h, uint8_t* xq, int ab_stride, int64_t T,
+                  void* stream, bool r16);
+bool gdn_double_stage_prep0_aux(const float* history, const float* qkv, const float* conv_w, float* hbuf,
+                                const float* gate, const float* beta, const float* y, int64_t T,
+                                float eps, float l2eps, void* aux_stream);
+bool gdn_conv_recurrence_fused_aux(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                   const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                                   float l2eps, float* y, uint16_t* y16, int64_t T, void* stream, void* aux_stream,
+                                   bool prep0_on_aux, void* z_ready_ev, int64_t ld16 = 0, bool* out_bf16 = nullptr,
+                                   int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
+namespace {
+#endif
 // STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
 [[maybe_unused]] inline bool pf_sg_dot() {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -2071,6 +2125,9 @@ struct Prefill::Impl {
     size_t ple_raw_row_cap = 0;              // the bytes per row ple_raw_dev was sized for (PLE_ROW_BYTES_BF16 when the table is BF16)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
+    cudaStream_t aux_cs = nullptr;           // STRATA_PF_AUX_OVERLAP / STRATA_GDN_GSB512_PIPE: shared non-blocking aux stream (0 B VRAM)
+    cudaEvent_t aux_ev_go = nullptr;         // cs -> aux_cs launch gate
+    cudaEvent_t aux_ev_done = nullptr;       // aux_cs -> cs completion gate (or cs -> aux_cs z-ready gate)
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
@@ -2278,6 +2335,7 @@ void Prefill::release() {
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
+    if (impl_->aux_cs) (void) cudaStreamSynchronize(impl_->aux_cs);
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
@@ -2303,6 +2361,9 @@ void Prefill::release() {
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
+    if (impl_->aux_cs) (void) cudaStreamDestroy(impl_->aux_cs);
+    if (impl_->aux_ev_go) (void) cudaEventDestroy(impl_->aux_ev_go);
+    if (impl_->aux_ev_done) (void) cudaEventDestroy(impl_->aux_ev_done);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     for (int i = 0; i < Impl::EX_STREAMS; ++i) {
@@ -3291,6 +3352,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         (void) cudaGetLastError();
         std::fprintf(stderr, "prefill: STRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE rows go up on the compute stream\n");
     }
+    if ((pf_aux_overlap_on() || pf_gdn_gsb512_pipe_on()) &&
+        ((!m.aux_cs && cudaStreamCreateWithFlags(&m.aux_cs, cudaStreamNonBlocking) != cudaSuccess) ||
+         (!m.aux_ev_go && cudaEventCreateWithFlags(&m.aux_ev_go, cudaEventDisableTiming) != cudaSuccess) ||
+         (!m.aux_ev_done && cudaEventCreateWithFlags(&m.aux_ev_done, cudaEventDisableTiming) != cudaSuccess))) {
+        if (m.aux_cs) { (void) cudaStreamDestroy(m.aux_cs); m.aux_cs = nullptr; }
+        if (m.aux_ev_go) { (void) cudaEventDestroy(m.aux_ev_go); m.aux_ev_go = nullptr; }
+        if (m.aux_ev_done) { (void) cudaEventDestroy(m.aux_ev_done); m.aux_ev_done = nullptr; }
+        (void) cudaGetLastError();
+    }
     if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);
@@ -3858,7 +3928,8 @@ bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
         (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.aux_cs && cudaStreamSynchronize(m.aux_cs) != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -5624,8 +5695,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  (long long) prune_layer, (long long) p0, (long long) T, tap_layers_.size(),
                                  tap_layers_.empty() ? "" : (tap_block_ ? " block-input" : " output"), (int) (bool) on_chunk);
                 } else {
-                    std::fprintf(stderr, "strata prefill: STRATA_PF_PRUNE_L39=1 skipped on chunk p0=%lld T=%lld: %s\n",
-                                 (long long) p0, (long long) T, prune_l39_skip);
+                    if (bound && (bool) on_chunk && bound->ignored_rows(p0, T) < T) {
+                        std::fprintf(stderr, "strata prefill: STRATA_PF_PRUNE_L39=1 skipped on chunk p0=%lld T=%lld: %s (first=%lld)\n",
+                                     (long long) p0, (long long) T, prune_l39_skip, (long long) bound->first);
+                    } else {
+                        std::fprintf(stderr, "strata prefill: STRATA_PF_PRUNE_L39=1 skipped on chunk p0=%lld T=%lld: %s\n",
+                                     (long long) p0, (long long) T, prune_l39_skip);
+                    }
                 }
             }
         }
@@ -6385,6 +6461,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         float* inj_alt = m.inj_next;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
         bool xn_fp8_ready = false;   // Fused xn_fp8 + xn_sf already written into aliased m.xn16 for next hc_down
+        bool xq_fp4_ready = false;   // STRATA_PF_UPMIX_FP4_FUSE=1: gr_upmix_fp4 already wrote m.Xq for this MoE half
+        auto ranges_overlap_chk = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
+            if (!a || !b || asz == 0 || bsz == 0) return false;
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
+            return a0 < b1 && b0 < a1;
+        };
+        auto layer_fp4_nat_ok = [&](int64_t l_idx, int& ab_stride_out) -> bool {
+            if (!pf_upmix_fp4_fuse_on() || !stream_all || !m.Xq || m.f16_io || m.lo16_lo || m.mixed_bf_lo || gr_unfused())
+                return false;
+#ifdef STRATA_WITH_LOOP
+            if (loop_on) return false;
+#endif
+            if (std::getenv("STRATA_DBG_FEAT") != nullptr) return false;
+            const char* rs_e = std::getenv("STRATA_PF_FP4_ROW_SCALE");
+            if (rs_e != nullptr && rs_e[0] == '1') return false;
+            const bool no_peer_l = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+            if (!no_peer_l || !lay0.native) return false;
+            const auto& fl = lay0.fmt[(size_t) l_idx];
+            constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
+            if (fl.had_gu || fl.had_d || fl.gu_type != kTypeNvfp4 || fl.d_type != kTypeNvfp4) return false;
+            if (!compiled_nvfp4_w4a4_for((int) l_idx)) return false;
+            const bool use_mmq_l = mmq_plan().any && mmq_plan().layer[(size_t) l_idx];
+            const bool fused_only_l = mmq_plan().any && mmq_plan().fo[(size_t) l_idx];
+            if (!(use_mmq_l || fused_only_l) || !fused::native_supported(fl.gu_type, fl.d_type)) return false;
+            const char* v5b_e = std::getenv("STRATA_PF_FP4_V5B");
+            const char* v5_e = std::getenv("STRATA_PF_FP4_V5");
+            const bool use_v5_stride = (v5b_e != nullptr && v5b_e[0] == '1') ||
+                                       (v5_e != nullptr && (v5_e[0] == '1' || v5_e[0] == '2'));
+            ab_stride_out = use_v5_stride ? 48 : 80;
+            return true;
+        };
         const size_t xn_fp8_sf_off = ((size_t) ((T + 15) & ~15ll) * (size_t) D + 255u) & ~(size_t) 255u;
         const bool xn_fp8_fits =
             pf_mxfp8_hcdown() && T >= 4096 && (LR >= 128) && ((LR & 15) == 0) && ((D & 31) == 0) &&
@@ -6565,6 +6673,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 inj_ready = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 xn_fp8_ready = false;
+                xq_fp4_ready = false;
 #endif
             }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -6611,6 +6720,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_ready = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     xn_fp8_ready = false;
+                    xq_fp4_ready = false;
 #endif
                     if (!stream_all) break;   // only streamed chunks have expert transfer offsets
 #ifdef STRATA_WITH_LOOP
@@ -6627,6 +6737,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 bool tap_bf16 = false;
                 // ---- the hyper-connection read of this half
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (half == 0) xq_fp4_ready = false;
+#endif
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                 const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
                                   su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
@@ -6794,9 +6907,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-                        if (r16_live) upmixed = gr_upmix_r16(m.lo16, (const uint16_t*) wu->data, m.R16, m.grs,
-                                                             (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
-                        else
+                        int fp4_ab = 0;
+                        if (half == 1 && layer_fp4_nat_ok(l, fp4_ab)) {
+                            const size_t xq_b = (size_t) T * (size_t) (N / 64) * (size_t) fp4_ab;
+                            const size_t lo16_b = (size_t) T * (size_t) LR * sizeof(uint16_t);
+                            const size_t xn16_b = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                            const bool xq_safe = !ranges_overlap_chk(m.Xq, xq_b, m.lo16, lo16_b) &&
+                                                 ((hcd || inj_ready) || !ranges_overlap_chk(m.Xq, xq_b, m.xn16, xn16_b));
+                            if (xq_safe) {
+                                upmixed = gr_upmix_fp4(m.lo16, (const uint16_t*) wu->data,
+                                                       r16_live ? static_cast<const void*>(m.R16) : static_cast<const void*>(m.R),
+                                                       m.grs, (const float*) wn->data, nullptr, m.mixed_bf, m.mixed_h,
+                                                       static_cast<uint8_t*>(m.Xq), fp4_ab, T, m.cs, r16_live);
+                                if (upmixed) xq_fp4_ready = true;
+                            }
+                        }
+                        if (!upmixed && r16_live)
+                            upmixed = gr_upmix_r16(m.lo16, (const uint16_t*) wu->data, m.R16, m.grs,
+                                                   (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
+                        if (!upmixed)
 #endif
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, use_r16 ? reinterpret_cast<const float*>(m.Rb16) : m.R,
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
@@ -6984,6 +7113,61 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                         return true;
                     };
+                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    bool fused_gdn = false;
+                    bool gdn_y_bf16 = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    const bool aux_overlap_gdn = pf_aux_overlap_on() && m.aux_cs != nullptr && m.aux_ev_go != nullptr &&
+                                                 m.aux_ev_done != nullptr && m.y_h != nullptr && !kva_state_only
+#ifdef STRATA_WITH_LOOP
+                                                 && !loop_on
+#endif
+                                                 ;
+                    if (aux_overlap_gdn) {
+                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        pt.mark(kPfGdnConv, cs);
+                        cudaEventRecord(m.aux_ev_go, m.cs);
+                        cudaStreamWaitEvent(m.aux_cs, m.aux_ev_go, 0);
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.aux_cs);
+                        const bool prep0_on_aux = gdn_double_stage_prep0_aux(
+                            conv, m.qkv, (const float*) wc->data, m.hbuf, m.gate, m.beta, m.y, T, EPS, EPS, m.aux_cs);
+                        if (!prep0_on_aux) {
+                            cudaEventRecord(m.aux_ev_done, m.aux_cs);
+                        }
+                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) {
+                            (void) cudaStreamSynchronize(m.aux_cs);
+                            return false;
+                        }
+                        bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
+                        if (prep0_on_aux) {
+                            cudaEventRecord(m.aux_ev_done, m.cs);
+                            fused_gdn = gdn_conv_recurrence_fused_aux(
+                                conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, m.aux_cs, true,
+                                m.aux_ev_done, ld_y, gdn_y_bf16_ptr, 0, 0, false, false);
+                            if (!fused_gdn) {
+                                // Unexpected fallback: ensure aux_cs finished and run standard recurrence.
+                                cudaEventRecord(m.aux_ev_go, m.aux_cs);
+                                cudaStreamWaitEvent(m.cs, m.aux_ev_go, 0);
+                                gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                            }
+                        } else {
+                            cudaStreamWaitEvent(m.cs, m.aux_ev_done, 0);
+                            fused_gdn = gdn_conv_recurrence_fused_aux(
+                                conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, m.aux_cs, false,
+                                nullptr, ld_y, gdn_y_bf16_ptr, 0, 0, false, false);
+                            if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                        }
+                        pt.mark(kPfGdnRec, cs);
+                        if (!fused_gdn) {
+                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                        }
+                    } else
+#endif
+                    {
                     if (pf_gdn_l2_order_on()) {
                         if (!run_gdn_ab_gates(false)) return false;
                         if (!run_gdn_qkvz()) return false;
@@ -6992,9 +7176,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!run_gdn_qkvz()) return false;
                         if (!run_gdn_ab_gates(true)) return false;
                     }
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    bool fused_gdn = false;
-                    bool gdn_y_bf16 = false;
 #if !defined(STRATA_GPU_METAL)
                     // gfx12 (STRATA_GDN_CHUNKED=1) or CUDA (STRATA_GDN_FUSE_QK=1): conv and recurrence together
 #ifdef STRATA_WITH_LOOP
@@ -7002,11 +7183,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
-                    if (!kva_state_only)
+                    if (!kva_state_only) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                        fused_gdn = gdn_conv_recurrence_fused_aux(
+                            conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
+                            qkvz_cat_done ? (m.qkv + C) : m.z, (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T,
+                            m.cs, m.aux_cs, false, nullptr, ld_y, gdn_y_bf16_ptr,
+                            qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
+#else
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
                                                               qkvz_cat_done ? (m.qkv + C) : m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
                                                               qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
+#endif
+                    }
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     if (!kva_state_only)
                         fused_gdn = gdn_conv_recurrence_fused(conv,m.qkv,(const float*)wc->data,m.hbuf,state,m.gate,m.beta,
@@ -7020,6 +7210,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+                    }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -7061,6 +7252,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
+                    const bool staged = st.kv_mode == 1;
                     bool kv_cat_done = false;
 #if defined(STRATA_USE_HIP)
                     if (!m.f16_io && m.mixed_bf && qsa_fuse_nr() && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
@@ -7073,6 +7265,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               wv->native_type, wv->native_data, m.Kc, T, kKvW, kKvW, N);
                     }
 #endif
+                    const bool aux_overlap_qsa =
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        pf_aux_overlap_on() && m.aux_cs != nullptr && m.aux_ev_go != nullptr && m.aux_ev_done != nullptr &&
+                        !kva_state_only && !(prune_all && l == prune_layer) && !staged && !kv_cat_done &&
+                        !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+                        !(l == 39 && ignored > 0 && bound && bound->prune) &&
+                        std::getenv("STRATA_IDX_FP16_CHECK") == nullptr &&
+                        std::getenv("STRATA_QSA_DUMP") == nullptr &&
+                        std::getenv("STRATA_SEL_OVERLAP") == nullptr &&
+                        !strata::kernels::qsa_two_pass_check_on()
+#ifdef STRATA_WITH_LOOP
+                        && !loop_on
+#endif
+#else
+                        false
+#endif
+                        ;
+                    const cudaStream_t qsa_sel_cs = aux_overlap_qsa ? m.aux_cs : m.cs;
+                    if (aux_overlap_qsa) {
+                        pt.mark(kPfQsaIdxG, cs);
+                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        cudaEventRecord(m.aux_ev_go, m.cs);
+                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        cudaStreamWaitEvent(m.aux_cs, m.aux_ev_go, 0);
+                        pt.mark(kPfQsaPrep, cs);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, strata::kernels::rope_scaling(), m.aux_cs);
+                        } else {
+                            rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.aux_cs);
+                            rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), m.aux_cs);
+                        }
+                    } else {
                     if (!kv_cat_done) {
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
@@ -7101,7 +7328,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -7181,6 +7407,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
                     }
+                    }   // !aux_overlap_qsa
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
                     const strata::kernels::QsaIndexerBuffers ib{
@@ -7196,15 +7423,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!per_token) {
                             strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                                              EPS, ib, s, st.max_cells,
-                                                                             strata::kernels::rope_scaling(), m.cs);
+                                                                             strata::kernels::rope_scaling(), qsa_sel_cs);
                         }
                         for (int64_t t = 0; per_token && t < T; ++t) {
                             const int32_t* step_t = m.steps_dev + t * strata::kernels::kStepCount;
                             strata::kernels::native_qsa_indexer_append(m.idx_raw + t * 128, step_t + strata::kernels::kStepPos, 0,
                                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                                       strata::kernels::rope_scaling(), m.cs);
+                                                                       strata::kernels::rope_scaling(), qsa_sel_cs);
                         }
-                    } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                    } catch (const std::exception& e) {
+                        if (aux_overlap_qsa) (void) cudaStreamSynchronize(m.aux_cs);
+                        err = std::string("prefill indexer: ") + e.what();
+                        return false;
+                    }
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
@@ -7234,7 +7465,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t stage_rows = stage_nbid + 1;
                         if (stage_rows > 0 && stage_rows <= paged_idx_stage.rows && stage_rows <= st.idx_pooled_rows) {
                             strata::kernels::qsa_idx_gather_paged(paged_idx_stage.ptr, st.idx_pooled, st.page_table,
-                                                                  stage_nbid, st.idx_dead, m.cs);
+                                                                  stage_nbid, st.idx_dead, qsa_sel_cs);
                             sel_pooled = paged_idx_stage.ptr;
                             sel_paged_direct = false;
                         }
@@ -7245,7 +7476,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (stage_rows > 0 && stage_rows <= e12_idx_stage.rows && stage_rows <= st.idx_pooled_rows) {
                             if (cudaMemcpyAsync(e12_idx_stage.ptr, st.idx_pooled_host_cpu,
                                                 (size_t) stage_rows * (size_t) s.idx_dim * sizeof(float),
-                                                cudaMemcpyHostToDevice, m.cs) == cudaSuccess) {
+                                                cudaMemcpyHostToDevice, qsa_sel_cs) == cudaSuccess) {
                                 sel_pooled = e12_idx_stage.ptr;
                             } else {
                                 (void) cudaGetLastError();
@@ -7295,7 +7526,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool tp_ok = !sel_paged_direct && tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(sel_pooled, tp_nbid, tp_cap, score_stride,
-                                                                          m.attn, tp_workspace, m.cs);
+                                                                          m.attn, tp_workspace, qsa_sel_cs);
                     if (tp_dyn_stride && qsa_index == 0) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                         auto dense_reason_name = [](cuda_provider::DenseReason r) -> const char* {
@@ -7362,13 +7593,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (sel_paged_direct) {
                             strata::kernels::qsa_block_scores_paged(m.selector_op, st.idx_pooled, st.idx_dead, st.page_table,
                                                                     m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s,
-                                                                    scores, m.cs, active);
+                                                                    scores, qsa_sel_cs, active);
                         } else {
 #if !defined(STRATA_GPU_METAL)
                             tp_call = tp_ok && !old_sel && active >= tp_min &&
                                       strata::kernels::qsa_block_scores_two_pass(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                                  steps0, nb, tp_cap, score_stride, s,
-                                                                                 scores, m.attn, tp_workspace, m.cs, active, m.selector_op);
+                                                                                 scores, m.attn, tp_workspace, qsa_sel_cs, active, m.selector_op);
 #endif
 #if defined(STRATA_USE_HIP)
                         const bool r97_ex_lsa = strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_LSA", false);
@@ -7376,28 +7607,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int64_t prep_blk = lsa_pooled_ready ? -1 : layer_active_max;
                             lsa_done = strata::kernels::qsa_block_select_lsa(
                                 sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, m.cap, s,
-                                m.sel_ids + t0 * m.cap, m.cs, active,
+                                m.sel_ids + t0 * m.cap, qsa_sel_cs, active,
                                 scores, (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), prep_blk);
                             if (lsa_done) lsa_pooled_ready = true;
                         }
 #endif
                             if (!lsa_done && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                                  steps0, nb, score_stride, s, scores,
-                                                                                 m.cs, active)))
+                                                                                 qsa_sel_cs, active)))
                                 strata::kernels::qsa_block_scores(m.selector_op, sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                  score_stride, s, scores, m.cs, active);
+                                                                  score_stride, s, scores, qsa_sel_cs, active);
                         }
                         bool tp_topk = false;
 #if !defined(STRATA_GPU_METAL)
                         if (tp_call)
                             tp_topk = strata::kernels::qsa_block_topk_two_pass(
                                 scores, steps0, nb, tp_cap, score_stride, m.cap, s, m.sel_ids + t0 * m.cap,
-                                m.attn, tp_workspace, m.cs);
+                                m.attn, tp_workspace, qsa_sel_cs);
 #endif
                         if (!lsa_done && !tp_topk)
                             strata::kernels::qsa_block_topk(m.selector_op, scores, steps0, nb,
                                                             sel_paged_direct ? m.max_blocks : score_stride, m.cap, s,
-                                                            m.sel_ids + t0 * m.cap, m.cs, active);
+                                                            m.sel_ids + t0 * m.cap, qsa_sel_cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
@@ -7444,6 +7675,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                     }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (aux_overlap_qsa) {
+                        cudaEventRecord(m.aux_ev_done, m.aux_cs);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
+                            rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        const strata::kernels::KvHostPools* host_w = &st.host;
+                        kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size,
+                                  st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
+                                  st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                                  host_w, nullptr, 0, st.storage);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            split_q(m.Qf, m.q, T, m.cs);
+                            rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                            rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        cudaStreamWaitEvent(m.cs, m.aux_ev_done, 0);
+                    }
+#endif
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
                     if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
@@ -7910,8 +8165,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         pt.mark(kPfGather, cs);
                         // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
-                        if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                        else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                        if (fp4_nat) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            if (!xq_fp4_ready) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            xq_fp4_ready = false;
+#else
+                            fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+#endif
+                        } else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);

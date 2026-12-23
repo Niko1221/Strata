@@ -320,6 +320,15 @@ void run_double_stage_parity() {
     if (!std::getenv("STRATA_GDN_TC")) setenv("STRATA_GDN_TC", "1", 1);
     if (!std::getenv("STRATA_GDN_CONVL2")) setenv("STRATA_GDN_CONVL2", "2", 1);
 
+    const char* prev_pipe_e = std::getenv("STRATA_GDN_GSB512_PIPE");
+    const bool had_prev_pipe = prev_pipe_e != nullptr;
+    const std::string prev_pipe_val = had_prev_pipe ? std::string(prev_pipe_e) : std::string();
+    setenv("STRATA_GDN_GSB512_PIPE", "0", 1);
+    auto restore_pipe_env = [&]() {
+        if (had_prev_pipe) setenv("STRATA_GDN_GSB512_PIPE", prev_pipe_val.c_str(), 1);
+        else unsetenv("STRATA_GDN_GSB512_PIPE");
+    };
+
     const char* ds_np_e = std::getenv("STRATA_PF_GDN_DOUBLE_NP");
     const int ds_np = (ds_np_e && ds_np_e[0]) ? std::atoi(ds_np_e) : 3;
     const char* conv_prep_e = std::getenv("STRATA_GDN_DOUBLE_CONV_PREP");
@@ -493,6 +502,186 @@ void run_double_stage_parity() {
     cudaFree(d_z); cudaFree(d_gamma); cudaFree(d_state_ref); cudaFree(d_state_ds);
     cudaFree(d_hist_ref); cudaFree(d_hist_ds); cudaFree(d_y_ref); cudaFree(d_y_ds);
     cudaFree(d_y16_ref); cudaFree(d_y16_ds);
+    restore_pipe_env();
+}
+
+// Verify STRATA_GDN_GSB512_PIPE=1 (2-stream GSB_TILE=512 L2-resident double-buffered pipeline:
+// range_values_ring + conv_prep_sw + gdn_scan_double<4,NP,true,true> + gdn_out_norm_warp4_kernel)
+// against baseline gdn_double_stage (STRATA_GDN_GSB512_PIPE=0) across T in {2048, 2500, 4096, 8192, 16384}
+// with both compact and padded ld16 strides. Must be 0-ULP bit-exact (memcmp == 0) on hist, state, and y16.
+void run_gsb512_pipe_parity() {
+    if constexpr (C != 8192 || HV != 32 || S != 128) {
+        std::printf("\ngdn_gsb512_pipe parity: skipped (compiled geometry C=%d HV=%d S=%d != q4_lite 8192/32/128)\n",
+                    C, HV, S);
+        return;
+    }
+    int dev = 0, major = 0, minor = 0, smem = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (major != 12 || minor != 0 || smem < 100464) {
+        std::printf("\ngdn_gsb512_pipe parity: skipped (requires sm_120 with >= 100464 B opt-in SMEM, got sm_%d%d smem=%d)\n",
+                    major, minor, smem);
+        return;
+    }
+    if (std::getenv("STRATA_GDN_CONV_SERIAL") || std::getenv("STRATA_GDN_REC_HEADS")) {
+        std::printf("\ngdn_gsb512_pipe parity: skipped (STRATA_GDN_CONV_SERIAL / STRATA_GDN_REC_HEADS set)\n");
+        return;
+    }
+    if (!std::getenv("STRATA_GDN_TC")) setenv("STRATA_GDN_TC", "1", 1);
+    if (!std::getenv("STRATA_GDN_CONVL2")) setenv("STRATA_GDN_CONVL2", "2", 1);
+
+    const char* ds_np_e = std::getenv("STRATA_PF_GDN_DOUBLE_NP");
+    const int ds_np = (ds_np_e && ds_np_e[0]) ? std::atoi(ds_np_e) : 3;
+    std::printf("\ngdn_gsb512_pipe parity (sm_120, q4_lite, double_np=%d, 0-ULP bit-exact vs baseline gdn_double_stage)\n",
+                ds_np);
+
+    const char* prev_pipe_e = std::getenv("STRATA_GDN_GSB512_PIPE");
+    const bool had_prev_pipe = prev_pipe_e != nullptr;
+    const std::string prev_pipe_val = had_prev_pipe ? std::string(prev_pipe_e) : std::string();
+
+    constexpr int64_t MAX_T = 16384;
+    constexpr int64_t ZV = (int64_t) HV * S;
+    constexpr int64_t PAD_STRIDE = ZV + 64;
+    const size_t state_n = (size_t) S * HV * S;
+    const size_t hist_n = (size_t) C * 3;
+    const size_t qkv_n = (size_t) MAX_T * C;
+    const size_t z_n = (size_t) MAX_T * ZV;
+    const size_t gb_n = (size_t) MAX_T * HV;
+
+    Rng rng(20261224ULL);
+    std::vector<float> h_qkv(qkv_n), h_cw((size_t) C * 4), h_gate(gb_n), h_beta(gb_n), h_z(z_n),
+        h_gamma(S), h_state0(state_n), h_hist0(hist_n);
+    for (size_t i = 0; i < qkv_n; ++i) h_qkv[i] = 0.5f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = 0.25f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < gb_n; ++i) {
+        h_gate[i] = -0.02f - 0.30f * rng.uni();
+        h_beta[i] = 1.0f / (1.0f + std::exp(-(4.0f * rng.uni() - 2.0f)));
+    }
+    for (size_t i = 0; i < z_n; ++i) h_z[i] = 2.0f * rng.uni() - 1.0f;
+    for (int j = 0; j < S; ++j) h_gamma[j] = 0.5f + 1.5f * rng.uni();
+    for (size_t i = 0; i < state_n; ++i) h_state0[i] = 0.1f * (rng.uni() - 0.5f);
+    for (size_t i = 0; i < hist_n; ++i) h_hist0[i] = 0.5f * (rng.uni() - 0.5f);
+
+    float *d_qkv = nullptr, *d_cw = nullptr, *d_hbuf = nullptr, *d_gate = nullptr, *d_beta = nullptr,
+          *d_z = nullptr, *d_gamma = nullptr, *d_state_base = nullptr, *d_state_pipe = nullptr,
+          *d_hist_base = nullptr, *d_hist_pipe = nullptr, *d_y_base = nullptr, *d_y_pipe = nullptr;
+    uint16_t *d_y16_base = nullptr, *d_y16_pipe = nullptr;
+    check(cudaMalloc(&d_qkv, qkv_n * sizeof(float)), "p512 qkv");
+    check(cudaMalloc(&d_cw, h_cw.size() * sizeof(float)), "p512 cw");
+    check(cudaMalloc(&d_hbuf, qkv_n * sizeof(float)), "p512 hbuf");
+    check(cudaMalloc(&d_gate, gb_n * sizeof(float)), "p512 gate");
+    check(cudaMalloc(&d_beta, gb_n * sizeof(float)), "p512 beta");
+    check(cudaMalloc(&d_z, z_n * sizeof(float)), "p512 z");
+    check(cudaMalloc(&d_gamma, (size_t) S * sizeof(float)), "p512 gamma");
+    check(cudaMalloc(&d_state_base, state_n * sizeof(float)), "p512 st_base");
+    check(cudaMalloc(&d_state_pipe, state_n * sizeof(float)), "p512 st_pipe");
+    check(cudaMalloc(&d_hist_base, hist_n * sizeof(float)), "p512 hist_base");
+    check(cudaMalloc(&d_hist_pipe, hist_n * sizeof(float)), "p512 hist_pipe");
+    check(cudaMalloc(&d_y_base, (size_t) 2048 * ZV * sizeof(float)), "p512 y_base");
+    check(cudaMalloc(&d_y_pipe, (size_t) 2048 * ZV * sizeof(float)), "p512 y_pipe");
+    check(cudaMalloc(&d_y16_base, (size_t) MAX_T * PAD_STRIDE * sizeof(uint16_t)), "p512 y16_base");
+    check(cudaMalloc(&d_y16_pipe, (size_t) MAX_T * PAD_STRIDE * sizeof(uint16_t)), "p512 y16_pipe");
+
+    check(cudaMemcpy(d_qkv, h_qkv.data(), qkv_n * sizeof(float), cudaMemcpyHostToDevice), "p512 up qkv");
+    check(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice), "p512 up cw");
+    check(cudaMemcpy(d_gate, h_gate.data(), gb_n * sizeof(float), cudaMemcpyHostToDevice), "p512 up gate");
+    check(cudaMemcpy(d_beta, h_beta.data(), gb_n * sizeof(float), cudaMemcpyHostToDevice), "p512 up beta");
+    check(cudaMemcpy(d_z, h_z.data(), z_n * sizeof(float), cudaMemcpyHostToDevice), "p512 up z");
+    check(cudaMemcpy(d_gamma, h_gamma.data(), (size_t) S * sizeof(float), cudaMemcpyHostToDevice), "p512 up gamma");
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreate(&stream), "p512 stream");
+    constexpr float eps = 1e-6f;
+
+    struct Case { int64_t T; int64_t ld16; };
+    const Case cases[] = {
+        {2048, 0},
+        {2048, PAD_STRIDE},
+        {2500, 0},          // non-multiple-of-512 tile tail + non-multiple-of-32 chunk tail (452 % 32 == 4)
+        {4096, 0},
+        {8192, 0},
+        {16384, 0},
+        {16384, PAD_STRIDE},
+    };
+    for (const Case& tc : cases) {
+        const int64_t T = tc.T;
+        const int64_t stride = tc.ld16 > 0 ? tc.ld16 : ZV;
+        const size_t y16_elems = (size_t) T * (size_t) stride;
+        bool out_bf16_base = true, out_bf16_pipe = true;
+        bool ok_base = false, ok_pipe = false;
+        {
+            strata::cuda_provider::ScheduleScope ds_scope({false, true, true, true, true});
+            setenv("STRATA_GDN_GSB512_PIPE", "0", 1);
+            check(cudaMemcpyAsync(d_state_base, h_state0.data(), state_n * sizeof(float), cudaMemcpyHostToDevice, stream), "p512 b st");
+            check(cudaMemcpyAsync(d_hist_base, h_hist0.data(), hist_n * sizeof(float), cudaMemcpyHostToDevice, stream), "p512 b hist");
+            check(cudaMemsetAsync(d_hbuf, 0x5a, (size_t) T * C * sizeof(float), stream), "p512 b ph");
+            check(cudaMemsetAsync(d_y_base, 0x5a, (size_t) 2048 * ZV * sizeof(float), stream), "p512 b py");
+            check(cudaMemsetAsync(d_y16_base, 0x5a, y16_elems * sizeof(uint16_t), stream), "p512 b py16");
+            ok_base = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_base, d_qkv, d_cw, d_hbuf, d_state_base, d_gate, d_beta, d_z, d_gamma,
+                eps, eps, d_y_base, d_y16_base, T, stream, tc.ld16, &out_bf16_base);
+
+            setenv("STRATA_GDN_GSB512_PIPE", "1", 1);
+            check(cudaMemcpyAsync(d_state_pipe, h_state0.data(), state_n * sizeof(float), cudaMemcpyHostToDevice, stream), "p512 p st");
+            check(cudaMemcpyAsync(d_hist_pipe, h_hist0.data(), hist_n * sizeof(float), cudaMemcpyHostToDevice, stream), "p512 p hist");
+            check(cudaMemsetAsync(d_hbuf, 0x5a, (size_t) T * C * sizeof(float), stream), "p512 p ph");
+            check(cudaMemsetAsync(d_y_pipe, 0x5a, (size_t) 2048 * ZV * sizeof(float), stream), "p512 p py");
+            check(cudaMemsetAsync(d_y16_pipe, 0x5a, y16_elems * sizeof(uint16_t), stream), "p512 p py16");
+            ok_pipe = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_pipe, d_qkv, d_cw, d_hbuf, d_state_pipe, d_gate, d_beta, d_z, d_gamma,
+                eps, eps, d_y_pipe, d_y16_pipe, T, stream, tc.ld16, &out_bf16_pipe);
+        }
+        check(cudaStreamSynchronize(stream), "p512 sync");
+
+        if (!ok_base || !ok_pipe || out_bf16_base || out_bf16_pipe) {
+            std::printf("  T=%5lld ld16=%4lld: gsb512_pipe dispatch failed (ok_base=%d ok_pipe=%d bf16=%d/%d)\n",
+                        (long long) T, (long long) tc.ld16, (int) ok_base, (int) ok_pipe,
+                        (int) out_bf16_base, (int) out_bf16_pipe);
+            ++failures;
+            continue;
+        }
+
+        std::vector<float> st_base(state_n), st_pipe(state_n), hi_base(hist_n), hi_pipe(hist_n);
+        std::vector<uint16_t> y16_base(y16_elems), y16_pipe(y16_elems);
+        check(cudaMemcpy(st_base.data(), d_state_base, state_n * sizeof(float), cudaMemcpyDeviceToHost), "p512 h st_b");
+        check(cudaMemcpy(st_pipe.data(), d_state_pipe, state_n * sizeof(float), cudaMemcpyDeviceToHost), "p512 h st_p");
+        check(cudaMemcpy(hi_base.data(), d_hist_base, hist_n * sizeof(float), cudaMemcpyDeviceToHost), "p512 h hi_b");
+        check(cudaMemcpy(hi_pipe.data(), d_hist_pipe, hist_n * sizeof(float), cudaMemcpyDeviceToHost), "p512 h hi_p");
+        check(cudaMemcpy(y16_base.data(), d_y16_base, y16_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "p512 h y16_b");
+        check(cudaMemcpy(y16_pipe.data(), d_y16_pipe, y16_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "p512 h y16_p");
+
+        const bool hist_eq = (std::memcmp(hi_base.data(), hi_pipe.data(), hist_n * sizeof(float)) == 0);
+        const bool st_eq = (std::memcmp(st_base.data(), st_pipe.data(), state_n * sizeof(float)) == 0);
+        bool y16_eq = true;
+        bool pad_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            if (y16_eq &&
+                std::memcmp(&y16_base[(size_t) t * stride], &y16_pipe[(size_t) t * stride], (size_t) ZV * sizeof(uint16_t)) != 0) {
+                y16_eq = false;
+            }
+            if (pad_ok && stride > ZV) {
+                for (int64_t c = ZV; c < stride; ++c) {
+                    if (y16_pipe[(size_t) t * stride + c] != 0x5a5au) { pad_ok = false; break; }
+                }
+            }
+        }
+        const bool ok = hist_eq && st_eq && y16_eq && pad_ok;
+        std::printf("  T=%5lld ld16=%4lld gsb512_pipe vs gdn_double_stage: %s (hist=%d state=%d y16=%d pad=%d)\n",
+                    (long long) T, (long long) tc.ld16, ok ? "0-ULP bit-exact" : "FAIL",
+                    (int) hist_eq, (int) st_eq, (int) y16_eq, (int) pad_ok);
+        if (!ok) ++failures;
+    }
+
+    if (had_prev_pipe) setenv("STRATA_GDN_GSB512_PIPE", prev_pipe_val.c_str(), 1);
+    else unsetenv("STRATA_GDN_GSB512_PIPE");
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_qkv); cudaFree(d_cw); cudaFree(d_hbuf); cudaFree(d_gate); cudaFree(d_beta);
+    cudaFree(d_z); cudaFree(d_gamma); cudaFree(d_state_base); cudaFree(d_state_pipe);
+    cudaFree(d_hist_base); cudaFree(d_hist_pipe); cudaFree(d_y_base); cudaFree(d_y_pipe);
+    cudaFree(d_y16_base); cudaFree(d_y16_pipe);
 }
 
 }  // namespace
@@ -535,6 +724,7 @@ int main(int argc, char** argv) {
     run_case(200, 3);  // tail: T % 64 = 8
     run_case(320, 4);
     run_double_stage_parity();
+    run_gsb512_pipe_parity();
     std::printf("\ngdn_chunk: %d failures\n", failures);
     if (selftest && failures == 0) std::printf("gdn_chunk_parity OK\n");
     return failures ? 1 : 0;
