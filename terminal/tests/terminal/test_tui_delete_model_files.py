@@ -87,6 +87,68 @@ class ModelDeleteControlTests(unittest.TestCase):
         self.assertTrue(w_b.exists())
         self.assertTrue(shared_ple.exists())
 
+    def test_qwen4_lists_its_own_shard1_and_no_other_builds(self):
+        mdir = self.data / "models" / "qwen4-35b-a3b"
+        (mdir / "mtp-rt-blk40").mkdir(parents=True)
+        ple = mdir / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"    # the table both GSQ builds use
+        other = mdir / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"  # on disk, no run config
+        head = mdir / "mtp-rt-blk40" / "experts.bin"
+        cfgs, trunks, shards = [], [], []
+        for build in ("GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated"):
+            trunks.append(mdir / f"trunk40-{build}.gguf")
+            shards.append(mdir / f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf")
+            cfgs.append(self._write_cfg(build, ["--native", str(trunks[-1]), "--ple-gguf", str(ple)],
+                                        extra={"mtp_sidecar": str(head.parent)}))
+        done = shards[0].with_name(shards[0].name + ".done")
+        for f in (ple, other, head, done, *trunks, *shards):
+            f.write_bytes(b"x")
+
+        plan = model_delete.plan_delete(cfgs[0], all_configs=cfgs)
+        self.assertEqual(set(plan["disk_files"]), {trunks[0], shards[0], done})
+        self.assertEqual(plan["kept_shared"], [ple])
+        model_delete.apply_delete(plan, delete_files=True, running_check=lambda _p: False)
+
+        last = model_delete.plan_delete(cfgs[1], all_configs=[cfgs[1]])
+        self.assertEqual(set(last["disk_files"]), {trunks[1], shards[1], ple})
+        model_delete.apply_delete(last, delete_files=True, running_check=lambda _p: False)
+        self.assertTrue(other.is_file())
+        self.assertTrue(head.is_file())
+
+    def test_qwen4_unsloth_shard1_goes_while_its_table_is_still_used(self):
+        mdir = self.data / "models" / "qwen4-35b-a3b"
+        mdir.mkdir(parents=True)
+        ple = mdir / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+        shard1 = mdir / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+        trunk = mdir / "trunk40-UD-Q6_K_XL.gguf"
+        gsq = mdir / "trunk40-GSQ-RCO-IQ3_XXS.gguf"
+        for f in (ple, shard1, trunk, gsq):
+            f.write_bytes(b"x")
+        cfg = self._write_cfg("q6", ["--native", str(trunk), "--ple-gguf", str(ple)])
+        cfg_gsq = self._write_cfg("gsq", ["--native", str(gsq), "--ple-gguf", str(ple)])
+
+        plan = model_delete.plan_delete(cfg, all_configs=[cfg, cfg_gsq])
+        self.assertEqual(set(plan["disk_files"]), {trunk, shard1})
+        self.assertEqual(plan["kept_shared"], [ple])
+
+        own = self._write_cfg("own", ["--native", str(trunk), "--ple-gguf", str(ple)], extra={"own_gguf_dir": str(mdir)})
+        self.assertEqual(model_delete.plan_delete(own, all_configs=[own])["disk_files"], [])
+
+        # A named build can read Strata's downloads and keep its trunk elsewhere: shard 1 is still in use.
+        named_trunk = str(mdir / "prepared" / trunk.name)
+        for extra in ({"own_gguf_dir": str(mdir)},
+                      {"own_gguf_dir": str(self.root), "own_gguf_files": {"shard1": str(shard1)}}):
+            named = self._write_cfg("named", ["--native", named_trunk, "--ple-gguf", str(ple)], extra=extra)
+            self.assertEqual(model_delete.plan_delete(cfg, all_configs=[cfg, named])["disk_files"], [trunk])
+
+    def test_one_file_for_weights_and_table_still_lists_every_shard(self):
+        mdir = self.data / "models" / "swift"
+        mdir.mkdir(parents=True)
+        shards = [mdir / f"Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-{i:05d}-of-00002.gguf" for i in (1, 2)]
+        for f in shards:
+            f.write_bytes(b"x")
+        cfg = self._write_cfg("swift", ["--native", str(shards[0]), "--ple-gguf", str(shards[0])], extra={"arch": "qwen4exp"})
+        self.assertEqual(model_delete.plan_delete(cfg, all_configs=[cfg])["disk_files"], shards)
+
     def test_never_deletes_custom_external_or_hf_cache_weights(self):
         ext = self.root / "my_external_weights" / "model.gguf"
         ext.parent.mkdir(parents=True)
