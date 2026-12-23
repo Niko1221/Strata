@@ -142,4 +142,28 @@ private:
     int     updates_   = 0;
 };
 
+/// Request-local search after the bandwidth estimate settles. All shares use the dispatcher's units of 1/256.
+/// Only feed consecutive, comparable one-token decode windows. Pause across changes of window shape.
+class CpuMoeSplitSearch {
+public:
+    CpuMoeSplitSearch(int initial, int lower, int upper) noexcept;
+    int best() const noexcept { return best_; }
+    int next() const noexcept;
+    void pause() noexcept { samples_ = 0; }
+    /// True only when both pairs of blocks confirm a faster split.
+    bool observe(double ms, int64_t cpu_misses, int64_t gpu_misses) noexcept;
+
+private:
+    struct Block {
+        double ms = 0, misses = 0, gpu = 0;
+    };
+    static constexpr int block_size = 8;
+    Block blocks_[4]{};
+    int best_, lower_, upper_;
+    int direction_ = 1, step_ = 32;
+    int samples_ = 0, cooldown_ = 0, rejected_ = 0;
+    bool moved_ = false;
+    int candidate() const noexcept;
+};
+
 }  // namespace strata::core

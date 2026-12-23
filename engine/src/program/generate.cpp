@@ -1347,6 +1347,7 @@ struct Options {
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
     bool pcie_frac_auto = false;     ///< universal dynamic CPU-miss vs PCIe-DMA share calibration (CpuMoeMissPool)
+    bool adaptive_miss_split = false;  ///< refine the automatic hybrid share on single-token serve windows
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for CpuMoeMissPool)
     std::string cpu_experts;         ///< --cpu-experts auto|0|N (overrides STRATA_CPU_EXPERTS)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
@@ -1768,6 +1769,9 @@ void usage() {
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final residual rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
+                 "  --adaptive-miss-split  --serve, one discrete GPU, no batching or drafter: time nearby CPU/GPU splits\n"
+                 "                       for experts missing from VRAM during decode (experimental, off by default).\n"
+                 "                       Starts after automatic hybrid calibration. A fixed --pcie-frac or --cpu-experts wins.\n"
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
@@ -4683,6 +4687,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") { o.mtp_window = std::atoll(next("--mtp-window")); o.mtp_window_given = true; }
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--adaptive-miss-split") o.adaptive_miss_split = true;
         else if (a == "--cpu-experts") o.cpu_experts = next("--cpu-experts");
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
@@ -32326,6 +32331,17 @@ int main(int argc, char** argv) {
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
             pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
+            // Keep all trials and accepted shares local to this request. Never compete with a placement policy
+            // or a fixed cost table. The bandwidth calibrator can finish partway through this reply.
+            const bool refine_split = o.adaptive_miss_split && dc_pcie_ok && moe_in.discrete_gpu &&
+                cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Auto && !pcie_given && !req_pcie_set &&
+                !g_deterministic && !g_repeatable && !draft_on && o.draft_costs.empty() && !req_loop_on &&
+                !multi_gpu && !o.spec_split && !remote_opt && !drive.d.remote_count && !drive.d.peer &&
+                o.batch <= 0 && !pipe && !o.no_pool && drive.d.pool && drive.d.plan && !drive.d.fs &&
+                pcie_num_of(moe_in.thr.share_floor) < pcie_num_of(moe_in.thr.share_ceiling) &&
+                !drive.d.fetch_admit && !ver.pcie_balance_on() && !ver.device_hits_active() &&
+                !ver.device_pcie_fill_active() && !ver.device_pcie_fill_active(true);
+            std::optional<strata::core::CpuMoeSplitSearch> split_search;
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
             // Stage 0 (the first card) runs window K+1 while stage 1 verifies window K, on the guess that K is accepted
@@ -34708,11 +34724,41 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
                     return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
                 };
+                const int saved_share = drive.d.pcie_num;
+                const bool probe_split = refine_split && !pcie_auto.on && cpu_moe_pool.updates() > 0 &&
+                    saved_share >= pcie_num_of(moe_in.thr.share_floor) && saved_share < 256 &&
+                    saved_share <= pcie_num_of(moe_in.thr.share_ceiling) &&
+                    !asw_skip && asw.phase() != strata::core::AdaptAsyncSelf::Phase::Measure && !asw.trialing() &&
+                    T == 1 && !from_sfx && !indexed && track_draft && !gm_on;
+                Clock::time_point split_start;
+                int64_t cpu_before = 0, gpu_before = 0;
+                if (probe_split) {
+                    if (!split_search) {
+                        split_search.emplace(saved_share, pcie_num_of(moe_in.thr.share_floor),
+                                             std::min(255, pcie_num_of(moe_in.thr.share_ceiling)));
+                        std::fprintf(stderr, "strata serve: adaptive miss split starting at %d/256 GPU\n", saved_share);
+                    }
+                    drive.d.pcie_num = split_search->next();
+                    cpu_before = drive.d.multi_misses;
+                    gpu_before = drive.d.pcie_experts;
+                    split_start = Clock::now();
+                } else if (split_search) {
+                    split_search->pause();
+                }
                 if (indexed) {
                     run_ok = verify_direct();
                 } else {
                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                }
+                if (probe_split) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - split_start).count();
+                    drive.d.pcie_num = saved_share;  // restore before any retry, error, cancellation or later window
+                    if (run_ok && !drive.d.failed && split_search->observe(
+                            ms, drive.d.multi_misses - cpu_before, drive.d.pcie_experts - gpu_before)) {
+                        std::fprintf(stderr, "strata serve: adaptive miss split now %d/256 GPU for this reply\n",
+                                     split_search->best());
+                    }
                 }
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
@@ -35083,7 +35129,9 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                // An explicit request may equal the current default. Do not calibrate that request away from its choice.
+                if (o.adaptive_miss_split && req_pcie_set) pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+                else pcie_auto_step(req_pcie_frac);
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();

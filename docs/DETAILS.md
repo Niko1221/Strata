@@ -152,6 +152,21 @@ measures output speed with each setting on your PC and keeps one only when it is
 remembered per PC and model, and updates keep it. Measuring the worker count restarts the model more than once, so the PC
 is busy and can stop responding for a minute or two at each restart.
 
+### Trying a CPU/GPU split while a reply runs
+
+The experimental engine flag `--adaptive-miss-split` is off by default. In `--serve` mode with one discrete GPU,
+no batch slots and no drafter, it can refine the share of experts missing from VRAM that the GPU takes over PCIe.
+The search starts only after automatic calibration settles on a mixed CPU/GPU split. It leaves prompt processing,
+cached experts and the next request alone. A fixed share, a fixed CPU expert count, deterministic or repeatable
+mode, a draft cost file, device-side placement, PCIe balancing or cache admission during a transfer disables it.
+
+The engine times four groups of eight consecutive single-token verification calls, first the current split,
+then a nearby split twice, then the current split again. Both comparisons must show more than 2% lower time
+after accounting for fewer misses. The number of misses must be similar and the share actually handled by
+the GPU must move in the intended direction. The engine prints each accepted GPU share in units of 1/256.
+Short replies may finish before a decision. Trials can slow a reply and changing the split can change rounding
+and the generated text. This searches nearby settings and does not guarantee the fastest split.
+
 ### Running it at startup (Task Scheduler)
 
 To have the model up at logon, start the server from Task Scheduler or a service. Windows throttles such contexts by
