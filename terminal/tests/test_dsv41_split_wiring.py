@@ -16,8 +16,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from strata_cli import muse_dsv41
-from strata_control import gguf_preflight, model_scan, models
+from strata_control import dsv41_sets, gguf_preflight, model_scan, models
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,6 +109,14 @@ class TestDsv41SplitWiring(unittest.TestCase):
             info = gguf_preflight.inspect_metadata(paths["trunk"])
             self.assertEqual(info["architecture"], "dflash")
             self.assertEqual(info["split_role"], "trunk")
+
+    def test_plan_import_recognizes_split_trunk_when_setup_tables_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = _make_split_tree(Path(tmp))
+            with mock.patch.object(dsv41_sets, "tables", return_value=None):
+                plan = models.plan_import(str(paths["trunk"]))
+            self.assertEqual(plan["issues"], [])
+            self.assertEqual((plan["candidate_selection"] or {})["model"], "IQ2_XXS-1214")
 
     def test_plan_import_recognizes_split_trunk_and_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

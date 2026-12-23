@@ -790,8 +790,8 @@ class Catalog:
             if own:
                 return family, own
         models, families, _ctx, _src = self.tables()
+        all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
-        import re
         wanted = re.sub(r"(?i)^ista-das(?=-\d)", "IST-DAS", model)     # the set's name on screen is ISTA-DAS; its ids keep the first spelling
         wanted = re.sub(r"(?i)^ist-das(?=-coder$)", "ISTA-DAS", wanted)  # (the Coder has only the longer spelling; the shorter one is accepted)
         match = next((n for n in names if n.lower() == wanted.lower()), None)
@@ -799,18 +799,20 @@ class Catalog:
             near = S.closest(model, names)
             raise ValueError(f"There is no model called '{model}'." + (f" Did you mean '{near}'?" if near else "")
                              + " Models: " + ", ".join(names) + ".")
-        if family is not None and family not in families:
-            near = S.closest(family, list(families))
+        if family is not None and family not in all_families:
+            near = S.closest(family, list(all_families))
             raise ValueError(f"There is no model family called '{family}'." + (f" Did you mean '{near}'?" if near else "")
-                             + " Families: " + ", ".join(families) + ".")
+                             + " Families: " + ", ".join(all_families) + ".")
         from strata_control import dsv41_fit
-        line = dsv41_fit.not_here(match) or (dsv41_fit.MAC_NOT_YET_LINE if match in dsv41_fit.MAC_NOT_YET and self._mac_hardware() else None)
+        line = dsv41_fit.not_here(match) or (
+            dsv41_fit.MAC_NOT_YET_LINE if match in dsv41_fit.MAC_NOT_YET and self._mac_hardware() else None
+        )
         if line:
             raise ValueError(line + " Use ist-das-2.00bpw or ist-das-2.25bpw.")
-        offered = [f for f in families if match in self.strata.sizes_of(models, f)]
+        offered = [f for f in all_families if match in self.strata.sizes_of(models, f)]
         if family is not None:
             if family not in offered:
-                raise ValueError(f"{families[family]['title']} has no size {match}. It offers: "
+                raise ValueError(f"{all_families[family]['title']} has no size {match}. It offers: "
                                  + ", ".join(self.strata.sizes_of(models, family)) + ".")
             return family, match
         if not offered:

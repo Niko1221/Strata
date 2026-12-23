@@ -80,7 +80,7 @@ def recommend(
     return "GSQ-RCO-IQ1_S"
 
 
-def plan(
+def _vram_plan(
     vram_gb: float,
     ram_gb: float = 64.0,
     *,
@@ -196,7 +196,7 @@ def launch_plan(
     if resolved_engram is None:
         resolved_engram, engram_fmt = fam.engram_sidecar(model_path, data_dir)
 
-    p = plan(
+    p = _vram_plan(
         vram_gb,
         ram_gb,
         build=build,
@@ -266,7 +266,7 @@ def fit_row(
 ) -> dict:
     """Catalog fit row for `strata_mcp.py` & `app/host/` (keys pinned by `DSV41_ROW_KEYS`)."""
     b = fam.resolve_build(build) or fam.DEFAULT_BUILD
-    p = plan(
+    p = _vram_plan(
         vram_gb,
         ram_gb,
         build=b,
@@ -316,3 +316,34 @@ def fit_row(
         "backend_words": fam.not_offered_words(backend, feed),
         "cards": p.gpus,
     }
+
+
+from strata_control.dsv41_fit_catalog import (  # noqa: E402  catalog-era launch/setup API beside GSQ launch planning
+    AARCH64_NOT_YET,
+    AARCH64_NOT_YET_LINE,
+    DISK_HEADROOM_GB,
+    MAC_NOT_YET,
+    MAC_NOT_YET_LINE,
+    MAC_SET_PACK,
+    catalog_plan,
+    options,
+    rdna4_faster,
+)
+
+
+def not_here(model: str | None) -> str | None:
+    """Plain line when `model` is not offered on this computer (Mac / DGX Spark gates are patched in tests on this module)."""
+    import sys
+    from strata_control import sysinfo
+    if sys.platform == "darwin" and model in MAC_NOT_YET:
+        return MAC_NOT_YET_LINE
+    if sys.platform.startswith("linux") and sysinfo.machine().lower() in ("aarch64", "arm64") and model in AARCH64_NOT_YET:
+        return AARCH64_NOT_YET_LINE
+    return None
+
+
+def plan(*args, **kwargs):  # noqa: ANN001
+    """Catalog card plans (``plan(cards, ram, disk, …)``) or whole-PC GSQ planning (``plan(vram_gb, ram_gb, …)``)."""
+    if args and isinstance(args[0], list):
+        return catalog_plan(*args, **kwargs)
+    return _vram_plan(*args, **kwargs)

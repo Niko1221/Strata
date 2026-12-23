@@ -1395,7 +1395,8 @@ def _dsv41_plan(path: Path, details) -> dict | None:
     if picked is not None and not picked.name.lower().endswith(".gguf"):
         return None
     if dsv41_sets.tables() is None:
-        return None
+        # Packaged Control may not load setup.py tables; splitter layouts still must preview.
+        return _dsv41_split_plan(path, details)
     places = [path.parent] if picked is not None else [path]
     found: list[tuple[Path, dict]] = []
     for place in places:
@@ -1488,6 +1489,10 @@ def plan_import(raw_path: str) -> dict:
         details = path.stat()
     except OSError:
         raise ProfileError("model import path does not exist (or is a link to something that is gone)", 5) from None
+    # Splitter trunk sets must win before generic GGUF arch checks (dflash is not a supported_architecture).
+    split_deepseek = _dsv41_split_plan(path, details)
+    if split_deepseek is not None:
+        return split_deepseek
     official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
     if official_deepseek is not None:
         return official_deepseek
