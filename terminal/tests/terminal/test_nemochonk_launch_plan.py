@@ -269,7 +269,7 @@ class CatalogRows(unittest.TestCase):
         table = S_.model_table(hw)
         fam = next(f for f in table if f["family"] == "nemochonk")
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact"})
+        self.assertEqual(set(sizes), {"Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"})
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "C")                    # an 8 GB card with 32 GB of RAM: part of the experts is read from the SSD
         self.assertTrue(sizes["Compact"]["nemochonk"]["recommended"])
         self.assertEqual(sizes["Compact"]["on_this_pc"], "may run slower")

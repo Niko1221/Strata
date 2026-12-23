@@ -27,8 +27,12 @@ const V = '/m/NemoChonk-Nano-95B-A7B-Vision.strata';
 test('GSQ-RCO builds, filenames, sizes and release switch mirror Python and nemochonk-sources.json', async () => {
   const cat = await bundle('./src/lib/nemochonk-catalog');
   assert.deepEqual([...NEMOCHONK_GSQRCO_MODELS], ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-  assert.deepEqual([...NEMOCHONK_ALL_MODELS], ['Ultra', 'Compact', 'GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-  assert.deepEqual([...NEMOCHONK_MODELS], ['Ultra', 'Compact']);
+  assert.deepEqual([...NEMOCHONK_ALL_MODELS], ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact', 'GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
+  assert.deepEqual([...NEMOCHONK_MODELS], ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact']);
+  assert.deepEqual([...cat.NEMOCHONK_CHIPS_MODELS], ['CHiPS-Ultra', 'CHiPS-Compact']);
+  assert.equal(cat.nemochonkVersionLabel('CHiPS-Ultra'), 'Kujirachan CHiPS · Ultra');
+  assert.equal(cat.nemochonkVersionLabel('CHiPS-Compact'), 'Kujirachan CHiPS · Compact');
+  assert.equal(cat.nemochonkVersionLabel('Ultra'), 'Ultra');
   assert.deepEqual([...cat.NEMOCHONK_GSQRCO_MODELS], ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
   assert.equal(NEMOCHONK_GSQRCO_RELEASED, false);
   assert.equal(cat.NEMOCHONK_GSQRCO_RELEASED, false);

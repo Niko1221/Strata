@@ -44,8 +44,10 @@ END_TEXTS = ("</s>",)
 #: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact / nemochonk-gsq-2.75 / 3.0 / 3.25; the long spellings are the model card's)
 MODEL_IDS = (
     "nemochonk", "nemochonk-ultra", "nemochonk-compact",
+    "nemochonk-chips-ultra", "nemochonk-chips-compact",
     "nemochonk-gsq-2.75", "nemochonk-gsq-3.0", "nemochonk-gsq-3.25",
     "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+    "nemochonk-nano-95b-a7b-chips-ultra", "nemochonk-nano-95b-a7b-chips-compact",
     "nemochonk-nano-95b-a7b-gsq-rco-2.75", "nemochonk-nano-95b-a7b-gsq-rco-3.0", "nemochonk-nano-95b-a7b-gsq-rco-3.25",
     "nemochonk-nano-95b-a7b-preview",
 )

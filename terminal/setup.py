@@ -886,6 +886,8 @@ HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's H
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
+HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
+HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1034,6 +1036,8 @@ REPO_PINS = {
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
+    glimmer_family.KUJIRACHAN_GSQ_REPO: glimmer_family.KUJIRACHAN_GSQ_FILES,
+    glimmer_family.KUJIRACHAN_UNSLOTH_REPO: glimmer_family.KUJIRACHAN_UNSLOTH_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -16160,7 +16164,7 @@ NEMOCHONK_FAMILIES = {
         "about": "a 95B-A6.7B mixture-of-experts model (6.7B active; thinking effort low / high / max, tool calls, reads pictures, 1M-token context): from a card of 8 GB of video memory up; "
                  "what does not fit the card sits in RAM or is read from the SSD (slower)",
         "license": nemochonk_family.LICENSE_NOTE,
-        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB} for b in nemochonk_family.BUILDS},
+        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB, "credit": nemochonk_family.BUILD_CREDIT.get(b)} for b in nemochonk_family.BUILDS},
         "legacy_models": {b: {"about": "your own " + b + " file (a community build; run as it is)", "ram_gb": nemochonk_fit.MIN_RAM_GIB, "format": "gguf" if b != nemochonk_family.SAFETENSORS_SIZE else "safetensors"}
                           for b in nemochonk_family.COMMUNITY_SIZES},
     }
@@ -16176,12 +16180,12 @@ GLIMMER_FAMILIES = {
         "glimmer": True,
         "vision": True,
         "about": "Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (DFlash-2 speculative drafter, ViT-G/14 vision, 1M-token context, C1-C64 continuous batching): "
-                 "GSQ-RCO (IQ2_XS..IQ3_S) + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
+                 "GSQ-RCO (IQ2_XS..IQ3_S), Unsloth, Meta, and Kujirachan CHiPS-Abliterated GGUF packs from 8 GB hybrid up to 119 GB UMA",
         "license": glimmer_family.LICENSE_NOTE,
         "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
                        "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.BUILDS},
         "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
-                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
+                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.EXTENDED_BUILDS},
     }
 }
 
@@ -16784,12 +16788,13 @@ _NEMO_SAID: set = set()                              # the one-line statements a
 _NEMO_SITE_ALIASES = {"huggingface.co": download_source.SITE_HF, "hf": download_source.SITE_HF, "hf.co": download_source.SITE_HF}
 
 
-def nemochonk_repo_sources(env=None) -> list:
-    """The NemoChonk download sources as nemochonk_family.sources lists them (the config's and STRATA_NEMOCHONK_SOURCE's first: untagged, they keep their place), with the shipped hosts tagged by
+def nemochonk_repo_sources(env=None, name: str | None = None) -> list:
+    """The NemoChonk download sources for `name` (or default official packs) via nemochonk_family.sources_for_file / sources, with shipped hosts tagged by
     download_source's site names (data/nemochonk-sources.json says "huggingface.co") and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
     env = os.environ if env is None else env
+    raw = nemochonk_family.sources_for_file(name, env=env, cfg=None) if name else nemochonk_family.sources(env, cfg=None)
     out = []
-    for s in nemochonk_family.sources(env, cfg=None):
+    for s in raw:
         site = download_source.site_of(s)
         out.append(dict(s, site=_NEMO_SITE_ALIASES.get(site, site)) if site else s)
     return download_source.with_endpoint(out, env.get("MODELSCOPE_ENDPOINT"))
@@ -16816,9 +16821,12 @@ def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
     first; a host that did not answer while another did is left out quietly (no line, no try); nothing measured (offline, a small file first) keeps the listed order.  A source set by hand
     (STRATA_NEMOCHONK_SOURCE, the config's nemochonk_source) always goes first and nothing is measured.  Every file is pinned (size and SHA-256), so a .part from one host is continued from another."""
     choice, _where = source_setting()
-    srcs = nemochonk_repo_sources()
+    srcs = nemochonk_repo_sources(name=name)
     if any(not download_source.site_of(s) for s in srcs):
         return srcs, (), None                          # the person's own source: theirs first, the shipped hosts after it as listed, no measurement
+    if len(srcs) <= 1:
+        mirrors = tuple(u for s in srcs for u in nemochonk_family.urls_for(name, s))
+        return srcs, mirrors, None                     # single-host community pack (e.g. Kujirachan CHiPS-Abliterated): no cross-host speed race needed
     pin = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
     rates = nemochonk_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, pin[0] if pin else None)
     ordered = download_source.arrange(srcs, choice, rates)
@@ -16970,12 +16978,13 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             cand = nemochonk_family.local_model_in(p, build=a.model)
             local = cand
         if local is not None and local.suffix.lower() == ".gguf":
-            fail(nemochonk_family.GGUF_UNSUPPORTED_WORDS, "install Compact or Ultra (.strata) instead")
+            fail(nemochonk_family.gguf_unsupported_words(local), "install Compact, Ultra, CHiPS-Compact, or CHiPS-Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
-    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (a.model if a.model in nemochonk_family.BUILDS else None) or (
+    resolved_req = nemochonk_family.resolve_build(a.model) if a.model else None
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
-    if a.model and a.model not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
+    if a.model and resolved_req not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.BUILDS))
     if own and local is None:
         fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")

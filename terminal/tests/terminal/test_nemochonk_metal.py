@@ -267,7 +267,7 @@ class Rows(unittest.TestCase):
         self.assertIsNotNone(fam)
         self.assertFalse(fam["images"])
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact"})
+        self.assertEqual(set(sizes), {"Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"})
         for s in sizes.values():
             self.assertFalse(s["images"])
             self.assertNotEqual(s.get("offered"), False)
