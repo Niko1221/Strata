@@ -108,13 +108,10 @@ if(WIN32 AND STRATA_VISION_HIP)
   # folder on the DLL search path via SetDllDirectoryW, so the reader starts from any PATH without loading a mismatched system libhipblaslt.dll
   # or failing before main() (#11129).
   target_link_libraries(strata-vision PRIVATE delayimp)
-  target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:hipblas.dll")
-  if(TARGET roc::hipblaslt)
-    target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:libhipblaslt.dll")
-  endif()
-  if(TARGET roc::rocblas)
-    target_link_options(strata-vision PRIVATE "LINKER:/DELAYLOAD:rocblas.dll")
-  endif()
+  target_link_options(strata-vision PRIVATE
+    "LINKER:/DELAYLOAD:hipblas.dll"
+    "LINKER:/DELAYLOAD:libhipblaslt.dll"
+    "LINKER:/DELAYLOAD:rocblas.dll")
 endif()
 if(UNIX AND NOT APPLE)
   # the libraries it needs are the ones in its own folder (a component folder is relocatable): RUNPATH $ORIGIN
