@@ -32,7 +32,7 @@
 
 | Provedor | Opções |
 | --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
 
 Arquivos integrados: **rascunhador MoE DSpark-3** (7.92 GiB, ativo de forma adaptativa por padrão), **tabela Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF ou safetensors MXFP8 oficiais 1214 de 189.1 GiB) e **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
 
@@ -176,7 +176,7 @@ Não sabe o que cabe? [Escolha um modelo para o seu computador](../MODELS.md#pic
 
 Instale o aplicativo, escolha um modelo e comece a conversar. Há um instalador por sistema. Na primeira vez que abre, o aplicativo baixa o motor da sua placa de vídeo. [Ajuda com o instalador](../INSTALL.md#the-app).
 
-<sub>Arquivos: `Strata-0.2.39-windows-x64-setup.exe` · `Strata-0.2.39-linux-x86_64.AppImage` · `Strata-0.2.39-macos-arm64.dmg`</sub>
+<sub>Arquivos: `Strata-0.2.41-windows-x64-setup.exe` · `Strata-0.2.41-linux-x86_64.AppImage` · `Strata-0.2.41-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicativo de desktop do Strata com um chat e uma prévia do código ao vivo lado a lado">

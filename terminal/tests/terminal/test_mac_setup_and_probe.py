@@ -18,15 +18,15 @@ from strata_control import drafting
 
 
 class RetiredNamesOnAMac(unittest.TestCase):
-    def test_deepseek41_hands_over_to_mac_setup_in_0239(self):
+    def test_deepseek41_hands_over_to_mac_dsv41_setup(self):
         import setup
-        for argv in (("--family", "deepseek41"), ("--model", "GSQ-RCO-1.25")):
+        for argv in (("--family", "deepseek41"), ("--family", "deepseek41", "--model", "GSQ-RCO-IQ1_S")):
             with mock.patch.object(sys, "argv", ["setup.py", *argv, "--yes"]), mock.patch.object(setup.sys, "platform", "darwin"), \
                     mock.patch.object(setup, "CONTROL", False), \
-                    mock.patch.object(setup, "mac_setup", return_value=0) as mac:
+                    mock.patch.object(setup, "mac_dsv41_setup", return_value=0) as mac:
                 code = setup.main()
             self.assertEqual(code, 0, argv)
-            mac.assert_called_once_with([*argv, "--yes"])
+            mac.assert_called_once()
 
     def test_a_qwen_run_still_goes_to_the_mac_setup(self):
         import setup

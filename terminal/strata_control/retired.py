@@ -157,14 +157,17 @@ def size_words(n: int) -> str:
 
 
 _LABELS = {
+    "gsq-rco-iq1_s": "GSQ-RCO IQ1_S (1.50 bpw)",
+    "gsq-rco-iq1_m": "GSQ-RCO IQ1_M (1.75 bpw)",
+    "gsq-rco-iq2_xxs": "GSQ-RCO IQ2_XXS (2.00 bpw)",
     "gsq-rco-1.25": "GSQ-RCO 1.25 bpw",
-    "gsq-rco-1.5": "GSQ-RCO 1.5 bpw",
-    "gsq-rco-1.75": "GSQ-RCO 1.75 bpw",
-    "gsq-rco-2.0": "GSQ-RCO 2.0 bpw",
+    "gsq-rco-1.5": "GSQ-RCO IQ1_S (1.50 bpw)",
+    "gsq-rco-1.75": "GSQ-RCO IQ1_M (1.75 bpw)",
+    "gsq-rco-2.0": "GSQ-RCO IQ2_XXS (2.00 bpw)",
     "gsq-rco-2.25": "GSQ-RCO 2.25 bpw",
-    "ist-das-2.00bpw": "GSQ-RCO 2.0 bpw",
+    "ist-das-2.00bpw": "GSQ-RCO IQ2_XXS (2.00 bpw)",
     "ist-das-2.25bpw": "GSQ-RCO 2.25 bpw",
-    "ist-das-1.75bpw": "GSQ-RCO 1.75 bpw",
+    "ist-das-1.75bpw": "GSQ-RCO IQ1_M (1.75 bpw)",
 }
 
 

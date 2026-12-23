@@ -38,9 +38,11 @@ WINDOWS_OS = (
 )
 # Installed by the GPU driver into System32 (never redistributable by us): the CUDA driver API, the NVIDIA management library,
 # and the AMD / Intel user-mode driver pieces the driver package owns.
+# Note (#10846 / #10899): amdhip64_*.dll / amdhip64.dll are NOT guaranteed to be installed by AMD Adrenalin drivers on
+# Windows (and System32 copies can mismatch the packaged ROCm runtime); Windows HIP packages must bundle amdhip64_*.dll.
 WINDOWS_DRIVER = (
     "nvcuda.dll", "nvml.dll", "nvapi64.dll", "nvapi.dll", "nvcuvid.dll", "nvEncodeAPI64.dll", "nvfatbinaryloader.dll",
-    "amdxx64.dll", "amdhip64_*.dll", "amdhip64.dll", "atiadlxx.dll", "atiadlxy.dll", "amdadlx64.dll",
+    "amdxx64.dll", "atiadlxx.dll", "atiadlxy.dll", "amdadlx64.dll",
     "igdrcl64.dll", "ze_intel_gpu64.dll", "ze_loader.dll", "OpenCL.dll", "vulkan-1.dll",
 )
 
@@ -74,12 +76,16 @@ def _match(name: str, patterns: tuple[str, ...], fold: bool) -> bool:
 # ---- readers ---------------------------------------------------------------------------------------------------------------
 def pe_imports(path: Path) -> list[str]:
     """DLL names a PE file imports at load time (import table) plus delay-load imports (loaded at first call)."""
-    data = path.read_bytes()
+    return pe_imports_bytes(path.read_bytes(), str(path))
+
+
+def pe_imports_bytes(data: bytes, where: str = "the file") -> list[str]:
+    """pe_imports() for the bytes of a PE file (e.g., an archive member that is never unpacked)."""
     if data[:2] != b"MZ":
-        raise ValueError(f"{path}: not a PE file")
+        raise ValueError(f"{where}: not a PE file")
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     if data[pe:pe + 4] != b"PE\0\0":
-        raise ValueError(f"{path}: bad PE header")
+        raise ValueError(f"{where}: bad PE header")
     nsec, = struct.unpack_from("<H", data, pe + 6)
     opt_size, = struct.unpack_from("<H", data, pe + 20)
     opt = pe + 24
@@ -95,7 +101,7 @@ def pe_imports(path: Path) -> list[str]:
         for va, size, raw in sections:
             if va <= rva < va + size:
                 return raw + rva - va
-        raise ValueError(f"{path}: RVA {rva:#x} is outside every section")
+        raise ValueError(f"{where}: RVA {rva:#x} is outside every section")
 
     def cstr(o: int) -> str:
         end = data.index(b"\0", o)
@@ -276,27 +282,64 @@ def uncovered(folder: Path, files: list[str] | None = None) -> list[tuple[str, s
 
 
 def archive_uncovered(archive: Path, base: tuple[str, ...] | None = None) -> list[tuple[str, str]]:
-    """The Linux rule of `uncovered` for a finished package archive (.tar.gz), read member by member and never unpacked: (file, imported
-    library) pairs whose library is neither a file in the archive nor on ``base`` (default LINUX_OS) nor a GPU driver library. A symlink in the
-    archive does not count as bundled: the package manifest and the install never keep symlinks (package_engine.py, engine_component.verify)."""
+    """The `uncovered` rule for a finished package archive (.tar.gz), read member by member and never unpacked: (file, imported
+    library) pairs whose library is neither a file in the archive nor on the OS base list nor a GPU driver library. Supports both
+    Linux ELF and Windows PE archives (honoring BUILD.json `lib_dirs` for Windows DLL search). A symlink in the archive does not
+    count as bundled: the package manifest and the install never keep symlinks (package_engine.py, engine_component.verify)."""
+    import json
     import tarfile
-    base = LINUX_OS if base is None else base
-    needs: list[tuple[str, str]] = []
+    linux_base = LINUX_OS if base is None else base
+    elf_needs: list[tuple[str, str]] = []
+    pe_needs: list[tuple[str, str]] = []
     bundled: set[str] = set()
+    rel_members: list[str] = []
+    lib_dirs: set[str] = {""}
     with tarfile.open(archive, "r:*") as tar:
         for member in tar:
             if not member.isfile():
                 continue
-            bundled.add(member.name.rsplit("/", 1)[-1])
+            raw_name = member.name.lstrip("./")
+            rel_members.append(raw_name)
+            bundled.add(raw_name.rsplit("/", 1)[-1])
             stream = tar.extractfile(member)
-            if stream is None or stream.read(4) != b"\x7fELF":
+            if stream is None:
                 continue
-            data = b"\x7fELF" + stream.read()
-            try:
-                needs += [(member.name, n) for n in elf_needed_bytes(data, member.name)]
-            except (ValueError, struct.error):
+            if raw_name == "BUILD.json" or raw_name.endswith("/BUILD.json"):
+                try:
+                    bj = json.loads(stream.read().decode("utf-8", errors="replace"))
+                    lib_dirs |= {str(d).strip("/\\").replace("\\", "/") for d in bj.get("lib_dirs", [])}
+                except ValueError:
+                    pass
                 continue
-    return [(rel, name) for rel, name in needs if name not in bundled and not _match(name, base, False) and not _match(name, LINUX_DRIVER, False)]
+            head = stream.read(4)
+            if head == b"\x7fELF":
+                data = head + stream.read()
+                try:
+                    elf_needs += [(member.name, n) for n in elf_needed_bytes(data, member.name)]
+                except (ValueError, struct.error):
+                    continue
+            elif head[:2] == b"MZ":
+                data = head + stream.read()
+                try:
+                    pe_needs += [(member.name, n) for n in pe_imports_bytes(data, member.name)]
+                except (ValueError, struct.error):
+                    continue
+    problems = [(rel, name) for rel, name in elf_needs
+                if name not in bundled and not _match(name, linux_base, False) and not _match(name, LINUX_DRIVER, False)]
+    if pe_needs:
+        # Strip a single common top-level archive folder (e.g. "<ver>-windows-x86_64-hip/...") when matching lib_dirs.
+        roots = {r.split("/", 1)[0] for r in rel_members if "/" in r}
+        prefix = (next(iter(roots)) + "/") if len(roots) == 1 and all(r.startswith(next(iter(roots)) + "/") for r in rel_members) else ""
+        bundled_win: set[str] = set()
+        for r in rel_members:
+            sub = r[len(prefix):] if prefix else r
+            parent = "" if "/" not in sub else sub.rsplit("/", 1)[0]
+            if parent in lib_dirs:
+                bundled_win.add(sub.rsplit("/", 1)[-1].lower())
+        win_base = WINDOWS_OS if base is None else base
+        problems += [(rel, name) for rel, name in pe_needs
+                     if name.lower() not in bundled_win and not _match(name, win_base, True) and not _match(name, WINDOWS_DRIVER, True)]
+    return problems
 
 
 def main(argv: list[str]) -> int:

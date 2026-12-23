@@ -342,7 +342,7 @@ static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float to
 
 // GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP/WDDM) and
 // transfers only the surviving candidates instead of 1 MiB + 262k host partial_sort. Falls back losslessly to host on overflow.
-static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
     static constexpr int MAX_CAND = 2048;
     static int32_t* h_cnt = nullptr;
@@ -366,13 +366,13 @@ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float 
         }
     }
     if (gpu_sample_on && init_ok) {
-        nc_argmax_f32(e.d_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
+        nc_argmax_f32(d_row_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
         const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
         const float offset = (top_p >= 1.0f && min_p > 0.f)
             ? minp_off
             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
         CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
-        ncx::launch_filter_logits(e.d_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
+        ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                   top_k, d_hist, d_cut);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
@@ -383,8 +383,12 @@ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float 
             return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
         }
     }
-    CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
     return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+}
+
+static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    return ncx_sample_gpu_ptr(e, e.d_logits, row, temp, top_p, min_p, top_k, rng);
 }
 
 static std::string ncx_pct_decode(const std::string& s) {
@@ -810,6 +814,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             continue;
         }
         // ---- decode ----
+        if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
@@ -820,12 +825,23 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
-            if (!sp) sp = new Spec2(e);
-            Spec2& S = *sp;
+        // Speculative decode: greedy by default; opt-in sampled mode (NCX_SPEC_SAMPLED=1) via lossless Target Direct Sample Match.
+        // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
+        static const bool spec_sampled_on = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
+        if (g_serve_spec && (temp <= 0.f || spec_sampled_on)) {
+            static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
+            static Spec2* sp_sampled = nullptr;
+            static float last_sampled_temp = -1.f;
+            Spec2*& sp_slot = (temp <= 0.f) ? sp_greedy : sp_sampled;
+            if (!sp_slot) sp_slot = new Spec2(e);
+            Spec2& S = *sp_slot;
+            if (temp > 0.f) {
+                if (last_sampled_temp > 0.f && std::fabs(temp - last_sampled_temp) > 0.15f) {
+                    S.mtp_rate_ratio = 1.0;
+                    S.since_mtp = 0;
+                }
+                last_sampled_temp = temp;
+            }
             const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
             const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
@@ -855,11 +871,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             ++gen_cnt;
             if (y == 2) finish = "stop";
+            std::function<int(int)> row_sampler;
+            if (temp > 0.f) {
+                row_sampler = [&](int r) -> int {
+                    return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
+                };
+            }
             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, row_sampler);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }

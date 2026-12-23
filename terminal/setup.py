@@ -886,6 +886,8 @@ HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's H
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
+HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
+HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1034,6 +1036,8 @@ REPO_PINS = {
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
+    glimmer_family.KUJIRACHAN_GSQ_REPO: glimmer_family.KUJIRACHAN_GSQ_FILES,
+    glimmer_family.KUJIRACHAN_UNSLOTH_REPO: glimmer_family.KUJIRACHAN_UNSLOTH_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -16160,7 +16164,7 @@ NEMOCHONK_FAMILIES = {
         "about": "a 95B-A6.7B mixture-of-experts model (6.7B active; thinking effort low / high / max, tool calls, reads pictures, 1M-token context): from a card of 8 GB of video memory up; "
                  "what does not fit the card sits in RAM or is read from the SSD (slower)",
         "license": nemochonk_family.LICENSE_NOTE,
-        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB} for b in nemochonk_family.BUILDS},
+        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB, "credit": nemochonk_family.BUILD_CREDIT.get(b)} for b in nemochonk_family.BUILDS},
         "legacy_models": {b: {"about": "your own " + b + " file (a community build; run as it is)", "ram_gb": nemochonk_fit.MIN_RAM_GIB, "format": "gguf" if b != nemochonk_family.SAFETENSORS_SIZE else "safetensors"}
                           for b in nemochonk_family.COMMUNITY_SIZES},
     }
@@ -16176,12 +16180,12 @@ GLIMMER_FAMILIES = {
         "glimmer": True,
         "vision": True,
         "about": "Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (DFlash-2 speculative drafter, ViT-G/14 vision, 1M-token context, C1-C64 continuous batching): "
-                 "GSQ-RCO (IQ2_XS..IQ3_S) + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
+                 "GSQ-RCO (IQ2_XS..IQ3_S), Unsloth, Meta, and Kujirachan CHiPS-Abliterated GGUF packs from 8 GB hybrid up to 119 GB UMA",
         "license": glimmer_family.LICENSE_NOTE,
         "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
                        "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.BUILDS},
         "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
-                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
+                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.EXTENDED_BUILDS},
     }
 }
 
@@ -16195,7 +16199,7 @@ DSV41_FAMILIES = {
         "dsv41": True,
         "vision": True,
         "about": "DeepSeek-V4.1-Flash-1214 MoE multimodal reasoning model (Engram IQ4_NL/Q8_0/MXFP8 safetensors, DSpark-3 MoE drafter, ViT vision, 1M YaRN context): "
-                 "GSQ-RCO 1.25–2.25 bpw direct GGUF from 12 GB+ GPUs with automatic RAM overflow + hot expert VRAM pool",
+                 "GSQ-RCO IQ1_S / IQ1_M / IQ2_XXS (1.50–2.00 bpw, 5-shard GGUF) from 12 GB+ GPUs with automatic RAM overflow + hot expert VRAM pool",
         "license": dsv41_family.LICENSE_NOTE,
         "models": {b: {"about": dsv41_family.BUILD_ABOUT[b], "ram_gb": dsv41_fit.MIN_RAM_GIB, "format": "gguf",
                        "credit": dsv41_family.BUILD_CREDIT.get(b)} for b in dsv41_family.BUILDS},
@@ -16324,8 +16328,12 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     _llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
 
     step(5, f"downloading {fam['title']} {model}")
-    model_name = dsv41_family.build_file(model)
-    path = local if local is not None else dsv41_fetch(a, model_name, folder, own)
+    if local is not None:
+        path = local
+    else:
+        shards = dsv41_family.shards_of(model)
+        fetched = [dsv41_fetch(a, shard, folder, own) for shard in shards]
+        path = fetched[0]
     ok(f"model file: {path}")
 
     step(6, "preparing Engram, DSpark-3, and Vision companions")
@@ -16343,6 +16351,15 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     step(7, "writing the start script")
     tokdir = data / "packs" / tag.lower() / "tokenizer"
     tokdir.mkdir(parents=True, exist_ok=True)
+    if not (tokdir / "vocab.json").is_file() and path.is_file():
+        try:
+            _tools = str(ROOT / "tools")
+            if _tools not in sys.path:
+                sys.path.insert(0, _tools)
+            import strata_tokenizer as _st_tok
+            _st_tok.extract_dir(path, tokdir)
+        except Exception:                               # noqa: BLE001
+            pass
     fixture_tpl = ROOT / "serve" / "fixtures" / "deepseek41" / "chat_template.jinja"
     if fixture_tpl.is_file() and not (tokdir / "chat_template.jinja").is_file():
         import shutil as _shutil
@@ -16379,6 +16396,46 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {dsv41_family.MODEL_NAME})")
     return 0
+
+
+def mac_dsv41_setup(a) -> int:
+    """DeepSeek-V4.1-Flash-1214 on a Mac (Apple Silicon, Metal): unified memory pool, strata-dsv41 Metal component."""
+    from strata_control import mac_fit as MF
+    say("Strata - DeepSeek-V4.1-Flash-1214 on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_dsv41(a, a.family or dsv41_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
+def dsv41_intel_setup(a, intel) -> int:
+    """DeepSeek-V4.1-Flash-1214 on an Intel Arc card (SYCL engine strata-dsv41)."""
+    say("Strata: DeepSeek-V4.1-Flash-1214 on an Intel Arc card (the SYCL engine)")
+    step(1, "checking this computer")
+    if not intel:
+        fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (12 GB or more) and its graphics driver")
+    sel = _select_sycl_cards(a, intel)
+    main_gpu = {**sel[-1], "count": len(intel)}
+    ok("Intel Arc: " + ", ".join(f"{c['name']} ({float(c['vram_gb']):.0f} GB)" for c in sel))
+    a.backend = "sycl"
+    data, _elsewhere = data_folder_for(a)
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(data / "models")
+    return install_dsv41(a, a.family or dsv41_family.FAMILY, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
 
 
 def glimmer_folder(a) -> Path:
@@ -16483,7 +16540,9 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
             sm_major = int(arch_s) // 10 if int(arch_s) >= 50 else int(arch_s)
     except (TypeError, ValueError):
         pass
-    n_gpus = 2 if (isinstance(multi, (list, tuple)) and len(multi) >= 2) else 1
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not is_uma else []
+    glimmer_gpus = multi_cards[:2] if len(multi_cards) >= 2 else []
+    n_gpus = 2 if len(glimmer_gpus) >= 2 else 1
     folder = glimmer_folder(a)
     own = bool(getattr(a, "gguf_dir", None))
     local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
@@ -16583,7 +16642,16 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)
     cfg["sampling"] = dict(glimmer_family.SAMPLING_DEFAULTS)
-    if gpu.get("count", 1) > 1 or a.gpu is not None:
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or (glimmer_gpus if len(glimmer_gpus) >= 2 else [gpu])
+        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif len(glimmer_gpus) >= 2:
+        cfg["gpu"] = [int(c["index"]) for c in glimmer_gpus]
+        cfg["gpu_order"] = "as_given"
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
     if a.host:
@@ -16731,12 +16799,13 @@ _NEMO_SAID: set = set()                              # the one-line statements a
 _NEMO_SITE_ALIASES = {"huggingface.co": download_source.SITE_HF, "hf": download_source.SITE_HF, "hf.co": download_source.SITE_HF}
 
 
-def nemochonk_repo_sources(env=None) -> list:
-    """The NemoChonk download sources as nemochonk_family.sources lists them (the config's and STRATA_NEMOCHONK_SOURCE's first: untagged, they keep their place), with the shipped hosts tagged by
+def nemochonk_repo_sources(env=None, name: str | None = None) -> list:
+    """The NemoChonk download sources for `name` (or default official packs) via nemochonk_family.sources_for_file / sources, with shipped hosts tagged by
     download_source's site names (data/nemochonk-sources.json says "huggingface.co") and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
     env = os.environ if env is None else env
+    raw = nemochonk_family.sources_for_file(name, env=env, cfg=None) if name else nemochonk_family.sources(env, cfg=None)
     out = []
-    for s in nemochonk_family.sources(env, cfg=None):
+    for s in raw:
         site = download_source.site_of(s)
         out.append(dict(s, site=_NEMO_SITE_ALIASES.get(site, site)) if site else s)
     return download_source.with_endpoint(out, env.get("MODELSCOPE_ENDPOINT"))
@@ -16763,9 +16832,12 @@ def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
     first; a host that did not answer while another did is left out quietly (no line, no try); nothing measured (offline, a small file first) keeps the listed order.  A source set by hand
     (STRATA_NEMOCHONK_SOURCE, the config's nemochonk_source) always goes first and nothing is measured.  Every file is pinned (size and SHA-256), so a .part from one host is continued from another."""
     choice, _where = source_setting()
-    srcs = nemochonk_repo_sources()
+    srcs = nemochonk_repo_sources(name=name)
     if any(not download_source.site_of(s) for s in srcs):
         return srcs, (), None                          # the person's own source: theirs first, the shipped hosts after it as listed, no measurement
+    if len(srcs) <= 1:
+        mirrors = tuple(u for s in srcs for u in nemochonk_family.urls_for(name, s))
+        return srcs, mirrors, None                     # single-host community pack (e.g. Kujirachan CHiPS-Abliterated): no cross-host speed race needed
     pin = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
     rates = nemochonk_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, pin[0] if pin else None)
     ordered = download_source.arrange(srcs, choice, rates)
@@ -16917,12 +16989,13 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             cand = nemochonk_family.local_model_in(p, build=a.model)
             local = cand
         if local is not None and local.suffix.lower() == ".gguf":
-            fail(nemochonk_family.GGUF_UNSUPPORTED_WORDS, "install Compact or Ultra (.strata) instead")
+            fail(nemochonk_family.gguf_unsupported_words(local), "install Compact, Ultra, CHiPS-Compact, or CHiPS-Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
-    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (a.model if a.model in nemochonk_family.BUILDS else None) or (
+    resolved_req = nemochonk_family.resolve_build(a.model) if a.model else None
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
-    if a.model and a.model not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
+    if a.model and resolved_req not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.BUILDS))
     if own and local is None:
         fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")
@@ -17197,8 +17270,9 @@ def main() -> int:
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
     _nemo_ask = _peek("--family") in NEMOCHONK_FAMILIES                # (Ultra / Compact are Qwen4-35B-A3B sizes too: NemoChonk is asked for by --family only)
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
+    _dsv41_ask = _peek("--family") in DSV41_FAMILIES or bool(_peek("--model") and dsv41_family.resolve_build(_peek("--model")) in dsv41_family.BUILDS)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
-    _ling_ask = _ling_ask or _nemo_ask                  # NemoChonk-Nano-95B-A7B goes on below like Ling-3.2-Air (its own Mac path, mac_nemochonk_setup)
+    _ling_ask = _ling_ask or _nemo_ask or _dsv41_ask  # NemoChonk & DeepSeek-V4.1-Flash-1214 go on below like Ling-3.2-Air (their own Mac paths)
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
     if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}) \
@@ -17215,7 +17289,7 @@ def main() -> int:
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
                          "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K), "
-                         "deepseek41 = DeepSeek-V4.1-Flash-1214 (GSQ-RCO-1.25..2.25 direct GGUF + Engram + DSpark-3 + Vision)")
+                         "deepseek41 = DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ1_S..IQ2_XXS 5-shard GGUF + Engram + DSpark-3 + Vision)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
@@ -17382,7 +17456,7 @@ def main() -> int:
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
                     help="Qwen4-35B-A3B only: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    ap.add_argument("--effort", choices=list(dict.fromkeys([*qwen4_family.EFFORTS, *glimmer_family.REASONING_LEVELS])), metavar="off|low|medium|high|xhigh",
+    ap.add_argument("--effort", choices=list(dict.fromkeys([*qwen4_family.EFFORTS, *glimmer_family.REASONING_LEVELS, *dsv41_family.REASONING_LEVELS])), metavar="off|low|medium|high|xhigh|max",
                     help="Reasoning effort level (Qwen4-35B-A3B, NemoChonk, Muse-Glimmer 1.5; default: " + qwen4_family.DEFAULT_EFFORT + " for Qwen4, " + glimmer_family.DEFAULT_REASONING + " for Glimmer)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS] + list(qwen4_family.PLE_CHOICES), metavar="q4|q8|default|bf16",
                     help="Qwen4-35B-A3B only: the PLE (word) table to download and use. Compact / Balanced / Ultra: q4 (default), or q8 (Q8_0, 21.8 GB) when the RAM holds it. "
@@ -17485,6 +17559,8 @@ def main() -> int:
             return mac_nemochonk_setup(a)
         if a.family in GLIMMER_FAMILIES:
             return mac_glimmer_setup(a)
+        if a.family in DSV41_FAMILIES or (not a.family and a.model in dsv41_family.BUILDS):
+            return mac_dsv41_setup(a)
         if a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS):
             return mac_qwen4_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
@@ -17501,6 +17577,10 @@ def main() -> int:
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return glimmer_intel_setup(a, intel)
+    if a.family in DSV41_FAMILIES and a.backend in (None, "sycl"):
+        intel = ling32_intel_cards()
+        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+            return dsv41_intel_setup(a, intel)
     if a.family in QWEN4_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):

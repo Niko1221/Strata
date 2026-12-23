@@ -40,8 +40,10 @@ EXPECTED_META = {
 class MetadataAndReleaseGate(unittest.TestCase):
     def test_verified_gguf_header_metadata_and_sizes(self):
         self.assertEqual(F.GSQRCO_BUILDS, ("GSQ-2.75", "GSQ-3.0", "GSQ-3.25"))
-        self.assertEqual(F.BUILDS, ("Ultra", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, ("Ultra", "Compact", "GSQ-2.75", "GSQ-3.0", "GSQ-3.25"))
+        self.assertEqual(F.OFFICIAL_BUILDS, ("Ultra", "Compact"))
+        self.assertEqual(F.CHIPS_BUILDS, ("CHiPS-Ultra", "CHiPS-Compact"))
+        self.assertEqual(F.BUILDS, ("Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"))
+        self.assertEqual(F.ALL_BUILDS, ("Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact", "GSQ-2.75", "GSQ-3.0", "GSQ-3.25"))
         for build, (fname, size_b, gib, trunk, embd, moe) in EXPECTED_META.items():
             self.assertTrue(F.is_gsqrco_build(build))
             self.assertEqual(F.build_file(build), fname)
@@ -68,7 +70,9 @@ class MetadataAndReleaseGate(unittest.TestCase):
         self.assertFalse(F.gsqrco_released())
         self.assertEqual(F.gsqrco_sources(env={}), [])
         self.assertFalse(F.gsqrco_shown(env={}))
-        self.assertEqual(F.offered_builds(env={}), ("Ultra", "Compact"))
+        self.assertEqual(F.offered_builds(env={}), ("Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"))
+        for gsq_b in F.GSQRCO_BUILDS:
+            self.assertNotIn(gsq_b, F.offered_builds(env={}))
 
         # STRATA_NEMOCHONK_GSQRCO_SHOW=1 exposes the builds
         self.assertTrue(F.gsqrco_shown(env={F.GSQRCO_SHOW_ENV: "1"}))

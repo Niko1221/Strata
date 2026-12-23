@@ -18,23 +18,68 @@ from strata_control import retired, shape_engine  # noqa: E402
 
 
 class Dsv41CatalogAndSources(unittest.TestCase):
-    def test_five_gsqrco_quants_and_sizes(self):
+    def test_three_five_shard_gsqrco_quants_and_sizes(self):
         self.assertEqual(
             fam.BUILDS,
-            ("GSQ-RCO-1.25", "GSQ-RCO-1.5", "GSQ-RCO-1.75", "GSQ-RCO-2.0", "GSQ-RCO-2.25"),
+            ("GSQ-RCO-IQ1_S", "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ2_XXS"),
         )
-        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-1.25"], 80.7)
-        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-1.5"], 96.7)
-        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-1.75"], 112.7)
-        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-2.0"], 129.3)
-        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-2.25"], 144.8)
+        self.assertEqual(fam.DEFAULT_BUILD, "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-IQ1_S"], 96.71)
+        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-IQ1_M"], 112.73)
+        self.assertEqual(fam.BUILD_SIZE_GIB["GSQ-RCO-IQ2_XXS"], 129.27)
         for b in fam.BUILDS:
             self.assertEqual(fam.resolve_build(b), b)
-            self.assertTrue(fam.build_file(b).endswith(".gguf"))
-        self.assertEqual(fam.resolve_build("1.25"), "GSQ-RCO-1.25")
-        self.assertEqual(fam.resolve_build("2.00bpw"), "GSQ-RCO-2.0")
-        self.assertEqual(fam.build_of_file("1.5.gguf"), "GSQ-RCO-1.5")
-        self.assertEqual(fam.build_of_file("DeepSeek-V4.1-Flash-1214-GSQ-RCO-2.25.gguf"), "GSQ-RCO-2.25")
+            shards = fam.shards_of(b)
+            self.assertEqual(len(shards), 5)
+            self.assertEqual(fam.build_file(b), shards[0])
+            self.assertTrue(shards[0].endswith("-00001-of-00005.gguf"))
+            for s in shards:
+                self.assertEqual(fam.build_of_file(s), b)
+                self.assertGreater(fam.size_of(s), 0)
+        self.assertEqual(sum(fam.size_of(s) for s in fam.shards_of("GSQ-RCO-IQ1_S")), 103_840_430_821)
+        self.assertEqual(sum(fam.size_of(s) for s in fam.shards_of("GSQ-RCO-IQ1_M")), 121_039_698_661)
+        self.assertEqual(sum(fam.size_of(s) for s in fam.shards_of("GSQ-RCO-IQ2_XXS")), 138_805_689_031)
+        # Backward-compatible aliases & local preview filename recognition
+        self.assertEqual(fam.resolve_build("1.5"), "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.resolve_build("1.50"), "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.resolve_build("GSQ-RCO-1.5"), "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.resolve_build("IQ1_S"), "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.resolve_build("1.75"), "GSQ-RCO-IQ1_M")
+        self.assertEqual(fam.resolve_build("GSQ-RCO-1.75"), "GSQ-RCO-IQ1_M")
+        self.assertEqual(fam.resolve_build("IQ1_M"), "GSQ-RCO-IQ1_M")
+        self.assertEqual(fam.resolve_build("2.0"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(fam.resolve_build("2.00bpw"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(fam.resolve_build("GSQ-RCO-2.0"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(fam.resolve_build("IQ2_XXS"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(fam.build_of_file("1.5.gguf"), "GSQ-RCO-IQ1_S")
+        self.assertEqual(fam.build_of_file("DeepSeek-V4.1-Flash-1214-GSQ-RCO-2.0.gguf"), "GSQ-RCO-IQ2_XXS")
+        self.assertEqual(fam.build_of_file("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00004-of-00005.gguf"), "GSQ-RCO-IQ1_M")
+
+    def test_files_of_and_partial_shard_guard(self):
+        files = fam.files_of("GSQ-RCO-IQ1_S", vision=True, dspark=True, engram="iq4_nl")
+        self.assertEqual(len(files), 8)
+        self.assertEqual(files[:5], list(fam.shards_of("GSQ-RCO-IQ1_S")))
+        self.assertEqual(files[5:], [fam.ENGRAM_IQ4_FILE, fam.DSPARK_FILE, fam.MMPROJ_FILE])
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            shards = fam.shards_of("GSQ-RCO-IQ1_S")
+            # Partial 1-of-5 download MUST NOT be reported as installed!
+            (root / shards[0]).write_bytes(b"GGUF")
+            self.assertFalse(fam.build_complete_in(root, "GSQ-RCO-IQ1_S"))
+            self.assertIsNone(fam.local_model_in(root, "GSQ-RCO-IQ1_S"))
+            self.assertIsNone(fam.local_model_in(root))
+            self.assertIsNone(fam.local_model_in(root / shards[0]))
+            # Write shards 2..5 -> now complete, returns shard 1
+            for s in shards[1:]:
+                (root / s).write_bytes(b"GGUF")
+            self.assertTrue(fam.build_complete_in(root, "GSQ-RCO-IQ1_S"))
+            self.assertEqual(fam.local_model_in(root, "GSQ-RCO-IQ1_S"), root / shards[0])
+            self.assertEqual(fam.local_model_in(root), root / shards[0])
+            self.assertEqual(fam.local_model_in(root / shards[3]), root / shards[0])
+            # Active .part on shard 5 -> incomplete again
+            (root / (shards[4] + ".part")).write_bytes(b"wip")
+            self.assertFalse(fam.build_complete_in(root, "GSQ-RCO-IQ1_S"))
+            self.assertIsNone(fam.local_model_in(root, "GSQ-RCO-IQ1_S"))
 
     def test_single_constant_repo_and_env_override(self):
         self.assertEqual(fam.GSQ_REPO, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
@@ -42,17 +87,18 @@ class Dsv41CatalogAndSources(unittest.TestCase):
         self.assertEqual(doc["gsq_repo"], fam.GSQ_REPO)
         with mock.patch.dict(os.environ, {fam.SOURCE_ENV: ""}, clear=False):
             self.assertEqual(
-                fam.sources("GSQ-RCO-1.25"),
-                [f"https://huggingface.co/{fam.GSQ_REPO}/resolve/main/DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf"],
+                fam.sources("GSQ-RCO-IQ1_S"),
+                [f"https://huggingface.co/{fam.GSQ_REPO}/resolve/main/{s}" for s in fam.shards_of("GSQ-RCO-IQ1_S")],
             )
+            self.assertEqual(fam.shard_sources("GSQ-RCO-IQ1_S"), fam.sources("GSQ-RCO-IQ1_S"))
         with mock.patch.dict(os.environ, {fam.SOURCE_ENV: "https://mirror.example.test/ds41"}, clear=False):
             self.assertEqual(
-                fam.sources("GSQ-RCO-1.25"),
-                ["https://mirror.example.test/ds41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf"],
+                fam.sources("GSQ-RCO-IQ1_S"),
+                [f"https://mirror.example.test/ds41/{s}" for s in fam.shards_of("GSQ-RCO-IQ1_S")],
             )
             self.assertEqual(
                 fam.companion_url(fam.DSPARK_FILE),
-                "https://mirror.example.test/ds41/dspark.gguf",
+                f"https://mirror.example.test/ds41/{fam.DSPARK_FILE}",
             )
 
     def test_no_private_staging_urls_or_third_party_fork_names(self):
@@ -83,12 +129,15 @@ class Dsv41CatalogAndSources(unittest.TestCase):
 
 class EngramDsparkVisionAndFit(unittest.TestCase):
     def test_engram_3_format_auto_selection_and_sizes(self):
-        self.assertEqual(fam.ENGRAM_IQ4_BYTES, 110_595_290_400)
+        self.assertEqual(fam.ENGRAM_IQ4_BYTES, 110_595_290_720)
+        self.assertEqual(fam.DSPARK_BYTES, 8_506_280_032)
+        self.assertEqual(fam.VISION_BYTES, 518_043_616)
+        self.assertEqual(fam.VISION_BF16_BYTES, 972_208_096)
         self.assertEqual(fam.ENGRAM_IQ4_GIB, 103.00)
         self.assertEqual(fam.ENGRAM_MXFP8_GIB, 189.12)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            model = root / "1.25.gguf"
+            model = root / "1.5.gguf"
             model.write_bytes(b"GGUF")
             # 1. Official 1214 MXFP8 safetensors (model-00047/00048)
             (root / "model-00047-of-00048.safetensors").write_bytes(b"st")
@@ -116,7 +165,7 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
         # 12 GB discrete GPU is eligible, CPU vision (0 VRAM), adaptive DSpark-3 ON, Suffix Lookahead ON
         p12 = fit.plan(12.0, 64.0)
         self.assertTrue(p12.eligible)
-        self.assertEqual(p12.build, "GSQ-RCO-1.25")
+        self.assertEqual(p12.build, "GSQ-RCO-IQ1_S")
         self.assertEqual(p12.vision_mode, "cpu")
         self.assertTrue(p12.use_dspark)
         self.assertEqual(p12.dspark_mode, "auto")
@@ -141,7 +190,7 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
     def test_launch_plan_direct_gguf_no_pack(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            m = root / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf"
+            m = root / fam.build_file("GSQ-RCO-IQ1_S")
             eg = root / fam.ENGRAM_IQ4_FILE
             ds = root / fam.DSPARK_FILE
             mm = root / fam.MMPROJ_FILE
@@ -162,7 +211,7 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
             self.assertIn("--vision-resident", argv32)
 
     def test_fit_row_schema_keys(self):
-        row = fit.fit_row("GSQ-RCO-1.25", 12.0, 96.0)
+        row = fit.fit_row("GSQ-RCO-IQ1_S", 12.0, 96.0)
         for key in (
             "build", "label", "size_gib", "recommended", "recommended_build", "mode", "words",
             "placement", "unified", "context", "contexts", "parallel", "parallel_choices",
@@ -175,6 +224,40 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
         self.assertTrue(row["feasible"])
         self.assertEqual(row["vision_device"], "cpu")
         self.assertEqual(row["vision_ram_gib"], 0.48)
+
+    def test_model_delete_expands_five_shards_and_protects_shared_companions(self):
+        from strata_control import model_delete
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            mdir = data / "models" / fam.FAMILY
+            mdir.mkdir(parents=True)
+            s_iq1s = [mdir / n for n in fam.shards_of("GSQ-RCO-IQ1_S")]
+            s_iq1m = [mdir / n for n in fam.shards_of("GSQ-RCO-IQ1_M")]
+            eg = mdir / fam.ENGRAM_IQ4_FILE
+            ds = mdir / fam.DSPARK_FILE
+            mm = mdir / fam.MMPROJ_FILE
+            for p in (*s_iq1s, *s_iq1m, eg, ds, mm):
+                p.write_bytes(b"GGUF")
+            cfg1 = data / "strata-deepseek-v4.1-flash-gsq-rco-iq1_s.json"
+            cfg2 = data / "strata-deepseek-v4.1-flash-gsq-rco-iq1_m.json"
+            cfg1.write_text(json.dumps({
+                "arch": "deepseek41", "exe": "component:strata-dsv41", "model_name": "deepseek-v4.1-flash-gsq-rco-iq1_s",
+                "args": ["--model", str(s_iq1s[0]), "--engram", str(eg), "--dspark-gguf", str(ds), "--mmproj", str(mm)],
+                fam.ENGRAM_CONFIG_KEY: str(eg), fam.DSPARK_CONFIG_KEY: str(ds), fam.VISION_CONFIG_KEY: str(mm),
+            }), encoding="utf-8")
+            cfg2.write_text(json.dumps({
+                "arch": "deepseek41", "exe": "component:strata-dsv41", "model_name": "deepseek-v4.1-flash-gsq-rco-iq1_m",
+                "args": ["--model", str(s_iq1m[0]), "--engram", str(eg), "--dspark-gguf", str(ds), "--mmproj", str(mm)],
+                fam.ENGRAM_CONFIG_KEY: str(eg), fam.DSPARK_CONFIG_KEY: str(ds), fam.VISION_CONFIG_KEY: str(mm),
+            }), encoding="utf-8")
+            # Deleting IQ1_S while IQ1_M exists deletes all 5 IQ1_S shards and keeps shared Engram/DSpark/mmproj
+            p1 = model_delete.plan_delete(cfg1, all_configs=[cfg2], managed_roots=[data])
+            self.assertEqual({x.name for x in p1["disk_files"]}, {x.name for x in s_iq1s})
+            self.assertEqual({x.name for x in p1["kept_shared"]}, {eg.name, ds.name, mm.name})
+            # Deleting the last build (IQ1_M alone) cleans up all 5 shards AND the exclusive companions
+            p2 = model_delete.plan_delete(cfg2, all_configs=[], managed_roots=[data])
+            self.assertEqual({x.name for x in p2["disk_files"]}, {x.name for x in (*s_iq1m, eg, ds, mm)})
+            self.assertEqual(p2["kept_shared"], [])
 
 
 if __name__ == "__main__":

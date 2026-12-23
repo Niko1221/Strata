@@ -105,6 +105,35 @@ def _dir_bytes(folder: Path) -> int:
     return total
 
 
+def _family_companions(cfg: dict) -> list[Path]:
+    """Optional shared/exclusive companion files for DeepSeek-V4.1, Muse-Glimmer, and NemoChonk."""
+    args = [str(a) for a in (cfg.get("args") or [])]
+    out: list[Path] = []
+    seen: set[str] = set()
+    specs = (
+        ("dsv41_engram", "--engram", (".gguf",)),
+        ("dsv41_dspark", "--dspark-gguf", (".gguf",)),
+        ("dsv41_mmproj", "--mmproj", (".gguf",)),
+        ("glimmer_draft", "--draft", (".gguf",)),
+        ("glimmer_mmproj", "--mmproj", (".gguf",)),
+        ("nemochonk_dmtp5", "--dmtp5", (".strata",)),
+        ("nemochonk_dmtp5", "--spec-pack", (".strata",)),
+        ("nemochonk_vision", "--vision", (".strata",)),
+    )
+    for key, flag, exts in specs:
+        for raw in (cfg.get(key), discovery._flag_value(args, flag)):
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            p = Path(raw)
+            if p.suffix.lower() not in exts:
+                continue
+            k = _norm(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+    return out
+
+
 def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
     """Normalized paths of every weight, pack, and vision file referenced by `cfg`."""
     refs: set[str] = set()
@@ -118,6 +147,8 @@ def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
         refs.add(_norm(fp.mmproj))
     if fp.mtp is not None:
         refs.add(_norm(fp.mtp))
+    for comp in _family_companions(cfg):
+        refs.add(_norm(comp))
     return refs
 
 
@@ -240,6 +271,10 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
 
     if fp.mmproj is not None and fp.mmproj.is_file():
         _consider_file(fp.mmproj)
+
+    for comp in _family_companions(cfg):
+        if comp.is_file():
+            _consider_file(comp)
 
     disk_bytes = 0
     for f in disk_files:

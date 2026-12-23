@@ -20,7 +20,8 @@
   function chatTitle(c, untitled = "New chat") {
     if (c.title) return c.title;
     const first = (c.messages.find((m) => m.role === "user") || {}).text || "";
-    return first.split("\n")[0].trim().slice(0, TITLE_MAX) || untitled;
+    const line = first.indexOf("\n");
+    return first.slice(0, line === -1 ? first.length : line).trim().slice(0, TITLE_MAX) || untitled;
   }
 
   // pictures and files are kept as their names only: a data URL would fill the browser's storage
@@ -30,10 +31,8 @@
   const validThumb = (t) => typeof t === "string" && t.length <= THUMB_MAX_CHARS && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(t);
   const cleanMessages = (list) => list.map((m) => ({...m, images: (m.images || []).map((i) => (validThumb(i.thumb) ? {name: i.name, thumb: i.thumb} : {name: i.name})),
                                                     files: (m.files || []).map((f) => ({name: f.name}))}));
-  // The preview of a picture (long side THUMB_SIDE px, JPEG): null when the browser cannot decode or draw it, when the canvas has no
-  // 2D context, when export throws or is blocked, when the result is too big, or after THUMB_WAIT_MS. It never rejects, and nothing
-  // waits for it: the attachment with its original goes in at once and gets the preview when it comes. `deps` are the page's
-  // Image and canvas (makeImage(), makeCanvas()), so the rule runs in Node too.
+  // Null for a failed or unsupported thumbnail. Decode failures can also flag a corrupt original.
+  // Never reject or block a draft indefinitely.
   function makeThumb(dataUrl, deps, waitMs = THUMB_WAIT_MS) {
     return new Promise((resolve) => {
       let settled = false;
@@ -41,7 +40,7 @@
       const timer = setTimeout(() => done(null), waitMs);
       try {
         const im = deps.makeImage();
-        im.onerror = () => done(null);
+        im.onerror = () => { if (!settled) deps.onDecodeError?.(); done(null); };
         im.onload = () => {
           try {
             const w = im.naturalWidth || im.width, h = im.naturalHeight || im.height;
@@ -64,8 +63,10 @@
 
   // "today" | "yesterday" | "week" | "month" | "older", by calendar days back from now
   function groupKey(t, now = Date.now()) {
-    const days = Math.floor((now - t) / 86400000);
-    if (!days) return "today";
+    // Group by local calendar day, including 23-hour or 25-hour DST transitions.
+    const day = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+    const days = (day(new Date(now)) - day(new Date(t))) / 86400000;
+    if (days <= 0) return "today";
     if (days === 1) return "yesterday";
     if (days <= 7) return "week";
     if (days <= 30) return "month";
@@ -142,8 +143,12 @@
   // holds a nested one is dropped whole and a line that merely mentions the tag does not close it early
   function dropExportedBlocks(text) {
     const kept = [];
-    let open = 0;
+    let open = 0, fence = null;
     for (const line of String(text || "").split("\n")) {
+      if (!open) {
+        if (fence) { if (closesFence(line, fence)) fence = null; kept.push(line); continue; }
+        fence = fenceOf(line);
+      }
       const t = line.trim();
       if (open) {
         if (t.startsWith("<details")) open += 1;
@@ -153,7 +158,7 @@
       if (EXPORTED_BLOCK.test(t)) { open = t.includes("</details>") ? 0 : 1; continue; }
       kept.push(line);
     }
-    return kept.join("\n");
+    return kept;
   }
   const fenceOf = (line) => { const f = line.match(/^ {0,3}(`{3,}|~{3,})/); return f ? f[1] : null; };
   const closesFence = (line, open) => {
@@ -161,7 +166,8 @@
     return !!m && m[1][0] === open[0] && m[1].length >= open.length;
   };
   function parseChatMarkdown(text, now = Date.now(), rnd = Math.random()) {
-    const lines = String(text || "").split("\n");
+    // Remove traces before looking for turns. A quoted "## You" in thinking must never become a user's message.
+    const lines = dropExportedBlocks(String(text || "").replace(/\r\n?/g, "\n"));
     // the name on the answers: the heading the file repeats most (a tie keeps the one that comes first)
     const counts = new Map();
     let open = null;
@@ -179,7 +185,7 @@
       const messages = [];
       let role = null, body = [], fence = null;
       const flush = () => {
-        const t = dropExportedBlocks(body.join("\n")).trim();
+        const t = body.join("\n").trim();
         if (role && t) messages.push({role, text: t, time: now});
         body = [];
       };

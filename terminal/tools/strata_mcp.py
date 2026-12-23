@@ -918,7 +918,7 @@ class Strata:
         foot = round(nemochonk_fit.memory_gb(model), 1)
         return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(nemochonk_fit.experts_gib(model) * 1.073741824, 1), "vision": True, "engine": None, "families": (family,),
-                "context_fit": None, "nemochonk": True, "footprint_gb": foot}
+                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model)}
 
     def glimmer_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, kv: str | None = None) -> dict | None:
         """Where Meta Muse-Glimmer 1.5 30B `build` fits on this PC (strata_control/glimmer_fit.py)."""
@@ -1001,7 +1001,7 @@ class Strata:
         if model not in known:
             return None
         from strata_control import dsv41_family, dsv41_fit
-        dl_bytes = sum((dsv41_family.size_of(n) or 0) for n in dsv41_family.files_of(model, vision=True, dspark=True, engram=None))
+        dl_bytes = sum((dsv41_family.size_of(n) or 0) for n in dsv41_family.files_of(model, vision=True, dspark=True, engram="iq4_nl"))
         foot = dsv41_fit.memory_gb(model)
         return {"about": known[model]["about"], "download_gb": round(dl_bytes / 1e9, 1), "ram_gb": known[model]["ram_gb"],
                 "arena_gb": foot, "vision": True, "engine": None, "families": (family,), "context_fit": None,
@@ -2268,6 +2268,7 @@ class Strata:
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"offered": False, "offered_note": nemo["backend_words"]} if (nemo and not nemo.get("shipped", True)) else {}),
                                   **({"nemochonk": nemo} if nemo else {}),
+                                  **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": False,                   # the frozen Mac engine reads no pictures (nemochonk_family.METAL_NO_PICTURES_WORDS)
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2362,6 +2363,7 @@ class Strata:
                                   **({"offered": False, "offered_note": glim["backend_words"]} if (glim and not glim.get("shipped", True)) else {}),
                                   **({"glimmer": glim} if glim else {}),
                                   **({"format": "gguf"} if d.get("format") else {}),
+                                  **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2867,10 +2869,10 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
             for name in glimmer_family.files_of(model, vision=bool(vision), dflash=False):
                 out.append({"path": str(folder / name), "bytes": glimmer_family.size_of(name), "role": "vision" if name == glimmer_family.MMPROJ_FILE else "model"})
             return out
-        if family in (getattr(S, "DSV41_FAMILIES", None) or {}):        # DeepSeek-V4.1-Flash-1214: target GGUF + optional mmproj (Engram/DSpark-3 auto-selected)
+        if family in (getattr(S, "DSV41_FAMILIES", None) or {}):        # DeepSeek-V4.1-Flash-1214: all 5 model shards + Engram IQ4_NL + DSpark-3 + optional mmproj
             from strata_control import dsv41_family
             folder = Path(models_dir) / dsv41_family.FAMILY
-            for name in dsv41_family.files_of(model, vision=bool(vision), dspark=False, engram=None):
+            for name in dsv41_family.files_of(model, vision=bool(vision), dspark=True, engram="iq4_nl"):
                 out.append({"path": str(folder / name), "bytes": dsv41_family.size_of(name), "role": "vision" if name == dsv41_family.MMPROJ_FILE else "model"})
             return out
         if family in (getattr(S, "LING32_FAMILIES", None) or {}):       # Ling-3.2-Air: the one file in one folder (the Vision shard only when wanted)

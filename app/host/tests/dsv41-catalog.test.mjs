@@ -10,10 +10,16 @@ import {
   DSV41_COMPONENT,
   DSV41_GSQ_REPO,
   DSV41_GSQ_BUILDS,
+  DSV41_DEFAULT_BUILD,
+  DSV41_BUILD_SHARDS,
+  DSV41_BUILD_FILES,
   DSV41_BUILD_SIZES_GIB,
   DSV41_ENGRAM_IQ4_BYTES,
   DSV41_ENGRAM_IQ4_GIB,
   DSV41_ENGRAM_MXFP8_GIB,
+  DSV41_DSPARK_FILE,
+  DSV41_VISION_FILE,
+  DSV41_VISION_BF16_FILE,
   DSV41_SAMPLING,
   DSV41_VISION_GIB,
   DSV41_VISION_GPU_MIN_GB,
@@ -36,17 +42,24 @@ test('DSV41 server constants match Python dsv41_family.py and dsv41_fit.py', () 
   assert.equal(DSV41_FAMILY, 'deepseek41');
   assert.equal(DSV41_COMPONENT, 'strata-dsv41');
   assert.equal(DSV41_GSQ_REPO, 'ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF');
-  assert.deepEqual(DSV41_GSQ_BUILDS, ['GSQ-RCO-1.25', 'GSQ-RCO-1.5', 'GSQ-RCO-1.75', 'GSQ-RCO-2.0', 'GSQ-RCO-2.25']);
+  assert.deepEqual(DSV41_GSQ_BUILDS, ['GSQ-RCO-IQ1_S', 'GSQ-RCO-IQ1_M', 'GSQ-RCO-IQ2_XXS']);
+  assert.equal(DSV41_DEFAULT_BUILD, 'GSQ-RCO-IQ1_S');
+  for (const b of DSV41_GSQ_BUILDS) {
+    assert.equal(DSV41_BUILD_SHARDS[b].length, 5);
+    assert.equal(DSV41_BUILD_FILES[b], DSV41_BUILD_SHARDS[b][0]);
+    assert.ok(DSV41_BUILD_FILES[b].endsWith('-00001-of-00005.gguf'));
+  }
   assert.deepEqual(DSV41_BUILD_SIZES_GIB, {
-    'GSQ-RCO-1.25': 80.7,
-    'GSQ-RCO-1.5': 96.7,
-    'GSQ-RCO-1.75': 112.7,
-    'GSQ-RCO-2.0': 129.3,
-    'GSQ-RCO-2.25': 144.8,
+    'GSQ-RCO-IQ1_S': 96.71,
+    'GSQ-RCO-IQ1_M': 112.73,
+    'GSQ-RCO-IQ2_XXS': 129.27,
   });
-  assert.equal(DSV41_ENGRAM_IQ4_BYTES, 110_595_290_400);
+  assert.equal(DSV41_ENGRAM_IQ4_BYTES, 110_595_290_720);
   assert.equal(DSV41_ENGRAM_IQ4_GIB, 103.0);
   assert.equal(DSV41_ENGRAM_MXFP8_GIB, 189.12);
+  assert.equal(DSV41_DSPARK_FILE, 'dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf');
+  assert.equal(DSV41_VISION_FILE, 'mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf');
+  assert.equal(DSV41_VISION_BF16_FILE, 'mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf');
   assert.deepEqual(DSV41_SAMPLING, { temperature: 1.0, top_p: 1.0 });
   assert.equal(DSV41_VISION_GIB, 0.48);
   assert.equal(DSV41_VISION_GPU_MIN_GB, 23.5);
@@ -87,10 +100,16 @@ test('DSV41 effort mapping, native-strata helpers, model IDs, and run-config val
   const cfg = {
     exe: 'component:strata-dsv41',
     arch: 'deepseek41',
-    args: ['--model', '/m/1.25.gguf', '--engram', '/m/engram.gguf', '--dspark-gguf', '/m/dspark.gguf', '--mmproj', '/m/mmproj-Q8_0.gguf', '--vision-mode', 'cpu'],
-    dsv41_engram: '/m/engram.gguf',
-    dsv41_dspark: '/m/dspark.gguf',
-    dsv41_mmproj: '/m/mmproj-Q8_0.gguf',
+    args: [
+      '--model', `/m/${DSV41_BUILD_FILES['GSQ-RCO-IQ1_S']}`,
+      '--engram', '/m/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf',
+      '--dspark-gguf', `/m/${DSV41_DSPARK_FILE}`,
+      '--mmproj', `/m/${DSV41_VISION_FILE}`,
+      '--vision-mode', 'cpu',
+    ],
+    dsv41_engram: '/m/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf',
+    dsv41_dspark: `/m/${DSV41_DSPARK_FILE}`,
+    dsv41_mmproj: `/m/${DSV41_VISION_FILE}`,
     dsv41_vision_device: 'cpu',
     reasoning_effort: 'high',
     port: 8080,
@@ -99,13 +118,17 @@ test('DSV41 effort mapping, native-strata helpers, model IDs, and run-config val
   assert.ok(isDsv41Family('deepseek41'));
   assert.ok(isNativeStrata(cfg));
   assert.ok(isNativeStrataFamily('deepseek41'));
-  assert.ok(isDsv41Instance({ arch: 'deepseek41', model: 'deepseek-v4.1-flash-gsq-rco-1.25' }));
-  assert.equal(nativeStrataVisionShard(cfg), '/m/mmproj-Q8_0.gguf');
-  assert.deepEqual(withoutNativeStrataVision(cfg, cfg.args), ['--model', '/m/1.25.gguf', '--engram', '/m/engram.gguf', '--dspark-gguf', '/m/dspark.gguf']);
+  assert.ok(isDsv41Instance({ arch: 'deepseek41', model: 'deepseek-v4.1-flash-gsq-rco-iq1_s' }));
+  assert.equal(nativeStrataVisionShard(cfg), `/m/${DSV41_VISION_FILE}`);
+  assert.deepEqual(withoutNativeStrataVision(cfg, cfg.args), [
+    '--model', `/m/${DSV41_BUILD_FILES['GSQ-RCO-IQ1_S']}`,
+    '--engram', '/m/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf',
+    '--dspark-gguf', `/m/${DSV41_DSPARK_FILE}`,
+  ]);
 
-  assert.ok(looksLikeStrataModelId('deepseek-v4.1-flash-gsq-rco-1.25'));
+  assert.ok(looksLikeStrataModelId('deepseek-v4.1-flash-gsq-rco-iq1_s'));
   assert.ok(looksLikeStrataModelId('deepseek41'));
-  assert.ok(sameModelName('gsq-rco-1.25', 'deepseek-v4.1-flash-gsq-rco-1.25'));
+  assert.ok(sameModelName('gsq-rco-iq1_s', 'deepseek-v4.1-flash-gsq-rco-iq1_s'));
 
   const checked = checkRunConfig(JSON.stringify(cfg));
   assert.equal(checked.ok, true, JSON.stringify(checked.issues));
