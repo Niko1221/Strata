@@ -1,0 +1,18 @@
+# Commands from the run, with local directories removed. Use a fresh copy of expert.bin in each phase.
+cmake -S engine -B gpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_TESTS=ON -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120-real
+cmake --build gpu --parallel 3 --target strata
+# Environment for both engine processes
+CUDA_VISIBLE_DEVICES=0 STRATA_ADAPT_FETCH=2 STRATA_RAM_KEEP_GIB=8 STRATA_SPEC_COST=1
+# Effective engine commands logged by Control (A1, B1, B2, A2). The names identify the two builds.
+baseline.exe --serve --pack qwen4-35b-a3b-gsq-rco-iq3_s --native trunk40-GSQ-RCO-IQ3_S.gguf --native-dense-gguf trunk40-GSQ-RCO-IQ3_S.gguf --ple-gguf Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf --expert-profile expert.bin --expert-cache auto --prefill 4096 --kv int8 --max-context 131072 --kv-resident 32768 --ple-io direct --prompt-cache-every 2048 --conversation-cache-mib 6144 --conversation-cache-min-free-mib 8192 --conversation-cache-min-tokens 1024 --spec 6 --vram-reserve-mib 1536 --draft dflash2 --draft-model qwen4-35b-a3b-dflash2.q4_0-selq4.pack --draft-fallback none --mtp-draft-vocab draft_vocab_cyrillic.bin --draft-conf 0.35 --draft-tap block-input
+candidate.exe --serve --pack qwen4-35b-a3b-gsq-rco-iq3_s --native trunk40-GSQ-RCO-IQ3_S.gguf --native-dense-gguf trunk40-GSQ-RCO-IQ3_S.gguf --ple-gguf Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf --expert-profile expert.bin --expert-cache auto --prefill 4096 --kv int8 --max-context 131072 --kv-resident 32768 --ple-io direct --prompt-cache-every 2048 --conversation-cache-mib 6144 --conversation-cache-min-free-mib 8192 --conversation-cache-min-tokens 1024 --spec 6 --vram-reserve-mib 1536 --lookup-edit --draft dflash2 --draft-model qwen4-35b-a3b-dflash2.q4_0-selq4.pack --draft-fallback none --mtp-draft-vocab draft_vocab_cyrillic.bin --draft-conf 0.35 --draft-tap block-input
+# Local driver interface (not distributed) and Control command. See README.md for replay without the driver.
+python bench.py run <idle-instance> 2
+python serve/server.py --engine strata --config <phase.json> --host <loopback> --port <port> --lazy --offline --strict-model
+# SHA-256 at verification
+# 5774fd0ea1b46ec377efcb64eba53105ad5a8c1b00e051f8583f65105048fcfa  baseline.exe
+# bdea97c57a5670df68cd56aa8c5c913d1d24e7dd260645c07d3c88f89bf3fbb9  candidate.exe
+# e8c559c14c2996cea5e0e07b6f5b98e379cf4e2355e752c0ad009cccd304eb71  index.txt
+# 0e0001755c0483faeab341816dbc47e98e0cfc465b4e1d64530f6e43b8b5a628  expert.bin
+# 5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b  qwen4-35b-a3b-dflash2.q4_0-selq4.pack
+# 25d7fd1670a2e0ec885868d1718d410a3baab03bceeacf0a156cf93ffe4e1ef4  draft_vocab_cyrillic.bin
