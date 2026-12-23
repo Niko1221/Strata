@@ -48,9 +48,12 @@
     }
     function put(chat) {                                  // one record per chat: not the whole list for one message
       if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").put(chat);
-      watch(t);
+      try {
+        const t = db.transaction("chats", "readwrite");
+        t.objectStore("chats").put(chat);
+        watch(t);
+        if (t.commit) t.commit();                         // do not wait: the page may be closing
+      } catch (e) { problem("failed"); }                  // the browser refused at once: the question must still be sent
     }
     function remove(id) {
       if (!db) return;

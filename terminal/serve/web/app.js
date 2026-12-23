@@ -1209,7 +1209,7 @@ function updateAssistant(el, m, streaming) {
     if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
   }
   const bubble = el.querySelector(".st-bubble");
-  if (m.error) {
+  if (m.error && !m.text && !(m.tools && m.tools.length)) {
     bubble.innerHTML = `<div class="msg-error"></div>`;
     bubble.firstChild.textContent = m.error;
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
@@ -1219,6 +1219,7 @@ function updateAssistant(el, m, streaming) {
     hydrateToolImages(bubble);
     if (settings.math) StrataMath.hydrate(bubble);
     if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
+    if (m.error) bubble.appendChild(node("div", "msg-error", m.error));   // below what was already written
   }
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
@@ -1482,6 +1483,7 @@ async function send(payload) {
     $("input").value = "";
     autosize();
   }
+  saveChat();                                         // a reload before the answer ends keeps the question
   return generateReply({user});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
@@ -1622,13 +1624,23 @@ async function generateReply(opts = {}) {
   paintLive();
   if (frame) cancelAnimationFrame(frame);
   updateAssistant(el, m, false);
-  saveChat();
+  if (!(finishing && m.error && !m.text)) saveChat();  // a reload breaks the stream first: keep the stored reply, it still offers to finish
   scrollDown();
   settlePending(cut, !m.stopped && !m.error);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 $("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
+// A closed tab in the middle of an answer: what is written so far is kept, as a stopped reply. Put back after
+// the save, because the page may come back from the back/forward cache and go on.
+window.addEventListener("pagehide", () => {
+  if (!busy || (busy.msg.fromThinking && !busy.msg.text)) return;   // nothing new yet: the stored reply still offers to finish
+  const m = busy.msg, {stopped, tools} = m;
+  m.stopped = true;
+  m.tools = tools && tools.map((t) => (t.state === "writing" || t.state === "running" ? {...t, state: "skipped"} : t));
+  saveChat();
+  Object.assign(m, {stopped, tools});
+});
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;

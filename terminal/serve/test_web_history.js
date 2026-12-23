@@ -173,7 +173,7 @@ const cases = {
 
 // ---------------------------------------------------------------- the stub IndexedDB
 function makeIdb(hooks = {}, seed = {}) {
-  const data = Object.assign({}, seed), stores = {}, calls = {upgradeneeded: 0, createObjectStore: 0};
+  const data = Object.assign({}, seed), stores = {}, calls = {upgradeneeded: 0, createObjectStore: 0, commit: 0};
   let current = null;
   const request = () => ({result: null, error: null, transaction: current, onsuccess: null, onerror: null});
   const store = {
@@ -198,7 +198,8 @@ function makeIdb(hooks = {}, seed = {}) {
     },
   };
   const transaction = () => {
-    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store};
+    if (hooks.refuses) throw new Error("the database connection is closing");
+    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store, commit: () => { calls.commit++; }};
     current = t;
     queueMicrotask(() => {
       if (hooks.quota || hooks.abort) { t.error = {name: hooks.quota ? "QuotaExceededError" : hooks.abort}; t.onabort && t.onabort(); }
@@ -237,6 +238,7 @@ Object.assign(cases, {
     const a = mk({}, {c0: chat("c0")});
     await a.store.start();
     a.store.put(chat("c1", {title: "renamed"})); await wait();
+    assert.equal(a.idb.calls.commit, 1, "a write is committed at once, so a closing page does not lose it");
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
     a.store.remove("c0"); await wait();
     assert.ok(!("c0" in a.idb.records));
@@ -272,6 +274,12 @@ Object.assign(cases, {
     const a = mk({abort: "DataError"});
     await a.store.start();
     a.store.put(chat("bad")); await wait();
+    assert.deepEqual(a.problems, ["failed"]);
+  },
+  async store_a_write_refused_at_once_is_reported_not_thrown() {
+    const a = mk({refuses: true});
+    await a.store.start();
+    a.store.put(chat("late"));                            // send() saves before it asks: a throw here would lose the question
     assert.deepEqual(a.problems, ["failed"]);
   },
   async store_a_read_that_aborts_answers_empty() {
@@ -363,6 +371,68 @@ Object.assign(cases, {
     assert.ok(onload.indexOf("attachments.push(entry)") < onload.indexOf("StrataHistory.makeThumb(url, thumbDeps)"), "attached before the preview");
     assert.doesNotMatch(onload, /await/, "nothing waits for the preview");
     assert.match(app, /const shownSrc = im\.url \|\| \(StrataHistory\.validThumb\(im\.thumb\) \? im\.thumb : ""\);/);
+  },
+});
+
+// The page's own send(), generateReply() and updateAssistant(), cut out of app.js, with a stream the test feeds by hand.
+function page() {
+  const src = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
+  const cut = (from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  const bubble = {set innerHTML(v) { this.html = v; this.firstChild = {}; this.added = []; }, appendChild(n) { this.added.push(n); },
+                  classList: {add() {}, remove() {}}};
+  const part = {querySelector: () => null};
+  const el = {querySelector: (s) => (s === ".st-bubble" ? bubble : s === "details.think" ? part : s === "[data-msg-finish]" ? null : {dataset: {}})};
+  const input = {value: ""}, listeners = {}, chunks = [];
+  let feed = null;
+  const ctx = {messages: [], attachments: [], busy: null, panel: null, disk: [], bubble,
+    health: {family: "qwen4", model: "m"}, settings: {temperature: 0, mcp: false}, mcpInfo: {tools: 0}, thinkingForFamily: () => "high",
+    window: {addEventListener: (k, f) => { listeners[k] = f; }}, $: (id) => (id === "input" ? input : id === "chat" ? {lastElementChild: el} : {}),
+    saveChat() { ctx.disk = JSON.parse(JSON.stringify(H.cleanMessages(ctx.messages))); },
+    node: (tag, cls, text) => ({tag, cls, text}), answerHtml: (m) => m.text, hydrateToolImages() {},
+    renderChat() {}, renderAttachments() {}, autosize() {}, clearUndo() {}, setBusy() {}, paintLive() {}, scrollDown() {}, settlePending() {}, toast() {},
+    projectionLoaded: () => false, headers: () => ({}), requestAnimationFrame: () => 1, cancelAnimationFrame() {}, fmt: String, tr: (_k, s) => s,
+    userText: (m) => m.text, StrataHistory: H, AbortController, TextDecoder, performance,
+    fetch: async () => ({ok: true, body: {getReader: () => ({read: () => new Promise((r) => { chunks.length ? r(chunks.shift()) : (feed = r); })})}})};
+  require("node:vm").createContext(ctx);
+  require("node:vm").runInContext(cut("const qwen4CacheReplies =", "function busyHint()") + cut("function updateAssistant(", "function renderChat()") +
+                                  cut("async function send(payload)", "const composerIme"), ctx);
+  const push = (chunk) => { const c = chunk ? {value: new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n`), done: false} : {done: true};
+                            if (feed) { const f = feed; feed = null; f(c); } else chunks.push(c); };
+  return {ctx, input, listeners, push, send(text) { input.value = text; return ctx.send(); }};
+}
+const delta = (content) => ({choices: [{delta: {content}}]});
+Object.assign(cases, {
+  async closing_the_tab_during_an_answer_keeps_the_question_and_what_was_written() {
+    const p = page(), done = p.send("q");
+    assert.deepEqual(p.ctx.disk.map((m) => m.text), ["q"], "the question is kept before any answer");
+    p.push(delta("half an")); await wait();
+    p.listeners.pagehide();
+    assert.deepEqual(p.ctx.disk.map((m) => [m.text, !!m.stopped]), [["q", false], ["half an", true]]);
+    assert.ok(!p.ctx.messages[1].stopped, "a page back from the back/forward cache goes on unmarked");
+    p.push(delta(" answer")); p.push(null); await done;
+    assert.deepEqual([p.ctx.disk[1].text, !!p.ctx.disk[1].stopped], ["half an answer", false]);
+  },
+  async leaving_before_a_finished_thinking_is_answered_saves_nothing_new() {
+    const p = page(), m = {role: "assistant", text: "", reasoning: "worked out", stopped: true};
+    p.ctx.messages.push({role: "user", text: "q", images: [], files: []}, m);
+    p.ctx.saveChat();
+    const stored = JSON.stringify(p.ctx.disk), done = p.ctx.generateReply({into: m});
+    p.listeners.pagehide();                                              // a closed tab
+    assert.equal(JSON.stringify(p.ctx.disk), stored);
+    p.push({error: {message: "network error"}}); await done;              // a reload breaks the stream first
+    assert.equal(JSON.stringify(p.ctx.disk), stored);
+  },
+  async an_error_in_an_answer_keeps_the_text_above_it() {
+    const p = page(), done = p.send("q");
+    p.push(delta("Step one.")); p.push({error: {message: "<b>engine stopped</b>"}}); await done;
+    assert.equal(p.ctx.bubble.html, "Step one.");
+    assert.equal(p.ctx.bubble.added.length, 1);
+    assert.equal(p.ctx.bubble.added[0].cls, "msg-error");
+    assert.equal(p.ctx.bubble.added[0].text, "<b>engine stopped</b>", "handed over as text, never as HTML");
+    const q = page(), failed = q.send("q");
+    q.push({error: {message: "no memory"}}); await failed;
+    assert.equal(q.ctx.bubble.html, '<div class="msg-error"></div>', "nothing written: the error alone, as before");
+    assert.equal(q.ctx.bubble.firstChild.textContent, "no memory");
   },
 });
 
