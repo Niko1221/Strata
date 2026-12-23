@@ -11898,6 +11898,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if cfg:
+        try:
+            from strata_control import control_paths
+            cfg = control_paths.repoint(cfg)
+        except ImportError:
+            pass
     if a.config and qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine here, once, and started from the rewritten config
         qwen4_kind.move_before_start(a.config, cfg)
         config_bytes = Path(a.config).read_bytes()
