@@ -21,6 +21,7 @@
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
+#include "ncx_rh.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
 
@@ -841,6 +842,11 @@ struct Engine {
     int peer_expert_count = 0;
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
+    // cross-process expert helper (ncx_rh.hpp): a helper process (e.g. the HIP ncx on an AMD card) holds the experts this card does not
+    std::string rh_name;
+    double rh_wait_s = 0;   // --rhelper-wait: how long a start waits for a helper that is being started again
+    bool rh_asked = false;  // a helper was asked for; rh_name is empty again when the engine runs without it
+    void setup_experts_rhelper();
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
@@ -874,8 +880,10 @@ struct Engine {
         int32_t r = 0;
         CK(cudaMemcpyAsync(&r, d_amax_id, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
+        result_ok();
         return (int)r;
     }
+    void result_ok() { if (peer) peer->check_result(); }  // after a sync: the forward behind it had all its experts (see PeerExperts::check_result)
     bool prof = false;
     long w_pairs = 0, w_uniq = 0;  // sp-moe: pairs and distinct experts of decode windows (T = 2..8)
     double ht_sync = 0, ht_host = 0;
@@ -2259,7 +2267,11 @@ void Engine::alloc_row_scratch(size_t T) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
-    if (peer_dev >= 0) {
+    if (!rh_name.empty()) {
+        setup_experts_rhelper();
+        if (peer && !peer_pool) return;  // all experts on the two cards; without a helper (fallback) the normal path below runs
+    }
+    if (peer_dev >= 0 && !peer) {
         setup_experts_peer();
         if (!peer_pool) return;
     }
@@ -5289,7 +5301,7 @@ void Engine::forward(const int* ids, int T) {
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
-                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st, d_topk_wts);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
             } else if (tier.full || direct_pin_ok) {
@@ -5756,6 +5768,7 @@ int main(int argc, char** argv) {
         cmd = "";
         for (int i = 1; i < argc; ++i) {
             if (std::string(argv[i]) == "--serve") cmd = "serve";
+            else if (std::string(argv[i]) == "--rhelper-serve") cmd = "rhelper";
             else if (std::string(argv[i]) == "--info" && cmd.empty()) cmd = "info";
         }
         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
@@ -5776,6 +5789,9 @@ int main(int argc, char** argv) {
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
+    std::string rh_name_arg, rh_serve_name;
+    double rh_wait_arg = 0;
+    int rh_max_t = 4096, rh_chunk = 4096;
 #if !defined(STRATA_USE_HIP)
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
@@ -5835,6 +5851,11 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a == "--rhelper") rh_name_arg = nx();
+        else if (a == "--rhelper-wait") rh_wait_arg = std::atof(nx().c_str());
+        else if (a == "--rhelper-serve") rh_serve_name = nx();
+        else if (a == "--rh-max-t") rh_max_t = std::atoi(nx().c_str());
+        else if (a == "--rh-chunk") rh_chunk = std::atoi(nx().c_str());
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
@@ -5856,6 +5877,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (cmd == "rhelper") return ncx::rh_serve_main(model, rh_serve_name, rh_max_t, rh_chunk);
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
         cudaGetDeviceCount(&nd);
@@ -5865,6 +5887,8 @@ int main(int argc, char** argv) {
         ncx::ArchInfo ai0;
         tmax = 512;
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
+        // with an expert helper the prompt chunk cannot be borrowed from the pool (pp_begin), and the helper's grouped kernels need rows: 4096 where the card has the room
+        if (!rh_name_arg.empty() && !std::getenv("NCX_TMAX") && tmax < 4096 && ctx <= 131072 && (vram_cap > 0 ? vram_cap : (double)ai0.vram_bytes / 1073741824.0) >= 22.0) tmax = 4096;
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
@@ -5913,6 +5937,8 @@ int main(int argc, char** argv) {
 #endif
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
+    if (e.peer_dev < 0) e.rh_name = rh_name_arg;
+    e.rh_wait_s = rh_wait_arg;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
     if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {
@@ -6446,7 +6472,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[bench] prefill %d tokens: %.2fs = %.1f tok/s\n", sz, dt, sz / dt);
             if (e.prof) { e.pflush(); std::fprintf(stderr, "[prof] prefill %d tokens (per token):\n", sz); e.pprint(sz); e.pacc.clear(); }  // sp-pp-trunk: NCX_PROF=1 also reports the prefill phases
             if (deep_decode && sz == sizes.back()) {  // NCX_BENCH_DEEP=1: keep the cache of the last prefill and decode from its end
-                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost)); e.result_ok();
             }
         }
         // decode: continue greedily from the first prompt (or, with NCX_BENCH_DEEP=1, from the end of the last prefill = decode at depth)
@@ -6456,7 +6482,7 @@ int main(int argc, char** argv) {
             for (auto& v : j.arr[0].get("ids")->arr) ids.push_back((int)v.i64());
             e.prefill_prompt(ids.data(), (int)ids.size(), e.Tmax, true);
             e.pp_end();
-            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost)); e.result_ok();
         }
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
         e.tier.hits = e.tier.misses = e.tier.fetch_bytes = e.tier.ssd_reads = 0;
@@ -6509,7 +6535,7 @@ int main(int argc, char** argv) {
             e.reset();
             double t0 = now_s();
             e.prefill_prompt(ids.data(), (int)ids.size(), tmax, true);
-            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost)); e.result_ok();
     double t1 = now_s();
             int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
             std::vector<int> outv;
@@ -6535,7 +6561,7 @@ int main(int argc, char** argv) {
         std::vector<float> row(VOCAB);
         int last = 0;
         e.prefill_prompt(ids.data(), (int)ids.size(), tmax, true);
-        CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost)); e.result_ok();
         last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
     double t1 = now_s();
         std::printf("prefill %zu tokens: %.3fs (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() / (t1 - t0));
@@ -6591,7 +6617,7 @@ int main(int argc, char** argv) {
                 for (int r0 = 0; r0 < T; r0 += e.logit_rows) {
                     const int m = std::min(e.logit_rows, T - r0);
                     e.logits(r0, m);
-                    CK(cudaMemcpy(host.data(), e.d_logits, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(host.data(), e.d_logits, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost)); e.result_ok();
                     std::vector<std::thread> th;
                     const int nth = 16;
                     for (int t = 0; t < nth; ++t)

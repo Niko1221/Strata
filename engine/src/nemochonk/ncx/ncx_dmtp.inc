@@ -578,6 +578,7 @@ void Engine::argmax_rows(int n, int* out) {
     int32_t r[8] = {};
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
+    result_ok();
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
 }
 

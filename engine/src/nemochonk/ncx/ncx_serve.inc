@@ -380,6 +380,7 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
                                   top_k, d_hist, d_cut);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
+        e.result_ok();
         const int cnt = (int)*h_cnt;
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
@@ -388,6 +389,7 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    e.result_ok();
     return ncx_sample(row, temp, top_p, min_p, top_k, rng);
 }
 
@@ -442,6 +444,7 @@ struct NcxBatchSampler {
         CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
+        e.result_ok();
         prepared_rows = n_rows;
     }
 
@@ -504,10 +507,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
-                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
+                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
+                !e.rh_asked ? "" : e.rh_name.empty() ? " expert_helper=alone" : " expert_helper=attached");
     std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -1084,6 +1088,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         add_ckpt();  // end of prompt
         if (max_new == 0) {
+            CK(cudaStreamSynchronize(e.st));
+            e.result_ok();
             if (e.pp_on) e.pp_end();
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));

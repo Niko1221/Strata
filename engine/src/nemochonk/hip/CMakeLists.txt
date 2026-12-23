@@ -102,7 +102,7 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_rh.cu)
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)

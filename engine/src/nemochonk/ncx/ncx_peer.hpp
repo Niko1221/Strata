@@ -26,6 +26,8 @@
 
 namespace ncx {
 
+class RhLead;
+
 struct PeerPlan {
     std::vector<uint8_t> owner;  // [n_moe * n_experts] -> 0 primary, 1 peer
     uint64_t bytes[2] = {0, 0};
@@ -52,6 +54,14 @@ public:
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
     bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
+    // ---- cross-process helper (ncx_rh.hpp): the peer card belongs to another process (any vendor), reached through /dev/shm ----
+    // init_remote opens the helper's block; load_remote uploads this card's shard (pool == false) and starts the helper session.
+    bool init_remote(const Pack& pack, int tmax, const std::string& name, std::string& err);
+    uint64_t remote_free_bytes() const;
+    bool load_remote(const Pack& pack, const PeerPlan& plan, bool pool, float clamp, ExpDesc*& d_tab0_out, std::string& err);
+    bool remote() const { return rh_ != nullptr; }
+    const char* remote_dev() const;
+    double remote_load_s() const;
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
@@ -60,7 +70,8 @@ public:
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                  const float* d_wts0 = nullptr);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -72,12 +83,15 @@ public:
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
-    bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
+    bool use_direct(int T) const { return (direct_ || rh_ != nullptr) && T <= kDirectMaxT; }
     void begin_token(int T, float clamp);
+    // the GPU has finished a forward and its logits are about to be used: does not return when the helper process failed to deliver its part (--rhelper)
+    void check_result();
     static constexpr int kDirectMaxT = 8;
 
 private:
-    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
+    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err, int last_rank = 1);
+    RhLead* rh_ = nullptr;
     bool direct_ = true, timing_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
