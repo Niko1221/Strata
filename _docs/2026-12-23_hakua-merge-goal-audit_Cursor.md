@@ -1,6 +1,6 @@
 # Hakua merge goal audit (2026-12-23)
 
-Snapshot after `d97879423` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
+Snapshot after `a40f3c3a5` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
 
 | Requirement | Evidence | Status |
 |-------------|----------|--------|
@@ -9,7 +9,7 @@ Snapshot after `d97879423` on `zapabob/Strata` `main`. Evidence-based; not a com
 | CPU TTS speechcpp + irodori OGG read-aloud | `app/host/server/speech.mjs`, `irodori-pdd.mjs`, `read-aloud.test.mjs` | **Wired in tree** (stage harness separate) |
 | GUI advanced panel official + Hakua extras | `app/host/server/catalog.mjs` Advanced group (`adv.*`) | **Present** (full UX parity vs upstream not re-diffed this session) |
 | Qwen4/DSV41 splitters + ngram | `tools/hakua/dsv41_split_gguf.py`, `tools/ds4_to_qwen4_engram/`, `pack_gguf` `--engram-extra` @ `be185ec9e` | **Pack + splitter in tree; judge bridge separate** |
-| README rewrite | `d97879423` adds v0.13.6b, release links, DSV41 pack + memory + Advanced notes | **Partial; not a full end-to-end rewrite** |
+| README rewrite | `a40f3c3a5` EN/JA fork table + DSV41 quick start + HTML fix; locale installer names `0.13.6a` | **Partial; full narrative pass still open** |
 | Build + overwrite install | Stage `C:\Strata\Apps\Strata-app-0.13.1-stage97`; Control synced @ `be185ec` | **Control synced; Host still 0.13.6a build on stage** |
 | commit+push main | `origin/main` @ `d97879423` | **Done** |
 | tag + GitHub release for latest fixes | Tag `v0.13.6b`; published release https://github.com/zapabob/Strata/releases/tag/v0.13.6b | **Done for Control-focused 0.13.6b** |

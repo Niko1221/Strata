@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata
 
-> Wersja testowa `Strata-0.13.6-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
+> Wersja testowa `Strata-0.13.6a-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
 
 > **Hakua 0.13.0 jest opublikowana jako niepodpisane ręczne wydanie dla Windows x64, podobnie jak pakiet all-in-one All-Engines 0.13.0a.**
 
