@@ -157,7 +157,7 @@ struct VmmBuffer {
             return false;
         }
         reserved_bytes = ((max_bytes + gran - 1) / gran) * gran;
-        if (api.reserve(&base, reserved_bytes, gran, 0, 0) != CUDA_SUCCESS) {
+        if (api.reserve(&base, reserved_bytes, 0, 0, 0) != CUDA_SUCCESS) {
             base = 0;
             reserved_bytes = 0;
             return false;
@@ -166,52 +166,72 @@ struct VmmBuffer {
     }
 
     bool ensure_mapped(size_t needed_bytes) {
-        if (!base) return false;
+        if (!base || gran == 0) return false;
         const auto& api = VmmApi::get();
         if (!api.ok) return false;
         const size_t target = ((needed_bytes + gran - 1) / gran) * gran;
         if (target > reserved_bytes) return false;
         if (target <= mapped_bytes) return true;
-        const size_t add = target - mapped_bytes;
-        handles.reserve(handles.size() + 1);
+        if (cudaSetDevice(dev) != cudaSuccess) return false;
+
+        // Allocate and map physical backing in `gran`-sized (2 MiB) chunks so Windows WDDM
+        // VidMm does not stall or fragment trying to satisfy a single multi-tens-of-MiB block.
+        const size_t old_chunks = mapped_bytes / gran;
+        const size_t new_chunks = target / gran;
+        handles.reserve(new_chunks);
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = dev;
-        CUmemGenericAllocationHandle h{};
-        if (api.create(&h, add, &prop, 0) != CUDA_SUCCESS) return false;
-        if (api.map(base + mapped_bytes, add, 0, h, 0) != CUDA_SUCCESS) {
-            api.release(h);
-            return false;
+
+        auto rollback = [&](size_t mapped_end) {
+            for (size_t c = mapped_end; c > old_chunks; --c) {
+                const size_t idx = c - 1;
+                (void)api.unmap(base + idx * gran, gran);
+                (void)api.release(handles[idx]);
+                handles.pop_back();
+            }
+        };
+
+        for (size_t c = old_chunks; c < new_chunks; ++c) {
+            CUmemGenericAllocationHandle h{};
+            if (api.create(&h, gran, &prop, 0) != CUDA_SUCCESS) {
+                rollback(c);
+                return false;
+            }
+            if (api.map(base + c * gran, gran, 0, h, 0) != CUDA_SUCCESS) {
+                (void)api.release(h);
+                rollback(c);
+                return false;
+            }
+            handles.push_back(h);
         }
+
         CUmemAccessDesc desc{};
         desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         desc.location.id = dev;
         desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (api.access(base + mapped_bytes, add, &desc, 1) != CUDA_SUCCESS) {
-            api.unmap(base + mapped_bytes, add);
-            api.release(h);
+        if (api.access(base + mapped_bytes, target - mapped_bytes, &desc, 1) != CUDA_SUCCESS) {
+            rollback(new_chunks);
             return false;
         }
-        handles.push_back(h);
         mapped_bytes = target;
         return true;
     }
 
     void release() {
         if (!base) return;
+        (void)cudaSetDevice(dev);
         const auto& api = VmmApi::get();
         if (api.ok) {
-            if (mapped_bytes > 0) {
-                const CUresult r = api.unmap(base, mapped_bytes);
-                if (r != CUDA_SUCCESS) {
-                    std::fprintf(stderr, "[glimmer] cuMemUnmap failed: %d\n", static_cast<int>(r));
+            for (size_t i = 0; i < handles.size(); ++i) {
+                const CUresult ru = api.unmap(base + i * gran, gran);
+                if (ru != CUDA_SUCCESS) {
+                    std::fprintf(stderr, "[glimmer] cuMemUnmap failed: %d\n", static_cast<int>(ru));
                 }
-            }
-            for (auto h : handles) {
-                const CUresult r = api.release(h);
-                if (r != CUDA_SUCCESS) {
-                    std::fprintf(stderr, "[glimmer] cuMemRelease failed: %d\n", static_cast<int>(r));
+                const CUresult rr = api.release(handles[i]);
+                if (rr != CUDA_SUCCESS) {
+                    std::fprintf(stderr, "[glimmer] cuMemRelease failed: %d\n", static_cast<int>(rr));
                 }
             }
             const CUresult rf = api.free_va(base, reserved_bytes);
@@ -2662,8 +2682,29 @@ struct GlimmerEngine::Impl {
                         w.cache_v8[l] = w.alloc<int8_t>(total_bytes);
                     }
                 }
-                if (elastic) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
+                if (elastic) {
+                    bool dev_has_vmm = false;
+                    size_t min_mapped = SIZE_MAX;
+                    for (int l = 0; l < cfg.n_layers; ++l) {
+                        if (model.layers[l].device != d || cfg.sw_pattern[l] != 0) continue;
+                        if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue;
+                        dev_has_vmm = true;
+                        min_mapped = std::min(min_mapped, std::min(w.vmm_k[l].mapped_bytes, w.vmm_v[l].mapped_bytes));
+                    }
+                    if (dev_has_vmm) {
+                        // Commit initial VMM page-table and access updates before any stream capture or launch.
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                        const int dev_cap_tok = (global_row_bytes > 0)
+                                                    ? std::min(max_ctx, static_cast<int>(min_mapped / global_row_bytes))
+                                                    : max_ctx;
+                        kv_mapped_tokens = (kv_mapped_tokens == 0) ? dev_cap_tok : std::min(kv_mapped_tokens, dev_cap_tok);
+                    }
+                }
             }
+        }
+        if (elastic && !paged_batch_active && kv_mapped_tokens == 0) {
+            kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
         }
 
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.
@@ -6044,7 +6085,7 @@ struct GlimmerEngine::Impl {
             const bool is_raw_mode =
                 (T == 1 && logit_mode == LogitMode::LastRaw) ||
                 (T > 1  && logit_mode == LogitMode::AllRaw);
-            const bool warm_lt = (T >= 16);
+            const bool warm_lt = (T >= 16) || elastic;
             if (is_greedy_mode) {
                 cudaGraphExec_t& g_exec = capture_taps ? graph_greedy_taps[gidx] : graph_greedy_no_taps[gidx];
                 uint8_t& g_state = capture_taps ? graph_greedy_taps_state[gidx] : graph_greedy_no_taps_state[gidx];
@@ -6069,19 +6110,38 @@ struct GlimmerEngine::Impl {
         const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
         const int target_tokens = std::min(max_ctx, needed_tokens);
         const size_t need_bytes = static_cast<size_t>(target_tokens) * rb;
+
+        size_t grow_dev[2] = {0, 0};
+        size_t min_mapped = SIZE_MAX;
+        bool has_vmm = false;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] != 0) continue;
+            const int d = model.layers[l].device;
+            auto& w = ws[d];
+            if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue;
+            has_vmm = true;
+            const size_t cur_k = w.vmm_k[l].mapped_bytes;
+            const size_t cur_v = w.vmm_v[l].mapped_bytes;
+            min_mapped = std::min(min_mapped, std::min(cur_k, cur_v));
+            if (need_bytes > cur_k) grow_dev[d] += (need_bytes - cur_k);
+            if (need_bytes > cur_v) grow_dev[d] += (need_bytes - cur_v);
+        }
+        if (!has_vmm) {
+            kv_mapped_tokens = max_ctx;
+            return;
+        }
+        if (grow_dev[0] == 0 && grow_dev[1] == 0) {
+            kv_mapped_tokens = (rb > 0) ? std::min(max_ctx, static_cast<int>(min_mapped / rb)) : max_ctx;
+            return;
+        }
+
+        // Quiesce all streams and destroy cached CUDA graphs before mutating VMM page tables:
+        // Windows WDDM binds VidMm residency lists into uploaded cudaGraphExec_t objects, so
+        // growing cuMemMap ranges underneath live graphs or in-flight kernels can deadlock.
+        invalidate_target_cuda_graphs();
+
         // Dynamically evict lowest-priority repacked IQ* shadow tiles if elastic KV growth needs VRAM headroom.
         if (!repacked_entries.empty()) {
-            size_t grow_dev[2] = {0, 0};
-            for (int l = 0; l < cfg.n_layers; ++l) {
-                if (cfg.sw_pattern[l] != 0) continue;
-                const int d = model.layers[l].device;
-                auto& w = ws[d];
-                if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue;
-                const size_t cur_k = w.vmm_k[l].mapped_bytes;
-                const size_t cur_v = w.vmm_v[l].mapped_bytes;
-                if (need_bytes > cur_k) grow_dev[d] += (need_bytes - cur_k);
-                if (need_bytes > cur_v) grow_dev[d] += (need_bytes - cur_v);
-            }
             for (int d = 0; d < model.num_gpus; ++d) {
                 if (grow_dev[d] == 0) continue;
                 cudaSetDevice(d);
@@ -6098,6 +6158,9 @@ struct GlimmerEngine::Impl {
             }
             cudaSetDevice(0);
         }
+
+        bool grew_dev[2] = {false, false};
+        size_t new_min_mapped = SIZE_MAX;
         for (int l = 0; l < cfg.n_layers; ++l) {
             if (cfg.sw_pattern[l] != 0) continue;
             const int d = model.layers[l].device;
@@ -6110,14 +6173,27 @@ struct GlimmerEngine::Impl {
                 evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, need_bytes * 4u));
                 ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
             }
+            const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+            if (now > prev) {
+                w.alloc_bytes += (now - prev);
+                rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes;
+                grew_dev[d] = true;
+            }
             if (!ok) {
+                cudaSetDevice(0);
                 throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
             }
-            const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
-            w.alloc_bytes += (now - prev);
-            rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes;
+            new_min_mapped = std::min(new_min_mapped, std::min(w.vmm_k[l].mapped_bytes, w.vmm_v[l].mapped_bytes));
         }
-        kv_mapped_tokens = target_tokens;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (!grew_dev[d]) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        kv_mapped_tokens = (rb > 0 && new_min_mapped != SIZE_MAX)
+                               ? std::min(max_ctx, static_cast<int>(new_min_mapped / rb))
+                               : target_tokens;
     }
 
     // ---- Penalties & Verification Helpers ----
