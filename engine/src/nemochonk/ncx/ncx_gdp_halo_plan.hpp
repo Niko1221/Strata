@@ -7,7 +7,7 @@
 namespace ncx::gdppp {
 
 static constexpr int kGdpConvBt = 256;
-static constexpr int kGdpQkvC = 11264;  // 3072 + 3072 + 5120
+static constexpr int kGdpQkvC = 16896;  // 3072 + 9216 + 4608 (must match ncx::gdppp::QKV_C)
 static constexpr size_t kGdpHaloMinTiles = 16;
 
 inline int gdp_halo_tiles(int T) {

@@ -20,6 +20,8 @@ constexpr int D_OFF = 18432;
 constexpr int B_OFF = 18456;
 constexpr int QKV_C = 16896;         // 3072 + 9216 + 4608
 constexpr int CONV_BT = 256;
+static_assert(QKV_C == kGdpQkvC, "kGdpQkvC in ncx_gdp_halo_plan.hpp must match QKV_C");
+static_assert(CONV_BT == kGdpConvBt, "kGdpConvBt in ncx_gdp_halo_plan.hpp must match CONV_BT");
 
 __device__ __forceinline__ float bf2f_u(const __nv_bfloat16& x) { return __bfloat162float(x); }
 __device__ __forceinline__ __nv_bfloat16 f2bf_u(float x) { return __float2bfloat16_rn(x); }

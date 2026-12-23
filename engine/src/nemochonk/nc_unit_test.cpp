@@ -2992,11 +2992,11 @@ static bool test_gdp_halo_plan_11047() {
     ok &= ncx::gdppp::gdp_halo_use_small(256);
     ok &= !ncx::gdppp::gdp_halo_use_small(257);
     ok &= !ncx::gdppp::gdp_halo_use_small(4096);
-    ok &= (ncx::gdppp::gdp_halo_small_elems() == (size_t)3 * 11264u);
+    ok &= (ncx::gdppp::gdp_halo_small_elems() == (size_t)3 * 16896u);
     // Multi-tile halo floor is 16 tiles (4096 tokens) and grows cleanly past 4096.
-    ok &= (ncx::gdppp::gdp_halo_target_cap(8) == (size_t)16 * 3 * 11264u);
-    ok &= (ncx::gdppp::gdp_halo_target_cap(4096) == (size_t)16 * 3 * 11264u);
-    ok &= (ncx::gdppp::gdp_halo_target_cap(4097) == (size_t)17 * 3 * 11264u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(8) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4096) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4097) == (size_t)17 * 3 * 16896u);
     std::printf("[%s] GDP halo capture-safe sizing & small-tile isolation (#11047): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
     return ok;
