@@ -1321,61 +1321,15 @@ function codeBlock(lang, code, complete) {
   const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
   return `<div class="st-code">${head}<pre tabindex="0"><code>${esc(code)}</code></pre>${prev}</div>`;
 }
-// Swap each code block for one line, "\0n\0", before the lists are read, so that they cannot cut its code. Models also put the
-// fence after a list marker ("- ```", "1. Install: ```", "1. Install ```bash") and the code left of its fence.
-function takeCode(lines, boxes) {
-  const column = line => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
-  const out = [], items = [], texts = [];  // items: the indentation of the list items around a line; texts: the column their text starts in
-  const marker = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
-  const open = /^([ \t]*)(?:((?:[-*+]|\d{1,9}[.)])[ \t]+)(?![ \t])((?:[^`]|`[^`]+`)*(?:[:：][*_]*[ \t]*|[ \t](?=`{3,}\w))|))?(`{3,}(?!.*`)|~{3,})(.*)$/;
-  for (let i = 0; i < lines.length; i++) {
-    const offset = lines[i].search(/\S/), m = lines[i].match(open);
-    while (offset >= 0 && offset <= items.at(-1)) items.pop();
-    if (marker.test(lines[i])) {
-      texts[items.length] = column(lines[i].replace(/[-*+]|\d{1,9}[.)]/, mark => " ".repeat(mark.length)));
-      items.push(offset);
-    }
-    if (!m) { out.push(lines[i]); continue; }
-    const [, space, mark = "", text, fence, lang] = m, width = (space + mark).length, item = items.at(-1) ?? -1;
-    // How far to the right the closing fence may be: 3 more than the item's text. A fence further right belongs to the code.
-    const right = 3 + (mark ? column(lines[i]) + mark.length : Math.min(column(lines[i]), texts[items.length - 1] ?? Infinity));
-    let end = i + 1, least = Infinity, inner = false, closed = false, left;  // left: the code starts left of its list item
-    for (; end < lines.length; end++) {
-      const at = lines[end].search(/\S/), f = lines[end].match(open);
-      if (at < 0) continue;
-      const opens = f && (f[2] || f[5].trim());
-      // Only the same marker, at least as wide as the opener, can finish a code block.
-      if (f && f[4][0] === fence[0] && f[4].length >= fence.length && column(lines[end]) <= (mark ? Math.max(right, least) : right)) {
-        closed = !opens && !(inner && at > width);
-        if (closed) break;
-        inner = !!opens && (at > width || !!f[2]);  // a block inside this one, as in a README: its closing fence is not ours
-      }
-      left ??= at <= item;
-      if (left ? opens && at <= width : at <= item && (marker.test(lines[end]) || !lines[end - 1].trim())) break;  // never closed
-      least = Math.min(least, at);
-    }
-    // Text, not a block: a fence with nothing after it, one with only text left of it, a bare one far to the right.
-    const bare = !mark && !lang.trim(), empty = left == null && !closed;
-    if (left ? bare || !closed : empty ? item >= 0 || i + 1 === lines.length : bare && item < 0 && width > 3) { out.push(lines[i]); continue; }
-    if (!closed && item >= 0) while (!lines[end - 1].trim()) end--;
-    if (mark) out.push(space + mark + text);
-    out.push(" ".repeat(width) + "\0" + boxes.length + "\0");
-    const cut = Math.min(width, least);  // never more than the least indented line has: the nesting stays
-    boxes.push(codeBlock(lang.trim(), lines.slice(i + 1, end).map(line => line.slice(cut)).join("\n"), closed));
-    i = closed ? end : end - 1;
-  }
-  return out;
-}
-function blocks(text, depth = 0, boxes = []) {
-  const out = [], lines = takeCode(text.split("\n"), boxes);
-  const box = line => boxes[line.match(/^ *\0(\d+)\0$/)?.[1]];
-  let para = [];
+function blocks(text, depth = 0) {
+  const out = [], lines = text.split("\n");
+  let para = [], ones = 0;  // ones: the number shown for the last list item, when every item so far says "1." with a blank line between
   function flush() {
     if (para.length) out.push("<p>" + para.join("<br>") + "</p>");
     para = [];
   }
   // Limit nesting work even on an unfinished or unusually deeply indented reply.
-  const nested = body => depth < 8 ? blocks(body.join("\n"), depth + 1, boxes) : body.map(line => box(line) || inline(line)).join("<br>");
+  const nested = body => depth < 8 ? blocks(body.join("\n"), depth + 1) : body.map(line => inline(line)).join("<br>");
   const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*$/;
   const item = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.*)$/;
   const quote = /^ {0,3}> ?/;
@@ -1383,7 +1337,22 @@ function blocks(text, depth = 0, boxes = []) {
     const line = lines[i];
     let m;
     if (!line.trim()) { flush(); continue; }
-    if (box(line)) { flush(); out.push(box(line)); continue; }
+    const previous = ones;
+    ones = 0;
+
+    // Only the same marker, at least as wide as the opener, can finish a code block.
+    if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length &&
+        (m[2][0] === "~" || !m[3].includes("`"))) {
+      flush();
+      const code = [], marker = m[2], indent = m[1].length;
+      while (++i < lines.length) {
+        const part = lines[i], close = part.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (close && close[1][0] === marker[0] && close[1].length >= marker.length) break;
+        code.push(indent ? part.slice(Math.min(indent, part.match(/^ */)[0].length)) : part);
+      }
+      out.push(codeBlock(m[3].trim(), code.join("\n"), i < lines.length));
+      continue;
+    }
     if ((m = line.match(/^ {0,3}(#{1,6})[ \t]+(.*)$/))) {
       flush();
       const tag = m[1].length <= 2 ? "h3" : "h4";
@@ -1418,12 +1387,10 @@ function blocks(text, depth = 0, boxes = []) {
     }
     if ((m = line.match(item))) {
       flush();
-      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const indent = m[1].length, one = Number(m[2]) === 1, start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
       const tag = start == null ? "ul" : "ol";
       out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
-      for (let n = start; ; n++) {
-        const one = m[2] === "1";
-        out.push("<li>", inline(m[3]));
+      for (let first = true; ; first = false) {
         // A blank line inside an indented snippet belongs to the item when its next line does.
         const body = [], padding = m[0].length - m[3].length;
         for (let next = i + 1; next < lines.length; next++) {
@@ -1433,14 +1400,17 @@ function blocks(text, depth = 0, boxes = []) {
           while (i + 1 < next) { body.push(""); i++; }
           body.push(lines[++i].slice(Math.min(offset, padding)));
         }
+        // "1. Install: ```bash": a code block that starts on the item's own line and is closed inside the item.
+        const fence = m[3].match(/^(|.*[:：][*_]*[ \t]*)(```[^`\s]*)[ \t]*$/), close = fence && body.find(part => /^ {0,3}```/.test(part));
+        const boxed = close && close.trim() === "```";
+        if (boxed) body.unshift(" ".repeat(close.indexOf("`")) + fence[2]);
+        out.push("<li>", inline(boxed ? fence[1] : m[3]));
         if (body.length) out.push(nested(body));
         out.push("</li>");
-        let next = i + 1;
-        while (one && next < lines.length && !lines[next].trim()) next++;
-        m = next < lines.length && lines[next].match(item);
-        if (!m || rule.test(lines[next]) || m[1].length !== indent || (m[2] == null) !== (start == null) || (next > i + 1 && m[2] !== "1")) break;
-        if (next > i + 1) out.push('</ol><ol start="' + (n + 1) + '">');  // "1." / blank / "1." counts on, as in Markdown
-        i = next;
+        ones = one && first ? start : 0;
+        m = i + 1 < lines.length && lines[i + 1].match(item);
+        if (!m || rule.test(lines[i + 1]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
+        i++;
       }
       out.push("</" + tag + ">");
       continue;
@@ -1451,7 +1421,7 @@ function blocks(text, depth = 0, boxes = []) {
   return out.join("");
 }
 function markdown(text) {
-  return blocks(text.replace(/\r\n?/g, "\n").replace(/\0/g, "\uFFFD"));
+  return blocks(text.replace(/\r\n?/g, "\n"));
 }
 
 // ------------------------------------------------------------------ Chat
