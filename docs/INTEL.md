@@ -496,7 +496,7 @@ on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
 Flash-Next groups the 12 query heads per KV head into groups of eight and four for the default two-level ESIMD prompt attention on BMG-only AOT builds. It reuses the same selected cells and keeps the order of the 128-cell updates. Other precision settings and the ESIMD debug path keep the generic kernel.
 
-For native 2,560 by 640 experts, the BMG decode kernels share input loads across gate and up for IQ2_XXS, IQ2_S and IQ1_M. The corresponding Q2_0 down projection processes two output channels together. For IQ4_XS projections with 2,560 inputs, each token’s partial sums are contiguous in local memory. These kernels use the existing weight layout. See the switch table below for optional HC fusion.
+For native 2,560 by 640 experts, the BMG decode kernels share input loads across gate and up for IQ2_XXS, IQ2_S and IQ1_M. The corresponding Q2_0 down projection processes two output channels together. For IQ4_XS projections with 2,560 inputs, each token’s partial sums are contiguous in local memory. These kernels use the existing weight layout. BMG-only AOT builds fuse supported HC operations by default. Set `STRATA_HC_UPMIX=0` to disable fusion.
 
 ## Qwen4-35B-A3B GGUF on Battlemage
 
