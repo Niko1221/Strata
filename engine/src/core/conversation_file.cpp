@@ -1115,18 +1115,8 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         return false;
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+    if (!session_space_ok(path, total, opt, error, &st.error)) return false;
     st.error = SessionError::io;
-    if (opt.min_free_bytes) {
-        uint64_t avail = 0;
-        if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
-        if (avail < total || avail - total < opt.min_free_bytes) {
-            st.error = SessionError::storage;
-            error = "session file: not enough disk space (" + std::to_string(total >> 20) + " MiB plus a reserve of " +
-                    std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) +
-                    " MiB free)";
-            return false;
-        }
-    }
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1192,6 +1182,25 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     return ok;
 }
 } // namespace
+
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& opt, std::string& error,
+                      SessionError* kind, uint64_t* available) {
+    if (!opt.min_free_bytes) return true;
+    uint64_t avail = 0;
+    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {
+        if (kind) *kind = SessionError::io;
+        error = "session file: cannot read the free disk space for " + path;
+        return false;
+    }
+    if (available) *available = avail;
+    if (avail < need || avail - need < opt.min_free_bytes) {
+        if (kind) *kind = SessionError::storage;
+        error = "session file: not enough disk space (" + std::to_string(need >> 20) + " MiB plus a reserve of " +
+                std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB free)";
+        return false;
+    }
+    return true;
+}
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);

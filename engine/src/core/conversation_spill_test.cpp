@@ -598,6 +598,62 @@ int main() {
         }
         sp.close();
     }
+    {   // --session-min-free-mib on every write.  Simulated disk: free space is what the tier's files leave of `disk`.
+        constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4096 * MiB;
+        const fs::path froot = fs::temp_directory_path() / ("strata-spill-floor-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{61, 62};
+        auto img = [](int32_t tag) {
+            SavedConversation s;
+            s.live.ids = {tag, tag + 1};
+            s.live.gdn.assign(1 << 20, (uint8_t) tag);
+            s.cvec = true;
+            return s;
+        };
+        std::string e;
+        ConversationSpill sp;
+        check(sp.open(froot, 5 * MiB, e, nullptr, &id) && sp.persistent(), "floor: a persistent tier for three entries");
+        const fs::path dir = sp.dir();   // (read once: put() asks for the free space under its lock)
+        auto on_disk = [&] {
+            uint64_t b = 0; std::error_code e2;
+            for (const auto& f : fs::directory_iterator(dir, e2)) if (f.is_regular_file(e2)) b += f.file_size(e2);
+            return b;
+        };
+        uint64_t disk = floor + 100 * MiB;
+        SessionWriteOptions wo;
+        wo.min_free_bytes = floor;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = disk - on_disk(); return true; };
+        SessionError kind = SessionError::io;
+        check(session_space_ok("x", 100 * MiB, wo, e) && !session_space_ok("x", 100 * MiB + 1, wo, e, &kind) && kind == SessionError::storage,
+              "floor: exactly the minimum left passes, a byte less does not");
+        for (int32_t k = 1; k <= 3; ++k) check(sp.put(img(10 * k), id, e, nullptr, wo, &kind) && kind == SessionError::none, "floor: room: written");
+        disk = floor + on_disk() - 2 * MiB;   // the disk is under the minimum: not even all three entries' room is enough
+        const uint64_t before = on_disk();
+        check(!sp.put(img(40), id, e, nullptr, wo, &kind) && kind == SessionError::storage, "floor: a write that would pass the minimum is refused");
+        check(e == "not enough disk space (2 MiB with the writes in flight plus a reserve of 4096 MiB needed, 4094 MiB free and " + std::to_string(sp.bytes() >> 20) +
+              " MiB in entries that could go)", "floor: the refusal names the write's size, not what is missing");
+        check(sp.size() == 3 && on_disk() == before && sp.budget().reserved == 0, "floor: the refused write evicted nothing and left no file");
+        disk = floor + on_disk() + 3 * MiB / 2;   // now it is: what the cap evicts counts as free
+        check(sp.put(img(40), id, e, nullptr, wo, &kind) && sp.size() == 3 && disk - on_disk() >= floor, "floor: a full tier still takes a write it makes room for");
+        check(sp.best(std::vector<int32_t>{10, 11, 0}, {}, true).tokens == 0, "floor: ...by its least recently used entry");
+        while (sp.size() > 0) sp.drop(0);
+        disk = floor + 5 * MiB / 2;   // room for one write, not for two at once
+        SessionWriteOptions outer = wo;
+        bool tried = false, second = true;
+        outer.progress = [&](uint64_t, uint64_t) {   // (another write while this one is in flight)
+            if (tried) return;
+            tried = true;
+            std::string e2;
+            second = sp.put(img(60), id, e2, nullptr, wo);
+        };
+        check(sp.put(img(50), id, e, nullptr, outer) && tried && !second, "floor: a write in flight counts");
+        disk = 0;
+        wo.free_space = [](const std::string&, uint64_t&) { return false; };
+        check(!sp.put(img(70), id, e, nullptr, wo, &kind) && kind == SessionError::io, "floor: free space unknown: refused");
+        wo.min_free_bytes = 0;
+        check(sp.put(img(70), id, e, nullptr, wo, &kind), "floor: 0 is no check");
+        sp.close();
+        fs::remove_all(froot, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

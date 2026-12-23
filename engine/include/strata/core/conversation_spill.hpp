@@ -388,28 +388,58 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    /// `options.min_free_bytes` (--session-min-free-mib): refused when the disk would have less free after this write and the
+    /// ones in flight.  What the cap evicts for it counts as free, and is
+    /// evicted only after this check passed (the file write checks once more: the disk can fill up in between).
+    /// `*kind`: storage (no disk space) or another file error, which a later try may pass; none when the tier refused it.
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
+             const SessionWriteOptions& options = {}, SessionError* kind = nullptr) {
+        if (kind) *kind = SessionError::none;
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
+        uint64_t beside = index_bytes(image);   // disk this write needs beside its file: its index, the writes in flight
         uint64_t serial = 0;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-            while (!budget_.reserve(need)) {
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                if (victim == SIZE_MAX) victim = lru_locked();
+            std::vector<char> go(entries_.size(), 0);   // chosen first, deleted only once the disk has the room
+            uint64_t freed = 0;
+            while (budget_.used - freed + budget_.reserved > budget_.cap - need) {
+                const size_t victim = victim_locked(image, go);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
-                drop_locked(victim);
+                go[victim] = 1;
+                freed += entries_[victim].bytes;
             }
+            beside += budget_.reserved;
+            const uint64_t want = need + beside;
+            SessionError why = SessionError::none;
+            uint64_t avail = 0;
+            while (!session_space_ok(ns_.file_for(next_serial_).string(), want > freed ? want - freed : 0, options, error, &why, &avail)) {
+                const size_t victim = why == SessionError::storage ? victim_locked(image, go) : SIZE_MAX;
+                if (victim == SIZE_MAX) {
+                    auto mib = [](uint64_t n) { return std::to_string(n >> 20) + " MiB"; };
+                    if (why == SessionError::storage)   // (session_space_ok names only what is missing beside the entries that would go)
+                        error = "not enough disk space (" + mib(want) + " with the writes in flight plus a reserve of " + mib(options.min_free_bytes) +
+                                " needed, " + mib(avail) + " free and " + mib(freed) + " in entries that could go)";
+                    if (kind) *kind = why;
+                    return false;
+                }
+                go[victim] = 1;
+                freed += entries_[victim].bytes;
+            }
+            for (size_t i = go.size(); i-- > 0;) if (go[i]) drop_locked(i);
+            (void) budget_.reserve(need);   // (it fits now)
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        SessionWriteOptions o = options;
+        if (o.min_free_bytes) o.min_free_bytes += beside;
+        SessionStatus st;
+        const bool ok = session_file_write(f.string(), image, id, written, error, o, &st);
         if (!ok) {
+            if (kind) *kind = st.error;
             std::error_code ec;
             std::filesystem::remove(f, ec);
         }
@@ -430,6 +460,7 @@ public:
             std::filesystem::remove(f, ec);
             budget_.drop(written);
             error = "the entry's index file could not be written";
+            if (kind) *kind = SessionError::io;
             return false;
         }
         if (!ok) return false;
@@ -695,6 +726,24 @@ private:
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
         return b;
+    }
+    /// the own entry the cap evicts next for `image`, beside those chosen (`go`): one it extends (it would go anyway), then the
+    /// least recently used; SIZE_MAX: none left
+    size_t victim_locked(const SavedConversation& image, const std::vector<char>& go) const {
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (go[i] || entries_[i].peer) continue;
+            if (superseded_by(entries_[i], image)) return i;
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
+        return b;
+    }
+    /// about what the index file of `image` takes (meta_write): the token ids and picture keys of its states
+    static uint64_t index_bytes(const SavedConversation& image) {
+        auto one = [](const ConversationCheckpoint& c) { return 16 + c.ids.size() * sizeof(int32_t) + c.imgs.size() * 16; };
+        uint64_t n = 64 + one(image.live);
+        for (const auto& c : image.checkpoints) n += one(c);
+        return n;
     }
     /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
     static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
