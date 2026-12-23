@@ -3615,7 +3615,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const uint64_t slot_stride = residency::charge((uint64_t) MAXBLOB());
         m.pp_tracker.configure(o.cap, 0, ws_pre_hi, post_ring_lo, o.used, ring_borrow_off, slot_stride, ring_borrow_count);
     } else if (m.borrowed) {
-        m.pp_tracker.mark_all_dirty();
+        // No tracked ranges: every lent slot is restored.  mark_all_dirty() is not enough here: lend() clears the marks
+        // right after a relayout, and the ranges of the layout before this one would count again.
+        m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
     }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
