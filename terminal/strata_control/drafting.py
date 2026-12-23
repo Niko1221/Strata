@@ -2785,7 +2785,7 @@ def take_note() -> str:
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    start loads (``--draft dflash2`` without ``--mtp``, Glimmer's ``--draft FILE.gguf``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     if ("--draft", "dfly") in zip(items, items[1:]):
         disabled = ("--draft-max", "0") in zip(items, items[1:])
@@ -2794,7 +2794,8 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
-    if asked_dflash2 and not fell_back:
+    glimmer_file = any(flag == "--draft" and value.lower().endswith(".gguf") for flag, value in zip(items, items[1:]))   # Glimmer names its DFlash-2 file here; a file it cannot load ends the start
+    if glimmer_file or (asked_dflash2 and not fell_back):
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):
         drafter = "dspark"
