@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from serve import inkling_dialect  # noqa: E402
 from serve.frontend import ChatTemplate, InklingOutputParser  # noqa: E402
-from serve.server import ByteTokenizer, Service  # noqa: E402
+from serve.server import HOLD_KEY, ByteTokenizer, Service  # noqa: E402
 
 TEMPLATE = ROOT / "tests" / "data" / "inkling" / "chat_template.jinja"
 
@@ -161,6 +161,48 @@ class InklingBudget(BudgetCase):
         self.assertEqual(content, "word " * 300)
         self.assertEqual(len(self.engine.passes), 1)
         self.assertEqual(done["reasoning_tokens"], 0)
+
+
+class HoldingEngine(ThinkingEngine):
+    """An engine that says it can hold (READY hold) and stops at GEN hold=N:ID as the Inkling engine does: after token N unless
+    that token is ID."""
+    can_hold = True
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        hold = (sampling or {}).get(HOLD_KEY)
+        n = 0
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            yield t
+            n += 1
+            if hold and n >= hold[0] and t != hold[1]:
+                self.last = dict(self.passes[-1], sent=n, finish="hold")
+                self.passes[-1].update(self.last)
+                return
+        self.passes[-1]["hold"] = hold
+
+
+class InklingHold(BudgetCase):
+    def start(self, thought=None):
+        super().start(thought)
+        self.engine = HoldingEngine(self.tok, self.THOUGHT if thought is None else thought)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(TEMPLATE))
+
+    def test_the_budget_holds_at_the_end_of_message_token(self):
+        # Inkling has no </think>: its thinking ends with <|end_message|>, so that is the hold's ID (the server used to send
+        # no hold at all and cancel the pass, and a drafting engine could run past the cut before the cancel arrived)
+        self.start()
+        sent = []
+        real = self.engine.generate
+        self.engine.generate = lambda ids, max_new, sampling, cancel, embeddings=None: (
+            sent.append((sampling or {}).get(HOLD_KEY)) or real(ids, max_new, sampling, cancel, embeddings))
+        content, _, done = self.run_request(reasoning_budget_tokens=60)
+        end_msg = self.tok.encode(inkling_dialect.END_MSG, parse_special=True)
+        self.assertEqual(len(end_msg), 1)
+        self.assertIsNotNone(sent[0])
+        self.assertEqual(sent[0][1], end_msg[0])
+        self.assertEqual(self.engine.passes[0]["finish"], "hold")
+        self.assertEqual(content, "The answer is 4.")
+        self.assertEqual(done["finish"], "stop")
 
 
 if __name__ == "__main__":
