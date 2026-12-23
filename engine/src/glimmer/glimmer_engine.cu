@@ -543,9 +543,26 @@ __global__ void k_interleave_kv_rows(
     kv_out[dst_row + kv_dim + c] = v[src_off];
 }
 
-// Cleanroom zero-copy GPU embedding gather for Q4_K (12) and Q6_K (14) token_embd tables (0 extra VRAM, 0 spills).
+// Bytes per 256-element superblock for token_embd qtypes gathered by k_gather_embed_superblock_f32; 0 = not a superblock type.
+__host__ __device__ __forceinline__ constexpr size_t embed_superblock_bytes(int qtype) noexcept {
+    return qtype == 10 ? 84u    // Q2_K
+         : qtype == 12 ? 144u   // Q4_K
+         : qtype == 14 ? 210u   // Q6_K
+         : qtype == 18 ? 98u    // IQ3_XXS
+                       : 0u;
+}
+
+// True when token_embd rows of this qtype / width can be gathered zero-copy on the GPU.
+inline bool embed_qtype_gpu_supported(int qtype, int n_embd) noexcept {
+    if (embed_superblock_bytes(qtype) != 0u) return n_embd >= 256 && (n_embd & 255) == 0;
+    if (qtype == 8) return n_embd >= 32 && (n_embd & 31) == 0;
+    return qtype == 0 || qtype == 1 || qtype == 30;
+}
+
+// Cleanroom zero-copy GPU embedding gather for Q2_K (10), Q4_K (12), Q6_K (14) and IQ3_XXS (18) token_embd tables
+// (0 extra VRAM, 0 spills).
 // Grid: (T), Block: (512). Supports optional unit RMSNorm matching launch_gather_embed_f32.
-__global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
+__global__ void __launch_bounds__(512) k_gather_embed_superblock_f32(
     const uint8_t* __restrict__ emb_table,
     int emb_qtype,
     const int32_t* __restrict__ d_tok_ids,
@@ -562,11 +579,12 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
     if (tok < 0 || tok >= vocab_size) tok = 0;
 
     const int n_sb = n_embd >> 8;
-    const size_t sb_bytes = (emb_qtype == 12) ? 144u : 210u;
+    const size_t sb_bytes = embed_superblock_bytes(emb_qtype);
     const uint8_t* row = emb_table + static_cast<size_t>(tok) * static_cast<size_t>(n_sb) * sb_bytes;
     float* dst = out_f32 + static_cast<size_t>(t) * static_cast<size_t>(n_embd);
 
-    float sq_sum = 0.0f;
+    // Double accumulation + exact 1/sqrt match dequant_embeddings_to_f32, so GPU rows equal the host path.
+    double sq_sum = 0.0;
     for (int col = tid; col < n_embd; col += 512) {
         const int sb = col >> 8;
         const int el = col & 255;
@@ -592,6 +610,28 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
             const uint8_t qb = blk[16 + 32 * j + l];
             const int q = hi ? (qb >> 4) : (qb & 0xF);
             v = fmaf(d * static_cast<float>(sc), static_cast<float>(q), -dmin * static_cast<float>(mn));
+        } else if (emb_qtype == 10) { // Q2_K: 16 B 4-bit scale/min pairs, 64 B 2-bit quants, fp16 d, fp16 dmin
+            const uint16_t d_u16 = static_cast<uint16_t>(blk[80]) | (static_cast<uint16_t>(blk[81]) << 8);
+            const uint16_t m_u16 = static_cast<uint16_t>(blk[82]) | (static_cast<uint16_t>(blk[83]) << 8);
+            const float d = __half2float(__ushort_as_half(d_u16));
+            const float dmin = __half2float(__ushort_as_half(m_u16));
+            const uint8_t sm = blk[el >> 4];
+            const uint8_t qb = blk[16 + 32 * (el >> 7) + (el & 31)];
+            const int q = (qb >> (2 * ((el >> 5) & 3))) & 3;
+            // Separately rounded (no FMA contraction) so rows match the host dequantizer exactly.
+            v = __fsub_rn(__fmul_rn(d * static_cast<float>(sm & 0xF), static_cast<float>(q)),
+                          __fmul_rn(dmin, static_cast<float>(sm >> 4)));
+        } else if (emb_qtype == 18) { // IQ3_XXS: fp16 d, 64 B grid indices, 8 x u32 (4-bit scale + 4 x 7-bit signs)
+            const uint16_t d_u16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            const float d = __half2float(__ushort_as_half(d_u16));
+            const uint8_t* ss = blk + 66 + 4 * (el >> 5); // only 2-byte aligned
+            const uint32_t aux = static_cast<uint32_t>(ss[0]) | (static_cast<uint32_t>(ss[1]) << 8) |
+                                 (static_cast<uint32_t>(ss[2]) << 16) | (static_cast<uint32_t>(ss[3]) << 24);
+            const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+            const uint32_t grid = strata::nemochonk::iq::c_iq3xxs_grid[blk[2 + (el >> 2)]];
+            const uint8_t sgn = strata::nemochonk::iq::c_ksigns_iq2xs[(aux >> (7 * ((el >> 3) & 3))) & 127u];
+            const float mag = db * static_cast<float>((grid >> (8 * (el & 3))) & 0xFFu);
+            v = ((sgn >> (el & 7)) & 1) ? -mag : mag;
         } else {
             const uint16_t d_u16 = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
             const float d = __half2float(__ushort_as_half(d_u16));
@@ -607,23 +647,23 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
             v = d * static_cast<float>(sc) * static_cast<float>((q4 | (q2 << 4)) - 32);
         }
         dst[col] = v;
-        if (rms_norm) sq_sum = fmaf(v, v, sq_sum);
+        if (rms_norm) sq_sum += static_cast<double>(v) * static_cast<double>(v);
     }
 
     if (!rms_norm) return;
-    __shared__ float s_warp[16];
+    __shared__ double s_warp[16];
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, off);
     if (lane == 0) s_warp[warp] = sq_sum;
     __syncthreads();
     if (warp == 0) {
-        float tot = (lane < 16) ? s_warp[lane] : 0.0f;
+        double tot = (lane < 16) ? s_warp[lane] : 0.0;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
-        if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+        if (lane == 0) s_warp[0] = tot;
     }
     __syncthreads();
-    const float inv = s_warp[0];
+    const float inv = 1.0f / sqrtf(static_cast<float>(s_warp[0] / n_embd) + rms_eps);
     for (int col = tid; col < n_embd; col += 512) {
         dst[col] *= inv;
     }
@@ -633,9 +673,9 @@ inline void launch_gather_embed_any_f32(
     const void* emb_table, int emb_qtype, const int32_t* d_tok_ids, float* out_f32,
     int T, int n_embd, int vocab_size, cudaStream_t stream,
     bool rms_norm = false, float rms_eps = 1e-5f) {
-    if (emb_qtype == 12 || emb_qtype == 14) {
+    if (embed_superblock_bytes(emb_qtype) != 0u) {
         if (T <= 0 || n_embd <= 0 || (n_embd & 255) != 0) return;
-        k_gather_embed_q4k_q6k_f32<<<static_cast<unsigned>(T), 512, 0, stream>>>(
+        k_gather_embed_superblock_f32<<<static_cast<unsigned>(T), 512, 0, stream>>>(
             static_cast<const uint8_t*>(emb_table), emb_qtype, d_tok_ids, out_f32,
             n_embd, vocab_size, rms_norm, rms_eps);
         return;
@@ -1557,10 +1597,7 @@ struct GlimmerEngine::Impl {
     }
 
     bool can_gpu_embed() const noexcept {
-        const int qt = model.tok_embd.qtype;
-        return d_emb_table != nullptr && (qt == 0 || qt == 1 || qt == 8 || qt == 12 || qt == 14 || qt == 30) &&
-               (qt != 8 || (model.cfg.n_embd >= 32 && (model.cfg.n_embd & 31) == 0)) &&
-               ((qt != 12 && qt != 14) || (model.cfg.n_embd >= 256 && (model.cfg.n_embd & 255) == 0));
+        return d_emb_table != nullptr && embed_qtype_gpu_supported(model.tok_embd.qtype, model.cfg.n_embd);
     }
 
     void gather_embed_gpu(DeviceWorkspace& w, const int32_t* d_ids, float* out_f32,
@@ -2669,11 +2706,7 @@ struct GlimmerEngine::Impl {
         h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)));
         h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify));
         {
-            const int emb_qt = model.tok_embd.qtype;
-            const bool emb_qt_ok = (emb_qt == 0 || emb_qt == 1 || emb_qt == 8 || emb_qt == 12 || emb_qt == 14 || emb_qt == 30) &&
-                                   (emb_qt != 8 || (cfg.n_embd >= 32 && (cfg.n_embd & 31) == 0)) &&
-                                   ((emb_qt != 12 && emb_qt != 14) || (cfg.n_embd >= 256 && (cfg.n_embd & 255) == 0));
-            if (emb_qt_ok && !model.tok_embd.data.empty()) {
+            if (embed_qtype_gpu_supported(model.tok_embd.qtype, cfg.n_embd) && !model.tok_embd.data.empty()) {
                 int can_map = 0;
                 if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0) == cudaSuccess && can_map) {
                     void* host_ptr = const_cast<uint8_t*>(model.tok_embd.data.data());
