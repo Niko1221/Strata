@@ -7133,7 +7133,7 @@ template <int T, bool USE_CLUSTER, bool PDL>
 __global__ void __launch_bounds__(128) gr_up_bf16_tc_sm120_kernel(GrMulti m_) {
 #if STRATA_GR_Q8_TC_SM80
     if constexpr (N == 2048 && HC == 4 && LR == 256) {
-        static_assert(UP8_COLS == 8 && UP8_BLOCKS == 256 && (UP8_BLOCKS % 4) == 0, "sm120 BF16TC up geometry");
+        static_assert(!(N == 2048 && HC == 4 && LR == 256) || (UP8_COLS == 8 && UP8_BLOCKS == 256 && (UP8_BLOCKS % 4) == 0), "sm120 BF16TC up geometry");
         struct Ep {
             float p_kh[2][8][HC][UP8_COLS];    // 2,048 B
             float s_mix[T][UP8_COLS];          // <= 256 B
@@ -8571,7 +8571,7 @@ template <int NG, bool USE_CLUSTER, bool PDL>
 __global__ void __launch_bounds__(128) gr_up_bf16_tc_sm120_wide_kernel(GrMultiWide m_) {
 #if STRATA_GR_Q8_TC_SM80
     if constexpr (N == 2048 && HC == 4 && LR == 256) {
-        static_assert(UP8_COLS == 8 && UP8_BLOCKS == 256 && (UP8_BLOCKS % 4) == 0, "sm120 BF16TC wide up geometry");
+        static_assert(!(N == 2048 && HC == 4 && LR == 256) || (UP8_COLS == 8 && UP8_BLOCKS == 256 && (UP8_BLOCKS % 4) == 0), "sm120 BF16TC wide up geometry");
         constexpr int MT = NG * 8;
         struct Ep {
             float p_kh[2][8][HC][UP8_COLS];    // 2,048 B
@@ -8928,13 +8928,19 @@ static bool bf16tc_wide_args_ok(const FusedGrArgs* a, int n_tok, const float* xn
     if (n_tok <= kFusedGrMaxT || a == nullptr || xn_scratch == nullptr) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr ||
         a[0].s_down != nullptr || a[0].s_up != nullptr ||
-        a[0].w_down == nullptr || a[0].w_up == nullptr) return false;
+        a[0].w_norm == nullptr || a[0].w_down == nullptr || a[0].w_up == nullptr) return false;
     if (a[0].q8_mixed != nullptr && a[0].q8_cnt == nullptr) return false;
-    for (int k = 1; k < n_tok; ++k) {
-        if (a[k].w_norm != a[0].w_norm || a[k].w_down != a[0].w_down || a[k].w_up != a[0].w_up ||
-            a[k].w_inject != a[0].w_inject || a[k].eps != a[0].eps ||
-            (a[k].q8_cnt != nullptr && a[k].q8_cnt != a[0].q8_cnt) ||
-            (a[k].q8_mixed != nullptr) != (a[0].q8_mixed != nullptr)) {
+    for (int k = 0; k < n_tok; ++k) {
+        const FusedGrArgs& x = a[k];
+        if (x.R == nullptr || x.lo == nullptr || x.rs == nullptr || x.mixed == nullptr ||
+            (x.w_inject != nullptr && x.inject_out == nullptr) ||
+            (x.apply && (x.bo_prev == nullptr || x.inj_prev == nullptr || x.R_out == nullptr))) {
+            return false;
+        }
+        if (k > 0 && (x.w_norm != a[0].w_norm || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.w_inject != a[0].w_inject || x.eps != a[0].eps ||
+            (x.q8_cnt != nullptr && x.q8_cnt != a[0].q8_cnt) ||
+            (x.q8_mixed != nullptr) != (a[0].q8_mixed != nullptr))) {
             return false;
         }
     }

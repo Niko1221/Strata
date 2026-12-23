@@ -190,8 +190,8 @@ bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
 
 /// Opt-in lossless in-place Q8_0 SoA + fused multi-matrix MMVQ (STRATA_Q8_SOA_SM120=1|2|3,
 /// CUDA sm_80+, +0.0 MiB VRAM, default OFF):
-///   =1: T=1..4 0-ULP bit-exact 128-bit dp4a SoA + T=5..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
-///   =2: T=1..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
+///   =1: T=1..4 0-ULP bit-exact 128-bit dp4a SoA + T=5..8 0-ULP bit-exact SoA m16n8k16 + T=9..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
+///   =2: T=1..4 0-ULP bit-exact 128-bit dp4a SoA + T=5..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
 ///   =3: T=1..8 0-ULP bit-exact 128-bit dp4a SoA + T=9..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
 /// Eligible shapes: n_in >= 512 && (n_in % 256) == 0 && n_out >= 512 (shexp excluded for moe_sh9_q4).
 bool native_q8_0_soa_sm120_enabled() noexcept;
