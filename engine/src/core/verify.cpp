@@ -217,8 +217,17 @@ void window_mtp_reset_slot(void* w, int b);
 bool window_mtp_ready(void* w);
 void window_zero_slot(void* w, int b);
 bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err, bool block_input = false);   // dflash2.inc
+void window_expert_log(void* w, strata::core::ExpertLog* log, bool enable);   // after window_init: the expert tap's log (STRATA_EXPERT_TAP); enable false = its sizes only, true = on, with its address
 }  // namespace strata::metal_engine
 #endif
+
+namespace {
+// STRATA_EXPERT_TAP=<file>: the path, or null when the setting is absent or empty
+const char* expert_tap_path() {
+    const char* p = std::getenv("STRATA_EXPERT_TAP");
+    return p != nullptr && p[0] != 0 ? p : nullptr;
+}
+}  // namespace
 
 namespace strata::core {
 namespace {
@@ -1398,6 +1407,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // nan_guard_on() && last_stage()) never open on the Mac and the guard silently stays off (#3287).
     if (le_ < 0) le_ = g.n_layers;
     if (!strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_, err)) return false;
+    if (expert_tap_path() != nullptr) {
+        ExpertLog log;
+        strata::metal_engine::window_expert_log(metal_, &log, false);   // the sizes: the window records nothing yet
+        if (expert_tap_open(log)) {                                     // the file first; a path that cannot be opened leaves the window as it was
+            strata::metal_engine::window_expert_log(metal_, &log, true);
+            expert_tap_start(log);
+        }
+    }
     if (!tap_req_.empty()) {   // DFlash2: the Metal window writes the taps itself (metal/src/engine/dflash2.inc); tap_dev() is its unified-memory buffer
         const float* tp = nullptr;
         if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err, tap_block_)) return false;
@@ -1407,6 +1424,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     return true;
 #endif
+    if (expert_tap_path() != nullptr) expert_tap_open(ExpertLog{});   // CUDA / HIP: the window keeps no log of its routed ids yet
     // a window past kVerifyMaxT tokens runs as two token groups of at most kVerifyMaxT (record_window): the CPU experts
     // see one group at a time (and take a wider group as jobs of at most cpu::MAXT tokens)
     if (max_t < 2 || max_t > strata::kernels::kVerifyLongT) {
@@ -5837,6 +5855,40 @@ std::string Verifier::profile_by_t_report() {
     return out;
 }
 
+// STRATA_EXPERT_TAP=<file>: the file of the expert tap (expert_tap.hpp) over the backend's log of a window's routed ids.  A backend
+// with no log (no sizes) says so once and the setting does nothing else there.  Takes the log's sizes only and returns true when the
+// file is open: the caller turns the backend's recording on after that and stores the log (xtap_log_), never before.
+bool Verifier::expert_tap_open(const ExpertLog& log) {
+    const char* path = expert_tap_path();
+    xtap_.close();
+    xtap_log_ = ExpertLog{};
+    if (path == nullptr) return false;
+    if (log.n_layers < 1) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "strata: expert tap off: this backend keeps no log of a window's routed experts yet (STRATA_EXPERT_TAP)\n");
+        said = true;
+        return false;
+    }
+    if (!xtap_.open(path, log.n_layers, log.n_experts, log.topk, log.max_rows)) {
+        std::fprintf(stderr, "strata: expert tap off: cannot create or map %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+// The backend's log is recording (log.ids), or could not be started (null): only now is the tap on, and said to be.
+void Verifier::expert_tap_start(const ExpertLog& log) {
+    if (!xtap_.on()) return;
+    if (log.ids == nullptr) {
+        xtap_.close();
+        std::fprintf(stderr, "strata: expert tap off: the backend could not start its log of routed experts\n");
+        return;
+    }
+    xtap_log_ = log;
+    std::fprintf(stderr, "strata: expert tap on: %s (%d layers x %d experts, top %d, %zu bytes)\n", expert_tap_path(), log.n_layers,
+                 log.n_experts, log.topk, xtap_.bytes());
+}
+
 std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
@@ -6703,6 +6755,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ~MetalMaskBorrow() { strata::metal_engine::window_set_token_mask(window, nullptr, 0, 0); }
     } mask_borrow{metal_};
     if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    if (head_sampling_) expert_tap_publish(T, pos0);   // decode windows only: a prompt read as verify windows (no head sampling) is not counted
     // #879 on Metal: the CUDA path records the fact with its device row check inside run(); this branch returned
     // before note_nonfinite, so a window whose logits had gone non-finite streamed the sampler's token-0 "no
     // candidate" answer forever.  The port has no device kernel; the head rows stand in unified memory after the
@@ -9324,6 +9377,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
     (void) pool; (void) user;
     if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err)) return false;
+    {   // the expert tap: row t is slot rows[t]'s token; last_pos is the highest of the rows' positions (expert_tap.hpp)
+        int64_t top = pos[0];
+        for (int t = 1; t < S; ++t) top = std::max(top, pos[t]);
+        expert_tap_publish(S, top);
+    }
     last_t_ = S;
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     last_batch_ = true;
@@ -9520,6 +9578,7 @@ bool Verifier::run_slot_rows_nohead(const int* rows, int S, const int32_t* token
 #if defined(STRATA_GPU_METAL)
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
     if (!strata::metal_engine::window_run_slots_nohead(metal_, rows, S, tokens, pos, err)) return false;
+    // no expert_tap_publish: these are a prompt's tail rows, and the tap counts decode windows only
     last_t_ = S;
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     last_batch_ = true;

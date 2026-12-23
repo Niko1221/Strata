@@ -13927,6 +13927,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_TAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 226,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "text",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:314"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "documented for users (docs/MAC.md:314); the value is the path of the tap file. Read by the shared verifier; only the Metal window keeps the log it needs, CUDA and HIP report it as not recorded",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_V2",
    "backends": [
     "cuda-hip",
