@@ -11,6 +11,7 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import sys
 from pathlib import Path
@@ -315,7 +316,7 @@ def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = 
                 missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
                 return bool(missing), missing
         return False, []
-    if plat in ("win32", "cygwin") or os.name == "nt":
+    if plat in ("win32", "cygwin") or (platform_name is None and os.name == "nt"):
         try:
             import ctypes
             # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Win10+ / Server 2016+); skip check if OS doesn't support the query.

@@ -443,7 +443,7 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
-                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,
+                 k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
 }
 

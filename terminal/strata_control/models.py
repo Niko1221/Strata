@@ -505,7 +505,7 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
         return "SQ-96"                                   # the one build
     if family == "nemochonk":
         from strata_control import nemochonk_family
-        return nemochonk_family.build_of_file(name) or min(nemochonk_family.BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
+        return nemochonk_family.build_of_file(name) or min(nemochonk_family.OFFICIAL_BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family, qwen4_fit
         return qwen4_family.build_of_file(name) or min(qwen4_fit.BUILD_BYTES, key=lambda b: abs(qwen4_fit.BUILD_BYTES[b] - total_bytes))
@@ -1324,10 +1324,10 @@ def plan_import(raw_path: str) -> dict:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "nemochonk":
-        # #10327: the shipped ncx engine reads Strata's .strata packs only, never community .gguf files.
+        # #10327: the shipped ncx engine reads Strata's .strata packs only, never community/Unsloth .gguf files.
         candidate = None
         issues.append("nemochonk_gguf_unsupported")
-        messages.append(nemochonk_family.GGUF_UNSUPPORTED_WORDS)
+        messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

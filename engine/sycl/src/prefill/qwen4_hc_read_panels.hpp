@@ -13,8 +13,34 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::prefill::hc_read_panels {
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+// d = 1 + exp(-gate) is at least one. Correct the native reciprocal
+// with a fused residual. A subnormal result has a fixed spacing of
+// 2^-149. Compare the residual with d times half that spacing.
+inline float gate_reciprocal(float d) {
+    const float r = sycl::native::recip(d);
+    float y = sycl::fma(r, sycl::fma(-d, r, 1.f), r);
+    if (d > 0x1p126f) {
+        if (d == std::numeric_limits<float>::infinity()) return 0.f;
+        const float residual = sycl::fma(-d, y, 1.f);
+        // Subtract 150 from the exponent to form d * 2^-150 directly.
+        const float half_step = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(d) - (150u << 23));
+        if (sycl::fabs(residual) > half_step) {
+            const uint32_t bits = sycl::bit_cast<uint32_t>(y);
+            y = sycl::bit_cast<float>(residual > 0.f ? bits + 1 : bits - 1);
+        }
+    }
+    return y;
+}
+
+// Use the same normalized BF16 input as the joint-matrix path. The
+// caller also needs the FP32 mix for draft taps and INT8 projections.
+bool upmix_image(const uint16_t* low, const uint16_t* up, const uint16_t* image,
+                 float* mixed, uint16_t* mixed_bf, uint16_t* mixed_h, int64_t rows, void* stream);
+#endif
 inline constexpr int input = 8192, rank = 256, channels = 4, split_limit = 2688;
 inline bool requested() { return qwen4_bmg::hc(); }
 inline bool canonical_gemm_settings() {

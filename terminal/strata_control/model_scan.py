@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -248,7 +248,7 @@ def build_sets(setup=None) -> list[dict]:
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
     except Exception:                                     # noqa: BLE001
         pass
-    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY")):
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY"), ("glimmer_family", "FAMILY")):
         try:
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             fam = getattr(mod, fam_attr, None) or modname
@@ -263,6 +263,9 @@ def build_sets(setup=None) -> list[dict]:
             elif modname == "nemochonk_family":
                 builds = list(mod.BUILDS)
                 names_of = lambda b: mod.files_of(b, True, True)
+            elif modname == "glimmer_family":
+                builds = list(mod.ALL_BUILDS)
+                names_of = lambda b: mod.files_of(b, True, True)
             else:
                 builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
                 names_of = lambda b: mod.files_of(b, True)
@@ -271,9 +274,13 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]d?mtp5?[-_.]", low) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
+                    sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
+                    src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
+                        f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
+                    )
                     slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
+                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:
                     prepared = []
                     if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)

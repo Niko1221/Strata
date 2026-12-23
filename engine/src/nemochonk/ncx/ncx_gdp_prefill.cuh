@@ -6,6 +6,8 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
 
+#include "ncx_gdp_halo_plan.hpp"
+
 namespace ncx {
 namespace gdppp {
 
@@ -18,6 +20,8 @@ constexpr int D_OFF = 18432;
 constexpr int B_OFF = 18456;
 constexpr int QKV_C = 16896;         // 3072 + 9216 + 4608
 constexpr int CONV_BT = 256;
+static_assert(QKV_C == kGdpQkvC, "kGdpQkvC in ncx_gdp_halo_plan.hpp must match QKV_C");
+static_assert(CONV_BT == kGdpConvBt, "kGdpConvBt in ncx_gdp_halo_plan.hpp must match CONV_BT");
 
 __device__ __forceinline__ float bf2f_u(const __nv_bfloat16& x) { return __bfloat162float(x); }
 __device__ __forceinline__ __nv_bfloat16 f2bf_u(float x) { return __float2bfloat16_rn(x); }
@@ -1015,6 +1019,36 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
 
 static __nv_bfloat16* g_gdp_halo[16] = {};
 static size_t g_gdp_halo_cap[16] = {};
+// Dedicated fixed 1-tile halo buffer for T <= CONV_BT (includes all graph-captured T <= graph_max_t).
+// Pre-allocated eagerly outside graph capture and never freed/reallocated so captured seg_graphs cannot
+// fail with cudaErrorStreamCaptureUnsupported (#11047) or hit a stale pointer when a later T > 4096 grows g_gdp_halo.
+static __nv_bfloat16* g_gdp_halo_small[16] = {};
+
+static bool reserve_gdp_halo(int T) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 15;
+    if (!g_gdp_halo_small[dev]) {
+        if (cudaMalloc(&g_gdp_halo_small[dev], gdp_halo_small_elems() * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            g_gdp_halo_small[dev] = nullptr;
+            return false;
+        }
+    }
+    const size_t need_elems = gdp_halo_need_elems(T);
+    if (need_elems <= g_gdp_halo_cap[dev]) return true;
+    if (g_gdp_halo[dev]) {
+        cudaFree(g_gdp_halo[dev]);
+        g_gdp_halo[dev] = nullptr;
+        g_gdp_halo_cap[dev] = 0;
+    }
+    const size_t cap = gdp_halo_target_cap(T);
+    if (cudaMalloc(&g_gdp_halo[dev], cap * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        g_gdp_halo[dev] = nullptr;
+        return false;
+    }
+    g_gdp_halo_cap[dev] = cap;
+    return true;
+}
 
 static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                                           const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
@@ -1024,19 +1058,23 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     int dev = 0;
     cudaGetDevice(&dev);
     dev &= 15;
-    const int n_tiles = (T + CONV_BT - 1) / CONV_BT;
-    const size_t need_elems = (size_t)n_tiles * 3 * QKV_C;
-    if (need_elems > g_gdp_halo_cap[dev]) {
-        if (g_gdp_halo[dev]) cudaFree(g_gdp_halo[dev]);
-        const size_t cap = std::max(need_elems, (size_t)16 * 3 * QKV_C);
-        if (cudaMalloc(&g_gdp_halo[dev], cap * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    const int n_tiles = gdp_halo_tiles(T);
+    __nv_bfloat16* halo = nullptr;
+    if (gdp_halo_use_small(T)) {
+        if (!g_gdp_halo_small[dev] && !reserve_gdp_halo(T)) {
             std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
             std::abort();
         }
-        g_gdp_halo_cap[dev] = cap;
+        halo = g_gdp_halo_small[dev];
+    } else {
+        if (!reserve_gdp_halo(T)) {
+            std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
+            std::abort();
+        }
+        halo = g_gdp_halo[dev];
     }
-    k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, g_gdp_halo[dev]);
-    k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, g_gdp_halo[dev], T);
+    k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
+    k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};

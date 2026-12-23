@@ -764,6 +764,8 @@ struct Engine {
     std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
     int32_t* d_amax_id = nullptr;
     float* d_amax_val = nullptr;
+    cudaEvent_t ev_emb_done = nullptr;
+    bool emb_inflight = false;
     void* d_cublas_ws = nullptr;
     int argmax_row0() {
         nc_argmax_f32(d_logits, VOCAB, d_amax_id, d_amax_val, st);
@@ -1386,11 +1388,14 @@ struct Engine {
     }
 
     void embed_rows(const int* ids, int T) {
+        if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         if (embed_t->code == ncx::C_BF16) {
             CK(cudaMemcpyAsync(d_emb, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+            if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
         } else {
             CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+            if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
             ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
         }
         if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
@@ -1730,6 +1735,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
     if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_emb_done, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -1907,6 +1913,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     } else {
         gdp_wy_bytes = 0;
         d_gdp_wy = nullptr;
+    }
+    if (!ncx::reserve_gdp_halo(std::max(Tmax, pp_max))) {
+        std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
+        std::abort();
     }
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
@@ -2703,9 +2713,15 @@ void Engine::setup_experts() {
                 }
                 link_gbs = gbs;
                 if (!cpu_explicit) {
-                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
-                    if (gbs >= 20.0) thr = 0;
+                    const bool fast_link = gbs >= 20.0;
+                    // #10876: calibrate CPU expert compute vs PCIe slab copy on fast AMD links (matching CUDA) instead
+                    // of blindly disabling CPU experts at >= 20 GB/s; NCX_CPU_CALIB=0 restores the hard cutoff.
+                    if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                    else if (fast_link) thr = 0;
                     else cpu_admit = 2;
+                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs,
+                                 cpu_calib ? " -> CPU experts to be timed against the copy path"
+                                           : (fast_link ? " -> CPU expert pool off (copy the slab instead)" : ""));
                 } else {
                     std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s (CPU experts explicit: %d threads)\n", gbs, probe_thr);
                 }
