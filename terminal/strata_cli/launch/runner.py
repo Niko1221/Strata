@@ -322,6 +322,15 @@ def qwen4_ple_changed(cfg: dict, s: S.LaunchSettings) -> bool:
     return False
 
 
+def qwen4_gpu_reader_missing(cfg: dict, s: S.LaunchSettings) -> bool:
+    """True when the launch asks for the GPU picture reader and the installed Qwen4 run config has the CPU one (#11143).  NVIDIA only: setup always writes the GPU reader there; on AMD and Intel
+    it may keep the CPU one, and setup would run again at every launch.  `cpu` over a GPU reader needs no setup: derive_config changes it for the launch."""
+    from strata_control import qwen4_family as q4
+    reader = cfg.get("vision")
+    return (s.family == q4.FAMILY and s.vision == "gpu" and str(cfg.get("backend") or "cuda").lower() == "cuda"
+            and isinstance(reader, dict) and not reader.get("gpu"))
+
+
 def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
     """Does this launch name --loop on while the installed run config has no Loop adapter? setup is the only place that fetches the adapter, so a
     launch that skips setup keeps Loop off and says "already installed with these choices" (#10126).  True = run setup again, which fetches the adapter.
@@ -2486,6 +2495,7 @@ class Runner:
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)
                 and not self.qwen4_loop_adapter_needed(path)
+                and not qwen4_gpu_reader_missing(installed, s)
                 and not qwen4_ple_changed(installed, s)):     # (the draft-layer repair and --ple switch run setup again: #10702)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
