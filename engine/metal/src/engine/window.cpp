@@ -383,7 +383,7 @@ public:
         return it == set_of_ss_.end() ? 0 : it->second;
     }
     // one window of S one-token rows, row t = slot rows[t] at position pos[t]: each runs and commits in its own state
-    bool run_slots(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool head = true);
+    bool run_slots(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool head = true, bool need_logits = false);
     void zero_slot(int b);
     // slot b's state <-> the main one (the GPU is idle between windows): the running state and the first `upto` cells of K/V
     bool slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::string& err);
@@ -597,7 +597,10 @@ private:
     mtl::Buffer vh_hi_, vh_d_, vh_rho_, vh_wnorm_;
     mtl::Buffer vh_xh_, vh_xns_, vh_xhe_, vh_xbad_, vh_thi_, vh_mlo_, vh_sval_, vh_srow_, vh_flo_, vh_seval_, vh_serow_, vh_s2v_, vh_s2r_;
     mutable bool lm_valid_ = false;
+    mutable int lm_rows_ = 0;
     bool last_vhead_ = false;
+    bool rows_need_logits_ = false;
+    int last_head_T_ = 0;
     void vhead_init();
     void vhead_encode(std::vector<mtl::Dispatch>& ds, int ntok);
     void materialize_lm(int ntok) const;
@@ -961,7 +964,7 @@ private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
     bool ple_on_ = false;
     int last_T_ = 0;
-    int head_rows_ = 0;              // rows of lm_ the last window's head wrote (logits_row)
+    mutable int head_rows_ = 0;      // rows of lm_ the last window's head wrote (logits_row)
     double last_gpu_ms_ = 0;
     int last_n_disp_ = 0;
     int32_t last_tokens_[MAXT] = {};
@@ -1883,13 +1886,15 @@ void Window::vhead_encode(std::vector<mtl::Dispatch>& ds, int ntok) {
 }
 
 void Window::materialize_lm(int ntok) const {
-    if (lm_valid_ || ntok < 1 || ntok > MAXT) return;
+    if ((lm_valid_ && lm_rows_ >= ntok) || ntok < 1 || ntok > MAXT) return;
     Window* self = const_cast<Window*>(this);
     std::vector<mtl::Dispatch> ds;
     self->nb_ = false;
     self->gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, ntok);
     self->cx_->run_graph(ds);
     lm_valid_ = true;
+    lm_rows_ = ntok;
+    head_rows_ = ntok;
 }
 
 // One pool of the elastic K/V, page-rounded so the next one starts on a page; it reports the size asked for, as an
@@ -2863,8 +2868,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     static const bool nfc_env = std::getenv("STRATA_METAL_NFCHECK") != nullptr;
     static const bool trace_env = std::getenv("STRATA_METAL_TRACE") != nullptr;
-    const bool use_vhead = head && vhead_on_ && Tn >= 3 && !samp_on_ && token_mask == nullptr &&
-                           !nfc_env && !trace_env && logpos_ == nullptr;
+    const bool use_vhead = head && vhead_on_ && Tn >= 3 && !(rows_ ? rows_need_logits_ : samp_on_) &&
+                           token_mask == nullptr && !nfc_env && !trace_env && logpos_ == nullptr;
     last_vhead_ = use_vhead;
     const int key = (rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
                                 + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
@@ -3103,14 +3108,16 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, bool head, int32_t* out,
     win_gpu_[Tn] += last_gpu_ms_;
     if (out != nullptr)
         for (int t = 0; t < Tn; ++t) out[t] = head ? tokout_.as<int32_t>()[t] : -1;
+    last_head_T_ = head ? Tn : 0;
     lm_valid_ = head && !last_vhead_;
+    lm_rows_ = lm_valid_ ? Tn : 0;
+    head_rows_ = lm_valid_ ? Tn : 0;   // the batch window's head wrote Tn logits rows (the #879 scan reads them)
     if (head && last_vhead_) {
         const uint32_t* xb = vh_xbad_.as<uint32_t>();
         bool any_bad = false;
         for (int t = 0; t < Tn; ++t) if (xb[t]) { any_bad = true; break; }
         if (any_bad) materialize_lm(Tn);
     }
-    head_rows_ = lm_valid_ ? Tn : 0;   // the batch window's head wrote Tn logits rows (the #879 scan reads them)
     if (rows_multi_) {
         for (int t = 0; t < Tn; ++t) rows_tok_[t] = tokens[t];
     } else {
@@ -3709,14 +3716,16 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     last_head_ = head;
     for (int t = 0; t < Tn; ++t) out[t] = head ? tokout_.as<int32_t>()[t] : -1;
     last_T_ = Tn;
+    last_head_T_ = head ? Tn : 0;
     lm_valid_ = head && !last_vhead_;
+    lm_rows_ = lm_valid_ ? Tn : 0;
+    head_rows_ = lm_valid_ ? Tn : 0;
     if (head && last_vhead_) {
         const uint32_t* xb = vh_xbad_.as<uint32_t>();
         bool any_bad = false;
         for (int t = 0; t < Tn; ++t) if (xb[t]) { any_bad = true; break; }
         if (any_bad) materialize_lm(Tn);
     }
-    head_rows_ = lm_valid_ ? Tn : 0;
     for (int t = 0; t < Tn; ++t) last_tokens_[t] = tokens[t];
     static const bool trace = std::getenv("STRATA_METAL_TRACE") != nullptr;
     if (trace && head) {
@@ -3861,22 +3870,41 @@ void Window::activate(int set) {
     active_ = set;
 }
 
-bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool head) {
+bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool head, bool need_logits) {
     if (sets_.empty()) { err = "metal window: no batch slots"; return false; }
     static const bool one_window = !(std::getenv("STRATA_METAL_BATCH_ROWS") && std::string(std::getenv("STRATA_METAL_BATCH_ROWS")) == "0");
     if (one_window && bigs_ok_) {
         activate(0);
-        return run_rows(rows, S, tokens, pos, out, err, head);
+        rows_need_logits_ = need_logits;
+        const bool ok = run_rows(rows, S, tokens, pos, out, err, head);
+        rows_need_logits_ = false;
+        return ok;
     }
     bool ok = true;
+    std::vector<float> row0_lm;
     for (int t = 0; t < S && ok; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; ok = false; break; }
         activate(rows[t] + 1);
         // a one-token window commits its row in its own step; commit(1) adds the PLE history and the session's token pair,
         // which read buffers the next window rewrites
         ok = run(1, tokens + t, pos[t], head, out ? (out + t) : nullptr, err) && commit(1, err);
+        if (ok && head && S > 1) {
+            if (!lm_valid_) materialize_lm(1);
+            float* lm_p = lm_.as<float>();
+            if (t == 0) row0_lm.assign(lm_p, lm_p + n_vocab_);
+            else std::memcpy(lm_p + (size_t) t * (size_t) n_vocab_, lm_p, (size_t) n_vocab_ * sizeof(float));
+        }
     }
     activate(0);
+    if (ok && head && S > 1 && !row0_lm.empty()) {
+        std::memcpy(lm_.as<float>(), row0_lm.data(), (size_t) n_vocab_ * sizeof(float));
+    }
+    if (ok) {
+        last_head_T_ = head ? S : 0;
+        lm_valid_ = head;
+        lm_rows_ = head ? S : 0;
+        head_rows_ = head ? S : 0;
+    }
     return ok;
 }
 
@@ -4035,6 +4063,10 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 void Window::reset() {
     pend_fold_ = 0;
     last_T_ = 0;
+    last_head_T_ = 0;
+    lm_valid_ = false;
+    lm_rows_ = 0;
+    head_rows_ = 0;
     auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
     for (size_t i = 0; i < gst_.size(); ++i) {
         zero(gst_[i], GST_B);
@@ -4062,6 +4094,10 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     }
     pend_fold_ = 0;   // the restored state replaces whatever was pending
     last_T_ = 0;
+    last_head_T_ = 0;
+    lm_valid_ = false;
+    lm_rows_ = 0;
+    head_rows_ = 0;
     // The blob being restored is UNTRUSTED.  A layer of NaN cannot come out of the contractive GDN scan (every
     // ssm_a is negative, so the decay is <= 1 and the delta rule is bounded), so if it is already in the record it
     // arrived through the checkpoint - and the #879 recovery restores this very buffer, which is what made one bad
@@ -5236,8 +5272,8 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
 }
 
 bool Window::copy_logits(int t, float* host) const {
-    if (t < 0 || t >= last_T_) return false;
-    if (!lm_valid_) materialize_lm(last_T_);
+    if (t < 0 || t >= last_head_T_) return false;
+    if (!lm_valid_ || lm_rows_ <= t) materialize_lm(last_head_T_);
     std::memcpy(host, lm_.as<float>() + (size_t) t * n_vocab_, (size_t) n_vocab_ * 4);
     return true;
 }
@@ -5814,7 +5850,8 @@ bool Window::sample_slot_row(int row, const strata::kernels::SamplerParams& sp, 
 
 // the chain over logits rows [row0, row0 + n) of lm_, written to tokout_[row0 ..]; row r's draw is Philox(seed, counter + r - row0)
 bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, std::string& err) {
-    if (!lm_valid_ && last_T_ > 0) materialize_lm(last_T_);
+    const int need = std::min(MAXT, std::max(last_head_T_, row0 + n));
+    if ((!lm_valid_ || lm_rows_ < row0 + n) && need > 0) materialize_lm(need);
     const int Tn = n;
     const int64_t V = n_vocab_;
     constexpr uint32_t PARTS = 64;
@@ -6198,9 +6235,9 @@ bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& 
     if (!((Window*) w)->streaming()) resident_purge();   // the last step of a --batch start (window_init's note)
     return true;
 }
-bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool need_logits) {
     const double t0 = now_ms();
-    const bool ok = ((Window*) w)->run_slots(rows, S, tokens, pos, out, err, true);
+    const bool ok = ((Window*) w)->run_slots(rows, S, tokens, pos, out, err, true, need_logits);
     ((Window*) w)->prof_add(true, now_ms() - t0);
     return ok;
 }
