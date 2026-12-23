@@ -486,6 +486,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | API | Endpoint |
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
+| OpenAI text completions (stream and non-stream, raw prompt) | `POST /v1/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
@@ -497,6 +498,14 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+`POST /v1/completions` takes one string `prompt` verbatim, including special tokens, and returns the raw
+continuation in `choices[].text`. It does not apply a chat template or strip thinking tags, whitespace or tool-call
+text. Clients must include any no-think prefix themselves. Automatic answer-room budgets and chat recovery are
+off; an explicit request thinking budget still works when the prompt ends inside `<think>`. Server and shared
+thinking budgets do not apply. `stop`, `echo`, `max_tokens`, token usage and engine end-of-turn tokens still work.
+Only `n=1` and `best_of=1` are supported; token-id prompts, `suffix` and `logprobs` are not supported. With streaming,
+`stream_options: {"include_usage": true}` puts usage in a separate final chunk with `choices: []`.
 
 ```python
 from openai import OpenAI
