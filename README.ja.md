@@ -4,6 +4,12 @@
 
 > Windows 版の `Strata-0.13.6-windows-x64-setup.exe` は未公開のテスト候補です。
 
+**リリース:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b)（Control / 準備フロー）· [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · マージ状況: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md)
+
+### v0.13.6b の主なアップデート（DSV41 分割 Engram pack・Hakua memory エピステミック配線）
+
+- **DSV41 分割 → pack**: `dsv41_split_gguf.py` の `engram` / `trunk` 出力を `pack_gguf.py` が `--engram`・`--engram-extra`・`strata.split_role=engram` で読み込み。デスクトップの「準備して読み込む」は MCP 経由で `deepseek41` 等を認識（[リリースノート](_docs/RELEASE_NOTES_v0.13.6b.md)）。
+- **Hakua ローカルメモリ（オプトイン）**: 誤信念（contested）を recall から除外。矛盾する要約は保存しない。根拠の弱いユーザー固有事実は「わかりません」と答える方針を注入（[`MEMORY_HARNESS.md`](terminal/serve/MEMORY_HARNESS.md)）。
 
 ### v0.13.6 の主なアップデート（上流 v0.2.40 取り込み＋統合エンジン 0.13.6 再リンク）
 - **上流 Strata v0.2.40 マージ**: Control・GUI・Serve の最新修正とセキュリティ改善を Hakua 専用機能（RustXNG 1.2.0、CPU TTS/OGG 読み上げ、SafeConstellations、Qwen4/DSV41 分割ツール等）と統合。
@@ -21,7 +27,8 @@
 
 - モデル画面で **Muse MoE / DeepSeek V4.1** を開き、**MoE-4** または **DeepSeek V4.1 Flash · 1214** を選びます。モデルを読み込む前に、GPU の役割と必要なファイルを確認できます。
 - 対応する Qwen3.8 Dense モデルの PQ2_0 と PTQ1_0、Spin8 と F16-K/Turbo-V は独自 CUDA エンジンで扱います。Windows のネイティブ版で外部の llama-server を起動する必要はありません。
-- [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1) と保存済みスキルを使用できます。[RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) は必要なときにこの PC で起動します。ウェブ検索の実行時には選択した検索先へ問い合わせます。
+- [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1) と保存済みスキルを使用できます（v0.13.6b から harness に矛盾・不明応答の配線）。 [RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) は必要なときにこの PC で起動します。ウェブ検索の実行時には選択した検索先へ問い合わせます。
+- **詳細設定**パネル（`adv.rope`・`adv.tensorSplit`・`adv.grammar` 等）は上流 Strata と同じカタログ。**Hakua** はモデル配置とマルチ GPU 役割 UIを追加。
 - 読み上げは [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) と [Irodori CPU Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0) に対応します。Irodori では音声設定で v5 PDD の GGUF を選びます。以前の 866M MF v4.1 では読み上げが休止します。アプリの読み上げは `ffmpeg` が PATH にあれば **Ogg Opus**（なければ WAVE）。`strata tts --engine irodori --status` で構成を確認できます。
 
 ## Windows と Ubuntu の CUDA 版

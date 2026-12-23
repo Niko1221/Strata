@@ -4,6 +4,13 @@
 
 > The Windows build `Strata-0.13.6-windows-x64-setup.exe` is an unpublished test candidate.
 
+**Release:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (Control pack + desktop prepare; Host stays 0.13.6a) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · merge status: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md)
+
+### What's New in v0.13.6b (DSV41 split Engram pack + Hakua memory epistemic guard)
+
+- **Hakua DSV41 splitter → Strata pack**: `tools/hakua/dsv41_split_gguf.py` writes `dsv41-trunk.gguf` plus `dsv41-engram-main.gguf` / `dsv41-engram.gguf`. `tools/dsv41/pack_gguf.py` reads `strata.split_role=engram`, merges `--engram` + `--engram-extra`, and `install_dsv41` passes `--split-count` for trunk+meta+external Engram layouts ([release notes](_docs/RELEASE_NOTES_v0.13.6b.md)).
+- **Desktop prepare without full `setup.py`**: MCP `strata_install` fallback families include `deepseek41`, `glimmer`, and `universal` so IQ2_XXS-1214 split folders and custom GGUFs reach `install_plan`.
+- **Hakua local memory (opt-in)**: recalled rows skip contested beliefs; new summaries that contradict active memories are not stored; the model is instructed to abstain when recall is weak ([`terminal/serve/MEMORY_HARNESS.md`](terminal/serve/MEMORY_HARNESS.md)).
 
 ### What's New in v0.13.6 (Universal GGUF Runner Oracle Parity + Unified Engine Rebuild)
 - **Pure-Native Universal GGUF Runner (C11 multi-ISA + C++20 + CUDA 13.5)**: Dense/MoE Transformers, QSA, Mamba-2 and **GDN (Gated DeltaNet) hybrid layers**, all 27 GGUF quantization formats (GSQ-RCO mixed I/K-quants, MXFP4, NVFP4, TQ1_0/TQ2_0) with **zero llama.cpp dependencies**. Runtime ISA dispatch across AVX-512 / AVX2+FMA+F16C / scalar, plus `--dump-logits` / `--dump-hidden` oracle tooling.
@@ -17,7 +24,8 @@
 
 - Open **Muse MoE / DeepSeek V4.1** in Models. Choose **MoE-4** or **DeepSeek V4.1 Flash · 1214**. The app shows which GPUs will run the model and checks the DeepSeek pack before loading.
 - Supported Qwen3.8 Dense models use the native CUDA engine for PQ2_0 and PTQ1_0 weights and for Spin8 or F16-K/Turbo-V caches. The native Windows build runs without an external llama-server.
-- Keep using saved skills and [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1). [RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) starts locally on demand. Web searches send queries to the selected search providers.
+- Keep using saved skills and [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1) (contradiction guard on the local harness in v0.13.6b). [RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) starts locally on demand. Web searches send queries to the selected search providers.
+- The **Advanced** engine panel (`adv.rope`, `adv.tensorSplit`, `adv.grammar`, …) matches upstream Strata catalog entries; Hakua adds Muse/DSV4.1 model placement and multi-GPU role UI on top.
 - Speech supports [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) and [Irodori CPU for Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0). Select a v5 PDD GGUF in the voice settings. The older 866M MF v4.1 model pauses read-aloud. In-app read-aloud serves **Ogg Opus** when `ffmpeg` is on PATH (else WAVE); set `STRATA_TTS_WAV=1` to keep WAVE. CLI: `strata tts --engine irodori --status`.
 
 ## Windows and Ubuntu with CUDA

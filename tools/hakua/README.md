@@ -7,6 +7,8 @@ Streaming GGUF splitters separate large multi-shard downloads so dense trunk, ro
 | `tools/evolution/qwen4_split_fast.py` | Qwen4-35B-A3B fused GGUF | `trunk40` (+ PLE table dropped; see `docs/QWEN4_35B.md`) |
 | `terminal/tools/qwen4_split_gguf.py` | Qwen4 (official recipe) | trunk / MTP / n-gram table |
 | `tools/hakua/dsv41_split_gguf.py` | DeepSeek-V4.1-Flash-1214 | `trunk`, `engram`, `mtp` → `dsv41-{role}.gguf` |
+
+**After a DSV41 split**, point Strata at the folder (`strata launch --gguf-dir <dir> --family deepseek41 --model IQ2_XXS-1214 --yes`). Setup calls `pack_gguf.py` with `--engram` (main or small shard), `--engram-meta` (shard 1 or trunk), optional `--engram-extra` for the companion engram GGUF, and `--split-count` for trunk+meta+external Engram (Strata **v0.13.6b+**).
 | **`tools/hakua/nemochonk_splitter.py`** | **NemoChonk-Nano-95B-A7B (GGUF)** | **`dense`, `experts`, `shared`, `mtp`, `dflash2`** → `nemochonk-{role}.gguf` |
 
 NemoChonkSplitter (`nemochonk_splitter.py` / `nemochonk_split_gguf.py`) classifies tensors using the engine layout in `engine/include/strata/core/family_layout.hpp`. Pass `--inspect-only` to print counts and sizes without writing files; add `--json` for one machine-readable summary line on stdout.
