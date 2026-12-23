@@ -1054,6 +1054,27 @@ Buffer Context::wrap(void* p, size_t bytes) {
 
 bool Context::unified_memory() const { return impl_->dev.hasUnifiedMemory; }
 
+static void twin_copy_impl(id<MTLDevice> dev, id<MTLCommandQueue> q, const Buffer& v, bool to_host) {
+    if (!v.twin || !v.bytes) return;
+    @autoreleasepool {
+        id<MTLBuffer> t = (__bridge id<MTLBuffer>) v.twin;
+        id<MTLBuffer> tmp = [dev newBufferWithLength:v.bytes options:MTLResourceStorageModeShared];
+        if (!tmp) { std::fprintf(stderr, "mtl: twin copy: no staging buffer\n"); std::_Exit(5); }
+        if (!to_host) std::memcpy([tmp contents], v.ptr, v.bytes);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        if (to_host) [bl copyFromBuffer:t sourceOffset:v.bias toBuffer:tmp destinationOffset:0 size:v.bytes];
+        else [bl copyFromBuffer:tmp sourceOffset:0 toBuffer:t destinationOffset:v.bias size:v.bytes];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { std::fprintf(stderr, "mtl: twin copy failed\n"); std::_Exit(5); }
+        if (to_host) std::memcpy(v.ptr, [tmp contents], v.bytes);
+    }
+}
+void Context::twin_read(const Buffer& v) { twin_copy_impl(impl_->dev, impl_->q, v, true); }
+void Context::twin_write(const Buffer& v) { twin_copy_impl(impl_->dev, impl_->q, v, false); }
+
 Buffer Context::wrap_private(void* host, size_t bytes) {
     Buffer r;
     @autoreleasepool {

@@ -203,6 +203,11 @@ public:
     // committed and not waited for: the queue runs it before any command buffer committed after it).
     struct Upload { const void* src; size_t off, len; };
     Buffer wrap_private(void* host, size_t bytes);
+    // A buffer with a card-memory twin (to_vram): the host's copy is not kept current.  twin_read copies the twin's bytes of this (view of a)
+    // buffer to the host's memory (before the host reads it), twin_write copies the host's bytes to the twin (after the host wrote it).
+    // Both wait; no-ops for a buffer without a twin.
+    void twin_read(const Buffer& v);
+    void twin_write(const Buffer& v);
     bool upload(const Buffer& dst, const std::vector<Upload>& items);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
