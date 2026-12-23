@@ -169,6 +169,21 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertNotIn("--mtp-draft-vocab", args)
 
+    def test_spec_override_in_args_is_announced_when_derived_value_wins(self):
+        # #10626: when args has --spec 2 and top-level qwen4_mtp_spec derives --spec 3, announce both values instead of dropping silently.
+        import contextlib
+        import io
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "on", F.MTP_SPEC_CONFIG_KEY: 3, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        buf = io.StringIO()
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}), contextlib.redirect_stdout(buf):
+            args = server.engine_args(cfg, EXE, announce=True)
+        self.assertEqual(args[args.index("--spec") + 1], "3")
+        out = buf.getvalue()
+        self.assertIn("--spec 2", out)
+        self.assertIn("--spec 3", out)
+        self.assertIn("qwen4_mtp_spec=3", out)
+
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
         with with_info({"arch": "x", "images": "1", "mtp": "0"}), mock.patch("builtins.print") as pr:

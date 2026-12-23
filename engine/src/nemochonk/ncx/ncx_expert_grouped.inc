@@ -26,6 +26,17 @@ static int grouped_device() {
     }
     return dev;
 }
+static int grouped_device_sm(int dev) {
+    static int sm[16] = {};
+    if (!sm[dev]) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            sm[dev] = maj * 10 + min;
+        }
+    }
+    return sm[dev];
+}
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
@@ -259,7 +270,9 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
 #if !defined(STRATA_USE_HIP)
-    const bool bw_path = !dp4a && g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    const int dev_sm = grouped_device_sm(grouped_device());
+    if (!dp4a && dev_sm < 80) return false;  // TF32 / INT8 mma.sync kernels compile to empty bodies below sm_80
+    const bool bw_path = !dp4a && g_bw_on && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
     const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
 #else
@@ -311,7 +324,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         cudaFuncSetAttribute(k_expert_w2_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
         g_grouped_attr[gdev] = true;
     }
-    { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
+    { static bool said[16] = {}; if (!said[gdev]) { said[gdev] = true; std::fprintf(stderr, "[ncx] grouped prefill experts active on GPU%d (%s)\n", gdev,
         bw_path ? (g_bw_x2 ? "BW MXFP4/MXFP8 x2 fused" : "BW MXFP4/MXFP8 x1 fused") : (i8_path ? "INT8 mma fused" : "TF32 mma")); } }
 #endif
     const int* wl_e = gs.wl;
@@ -417,7 +430,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         k_group_pairs_t<16><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
         k_expert_w1_r2<<<dim3(4096 / 64, need2_16), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);
         if (g_probe) g_probe("x_w1");
-        k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, 0, p0);
+        }
         k_expert_w2_r2<<<dim3(768 / 64, need2_16), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.a, e8p, sc.y);
         if (g_probe) g_probe("x_w2");
         return true;
@@ -428,7 +444,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     if (g_probe) g_probe("x_w1");
 #if !defined(STRATA_USE_HIP)
     if (sc.a != nullptr && sc.h != nullptr) {
-        k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0, p0);
+        }
     }
     if (bw) {
         ncx_bw_mm_all(big, true, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, np, aq8, as8, K10, clamp_scale, nullptr, nullptr, sc.y, g_bw_x2, st);
@@ -437,7 +456,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
     }
 #else
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    for (int p0 = 0; p0 < np; p0 += 65535) {
+        const int chunk = std::min(65535, np - p0);
+        k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, 0, p0);
+    }
     k_expert_w2_w<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.a, e8p, sc.y);
 #endif
     if (g_probe) g_probe("x_w2");
