@@ -43,8 +43,6 @@ export const HY4_FAMILY='hy4-flash';
 export const INKLING_FAMILY='inkling-2-mini';
 /** inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES, its own shape engine strata-ling32): one build, SQ-96. */
 export const LING_FAMILY='ling-3.2-air';
-/** DeepSeek-V4.1-Flash (dsv41 / deepseek41, GSQ-RCO IQ2_XXS / IQ2_XS / IQ1_M / UD-Q8_K_XL, including 1214 Uncensored). */
-export const DSV41_FAMILY='deepseek-v4.1-flash';
 /** NemoChonk-Nano-95B-A7B (terminal/setup.py NEMOCHONK_FAMILIES): a display group of its own, listed as unavailable until a Strata engine runs it. */
 export const NEMOCHONK_FAMILY='nemochonk';
 /** Meta Muse-Glimmer 1.5 30B (setup.py GLIMMER_FAMILIES, its own shape engine strata-glimmer): GSQ-RCO IQ2_XS..IQ3_S + Unsloth + Meta GGUFs. */
