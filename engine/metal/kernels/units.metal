@@ -293,12 +293,20 @@ template <> struct Dec<T_Q2_K> {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + (u >> 3) * 84;
         const int n = (u >> 2) & 1, j = u & 3;
-        device const ushort* qv = (device const ushort*)(b + 16 + 32 * n);
+        device const packed_ushort4* qv = (device const packed_ushort4*)(b + 16 + 32 * n);
         const uchar s1 = b[8 * n + 2 * j], s2 = b[8 * n + 2 * j + 1];
         const float d = rdh(b + 80), dm = rdh(b + 82);
-        for (int w = 0; w < 8; ++w) {
-            bytes2((qv[w] >> (2 * j)) & 0x0303, q + 2 * w);
-            bytes2((qv[w + 8] >> (2 * j)) & 0x0303, q + 16 + 2 * w);
+        const int sh = 2 * j;
+        for (int v = 0; v < 2; ++v) {
+            const ushort4 a4 = ushort4(qv[v]), c4 = ushort4(qv[v + 2]);
+            bytes2((a4.x >> sh) & 0x0303, q + 8 * v + 0);
+            bytes2((a4.y >> sh) & 0x0303, q + 8 * v + 2);
+            bytes2((a4.z >> sh) & 0x0303, q + 8 * v + 4);
+            bytes2((a4.w >> sh) & 0x0303, q + 8 * v + 6);
+            bytes2((c4.x >> sh) & 0x0303, q + 16 + 8 * v + 0);
+            bytes2((c4.y >> sh) & 0x0303, q + 16 + 8 * v + 2);
+            bytes2((c4.z >> sh) & 0x0303, q + 16 + 8 * v + 4);
+            bytes2((c4.w >> sh) & 0x0303, q + 16 + 8 * v + 6);
         }
         sc = float4(d * float(s1 & 0xF), d * float(s2 & 0xF), dm * float(s1 >> 4), dm * float(s2 >> 4));
     }
@@ -459,6 +467,26 @@ template <> struct Dec16<T_Q6_K> {
         sc = float4(d1, d2, 32.0f * d1, 32.0f * d2);
     }
 };
+template <> struct Dec16<T_Q4_0> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
+        device const uchar* b = row + u * 18;
+        device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
+        for (int v = 0; v < 2; ++v) {
+            const ushort4 w = ushort4(p[v]);
+            const uchar4 b0 = as_type<uchar4>(w.xy), b1 = as_type<uchar4>(w.zw);
+            const half4 lo0 = half4(char4(b0 & uchar4(0x0F)) - char4(8));
+            const half4 hi0 = half4(char4(b0 >> 4) - char4(8));
+            const half4 lo1 = half4(char4(b1 & uchar4(0x0F)) - char4(8));
+            const half4 hi1 = half4(char4(b1 >> 4) - char4(8));
+            q[8 * v + 0] = lo0.x; q[8 * v + 1] = lo0.y; q[8 * v + 2] = lo0.z; q[8 * v + 3] = lo0.w;
+            q[8 * v + 4] = lo1.x; q[8 * v + 5] = lo1.y; q[8 * v + 6] = lo1.z; q[8 * v + 7] = lo1.w;
+            q[16 + 8 * v + 0] = hi0.x; q[16 + 8 * v + 1] = hi0.y; q[16 + 8 * v + 2] = hi0.z; q[16 + 8 * v + 3] = hi0.w;
+            q[16 + 8 * v + 4] = hi1.x; q[16 + 8 * v + 5] = hi1.y; q[16 + 8 * v + 6] = hi1.z; q[16 + 8 * v + 7] = hi1.w;
+        }
+        const float d = rdh(b);
+        sc = float4(d, d, 0.0f, 0.0f);
+    }
+};
 // IQ4_XS: the grid's values are half already (load_tab), no conversion
 template <> struct Dec16<T_IQ4_XS> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
@@ -528,6 +556,13 @@ template <> struct X16<T_Q6_K> {
         xsum[1] = s16[(p0 >> 4) + 4];
     }
 };
+template <> struct X16<T_Q4_0> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 32 * u, xs);
+        load16h(xp + 32 * u + 16, xs + 16);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
 template <> struct X16<T_IQ4_XS> {
     static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
         load16h(xp + 32 * u, xs);
@@ -567,12 +602,20 @@ template <> struct Dec16<T_Q2_K> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + (u >> 3) * 84;
         const int n = (u >> 2) & 1, j = u & 3;
-        device const ushort* qv = (device const ushort*)(b + 16 + 32 * n);
+        device const packed_ushort4* qv = (device const packed_ushort4*)(b + 16 + 32 * n);
         const uchar s1 = b[8 * n + 2 * j], s2 = b[8 * n + 2 * j + 1];
         const float d = rdh(b + 80), dm = rdh(b + 82);
-        for (int w = 0; w < 8; ++w) {
-            bytes2h((qv[w] >> (2 * j)) & 0x0303, q + 2 * w);
-            bytes2h((qv[w + 8] >> (2 * j)) & 0x0303, q + 16 + 2 * w);
+        const int sh = 2 * j;
+        for (int v = 0; v < 2; ++v) {
+            const ushort4 a4 = ushort4(qv[v]), c4 = ushort4(qv[v + 2]);
+            bytes2h((a4.x >> sh) & 0x0303, q + 8 * v + 0);
+            bytes2h((a4.y >> sh) & 0x0303, q + 8 * v + 2);
+            bytes2h((a4.z >> sh) & 0x0303, q + 8 * v + 4);
+            bytes2h((a4.w >> sh) & 0x0303, q + 8 * v + 6);
+            bytes2h((c4.x >> sh) & 0x0303, q + 16 + 8 * v + 0);
+            bytes2h((c4.y >> sh) & 0x0303, q + 16 + 8 * v + 2);
+            bytes2h((c4.z >> sh) & 0x0303, q + 16 + 8 * v + 4);
+            bytes2h((c4.w >> sh) & 0x0303, q + 16 + 8 * v + 6);
         }
         sc = float4(d * float(s1 & 0xF), d * float(s2 & 0xF), dm * float(s1 >> 4), dm * float(s2 >> 4));
     }
@@ -588,11 +631,10 @@ template <> struct Dec16<T_Q8_0> {
         device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
         for (int v = 0; v < 4; ++v) {
             const ushort4 w = ushort4(p[v]);
-            for (int k = 0; k < 4; ++k) {
-                const ushort x = w[k];
-                q[8 * v + 2 * k]     = half(as_type<char>(uchar(x & 255)));
-                q[8 * v + 2 * k + 1] = half(as_type<char>(uchar(x >> 8)));
-            }
+            const half4 h0 = half4(as_type<char4>(w.xy));
+            const half4 h1 = half4(as_type<char4>(w.zw));
+            q[8 * v + 0] = h0.x; q[8 * v + 1] = h0.y; q[8 * v + 2] = h0.z; q[8 * v + 3] = h0.w;
+            q[8 * v + 4] = h1.x; q[8 * v + 5] = h1.y; q[8 * v + 6] = h1.z; q[8 * v + 7] = h1.w;
         }
         const float d = rdh(b);
         sc = float4(d, d, 0.0f, 0.0f);

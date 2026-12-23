@@ -31,6 +31,11 @@ kernel void swiglu_prep(device const float* g [[buffer(0)]], device const float*
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
     device float* raw = xp + t * a.n + d;
     raw[0] = h;
+    if (xh16 && xh16_raw_only) {
+        device half* xh = (device half*)(xp + 4 * plane + plane / 16);
+        xh[t * a.n + d] = half(h);
+        return;
+    }
     raw[plane] = h * q2s[j & 7];
     raw[2 * plane] = h * p4s[j & 3];
     raw[3 * plane] = (j & 1) ? h * 0.00390625f : h;
@@ -74,6 +79,27 @@ kernel void moe_combine_sh2(device const float* ye [[buffer(0)]], device const i
     float s = 0.0f;
     for (int j = 0; j < TK; ++j) s += y[j];
     bo[gid] = fma(gs, sh, s);
+}
+
+// Vectorized float4 moe_combine_sh2 (n_embd % 4 == 0): 4x fewer plan[] loads & sigmoid ops, 128-bit coalesced loads/stores.
+kernel void moe_combine_sh2_v4(device const float* ye [[buffer(0)]], device const int* plan [[buffer(1)]],
+                               device const float* ysh [[buffer(2)]], device const float* sg [[buffer(3)]],
+                               device float* bo [[buffer(4)]], constant GlueArgs& a [[buffer(5)]],
+                               uint gid [[thread_position_in_grid]]) {
+    constexpr int TK = ROUTE_K;
+    const uint n4 = a.n_embd >> 2;
+    const uint t = gid / n4, k4 = gid - t * n4;
+    if (t >= a.n_tok) return;
+    int e[TK];
+    for (int j = 0; j < TK; ++j) e[j] = plan[P_TOKENT + t * TK + j];
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    device const float4* ye4 = (device const float4*)ye;
+    const float4 sh = ((device const float4*)ysh)[gid];
+    float4 y[TK];
+    for (int j = 0; j < TK; ++j) y[j] = ye4[ulong(e[j]) * n4 + k4];
+    float4 s = float4(0.0f);
+    for (int j = 0; j < TK; ++j) s += y[j];
+    ((device float4*)bo)[gid] = fma(float4(gs), sh, s);
 }
 
 // slc_touch: reads n16 16-byte words (a weight range the next kernels will need) so they sit in the SLC; the xor is
