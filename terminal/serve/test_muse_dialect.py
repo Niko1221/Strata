@@ -863,6 +863,29 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual(call({"type": ["integer", "null"]}, "42"), [{"x": 42}])
         self.assertEqual(call({"type": ["integer", "null"]}, "null"), [{"x": None}])
 
+    def test_literal_chunks_do_not_overtake_pending_newlines_or_angles(self):
+        # #10978: pending content held in OutputParser.buf (newlines, '<', partial tags)
+        # must flush before literal blockquote / code-fence / inline-code chunks.
+        samples = [
+            "x = 2\n>>>>>>> REPLACE\nend",
+            "break;\n\n>>>>>>> REPLACE\n",
+            "a\n>>> b",
+            "Title\n```python\nx = 1\n```\nend",
+            "List<`T`> is generic",
+            "if (a <`b`)",
+            "Vec<'<'>",
+            "end</tool_`code`>done",
+        ]
+        for text in samples:
+            full = " to=user" + MSG + text + "<|eot|>"
+            for size in (1, 2, 3, 7, len(full)):
+                p = MuseOutputParser()
+                ev = []
+                for i in range(0, len(full), size):
+                    ev += p.feed(full[i:i + size])
+                ev += p.finish()
+                got = "".join(e.text for e in ev if e.kind == "content")
+                self.assertEqual(got, text, f"size={size} sample={text!r}")
 
 if __name__ == "__main__":
     unittest.main()

@@ -1904,6 +1904,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         gdp_wy_bytes = 0;
         d_gdp_wy = nullptr;
     }
+    if (!ncx::reserve_gdp_halo(std::max(Tmax, pp_max))) {
+        std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
+        std::abort();
+    }
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
@@ -2700,9 +2704,15 @@ void Engine::setup_experts() {
                 }
                 link_gbs = gbs;
                 if (!cpu_explicit) {
-                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
-                    if (gbs >= 20.0) thr = 0;
+                    const bool fast_link = gbs >= 20.0;
+                    // #10876: calibrate CPU expert compute vs PCIe slab copy on fast AMD links (matching CUDA) instead
+                    // of blindly disabling CPU experts at >= 20 GB/s; NCX_CPU_CALIB=0 restores the hard cutoff.
+                    if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                    else if (fast_link) thr = 0;
                     else cpu_admit = 2;
+                    std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs,
+                                 cpu_calib ? " -> CPU experts to be timed against the copy path"
+                                           : (fast_link ? " -> CPU expert pool off (copy the slab instead)" : ""));
                 } else {
                     std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s (CPU experts explicit: %d threads)\n", gbs, probe_thr);
                 }

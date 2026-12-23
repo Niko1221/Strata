@@ -15,6 +15,7 @@ a source set by hand (config key "nemochonk_source", environment STRATA_NEMOCHON
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -34,9 +35,16 @@ HF_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"      # the repository r
 ORIGINAL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 REPO = ORIGINAL_REPO                        # PR #10138's name for the original (BF16 + MXFP4 safetensors) model
 FILE_PREFIX = "NemoChonk-Nano-95B-A7B-"
-BUILDS = ("Ultra", "Compact")
+OFFICIAL_BUILDS = ("Ultra", "Compact")
+CHIPS_BUILDS = ("CHiPS-Ultra", "CHiPS-Compact")
+BUILDS = OFFICIAL_BUILDS + CHIPS_BUILDS
 DEFAULT_BUILD = "Ultra"
-MODEL_FILES = {"Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata", "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata"}
+MODEL_FILES = {
+    "Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
 DMTP5_FILE = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
 VISION_FILE = "NemoChonk-Nano-95B-A7B-Vision.strata"
 #: the tokenizer folder next to the packs (what serve and the engine read): tekken.json is the engine's tokenizer, tokenizer.json + chat_template.jinja the Python side's
@@ -46,12 +54,38 @@ TOKENIZER_JSON_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
 GENERATION_CONFIG_FILE = "generation_config.json"
 
+#: Kujirachan CHiPS-Abliterated .strata packs (Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata @ 4df19563).
+#: Remote filenames on Hugging Face match official Ultra/Compact; locally stored under distinct CHiPS-Abliterated filenames so both coexist cleanly and share DMTP5, Vision, and tokenizer/.
+CHIPS_REPO = "Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata"
+CHIPS_REVISION = "4df19563a6ffb0e1cb9b54263d86ecca28671766"
+CHIPS_MODEL_FILES = {
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
+CHIPS_FILES = {
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata": (50_699_124_736, "e4ed55bb3d7fd320cef9a0674c7431bdd3842f381643051fd40aabfc1d42c28c"),
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata": (38_153_666_560, "ff4e94d1bb4841fcc9a6a0d54c1f51a2e7158b4be9e69e042d498ab87cdb10a4"),
+}
+#: Map non-colliding local filename -> upstream repository filename for HTTP download URLs.
+REMOTE_FILENAMES = {
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata": "NemoChonk-Nano-95B-A7B-Compact.strata",
+}
+
 #: file name -> (bytes, sha256).  The packs live at the repo root, the tokenizer files under tokenizer/ (keys here are the bare names; TOKENIZER_FILES says which are the second kind).
 FILES = {
     "NemoChonk-Nano-95B-A7B-Ultra.strata": (50_699_124_736, "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c"),
     "NemoChonk-Nano-95B-A7B-Compact.strata": (38_153_666_560, "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812"),
+    **CHIPS_FILES,
     "NemoChonk-Nano-95B-A7B-DMTP5.strata": (1_075_544_064, "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"),
     "NemoChonk-Nano-95B-A7B-Vision.strata": (1_742_110_720, "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
+}
+#: Exact routed-expert Section 4 byte totals of the pinned .strata packs (sum of all 14,336 Section 3 entries; #10948).
+EXPERT_BYTES = {
+    "Ultra": 45_325_910_016,         # 42.213043 GiB -> 42.22 GiB covers 100% of routed experts
+    "Compact": 32_981_778_432,       # 30.716675 GiB -> 30.72 GiB covers 100% of routed experts
+    "CHiPS-Ultra": 45_325_910_016,   # Kujirachan CHiPS leaves Section 4 routed experts untouched
+    "CHiPS-Compact": 32_981_778_432,
 }
 TOKENIZER_FILES = {
     "tekken.json": (33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
@@ -69,6 +103,14 @@ TOKENIZER_NEEDED = ("tekken.json", "tokenizer.json", "chat_template.jinja", "gen
 BUILD_ABOUT = {
     "Ultra": "the full-quality build (47.22 GiB): the experts keep their 4.25-bit MXFP4; best quality, needs about 47 GiB of video memory + RAM together for full speed",
     "Compact": "the small build (35.53 GiB): part of the experts are re-coded to 3 and 2 bits; fits a PC with 40 GiB of video memory + RAM together at close to Ultra's quality",
+    "CHiPS-Ultra": "Kujirachan CHiPS-Abliterated Ultra (47.22 GiB): abliterated Strata pack (62 trunk tensors edited, MXFP4 experts untouched, exact same size as Ultra); shares official DMTP5, Vision, and tokenizer",
+    "CHiPS-Compact": "Kujirachan CHiPS-Abliterated Compact (35.53 GiB): abliterated compact Strata pack (62 trunk tensors edited, exact same size as Compact); shares official DMTP5, Vision, and tokenizer",
+}
+BUILD_CREDIT = {
+    "Ultra": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
+    "Compact": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
+    "CHiPS-Ultra": "CHiPS-Abliterated by Kujirachan (Strata pack base), Mistral 5 Ecosystem Open-Weight License",
+    "CHiPS-Compact": "CHiPS-Abliterated by Kujirachan (Strata pack base), Mistral 5 Ecosystem Open-Weight License",
 }
 
 # ---- GSQ-RCO GGUF builds (unified ncx runtime; single URL/SHA drop-in swap table) ----
@@ -502,7 +544,13 @@ def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, 
     when it runs on the processor), never below 0 and never more than the experts need.  ncx's own default (the free RAM less 20 GiB) is the conservative rule the owner does not want."""
     free = free_ram_gib(total_gib, available_gib)
     keep = ram_reserve_gib(profile, total_gib, user_reserve_gib)
-    return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
+    room = max(0.0, free - keep - float(extra_gib or 0.0))
+    need = max(0.0, float(experts_gib or 0.0))
+    # Round up to the next 0.01 GiB when room covers it so the last few MiB of experts are not left pageable (#10948).
+    need_ceil = math.ceil(need * 100.0 - 1e-9) / 100.0
+    if need_ceil <= room + 1e-9:
+        return round(need_ceil, 2)
+    return round(min(need, room), 2)
 
 
 def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
@@ -545,6 +593,35 @@ def reasoning_level(value) -> str | None:
     if word in REASONING_ALIASES:
         return REASONING_ALIASES[word]
     return DEFAULT_REASONING
+
+
+def is_chips_build(build: str | None) -> bool:
+    """True when `build` names one of Kujirachan's CHiPS-Abliterated `.strata` packs (CHiPS-Ultra, CHiPS-Compact)."""
+    return build in CHIPS_BUILDS
+
+
+def is_chips_file(name: str | os.PathLike | None) -> bool:
+    """True when `name` names one of Kujirachan's local CHiPS-Abliterated `.strata` pack files."""
+    base = _base(name)
+    return base in {f.lower() for f in CHIPS_FILES}
+
+
+def resolve_build(name: str | None) -> str | None:
+    """Resolve canonical build ID (Ultra, Compact, CHiPS-Ultra, CHiPS-Compact, GSQ-2.75/3.0/3.25) case-insensitively."""
+    if not name:
+        return None
+    s = str(name).strip()
+    if s in ALL_BUILDS:
+        return s
+    low = s.lower()
+    for b in ALL_BUILDS:
+        if b.lower() == low:
+            return b
+    if low in ("chips-abliterated-ultra", "kujirachan-ultra"):
+        return "CHiPS-Ultra"
+    if low in ("chips-abliterated-compact", "kujirachan-compact"):
+        return "CHiPS-Compact"
+    return build_of_model_name(s)
 
 
 def is_gsqrco_build(build: str | None) -> bool:
@@ -601,7 +678,7 @@ def model_key(build: str = DEFAULT_BUILD) -> str:
 
 
 def build_of_model_name(model_name: str | None) -> str | None:
-    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-gsq-2.75" -> "GSQ-2.75"; the bare family name is the default build; None for any other model."""
+    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-chips-ultra" -> "CHiPS-Ultra"; "nemochonk-gsq-2.75" -> "GSQ-2.75"; the bare family name is the default build; None for any other model."""
     low = str(model_name or "").strip().lower()
     if low in (FAMILY, "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"):
         return DEFAULT_BUILD
@@ -609,6 +686,10 @@ def build_of_model_name(model_name: str | None) -> str | None:
         bl = b.lower()
         if low in (model_key(b), f"nemochonk-nano-95b-a7b-{bl}"):
             return b
+        if b in CHIPS_BUILDS:
+            suffix = bl.removeprefix("chips-")
+            if low in (f"nemochonk-chips-abliterated-{suffix}", f"nemochonk-nano-95b-a7b-chips-abliterated-{suffix}"):
+                return b
         if b in GSQRCO_BUILDS:
             suffix = bl.removeprefix("gsq-")
             if low in (f"nemochonk-gsq-rco-{suffix}", f"nemochonk-nano-95b-a7b-gsq-rco-{suffix}"):
@@ -716,7 +797,7 @@ def _normalise(item) -> list[dict]:
 
 
 def urls_for(name: str, source: dict) -> list[str]:
-    """The URL of one file at one source (a tokenizer file lives under tokenizer/ at the repository; a pack at its root)."""
+    """The URL of one file at one source (a tokenizer file lives under tokenizer/ at the repository; a pack at its root; CHiPS packs map to their upstream Ultra/Compact filenames)."""
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
@@ -724,7 +805,8 @@ def urls_for(name: str, source: dict) -> list[str]:
     if not base:
         return []
     sub = f"{TOKENIZER_DIR}/" if name in TOKENIZER_FILES else ""
-    return [f"{base}/{sub}{name}"]
+    remote_name = REMOTE_FILENAMES.get(name, name)
+    return [f"{base}/{sub}{remote_name}"]
 
 
 def local_files(folder: str | os.PathLike) -> dict[str, Path]:
@@ -799,8 +881,42 @@ def offered_builds(env: dict | None = None, cfg: dict | None = None, folder: str
     return ALL_BUILDS if gsqrco_shown(env, cfg, folder, shipped) else BUILDS
 
 
+def chips_released(shipped: Path | None = None) -> bool:
+    """Is Kujirachan's CHiPS-Abliterated .strata set published: True when data/nemochonk-sources.json has `"chips_released": true`."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("chips_released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def chips_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """Download sources for Kujirachan's CHiPS-Abliterated .strata packs: config's `nemochonk_chips_source`, env STRATA_NEMOCHONK_CHIPS_SOURCE,
+    then data/nemochonk-sources.json `chips_sources` when `chips_released` is true."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("nemochonk_chips_source"))
+    if env.get("STRATA_NEMOCHONK_CHIPS_SOURCE"):
+        out += _normalise(env["STRATA_NEMOCHONK_CHIPS_SOURCE"])
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("chips_released") is True:
+            out += _normalise(data.get("chips_sources"))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
-    """The download sources for a single file: GSQ-RCO GGUF files use `gsqrco_sources` (plus any custom `nemochonk_source` override); .strata packs and tokenizer files use `sources`."""
+    """The download sources for a single file: CHiPS-Abliterated .strata packs use `chips_sources`; GSQ-RCO GGUF files use `gsqrco_sources`; official .strata packs and tokenizer files use `sources`."""
+    if is_chips_file(name):
+        env_map = os.environ if env is None else env
+        out = chips_sources(env_map, cfg, shipped)
+        if not out:
+            out += _normalise((cfg or {}).get("nemochonk_source"))
+            if env_map.get(SOURCE_ENV):
+                out += _normalise(env_map[SOURCE_ENV])
+        return out
     if name in GSQRCO_FILES or is_gsqrco_path(name):
         env_map = os.environ if env is None else env
         out = gsqrco_sources(env_map, cfg, shipped)
@@ -875,6 +991,20 @@ GGUF_UNSUPPORTED_WORDS = (
     "Use Strata's NemoChonk-Nano-95B-A7B Compact (35.5 GiB) or Ultra (47.2 GiB) .strata pack instead "
     "(install from the Models tab, or `strata launch --family nemochonk --model Compact` / `Ultra`)."
 )
+CHIPS_GGUF_UNSUPPORTED_WORDS = (
+    "Unsloth/Kujirachan NemoChonk GGUF files use quantization types (Q5_K/Q6_K/Q2_K/Q3_K/IQ1_S/MXFP4) and 2-shard splits that "
+    "strata-nemochonk does not load directly. Use Kujirachan's native CHiPS-Abliterated .strata packs instead — "
+    "they carry the exact same CHiPS edit and run natively in Strata "
+    "(install CHiPS-Ultra or CHiPS-Compact from the Models tab, or `strata launch --family nemochonk --model CHiPS-Ultra` / `CHiPS-Compact`)."
+)
+
+
+def gguf_unsupported_words(path=None) -> str:
+    """Plain refusal message for unsupported community NemoChonk GGUFs (points CHiPS-Abliterated GGUFs to Kujirachan's native CHiPS .strata packs)."""
+    name = _base(path) if path is not None else ""
+    if "chips" in name or "abliterated" in name or "kujirachan" in name:
+        return CHIPS_GGUF_UNSUPPORTED_WORDS
+    return GGUF_UNSUPPORTED_WORDS
 SAFETENSORS_SIZE = "BF16-MXFP4"
 #: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
 COMMUNITY_SIZES = (

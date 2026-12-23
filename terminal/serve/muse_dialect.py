@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 
 MSG = "<|message|>"
 EOM, EOT = "<|eom|>", "<|eot|>"
@@ -309,6 +310,39 @@ def _params(inner: str, types: dict | None = None, *, is_string=None, tool_name:
     return out
 
 
+def _lookup_tool_types(types: dict | None, name: str) -> dict | None:
+    """#10785: look up a tool's parameter types with exact-name priority and unambiguous Unicode Cf normalization."""
+    if not types or not isinstance(name, str):
+        return None
+    if name in types:
+        return types[name]
+    if not any(unicodedata.category(ch) == "Cf" for ch in name):
+        return None
+    stripped = "".join(ch for ch in name if unicodedata.category(ch) != "Cf")
+    cands = [stripped]
+    for sep in (".", "_", " "):
+        parts: list[str] = []
+        in_cf = False
+        for ch in name:
+            if unicodedata.category(ch) == "Cf":
+                if not in_cf:
+                    parts.append(sep)
+                    in_cf = True
+            else:
+                parts.append(ch)
+                in_cf = False
+        cand = "".join(parts)
+        if cand not in cands:
+            cands.append(cand)
+    matched: list[dict] = []
+    for cand in cands:
+        if cand in types:
+            schema = types[cand]
+            if not any(m is schema for m in matched):
+                matched.append(schema)
+    return matched[0] if len(matched) == 1 else None
+
+
 def calls_in(block: str, types_or_is_string=None) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
@@ -326,7 +360,7 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
         if not any(c in inner for c in closes):
             continue                                          # incomplete invocation: text, never a call
-        params = _params(inner, (types or {}).get(name.strip()), is_string=is_string, tool_name=name.strip())
+        params = _params(inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
     return out
 

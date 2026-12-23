@@ -207,7 +207,7 @@ void window_set_token_mask(void* w, const uint32_t* words, int64_t n_words, int 
 const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
-bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool need_logits = false);
 bool window_run_slots_nohead(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
 bool window_commit_slot_prefixes(void* w, const int* keep, std::string& err);
 bool window_mtp_draft_slots(void* w, int A, const int* slots, const int* first_row, const int* keep,
@@ -9323,7 +9323,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
     (void) pool; (void) user;
-    if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err)) return false;
+    bool need_logits = false;
+    for (int t = 0; t < S; ++t) {
+        const int b = rows[t];
+        if (b < 0 || (size_t) b >= slot_sp_.size()) continue;
+        const auto& sp = slot_sp_[(size_t) b];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!(sp.greedy || sp.temperature <= 0.0f) || pen || sp.logit_bias != nullptr) {
+            need_logits = true;
+            break;
+        }
+    }
+    if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err, need_logits)) return false;
     last_t_ = S;
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     last_batch_ = true;

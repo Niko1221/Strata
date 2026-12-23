@@ -1341,7 +1341,7 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
-              << "                 [--draft-k 4|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -1475,8 +1475,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--draft-k" && i + 1 < argc) {
                 const int dk = std::stoi(argv[++i]);
-                if (dk != 4 && dk != 8 && dk != 15) {
-                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 8, or 15)\n";
+                if (dk != 4 && dk != 7 && dk != 8 && dk != 15) {
+                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 7, 8, or 15)\n";
                     return 2;
                 }
                 opts.draft_offer_k = dk;

@@ -6,6 +6,8 @@
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
 #include "hip/glimmer_hip_compat.hpp"
+#elif defined(STRATA_GLIMMER_METAL) || defined(STRATA_GLIMMER_SYCL)
+#include <cuda_runtime.h>
 #else
 #include "glimmer_tiles70.hpp"
 #include "glimmer_v70.hpp"
@@ -338,7 +340,7 @@ public:
         m.device = dev;
         m.owns_mem = true;
         if (qt == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GLIMMER_HIP)
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
         const bool within_pack_cap =
             allow_volta_pack &&
             (max_pack_elems == 0 ||

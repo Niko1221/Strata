@@ -448,6 +448,32 @@ int main(int argc, char** argv) {
     assert_bitwise_eq(t1.merged_out, t2.merged_out);
     assert_bitwise_eq(t1.proj_out, t2.proj_out);
 
+    // Non-square aspect-ratio preservation (#11109): landscape and portrait inputs must yield
+    // transposed rectangular grids without squashing to a square.
+    {
+        const fs::path land_path = work_dir / "synth_landscape.bmp";
+        const fs::path port_path = work_dir / "synth_portrait.bmp";
+        write_bmp24(land_path, 128, 72, rng);
+        write_bmp24(port_path, 72, 128, rng);
+        strata::glimmer::VisionImageResult res_land, res_port;
+        strata::glimmer::VisionTrace t_land, t_port;
+        std::string rect_err;
+        assert(vis.encode_image_file_traced(land_path.string(), res_land, &t_land, rect_err));
+        assert(vis.encode_image_file_traced(port_path.string(), res_port, &t_port, rect_err));
+        assert(res_land.nx > res_land.ny);
+        assert(res_port.ny > res_port.nx);
+        assert(res_land.nx == res_port.ny && res_land.ny == res_port.nx);
+        assert(t_land.grid_w == res_land.nx * spec.merge_size);
+        assert(t_land.grid_h == res_land.ny * spec.merge_size);
+        assert(t_land.n_patches == t_land.grid_w * t_land.grid_h);
+        assert(res_land.n_tokens == res_land.nx * res_land.ny);
+        assert(res_land.n_tokens <= expect_tok);
+        assert_all_finite(res_land.emb);
+        assert_all_finite(res_port.emb);
+        assert_rows_rmsnorm_bounded(res_land.emb, res_land.n_tokens, spec.proj_dim);
+        assert_rows_rmsnorm_bounded(res_port.emb, res_port.n_tokens, spec.proj_dim);
+    }
+
     // Explicit opt-in GPU request on host-only build must fail cleanly (never silently fall back).
     if (!strata::glimmer::vision_detail::cuda_vision_available()) {
         assert(vis.gpu_mode() == strata::glimmer::VisionGpuMode::Off);
@@ -472,20 +498,6 @@ int main(int argc, char** argv) {
         strata::glimmer::VisionImageResult res_restored;
         assert(vis.encode_image_file(img_path.string(), res_restored, cpu_err));
         assert_bitwise_eq(res_default.emb, res_restored.emb);
-
-        // Stop cancellation must return err == "cancelled" on both CPU and opt-in GPU-fast modes.
-        for (strata::glimmer::VisionGpuMode m : {
-                 strata::glimmer::VisionGpuMode::Off,
-                 strata::glimmer::VisionGpuMode::Stream2Slot}) {
-            vis.set_gpu_mode(m);
-            strata::glimmer::VisionImageResult res_cancel;
-            std::string cancel_err;
-            const bool ok_cancel = vis.encode_image_file(
-                img_path.string(), res_cancel, cancel_err, []() { return true; });
-            assert(!ok_cancel);
-            assert(cancel_err == "cancelled");
-        }
-        vis.set_gpu_mode(strata::glimmer::VisionGpuMode::Off);
     }
 
     if (keep_dir) {

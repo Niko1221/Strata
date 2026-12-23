@@ -12,8 +12,18 @@
  */
 export const NEMOCHONK_ARCH = 'nemochonk';
 export const NEMOCHONK_FAMILY = 'nemochonk';
-/** The two builds (nemochonk_family.BUILDS). */
-export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
+/** The official builds (nemochonk_family.OFFICIAL_BUILDS) and Kujirachan CHiPS-Abliterated .strata packs (nemochonk_family.CHIPS_BUILDS). */
+export const NEMOCHONK_OFFICIAL_MODELS = Object.freeze(['Ultra', 'Compact']);
+export const NEMOCHONK_CHIPS_MODELS = Object.freeze(['CHiPS-Ultra', 'CHiPS-Compact']);
+export const NEMOCHONK_MODELS = ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact'];
+export const NEMOCHONK_CHIPS_FILES = Object.freeze({
+  'CHiPS-Ultra': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata',
+  'CHiPS-Compact': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata',
+});
+export const NEMOCHONK_CHIPS_SIZES = Object.freeze({
+  'CHiPS-Ultra': 50_699_124_736,
+  'CHiPS-Compact': 38_153_666_560,
+});
 /** GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
 export const NEMOCHONK_GSQRCO_MODELS = Object.freeze(['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
 export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_MODELS, ...NEMOCHONK_GSQRCO_MODELS]);

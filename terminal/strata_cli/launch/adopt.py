@@ -307,24 +307,25 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return cfg, []
     if family == "nemochonk":
         from strata_control import nemochonk_family, nemochonk_fit
+        resolved_model = nemochonk_family.resolve_build(model) or model
         shards = model_files(model_dir, family, family_def)
         if not shards:
-            cand = Path(model_dir) / nemochonk_family.build_file(model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            cand = Path(model_dir) / nemochonk_family.build_file(resolved_model if resolved_model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
             if cand.is_file():
                 shards = [cand]
         if not shards:
             return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
         native = shards[0]
         if native.suffix.lower() == ".gguf":
-            return None, [nemochonk_family.GGUF_UNSUPPORTED_WORDS]
-        tag = (pack_name or (nemochonk_family.TAG + model)).lower()
+            return None, [nemochonk_family.gguf_unsupported_words(native)]
+        tag = (pack_name or (nemochonk_family.TAG + resolved_model)).lower()
         tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
                      or (Path(data_dir) / "packs" / tag / "tokenizer"))
         if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:
             return None, problems
-        build = nemochonk_family.build_of_file(native) or (model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+        build = nemochonk_family.build_of_file(native) or (resolved_model if resolved_model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
         dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
         vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []

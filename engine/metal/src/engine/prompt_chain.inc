@@ -891,6 +891,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     if (taps_on_ && !tap_deliver(tap_pro_, nT, pos0, err)) return false;   // DFlash2: the prompt rows the drafter looks at
     last_T_ = 0;   // nothing to commit
+    last_head_T_ = 0;
+    lm_valid_ = false;
+    lm_rows_ = 0;
+    head_rows_ = 0;
     return true;
 }
 
@@ -1366,6 +1370,10 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         }
     }
     last_T_ = 0;
+    last_head_T_ = 0;
+    lm_valid_ = false;
+    lm_rows_ = 0;
+    head_rows_ = 0;
     return true;
 }
 
