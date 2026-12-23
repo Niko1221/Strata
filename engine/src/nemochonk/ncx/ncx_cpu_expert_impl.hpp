@@ -63,6 +63,7 @@ void post128_scalar(float* h, int mode);
 #if defined(NCX_CPUX_HAVE_X86)
 void post128_avx2(float* h, int mode);
 void post128_avx512(float* h, int mode);
+void post128_avx1(float* h, int mode);
 #endif
 
 // multi-RHS: outs[m][i] = dot(row r0+i, xs[m]) for m < M (M tokens routed to the same expert; weights decoded once)
@@ -77,6 +78,8 @@ void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, i
                      const float* const* xs, int M, float* const* outs);
 void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                        const float* const* xs, int M, float* const* outs);
+void rows_dot_m_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                     const float* const* xs, int M, float* const* outs);
 #endif
 // ---- int8 activation path (optional): x quantised per 64-block to int8 (abs-max / 127, so -127..127) ----
 // qn: natural order; qs3: S3_K order of the active int8 kernels (per 64-block, position p holds element s3perm[p]);
@@ -126,6 +129,12 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out);
+void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                   float* out);
+void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif
 
 }  // namespace ncx::cpux

@@ -49,7 +49,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0")      # bf16 and q8_0: NemoChonk-Nano-95B-A7B (its --kv takes bf16 | q8_0 | q4_0)
+KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0", "auto", "q5_0", "q4_1", "nvfp4")      # bf16/q8_0: NemoChonk; auto/q5_0/q4_1/nvfp4: Muse-Glimmer 1.5
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -292,6 +292,58 @@ def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int |
     return None
 
 
+def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = None,
+                     cpuinfo: str | None = None) -> tuple[bool, list[str]]:
+    """#10591: pre-download x86-64 CPU ISA check (AVX2 + FMA + F16C required by prebuilt engines).
+    Returns (missing, missing_flags). Never false-positives on ARM64/macOS or when CPU flags cannot be read."""
+    import platform as _plat
+    import sys as _sys
+    plat = (platform_name or _sys.platform).lower()
+    mach = (machine or _plat.machine() or "").lower()
+    if mach not in ("x86_64", "amd64", "x64"):
+        return False, []
+    if plat.startswith("linux"):
+        text = cpuinfo
+        if text is None:
+            try:
+                text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False, []
+        for line in text.splitlines():
+            if line.lower().startswith("flags") and ":" in line:
+                flags = set(line.split(":", 1)[1].lower().split())
+                missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
+                return bool(missing), missing
+        return False, []
+    if plat in ("win32", "cygwin") or os.name == "nt":
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Win10+ / Server 2016+); skip check if OS doesn't support the query.
+            is_avail = ctypes.windll.kernel32.IsProcessorFeaturePresent
+            is_avail.argtypes = [ctypes.c_uint32]
+            is_avail.restype = ctypes.c_int
+            # Verify AVX is queryable (PF_AVX_INSTRUCTIONS_AVAILABLE = 39) before trusting 40; if neither is reported on very old Windows, don't false-positive.
+            if not is_avail(40) and is_avail(39):
+                return True, ["avx2"]
+        except Exception:                                    # noqa: BLE001
+            return False, []
+    return False, []
+
+
+def check_cpu_isa(*, platform_name: str | None = None, machine: str | None = None,
+                  cpuinfo: str | None = None) -> list[Notice]:
+    """#10591: warn before downloading tens of GB on a pre-AVX2 x86-64 CPU (e.g. Xeon E5 v2)."""
+    bad, missing = cpu_missing_avx2(platform_name=platform_name, machine=machine, cpuinfo=cpuinfo)
+    if not bad:
+        return []
+    flags = ", ".join(f.upper() for f in missing)
+    return [Notice(
+        "warn",
+        f"This CPU does not report {flags}, which prebuilt Strata engines require (Intel Haswell 2013+ / AMD Zen 2017+).",
+        'Prebuilt engines will fail to start after downloading; see "Older CPUs" in docs/INSTALL.md (STRATA_ISA_FLOOR).',
+    )]
+
+
 def check_port(port: Any) -> Notice | None:
     try:
         p = int(port)
@@ -341,7 +393,7 @@ QWEN_WINDOW_OTHER = 8
 
 def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
-    if family == "inkling-2-mini":
+    if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
     if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
         return 1
@@ -468,6 +520,10 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "glimmer":
+        if int(s.parallel) > INKLING_MAX_PARALLEL:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 supports up to {INKLING_MAX_PARALLEL} parallel slots; --parallel {s.parallel} will be capped to {INKLING_MAX_PARALLEL}.", ""))
+        return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     cap = max_parallel(s.family, vendor)
@@ -508,6 +564,33 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
+def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
+    """Effective DMTP-5 choice for NemoChonk (PR #10370): explicit --mtp on|off wins, else --drafting mtp|on (Docker DRAFTING=mtp) -> 'on' and --drafting off -> 'off'."""
+    if s.mtp in ("on", "off"):
+        return s.mtp
+    d = str(s.drafting or "").strip().lower()
+    if d in ("mtp", "on"):
+        return "on"
+    if d == "off":
+        return "off"
+    return None
+
+
+def _cards_unified(cards, vendor: str | None = None) -> bool:
+    """True when the usable cards for `vendor` are unified memory / UMA (e.g., Strix Halo gfx1151, #10561)."""
+    if not cards:
+        return False
+    v = str(vendor or "").lower()
+    matching = [c for c in cards if isinstance(c, dict) and str(c.get("vendor") or "").lower() in ("", v) and c.get("usable", True)]
+    if not matching:
+        matching = [c for c in cards if isinstance(c, dict)]
+    if not matching:
+        return False
+    if any(c.get("unified_gb") or c.get("uma") or c.get("unified_memory") for c in matching):
+        return True
+    return all(bool(c.get("integrated")) for c in matching)
+
+
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
     """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
     another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
@@ -519,8 +602,11 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
-        p = nemochonk_fit.plan(build, [] if unified else gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
-                               vision=s.vision not in ("off", "no"), dmtp5=s.mtp, kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
+        is_unified = bool(unified or mac or _cards_unified(cards, vendor))
+        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
+                               vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
+                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
@@ -534,8 +620,39 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     elif p["tier"] == "nvme":
         out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "It runs, slowly: the Compact build or more RAM or video memory makes it faster."))
     for w in p["warnings"]:
-        if "No graphics card" in w or "biggest" in w:
+        if "No graphics card" in w or "biggest" in w or "Multi-GPU peer mode" in w:
             out.append(Notice("warn", w, ""))
+    return out
+
+
+def check_glimmer(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
+    """Meta Muse-Glimmer 1.5 30B: check backend availability and memory placement (never blocks)."""
+    out: list[Notice] = []
+    if s.family != "glimmer":
+        return out
+    try:
+        from strata_control import glimmer_family, glimmer_fit
+        backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+        if not glimmer_family.backend_shipped(backend):
+            out.append(Notice("warn", glimmer_family.not_shipped_words(backend), "It will not start on this computer in this release."))
+        build = glimmer_family.resolve_build(s.model) or glimmer_family.DEFAULT_BUILD
+        n_gpus = 2 if (cards and len([c for c in cards if c.get("usable", True)]) >= 2) else 1
+        row = glimmer_fit.fit_row(
+            build, float(vram_gb or 0.0), float(ram_gb or 32.0),
+            context=int(s.context or glimmer_family.DEFAULT_CONTEXT),
+            parallel=int(s.parallel or 1),
+            is_uma=bool(unified or backend == "metal"),
+            gpus=n_gpus,
+            vision=s.vision not in ("off", "no"),
+            vision_mode=s.vision if s.vision in ("cpu", "gpu") else None,
+            draft=(True if s.mtp == "on" else False if s.mtp == "off" else None),
+            kv=s.kv if s.kv in glimmer_family.KV_FORMATS else None,
+            backend=backend,
+        )
+        if not row["feasible"]:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 {build}: may exceed available VRAM + RAM.", "Try GSQ-RCO-IQ2_XS or a smaller context."))
+    except Exception:                                         # noqa: BLE001
+        return out
     return out
 
 
@@ -595,7 +712,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family != "nemochonk" else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family not in ("nemochonk", "glimmer") else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
@@ -737,15 +854,39 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     return out
 
 
+def trained_context(s: LaunchSettings) -> int | None:
+    """The context the selected model was trained on: the family module's MAX_CONTEXT when it declares one
+    (NemoChonk and Qwen4 1M; Ling-3.2-Air 256K; Inkling-2-Mini's number lives in inkling_fit.MAX_CONTEXT). None for a family that declares none
+    (the Flash-Next shared table): check_context keeps its 256K rule there, the one setup extends with rope scaling."""
+    try:
+        if s.family == "nemochonk":
+            from strata_control import nemochonk_family
+            return int(nemochonk_family.MAX_CONTEXT)
+        if s.family == "qwen4-35b-a3b":
+            from strata_control import qwen4_family
+            return int(qwen4_family.MAX_CONTEXT)
+        if s.family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return int(ling32_family.MAX_CONTEXT)
+        if s.family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return int(inkling_fit.MAX_CONTEXT)
+    except Exception:                                        # noqa: BLE001 - a family module that is not there stays on the 256K rule
+        return None
+    return None
+
+
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
     if is_hy4_gguf(s):
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
-    if s.context is not None and s.context > 262144:
-        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
-                          "Setup adds rope scaling for it (experimental); answers may get less reliable."))
+    declared = trained_context(s)
+    trained = declared if declared is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+    if s.context is not None and s.context > trained:
+        out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on ({context_label(trained)}).",
+                          "" if declared is not None else "Setup adds rope scaling for it (experimental); answers may get less reliable."))
     if max_fit_tokens and s.context and s.context > max_fit_tokens:
         out.append(Notice("warn", f"{context_label(s.context)} is bigger than this computer's memory comfortably holds.",
                           f"{context_label(max_fit_tokens)} is the recommended size."))

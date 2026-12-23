@@ -424,16 +424,20 @@ def unsloth_kv_default(vram_gb: float, ctx: int, uma: bool = False, explicit_kv:
 
 
 def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str = "int8", uma: bool = False,
-                                explicit_kv_resident: int | None = None) -> int | None:
-    """#6354: elastic --kv-resident token window for Unsloth quants on discrete GPUs.
+                                explicit_kv_resident: int | None = None, parallel: int = 1) -> int | None:
+    """#6354 + universal multi-slot KV-spill protection: elastic --kv-resident token window on discrete GPUs.
 
-    Streams older KV pages to pinned host RAM so VRAM stays free for the expert cache:
-      - <= 4.5 GB: 4096 when ctx > 4096
-      - <= 6.5 GB: 8192 when ctx > 8192
-      - <= 12.5 GB: 16384 when ctx > 16384
-      - <= 16.5 GB: 16384 at 32K, 32768 at >= 64K
-      - <= 24.5 GB: 32768 at >= 64K
-      - > 24.5 GB: 32768 at >= 128K
+    Streams older KV pages to pinned host RAM so VRAM stays free for the hot MoE expert cache:
+      - C1 (parallel <= 1):
+        - <= 4.5 GB: 4096 when ctx > 4096
+        - <= 6.5 GB: 8192 when ctx > 8192
+        - <= 12.5 GB: 16384 when ctx > 16384
+        - <= 16.5 GB: 16384 at 32K, 32768 at >= 64K
+        - <= 24.5 GB: 32768 at >= 64K
+        - > 24.5 GB: 32768 at >= 128K
+      - Multi-slot (parallel >= 2, e.g. C8/C16/C32): protects a healthy hot-MoE-expert VRAM floor by
+        computing total_kv_demand = (1 + parallel) * ctx * kv_bytes_per_token and capping resident KV
+        to the largest safe window in (32768, 16384, 8192) when demand exceeds 30% of post-trunk VRAM.
     Disabled on UMA (shared memory gains nothing from copying RAM->RAM) and on < 16 GB RAM hosts.
     """
     if explicit_kv_resident is not None:
@@ -441,8 +445,21 @@ def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str
     vram = float(vram_gb or 0.0)
     ram = float(ram_gb or 0.0)
     c = int(ctx)
+    p = max(1, int(parallel or 1))
     if uma or vram <= 0.0 or ram < 16.0:
         return None
+    if p >= 2 and c > 8192:
+        # 10 QSA layers (Qwen4-35B-A3B): fp16=20480, int8/fp8=10560, k8v4=8160, q4_0=5760 B/tok
+        bpt = {"fp16": 20480, "int8": 10560, "fp8": 10560, "k8v4": 8160, "q4_0": 5760}.get(str(kv or "int8").lower(), 10560)
+        sessions = 1 + p
+        total_kv_gib = sessions * c * bpt / float(1 << 30)
+        post_trunk_gib = max(1.0, vram - 5.0)
+        safe_kv_gib = post_trunk_gib * 0.30
+        if total_kv_gib > safe_kv_gib:
+            for win in (32768, 16384, 8192):
+                if win < c and (sessions * win * bpt / float(1 << 30)) <= safe_kv_gib:
+                    return win
+            return 8192 if c > 8192 else None
     if vram <= 4.5:
         return 4096 if c > 4096 else None
     if vram <= 6.5:

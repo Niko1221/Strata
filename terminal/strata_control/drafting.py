@@ -307,10 +307,20 @@ QWEN4_DOWNLOAD_GB = 0.79
 QWEN4_PACK_GB = 0.22
 QWEN4_PACK_NAME = "qwen4-35b-a3b-dflash2.q4_0.pack"
 QWEN4_PACK_BYTES = 405419008
-QWEN4_PACK_SHA256 = "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29"
+QWEN4_PACK_SHA256 = "b7db0283da0ac68ee28a338876ca71216af285f958b65a2e5af6d4352d6d0476"
 QWEN4_CONVERTED_NAME = "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
 QWEN4_CONVERTED_BYTES = 222655488
-QWEN4_CONVERTED_SHA256 = "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
+QWEN4_CONVERTED_SHA256 = "af02d7e35c0f6f48124096cd695a823e15ae10e3c3770e63493dc8475ab946c3"
+# Packs built before 0.2.37 omit `cfg causal 1` in the DF2P index header; tensor payloads are byte-identical,
+# so already-installed packs remain valid while freshly packed output must match the new SHA-256 (#10718).
+QWEN4_PACK_SHA256_ACCEPTED = (
+    QWEN4_PACK_SHA256,
+    "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29",
+)
+QWEN4_CONVERTED_SHA256_ACCEPTED = (
+    QWEN4_CONVERTED_SHA256,
+    "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b",
+)
 QWEN4_PACK_TARGET = {"hidden": 2048, "vocab": 248320, "taps": (19, 23, 27, 31, 35)}
 QWEN4_TAP = "block-input"
 QWEN4_DRAFTER_MIB = {"dflash2": 580, "dflash2_selq4": 405}
@@ -803,14 +813,16 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256: str | None = None, name: str | None = None) -> bool:
+def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256: str | tuple[str, ...] | None = None, name: str | None = None) -> bool:
     """Is the converted pack here and exactly the pinned bytes? A file of another size is refused at once; the SHA-256 (about a second) is checked when the
     file is new to us, and the answer is kept in a small marker beside it (size, time, hash) so a start reads one tiny file, not 340 MB. A missing, short,
-    changed or corrupt file is simply "no": the Q4_0 pack with the bf16 selector is used. Reads only; nothing is written when the marker cannot be."""
+    changed or corrupt file is simply "no": the Q4_0 pack with the bf16 selector is used. Reads only; nothing is written when the marker cannot be.
+    ``sha256`` may be a single hex digest or a tuple of accepted digests."""
     if not data_dir:
         return False
     want_size = CONVERTED_BYTES if size is None else size
     want_sha = CONVERTED_SHA256 if sha256 is None else sha256
+    accepted = (want_sha,) if isinstance(want_sha, str) else want_sha
     path = Path(data_dir) / FOLDER / (name or CONVERTED_NAME)
     try:
         stat = path.stat()
@@ -819,14 +831,15 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
         marker = path.with_name(path.name + ".ok")
         try:
             known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
+            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") in accepted:
                 return True
         except (OSError, ValueError):
             pass
-        if sha256_of(path) != want_sha:
+        found = sha256_of(path)
+        if found not in accepted:
             return False
         try:
-            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha}), encoding="utf-8")
+            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": found}), encoding="utf-8")
         except OSError:
             pass
         return True
@@ -1142,11 +1155,17 @@ def qwen4_converted_path(data_dir: str | Path) -> Path:
 
 
 def qwen4_pack_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256, name=QWEN4_PACK_NAME)
+    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256_ACCEPTED, name=QWEN4_PACK_NAME)
 
 
 def qwen4_converted_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256, name=QWEN4_CONVERTED_NAME)
+    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256_ACCEPTED, name=QWEN4_CONVERTED_NAME)
+
+
+#: #10459: Qwen4-35B-A3B DFlash2 Q4_0 selector codebooks (`--q4_0-selector`) save ~174 MiB VRAM but cost
+#: -4.2 pp draft acceptance and -7.0% decode speed vs BF16 selector codebooks. Default to BF16 selector on
+#: >= 16 GB discrete GPUs and unified-memory hosts; keep Q4_0 selector only on tight <= 12 GB discrete cards.
+QWEN4_SELQ4_MAX_VRAM_MIB = 14.0 * 1024
 
 
 def qwen4_engine_reads_selq4(exe: str | os.PathLike[str] | None = None) -> bool:
@@ -1156,11 +1175,39 @@ def qwen4_engine_reads_selq4(exe: str | os.PathLike[str] | None = None) -> bool:
     return engine_reads_selector_q4(exe)
 
 
-def qwen4_pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None) -> Path:
-    if qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine):
+def qwen4_wants_selq4(exe: str | os.PathLike[str] | None = None, *, vram_mib: float | None = None,
+                      backend: str | None = None, archs: Any = None) -> bool:
+    """Whether Qwen4-35B-A3B DFlash2 should prefer the Q4_0-selector pack over the BF16-selector pack (#10459).
+    Uses BF16 selector by default on >= 16 GB cards and unified memory (Metal / Strix Halo / DGX Spark);
+    uses Q4_0 selector only on tight <= 12 GB discrete cards where ~174 MiB VRAM matters more."""
+    be = str(backend or "").strip().lower()
+    if be == "metal":
+        return False
+    arch_words = {str(a).strip().lower() for a in (archs or ())}
+    if arch_words & {"sm_121", "gfx1151", "gfx1150", "gfx1103"}:
+        return False
+    if vram_mib is None:
+        return False
+    try:
+        if float(vram_mib) >= QWEN4_SELQ4_MAX_VRAM_MIB:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return qwen4_engine_reads_selq4(exe)
+
+
+def qwen4_pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *,
+                    vram_mib: float | None = None, backend: str | None = None, archs: Any = None) -> Path:
+    if qwen4_wants_selq4(engine, vram_mib=vram_mib, backend=backend, archs=archs):
+        if qwen4_converted_ok(data_dir):
+            return qwen4_converted_path(data_dir)
+        if qwen4_pack_ok(data_dir) or _here(qwen4_target_path(data_dir)):
+            return qwen4_target_path(data_dir)
         return qwen4_converted_path(data_dir)
     if qwen4_pack_ok(data_dir) or _here(qwen4_target_path(data_dir)):
         return qwen4_target_path(data_dir)
+    if qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine):
+        return qwen4_converted_path(data_dir)
     if qwen4_converted_ok(data_dir):
         return qwen4_converted_path(data_dir)
     return qwen4_target_path(data_dir)
@@ -1169,13 +1216,19 @@ def qwen4_pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None 
 def qwen4_pack_ready(data_dir: str | Path | None, engine: str | os.PathLike[str] | None = None) -> bool:
     if not data_dir:
         return False
+    if qwen4_pack_ok(data_dir):
+        return True
     if qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine):
         return True
-    return qwen4_pack_ok(data_dir)
+    return False
 
 
-def qwen4_vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> float:
-    return QWEN4_DRAFTER_GB["dflash2_selq4" if qwen4_engine_reads_selq4(engine) else "dflash2"]
+def qwen4_vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[str] | None = None, *,
+                  vram_mib: float | None = None, backend: str | None = None, archs: Any = None) -> float:
+    use_selq4 = qwen4_wants_selq4(engine, vram_mib=vram_mib, backend=backend, archs=archs)
+    if not use_selq4 and data_dir and not qwen4_pack_ok(data_dir) and qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine):
+        use_selq4 = True
+    return QWEN4_DRAFTER_GB["dflash2_selq4" if use_selq4 else "dflash2"]
 
 
 def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
@@ -1496,6 +1549,7 @@ FORM_DIR = "mtp-dir"             # --mtp DIR, for DIR/draft_vocab.bin; the MTP l
 FORM_NONE = "unsupported"        # no --draft-fallback in the engine: it cannot run DFlash2 without the MTP layer at all
 #: Text the engine program carries, read from the file (it is never started for this): the start message of --draft dflash2 names what it needs.
 _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
+_MARK_SYCL_FILE = b"--mtp-draft-vocab FILE  opt-in:"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
 _forms: dict[tuple[str, int, int], str | None] = {}
@@ -1541,7 +1595,7 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
 def _read_form(path: Path) -> str | None:
     try:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            if data.find(_MARK_FILE) >= 0:
+            if data.find(_MARK_FILE) >= 0 or data.find(_MARK_SYCL_FILE) >= 0:
                 return FORM_FILE
             if data.find(_MARK_DIR) >= 0:
                 return FORM_DIR
@@ -2148,14 +2202,15 @@ QWEN4_SYCL_NOFIT = "the draft layer is off for this build on this card: it does 
 
 
 def qwen4_sycl_nofit(backend: str | None, model_name: str | None, vram_mib: float | None, drafter: str) -> bool:
-    """Intel Arc only: a drafter the person NAMED (MTP or DFlash2) is not started for a Qwen4 build that does not fit the card with that drafter (qwen4_fit.sycl_drafter_unfit; the verify with a drafter is not
-    lossless there: GATE-INTEL 2026-12-08).  The start is plain + lookup, as Auto.  Unknown video memory: False (what it did before).  Never raises."""
-    if str(backend or "").strip().lower() != "sycl" or not vram_mib:
+    """Intel Arc only: MTP named by the person is not started for a Qwen4 build that does not fit the card (qwen4_fit.sycl_drafter_unfit; GATE-INTEL 2026-12-08).
+    Adaptive DFlash2 stays ON under spill on Intel Arc Battlemage (0.2.37: verified 128/128 exact parity and +87% decode speedup under spill).
+    Unknown video memory: False (what it did before).  Never raises."""
+    if str(backend or "").strip().lower() != "sycl" or not vram_mib or str(drafter or "").strip().lower() == "dflash2":
         return False
     try:
         from strata_control import qwen4_family, qwen4_fit
         build = qwen4_family.build_of_model_name(model_name)
-        return build is not None and qwen4_fit.sycl_drafter_unfit(build, float(vram_mib) / 1024.0, "dflash2" if drafter == "dflash2" else "mtp")
+        return build is not None and qwen4_fit.sycl_drafter_unfit(build, float(vram_mib) / 1024.0, "mtp")
     except Exception:                                      # noqa: BLE001
         return False
 
@@ -2231,7 +2286,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
             return Decision(asked, "mtp", NOT_SERVED) if have_mtp else Decision(asked, "off", NONE_HERE)
         reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not qwen4_pack_ready(data_dir, engine) else ""
         if not reason:
-            q4_pack = qwen4_pack_path(data_dir, engine)
+            q4_pack = qwen4_pack_path(data_dir, engine, vram_mib=vram_mib, backend=backend, archs=archs)
             return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP, engine=engine))
         return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     if asked == "auto" and intel_plain(backend, model_name):
@@ -2296,6 +2351,7 @@ def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None 
         return False
     if is_qwen4_model(model_name, family, args=args):
         return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine) == "dflash2"
+                and qwen4_wants_selq4(engine, vram_mib=vram_mib, backend=backend, archs=archs)
                 and bool(data_dir) and qwen4_pack_ok(data_dir) and not qwen4_converted_ok(data_dir))
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and bool(data_dir) and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
@@ -2494,9 +2550,33 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
         form = engine_form(engine)
-        if backend != "cuda" or form == FORM_NONE:
+        if backend == "sycl" and form == FORM_FILE:
+            from . import qwen4_family
+
+            if qwen4_family.is_main_converted_config(cfg, args):
+                cards = [archs] if isinstance(archs, str) else archs or ()
+                arch_ok = {str(card).strip().lower() for card in cards} == {"arc_b"}
+                blocked = blocked_by(args, split=split, slots=slots, named=True, backend=backend)
+                pack = _flag_value(args, "--draft-model")
+                vocab = _flag_value(args, "--mtp-draft-vocab") or vocab_path(args, data_dir)
+                if arch_ok and engine_reads_qwen4_dflash2(engine) and not blocked and pack and vocab:
+                    tap = custom_tap(cfg) or _flag_value(args, "--draft-tap") or QWEN4_TAP
+                    flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
+                    flags[flags.index("--spec") + 1] = str(QWEN4_GGUF_WINDOW)
+                    flags[flags.index("--draft-conf") + 1] = f"{QWEN4_GGUF_CONF:g}"
+                    base = _without_flag(strip_mtp_flags(args), "--draft")
+                    if _flag_value(mine, "--spec") is None:
+                        base = _without_flag(base, "--spec")
+                    if _flag_value(mine, "--draft-conf") is None:
+                        base = _without_flag(base, "--draft-conf")
+                    cfg["args"] = user_args.merge(flags, base)
+                    return Decision("dflash2", "dflash2", flags=tuple(flags))
+                cfg["args"] = strip_draft_flags(args)
+                reason = NOT_THIS_CARD if not arch_ok else NOT_SERVED if not engine_reads_qwen4_dflash2(engine) else NOT_HERE
+                return Decision("dflash2", "mtp", reason)
+        if backend not in ("cuda", "sycl") or form == FORM_NONE:   # the backends serve/qwen4_kind.py also allows: the SYCL engine runs the Qwen4 drafter
             cfg["args"] = strip_draft_flags(args)
-            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend not in ("cuda", "sycl") else NOT_SERVED)
         pack = _flag_value(args, "--draft-model")
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
@@ -2540,7 +2620,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
                               args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
             if decision.drafter == "dflash2" and data is not None:
-                pack = qwen4_pack_path(data, engine)
+                pack = qwen4_pack_path(data, engine, vram_mib=vram_mib, backend=backend, archs=archs)
                 base = strip_mtp_flags(clean_args)
                 vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data)
                 decision.vocab = vocab_line

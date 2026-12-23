@@ -5,17 +5,41 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP)
+#include "strata/kernels/dp4a.hpp"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+#undef __dp4a
+#define __dp4a(a, b, c) strata_dp4a((a), (b), (c))
+#endif
+#endif
 #if defined(STRATA_USE_HIP)
-// HIP has no __ldcs(uint4): streaming (non-temporal) 16-byte load through the builtin on a native vector type
+// HIP streaming (non-temporal) 16-byte load: native v4u32 on gfx12 (global_load_b128 nt), 4 x uint32_t on gfx11/gfx103x
+// to avoid LLVM vector nontemporal lowering hazards on RDNA2/RDNA3.
 __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) {
+#if defined(__GFX12__)
     typedef unsigned int ncx_u32x4 __attribute__((ext_vector_type(4)));
     const ncx_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const ncx_u32x4*>(p));
     return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+    return make_uint4(__builtin_nontemporal_load(q + 0), __builtin_nontemporal_load(q + 1),
+                      __builtin_nontemporal_load(q + 2), __builtin_nontemporal_load(q + 3));
+#endif
+}
+// Scoped HIP atomics (agent-scoped for GPU-internal synchronization, system-scoped for host-visible/mapped memory)
+__device__ __forceinline__ int ncx_atomic_add_agent(int* addr, int val) {
+    return __hip_atomic_fetch_add(addr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ int ncx_atomic_add_system(int* addr, int val) {
+    return __hip_atomic_fetch_add(addr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 #else
 __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) { return __ldcs(p); }
+__device__ __forceinline__ int ncx_atomic_add_agent(int* addr, int val) { return atomicAdd(addr, val); }
+__device__ __forceinline__ int ncx_atomic_add_system(int* addr, int val) { return atomicAdd_system(addr, val); }
 #endif
 #include <cstdint>
+#include "ncx_iq_codec.cuh"
 
 namespace ncx {
 
@@ -35,6 +59,7 @@ __device__ __forceinline__ float e2m1_val(uint32_t nib) {
 }
 
 __host__ __device__ __forceinline__ int sb_bytes(int code) {
+    if (is_gguf_iq_code(code)) return iq_sb_bytes(code);
     switch (code) {
         case DC_E8P: return 70;
         case DC_S3: return 102;
@@ -53,6 +78,7 @@ __device__ __forceinline__ float ld_half_le(const uint8_t* p) {
 
 // weight t (0..255) of one 256-weight superblock
 __device__ __forceinline__ float sb_dec(int code, const uint8_t* sb, int t, const uint8_t* e8p) {
+    if (is_gguf_iq_code(code)) return iq_sb_dec_dev(code, sb, t);
     const float D = ld_half_le(sb);
     const float eff = D * ((float)sb[2 + (t >> 6)] * (1.0f / 255.0f));
     switch (code) {

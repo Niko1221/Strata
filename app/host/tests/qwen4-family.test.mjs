@@ -337,7 +337,7 @@ test('the strings of the Qwen4 panel are in all ten languages with the same plac
 
 test('Unsloth UD-Q4_K_XL (the default GGUF pick) sits after the three, is never the recommendation and keeps the same settings', async () => {
   assert.equal(QWEN4_GGUF_BUILD, 'UD-Q4_K_XL');
-  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
+  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S', 'AD-Uncensored-IQ2_XXS', 'AD-Uncensored-IQ2_XS', 'AD-Uncensored-IQ3_S', 'AD-Uncensored-IQ4_XS', 'AD-Uncensored-Q4_K_M', 'AD-Uncensored-Q5_K_M', 'AD-Uncensored-Q6_K', 'AD-Uncensored-Q8_0', 'GSQ-RCO-Q4_K_S-abliterated']);
   assert.deepEqual(QWEN4_MODELS, ['Compact', 'Balanced', 'Ultra'], 'the three of Strata\'s own quantization are unchanged');
   for (const name of ['UD-Q4_K_XL', 'ud-q4_k_xl', 'qwen4-35b-a3b-ud-q4_k_xl']) assert.equal(isQwen4GgufBuild(name), true, name);
   for (const name of ['Ultra', 'compact', '', null, 'ud-q4_k_xl-x']) assert.equal(isQwen4GgufBuild(name), false, String(name));
@@ -396,10 +396,10 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.deepEqual({ ...QWEN4_LOOP_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   const qwen4Screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...qwen4Screen.QWEN4_LOOP_READY }, table, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k).sort(), ['gguf/cuda', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'the GGUF build on CUDA and on Metal and the .strata builds on CUDA, HIP and Metal are ready in this release; every other combination is "coming"');
+  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k).sort(), ['gguf/cuda', 'gguf/hip', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'the GGUF build on CUDA, HIP and Metal and the .strata builds on CUDA, HIP and Metal are ready in this release; every other combination is "coming"');
   assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
   // the rule, both mirrors: no backend means cuda, an unknown build or backend is false, UD-Q4_K_XL is the gguf source
-  const only = { ...table, 'gguf/cuda': true, 'gguf/metal': false, 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false };       // the table as it was before the .strata Loop: only gguf / cuda
+  const only = { ...table, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false, 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false };       // the table as it was before the .strata Loop: only gguf / cuda
   for (const ready of [(b, be) => qwen4LoopReady(b, be, only), (b, be) => qwen4Screen.qwen4LoopReady(b, be, only)]) {
     assert.equal(ready('UD-Q4_K_XL'), true);
     assert.equal(ready('UD-Q4_K_XL', 'cuda'), true);
@@ -413,7 +413,7 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.equal(qwen4LoopReady('Compact', 'cuda'), true, 'and the .strata builds on cuda (the standalone host takes the Loop)');
   assert.equal(qwen4LoopReady('Compact', 'hip'), true, 'the standalone host on AMD (runtime evidence: the R9700 only; RDNA2 / RDNA3 / gfx1151 compile-checked)');
   assert.equal(qwen4LoopReady('Compact', 'metal'), true, 'a .strata tier on a Mac runs `strata` with the Loop');
-  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'hip'), false);
+  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'hip'), true, 'the GGUF build on AMD: the main engine\'s HIP q4_lite build carries the Loop');
   // the build and backend of a saved run config
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), 'UD-Q4_K_XL');
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ultra' }), 'Ultra');
@@ -627,7 +627,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
   const family = py('qwen4_family.py'), fit = py('qwen4_fit.py');
   const screen = await bundle('./src/lib/qwen4');
   const pyBuilds = /GGUF_BUILDS = \(([^)]*)\)/.exec(family)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', ''));
-  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
+  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S', 'AD-Uncensored-IQ2_XXS', 'AD-Uncensored-IQ2_XS', 'AD-Uncensored-IQ3_S', 'AD-Uncensored-IQ4_XS', 'AD-Uncensored-Q4_K_M', 'AD-Uncensored-Q5_K_M', 'AD-Uncensored-Q6_K', 'AD-Uncensored-Q8_0', 'GSQ-RCO-Q4_K_S-abliterated']);
   assert.deepEqual([...QWEN4_GGUF_BUILDS], pyBuilds, 'server/qwen4.mjs');
   assert.deepEqual([...screen.QWEN4_GGUF_BUILDS], pyBuilds, 'src/lib/qwen4.ts');
   assert.deepEqual(/GGUF_QUANT_NAMES = \(([^)]*)\)/.exec(fit)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', '')), pyBuilds, 'qwen4_fit.GGUF_QUANT_NAMES');
@@ -636,7 +636,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
     assert.ok(row, b);
     assert.equal(QWEN4_GGUF_TITLES[b], row[1], b);
     assert.equal(screen.QWEN4_GGUF_TITLES[b], row[1], b);
-    const stem = b.startsWith('UkisAI-GSQ-RCO-') ? `Swift-Qwen4-35B-A3B-GSQ-RCO-${b.slice('UkisAI-GSQ-RCO-'.length)}` : `Qwen4-35B-A3B-${b}`;          // UkisAI publishes its files as Swift-Qwen4-35B-A3B-GSQ-RCO-<quant>
+    const stem = b === 'GSQ-RCO-Q4_K_S-abliterated' ? 'Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S' : b.startsWith('AD-Uncensored-') ? `Qwen4-35B-A3B-Uncensored-${b.endsWith('Q8_0') ? 'Q8_0' : b.replace('Uncensored-', '')}` : b.startsWith('UkisAI-GSQ-RCO-') ? `Swift-Qwen4-35B-A3B-GSQ-RCO-${b.slice('UkisAI-GSQ-RCO-'.length)}` : `Qwen4-35B-A3B-${b}`;          // UkisAI publishes its files as Swift-Qwen4-35B-A3B-GSQ-RCO-<quant>; Abiray as Qwen4-35B-A3B-Uncensored-GSQ-RCO-<quant>
     assert.match(family, new RegExp(`"shard1": \\("${stem}-00001-of-00002\\.gguf", \\d[\\d_]+, "[0-9a-f]{64}"\\)`), `${b} is pinned`);
   }
   for (const b of pyBuilds) for (const name of [b, b.toLowerCase(), `qwen4-35b-a3b-${b.toLowerCase()}`]) {
@@ -645,7 +645,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
     assert.equal(qwen4GgufBuildOf(name), b, name);
   }
   for (const name of ['Compact', 'Ultra', 'UD-Q5_K_M', 'Q8_0', '', null, 'ud-iq4_xs-x', 'qwen4-35b-a3b-iq4_xs']) assert.equal(isQwen4GgufBuild(name), false, String(name));
-  // the run config of each quant: its build, Loop ready on CUDA and Metal (not HIP yet), the draft layer, pictures and the int8 default
+  // the run config of each quant: its build, Loop ready on CUDA, HIP and Metal, the draft layer, pictures and the int8 default
   for (const b of pyBuilds) {
     const cfg = { ...q4Cfg, model_name: `qwen4-35b-a3b-${b.toLowerCase()}`, args: ['--native', b === 'UD-Q4_K_XL' ? '/m/trunk40.gguf' : `/m/trunk40-${b}.gguf`, '--ple-gguf', '/m/shard2.gguf'] };
     assert.equal(qwen4BuildOfConfig(cfg), b, b);
@@ -654,7 +654,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
       if (lib.src) assert.equal(lib.src(b), 'gguf', b);
       assert.equal(lib.ready(b, 'cuda'), true, `${b} Loop (2 steps) on CUDA`);
       assert.equal(lib.ready(b, 'metal'), true, `${b} Loop (2 steps) on Metal`);
-      assert.equal(lib.ready(b, 'hip'), false, `${b} Loop on HIP is coming`);
+      assert.equal(lib.ready(b, 'hip'), true, `${b} Loop (2 steps) on HIP: the main engine's HIP q4_lite build carries it`);
       assert.equal(lib.mtp(b, undefined, 'cuda'), true, b);
       assert.equal(lib.vision(b, undefined, 'cuda'), true, b);
       assert.equal(lib.kvd(b), 'int8', `${b}: int8 K/V by default`);

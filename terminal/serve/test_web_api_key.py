@@ -94,6 +94,13 @@ console.log(JSON.stringify({before, kinds: notices.map(n => n[0])}));
         got = self.run_js('console.log(JSON.stringify(headers(true)));')
         self.assertEqual(got, {"Content-Type": "application/json"})
 
+    def test_pasted_bearer_prefix_quotes_and_newlines_are_normalized(self):
+        # #10703: copying "Bearer sk-strata-..." or a quoted/newline-wrapped key still authenticates.
+        for raw in ("Bearer sk-strata-123\n", '  "sk-strata-123"\r\n', "bearer   'sk-strata-123'"):
+            with self.subTest(raw=raw):
+                got = self.run_js(f'edit({json.dumps(raw)}); console.log(JSON.stringify({{value: field.value, headers: headers()}}));')
+                self.assertEqual(got, {"value": "sk-strata-123", "headers": {"Authorization": "Bearer sk-strata-123"}})
+
 
 if __name__ == "__main__":
     unittest.main()

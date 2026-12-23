@@ -87,13 +87,15 @@ inline __m512 mx_blk(const uint8_t* wp, const float* xp, __m512 lut) {
     return _mm512_fmadd_ps(wl, _mm512_load_ps(xp), _mm512_mul_ps(wh, _mm512_load_ps(xp + 16)));
 }
 
-inline float row_mx(const Tables& T, const uint8_t* w, const uint8_t* sc, int K, const float* xp) {
+inline float row_mx_sp(const Tables& T, const uint8_t* w, const uint8_t* sc, int nb, const float* xp, const uint8_t* nz) {
     const __m512 lut = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
     __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-    const int nb = K >> 5;
-    for (int b = 0; b < nb; b += 2) {
-        acc0 = _mm512_fmadd_ps(mx_blk(w + 16 * b, xp + 32 * b, lut), _mm512_set1_ps(T.mx_one[sc[b]]), acc0);
-        acc1 = _mm512_fmadd_ps(mx_blk(w + 16 * (b + 1), xp + 32 * (b + 1), lut), _mm512_set1_ps(T.mx_one[sc[b + 1]]), acc1);
+    for (int b = 0; b < nb; ++b) {
+        if (!nz[b]) continue;
+        const __m512 d = mx_blk(w + 16 * b, xp + 32 * b, lut);
+        const __m512 s = _mm512_set1_ps(T.mx_one[sc[b]]);
+        if (b & 1) acc1 = _mm512_fmadd_ps(d, s, acc1);
+        else acc0 = _mm512_fmadd_ps(d, s, acc0);
     }
     return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
 }
@@ -103,20 +105,27 @@ inline float row_mx(const Tables& T, const uint8_t* w, const uint8_t* sc, int K,
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out) {
     if (code == DC_MX && (K & 63) == 0 && K <= 8192) {
-        // even/odd de-interleave of x per 32-block: xp[32b + i] = x[32b + 2i], xp[32b + 16 + i] = x[32b + 2i + 1]
+        // even/odd de-interleave of x per 32-block + zero-block mask for ReLU^2 sparsity in W2
         alignas(64) float xp[8192];
+        uint8_t nz[256];
         const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
         const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-        for (int b = 0; b < K; b += 32) {
-            const __m512 a = _mm512_loadu_ps(x + b), c = _mm512_loadu_ps(x + b + 16);
-            _mm512_store_ps(xp + b, _mm512_permutex2var_ps(a, ie, c));
-            _mm512_store_ps(xp + b + 16, _mm512_permutex2var_ps(a, io, c));
+        const __m512 z = _mm512_setzero_ps();
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const __m512 a = _mm512_loadu_ps(x + 32 * b), c = _mm512_loadu_ps(x + 32 * b + 16);
+            const uint16_t m = (uint16_t)(_mm512_cmp_ps_mask(a, z, _CMP_NEQ_OQ) | _mm512_cmp_ps_mask(c, z, _CMP_NEQ_OQ));
+            nz[b] = m ? 1u : 0u;
+            if (m) {
+                _mm512_store_ps(xp + 32 * b, _mm512_permutex2var_ps(a, ie, c));
+                _mm512_store_ps(xp + 32 * b + 16, _mm512_permutex2var_ps(a, io, c));
+            }
         }
         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
         const uint8_t* scb = base + (size_t)rows * rb;
         for (int i = 0; i < nrows; ++i) {
             const int r = r0 + i;
-            out[i] = row_mx(T, base + (size_t)r * rb, scb + (size_t)r * sb, K, xp);
+            out[i] = row_mx_sp(T, base + (size_t)r * rb, scb + (size_t)r * sb, nb, xp, nz);
         }
         return;
     }
@@ -127,6 +136,10 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
             const uint8_t* rowp = base + (size_t)(r0 + i) * rowb;
             out[i] = code == DC_E8P ? row_e8p(T, rowp, nsb, x) : row_s3(rowp, nsb, x);
         }
+        return;
+    }
+    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        rows_dot_iq_avx512(code, base, K, r0, nrows, x, out);
         return;
     }
     rows_dot_avx2(T, code, base, rows, K, r0, nrows, x, out);
@@ -326,6 +339,10 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
 
 void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                        const float* const* xs, int M, float* const* outs) {
+    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        rows_dot_iq_m_avx512(code, base, K, r0, nrows, xs, M, outs);
+        return;
+    }
     const bool ok = (code == DC_MX && (K & 63) == 0 && K <= 8192) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);
     if (!ok) {
         for (int m = 0; m < M; ++m) rows_dot_avx512(T, code, base, rows, K, r0, nrows, xs[m], outs[m]);

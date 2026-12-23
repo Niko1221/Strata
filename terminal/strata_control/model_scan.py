@@ -84,6 +84,7 @@ def _read_gguf(path: Path) -> dict:
     arch = meta.get("general.architecture")
     return {"format": "gguf", "version": version, "arch": arch, "name": meta.get("general.name") or meta.get("general.basename"),
             "file_type": meta.get("general.file_type"), "split_no": meta.get("split.no"), "split_count": meta.get("split.count"),
+            "split_tensors_count": meta.get("split.tensors.count"),
             "projector": meta.get("clip.projector_type"), "tensors": int(tensors), "tensor_names": names}
 
 
@@ -236,7 +237,12 @@ def build_sets(setup=None) -> list[dict]:
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
                 # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
-                {"role": "mmproj", "pins": [gp("mmproj", True), _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}")], "optional": True},
+                # GGUF_MMPROJ_F16_ALT skips name fallback because the shared F16 name alone belongs to other families too
+                {"role": "mmproj", "pins": [
+                    gp("mmproj", True),
+                    _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}"),
+                    {**_pin(*q4.GGUF_MMPROJ_F16_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.GGUF_REPO}"), "no_name_fallback": True},
+                ], "optional": True},
                 {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
                 "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
@@ -269,7 +275,11 @@ def build_sets(setup=None) -> list[dict]:
                     slots.append({"role": role, "optional": role != "model",
                                   "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
                 if slots:
-                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": []})
+                    prepared = []
+                    if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
+                        prepared = [{"what": "tokenizer files (fetched when tokenizer/ is not beside the model)", "name": mod.TOKENIZER_DIR + "/",
+                                     "bytes": sum(int((mod.TOKENIZER_FILES.get(n) or (0,))[0] or 0) for n in mod.TOKENIZER_NEEDED)}]
+                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": prepared})
         except Exception:                                 # noqa: BLE001
             continue
     setup = setup if setup is not None else _load_setup()
@@ -313,7 +323,8 @@ class Registry:
         for p in self.pins + self.generic:
             if p["size"]:
                 self.by_size.setdefault(p["size"], []).append(p)
-            self.by_name.setdefault(p["name"].lower(), []).append(p)
+            if not p.get("no_name_fallback"):
+                self.by_name.setdefault(p["name"].lower(), []).append(p)
 
     def match(self, name: str, size: int, role_hint: str) -> tuple[dict | None, str]:
         """(the pin a file is, how it was found). By exact size first (a file that was renamed is still its pin), the name breaks ties; a file with

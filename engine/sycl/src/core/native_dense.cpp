@@ -7,12 +7,18 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "strata/kernels/cpu/expert_layout.hpp"
+#endif
 #include "strata/kernels/fused_gr_q8.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/geometry.hpp"
 #include "b60_mtp_q8_cache.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <string_view>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -135,14 +141,17 @@ std::vector<uint8_t> q8_0_of_half16(const uint16_t* x, uint64_t n, bool is_bf16)
     for (auto& th : pool) th.join();
     return out;
 }
-bool float_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
+bool convert_half_projection(const strata::TensorInfo& tensor) {
     // INT-0178 (REVIEW-INTEL G5): the BF16/F16 -> Q8_0 conversion at load is lossy and was on with no way back; STRATA_SYCL_DENSE_Q8=0 keeps the file's own BF16/F16 projections (the pre-0.1.78 behaviour).
     static const bool off = [] { const char* v = std::getenv("STRATA_SYCL_DENSE_Q8"); return v != nullptr && v[0] == '0'; }();
     if (off) return false;
     return (tensor.type == 30 || tensor.type == 1) && tensor.name != "blk.1.ple_key.weight" &&
-           tensor.shape.size() == 2 && !ref.quantized() &&
+           tensor.shape.size() == 2 && tensor.shape[0] > 0 && tensor.shape[0] <= INT_MAX &&
+           tensor.shape[0] % 32 == 0 && tensor.shape[1] > 0 && tensor.shape[1] <= INT_MAX;
+}
+bool float_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
+    return convert_half_projection(tensor) && !ref.quantized() &&
            (ref.kind == WeightKind::Bf16InF32 || ref.kind == WeightKind::F16InF32 || ref.kind == WeightKind::Verbatim) &&
-           ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
@@ -255,11 +264,19 @@ bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        // Q4S Ultra stores projections as BF16. When the loader converts them
+        // to Q8_0, both prompt and verify use native_data. Keep the index
+        // metadata for shape validation, without a second device allocation.
+#ifdef STRATA_Q4S_BMG_AOT
+        const bool q4s = strata::kernels::cpu::expert_layout().sk;
+#else
+        constexpr bool q4s = false;
+#endif
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                if (eligible(tensor, include_ple_key) && tensor.shape.size() == 2 &&
+                    (strata::kernels::native_mmvq_supported(tensor.type) || (q4s && convert_half_projection(tensor))))
                     out.insert(tensor.name);
         }
         return true;
@@ -381,6 +398,13 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+#ifdef STRATA_Q4S_BMG_AOT
+                if (!ref.data && convert_half_projection(tensor) && !float_as_q8_0(tensor, ref) &&
+                    strata::kernels::cpu::expert_layout().sk) {
+                    err = "native dense: Q4S projection does not match the pack index: " + tensor.name;
+                    return false;
+                }
+#endif
                 if (float_as_q8_0(tensor, ref)) {   // #4741: a BF16/F16 projection of the pack (GSQ-RCO / UD-Q8_K_XL), served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
                     const std::vector<uint8_t> q8 = q8_0_of_half16((const uint16_t*) gguf.tensor_data(tensor), n, tensor.type == 30);
@@ -549,7 +573,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
         }
         // All checks and allocations finish before publishing any reference.
         dense_slab_trim(pending);
-        weights_.reserve(pending.size());
+        weights_.reserve(weights_.size()+2*pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
         for (auto& item : pending) {

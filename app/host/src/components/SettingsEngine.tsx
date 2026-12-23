@@ -61,7 +61,7 @@ export function SettingsEngine() {
         <small>{facts}</small>
         {engine.fits ? null : <small className="engine-row__why">{unfitWords(engine)}</small>}
       </span>
-      {engine.active ? <span className="engine-row__state">{tr("In use")}</span> : <>
+      {engine.active ? <span className="engine-row__state">{engine.running ? tr("In use") : tr("Family default")}</span> : <>
         {engine.can_use ? <Btn size="sm" disabled={busy} onClick={() => { setError(null); setSaid(''); setUse(engine); }}>{tr("Use this")}</Btn> : null}
         <Btn size="sm" variant="ghost" disabled={busy || !engine.can_delete} title={engine.blocked_code === 'running' ? tr("A running program is using this engine. Unload your models first.") : undefined} onClick={() => { setError(null); setSaid(''); setDel(engine); }}>{tr("Delete")}</Btn>
       </>}

@@ -70,7 +70,7 @@ LEGIT_PLAN_REFUSALS = {
     "intel-arc-16gb": (r"Intel Arc", r"Arc card", r"Coming in a later version"),     # NemoChonk (0.2.35): the model table does not offer it on an Arc card where no engine row ships (Linux); the plan says so in these words
 }
 #: families an Intel Arc plan must succeed for (the Arc engines of this release: strata_control/intel_app.py); a plan for each of them has to exist on the Arc profile
-INTEL_ARC_FAMILIES = ("ling-3.2-air", "inkling-2-mini")
+INTEL_ARC_FAMILIES = ("ling-3.2-air", "inkling-2-mini", "glimmer")
 
 #: machines: what strata_mcp's hardware probe answers (an RTX 4090 box, a small NVIDIA box, an RX 7800 XT box, a 64 GB Mac)
 PROFILES = {
@@ -224,8 +224,8 @@ def stage_recorder(S) -> None:
     ok_steps = sum(1 for argv, _k in recorded if guard.check(argv, "recorder"))
     if ok_steps == len(recorded):
         line("recorder", True, f"all {len(recorded)} recorded install steps pass the app guard")
-    # the engine programs' --export-tokenizer: the guard names the three programs by file name; the families' own program names must be among them
-    for fam_mod, label in (("hy4_family", "Hy4-Flash"), ("ling32_family", "Ling-3.2-Air"), ("inkling_family", "Inkling-2-Mini")):
+    # the engine programs' --export-tokenizer: the guard names the programs by file name; the families' own program names must be among them
+    for fam_mod, label in (("hy4_family", "Hy4-Flash"), ("ling32_family", "Ling-3.2-Air"), ("inkling_family", "Inkling-2-Mini"), ("glimmer_family", "Meta Muse-Glimmer 1.5")):
         mod = __import__("strata_control." + fam_mod, fromlist=["EXE"])
         guard.check([str(Path(tempfile.gettempdir()) / mod.EXE), "--export-tokenizer", "model.strata", "out"], "recorder", f" ({label} program {mod.EXE})")
     if not recorded_tokenizer:
@@ -280,10 +280,18 @@ def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
 def app_settings(family: str, md: dict, qwen4_family) -> dict:
     """Every setting the app can send for a model, by name: the value lists of the Models screen (app/host NativeModels.tsx, native-control.mjs installArgs)."""
     is_q4 = bool(md.get("qwen4"))
-    kv = sorted({w for words in qwen4_family.KV_CHOICES.values() for w in words}) if is_q4 else ["int8", "fp16", "q4_0", "k8v4"]
+    is_glimmer = bool(md.get("glimmer"))
+    if is_q4:
+        kv = sorted({w for words in qwen4_family.KV_CHOICES.values() for w in words})
+    elif is_glimmer:
+        from strata_control import glimmer_family
+        kv = list(glimmer_family.KV_FORMATS)
+    else:
+        kv = ["int8", "fp16", "q4_0", "k8v4"]
+    effort = ["off", "low", "high", "xhigh"] if is_q4 else (["low", "medium", "high", "xhigh"] if is_glimmer else [])
     return {"vision": ["yes", "no", "gpu", "cpu"], "kv": kv, "mtp": ["on", "off"], "drafter": ["mtp", "dflash2"], "low_ram": ["auto", "resident", "mmap"],
             "context": [8192, 65536, 131072, 262144, 524288, 1048576], "backend": ["auto"], "tier": ["A", "B", "C"] if md.get("ling32") else [],
-            "loop": ["on", "off"] if is_q4 else [], "effort": ["off", "low", "high", "xhigh"] if is_q4 else [], "ple": ["q4", "q8"] if is_q4 else []}
+            "loop": ["on", "off"] if is_q4 else [], "effort": effort, "ple": ["q4", "q8"] if is_q4 else []}
 
 
 class _Parsed(Exception):
@@ -409,12 +417,15 @@ def stage_config_ready(S, root: Path) -> None:
 
 def stage_own_folders(S) -> None:
     from strata_control import qwen4_family as Q
-    quiet = dict(say=lambda *a, **k: None, ok=lambda *a, **k: None, warn=lambda *a, **k: None, verify_sha256=lambda *a, **k: None)
+    def _no_download(*a, **k):
+        raise SystemExit("unexpected download in stage_own_folders")
+    quiet = dict(say=lambda *a, **k: None, ok=lambda *a, **k: None, warn=lambda *a, **k: None, verify_sha256=lambda *a, **k: None, download=_no_download)
     for build in Q.GGUF_BUILDS:
         with tempfile.TemporaryDirectory(prefix="gate-own-") as tmp:
             folder = Path(tmp)
             (folder / Q.gguf_files(build)["shard1"][0]).write_bytes(b"x")
-            (folder / f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf").write_bytes(b"x")        # Unsloth's folder of that quant: shard 2 under the quant's own name
+            shard2_name = Q.gguf_files(build)["shard2"][0].rsplit("/", 1)[-1] if build in Q.ATOMIC_BUILDS else f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf"
+            (folder / shard2_name).write_bytes(b"x")        # Unsloth's / AtomicChat's folder of that quant: shard 2 under its own-folder name
             a = argparse.Namespace(gguf_dir=str(folder), models_dir=None)
             for role in ("shard1", "shard2"):
                 try:

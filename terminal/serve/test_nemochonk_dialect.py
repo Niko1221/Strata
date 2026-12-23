@@ -283,5 +283,73 @@ class TemplateTest(unittest.TestCase):
         self.assertNotIn("enable_thinking", kw)
 
 
+    def test_literal_closing_tool_call_tag_in_args_is_preserved(self):
+        # PR #10394: literal </tool_call>, </arguments>, </function> inside JSON argument strings must survive NemochonkDialect + OutputParser intact across chunk sizes
+        raw_text = 'before </tool_call> mid </arguments> and </function> after'
+        payload = json.dumps({"path": "a.py", "content": raw_text})
+        stream = f'[TOOL_CALLS]write_file[ARGS]{payload}'
+        for size in (1, 2, 7, len(stream)):
+            p = NemochonkOutputParser(thinking=True, stream_tools=True)
+            events = []
+            for i in range(0, len(stream), size):
+                events.extend(p.feed(stream[i:i + size]))
+            events.extend(p.finish())
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1, (size, events))
+            self.assertEqual(calls[0].name, "write_file")
+            self.assertEqual(calls[0].arguments, {"path": "a.py", "content": raw_text})
+            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"path": "a.py", "content": raw_text})
+            self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+
+    def test_streamed_tool_call_emits_live_tool_args_before_closing_brace(self):
+        # #10532: long write_file calls must stream tool_start and incremental tool_args pieces as JSON arrives, not wait for the final }.
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}]
+        body = "<html>\n<body>\n" + "".join(f"<p>line {i} </parameter></function></tool_call></p>\n" for i in range(25)) + "</body>\n</html>"
+        payload = json.dumps({"path": "index.html", "content": body, "emoji": "\U0001f600", "num": 42, "flag": True}, ensure_ascii=True)
+        stream = f"[TOOL_CALLS]write_file[ARGS]{payload}"
+        for size in (1, 3, 7, 19, len(stream)):
+            p = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+            events = []
+            saw_args_before_close = False
+            for i in range(0, len(stream), size):
+                chunk = stream[i:i + size]
+                evs = p.feed(chunk)
+                events.extend(evs)
+                if i + size < len(stream) - 1 and any(e.kind == "tool_args" for e in evs):
+                    saw_args_before_close = True
+            events.extend(p.finish("stop"))
+            if size < len(stream):
+                self.assertTrue(saw_args_before_close, f"size={size} held tool_args until close")
+            starts = [e for e in events if e.kind == "tool_start"]
+            arg_pieces = [e.text for e in events if e.kind == "tool_args"]
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual(len(starts), 1, size)
+            self.assertEqual(len(calls), 1, size)
+            self.assertEqual(calls[0].id, starts[0].call.id)
+            self.assertEqual(calls[0].name, "write_file")
+            self.assertEqual(calls[0].arguments, {"path": "index.html", "content": body, "emoji": "\U0001f600", "num": 42, "flag": True})
+            self.assertEqual(json.loads("".join(arg_pieces)), calls[0].arguments)
+            if size <= 7:
+                self.assertGreater(len(arg_pieces), 10, f"expected incremental pieces for size={size}")
+
+    def test_cut_streamed_tool_call_never_emits_tool_call_and_parallel_calls_stay_two(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}]
+        # Cut mid-object: tool_start/tool_args may stream, but finish() must NOT emit tool_call.
+        p = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+        evs = p.feed('[TOOL_CALLS]write_file[ARGS]{"path": "a.txt", "content": "cut') + p.finish("length")
+        self.assertTrue(any(e.kind == "tool_start" for e in evs))
+        self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+        # Two consecutive calls stay two distinct calls with distinct IDs.
+        two = '[TOOL_CALLS]write_file[ARGS]{"path": "a.txt", "content": "1"}[TOOL_CALLS]write_file[ARGS]{"path": "b.txt", "content": "2"}'
+        p2 = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+        evs2 = []
+        for i in range(0, len(two), 5):
+            evs2.extend(p2.feed(two[i:i + 5]))
+        evs2.extend(p2.finish("stop"))
+        calls = [e.call for e in evs2 if e.kind == "tool_call"]
+        self.assertEqual([c.arguments["path"] for c in calls], ["a.txt", "b.txt"])
+        self.assertNotEqual(calls[0].id, calls[1].id)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,7 @@ class Numbers(unittest.TestCase):
         self.assertEqual(F.RAM_RESERVE_SYSTEM_MIB, 2048)
         self.assertEqual(F.RAM_RESERVE_WORK_FRACTION, Q.RAM_RESERVE_WORK_FRACTION)
         self.assertEqual(F.VRAM_RESERVE_WORK_MIB, Q.VRAM_RESERVE_WORK_MIB)
-        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, 0)
+        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, 1536)
         self.assertEqual((F.RAM_KEEP_MIN_GIB, F.RAM_KEEP_MAX_GIB), (Q.RAM_KEEP_MIN_GIB, Q.RAM_KEEP_MAX_GIB))
         self.assertEqual(F.RAM_KEEP_ENV, Q.RAM_KEEP_ENV)
         self.assertEqual(F.DEFAULT_RESOURCE_PROFILE, "performance")
@@ -129,22 +129,25 @@ class Pack(unittest.TestCase):
         self.assertEqual(float(value(a, "--ram-gib")), 26.0)                                    # 28 free less 2
         self.assertNotIn("--vram-gib", a)
 
-    def test_leave_room_keeps_a_fifth_free_and_no_vram_back(self):
+    def test_leave_room_keeps_a_fifth_ram_and_display_vram_reserve(self):
         a = Start(64, 60, (24.0,)).args(cfg("work"))
         self.assertAlmostEqual(float(value(a, "--ram-gib")), EXPERTS, delta=0.01)                 # 60 - 8 = 52: all of the experts
-        self.assertNotIn("--vram-gib", a)
+        self.assertEqual(float(value(a, "--vram-gib")), 23.0)                                     # > 16 GB card: 1024 MiB (1 GiB) display reserve
+        self.assertNotIn("--vram-reserve-mib", a)
         a = Start(32, 28, (12.0,)).args(cfg("work"))
-        self.assertEqual(float(value(a, "--ram-gib")), 21.0)                                    # 28 free less 7 (a fifth of 32, rounded up)
-        self.assertNotIn("--vram-gib", a)
+        self.assertEqual(float(value(a, "--ram-gib")), 21.0)                                      # 28 free less 7 (a fifth of 32, rounded up)
+        self.assertEqual(float(value(a, "--vram-gib")), 10.5)                                     # <= 16 GB card: 1536 MiB (1.5 GiB) display reserve
         a = Start(24, 20, (8.0,)).args(cfg("work"))
-        self.assertEqual(float(value(a, "--ram-gib")), 15.0)                                    # 20 - 5
-        self.assertNotIn("--vram-gib", a)
+        self.assertEqual(float(value(a, "--ram-gib")), 15.0)                                      # 20 - 5
+        self.assertEqual(float(value(a, "--vram-gib")), 6.5)                                      # <= 16 GB card: 1536 MiB (1.5 GiB) display reserve
 
-    def test_the_two_profiles_differ_only_in_the_ram(self):
+    def test_the_two_profiles_differ_in_ram_and_display_vram_reserve(self):
         perf = Start(32, 28, (12.0,)).args(cfg("performance"))
         work = Start(32, 28, (12.0,)).args(cfg("work"))
         self.assertGreater(float(value(perf, "--ram-gib")), float(value(work, "--ram-gib")))
-        strip = lambda a: [x for i, x in enumerate(a) if x != "--ram-gib" and (i == 0 or a[i - 1] != "--ram-gib")]
+        self.assertNotIn("--vram-gib", perf)
+        self.assertEqual(float(value(work, "--vram-gib")), 10.5)
+        strip = lambda a: [x for i, x in enumerate(a) if x not in ("--ram-gib", "--vram-gib") and (i == 0 or a[i - 1] not in ("--ram-gib", "--vram-gib"))]
         self.assertEqual(strip(perf), strip(work))
 
     def test_an_amd_card_is_read_through_the_amd_reader_not_nvml(self):
@@ -210,6 +213,7 @@ class Pack(unittest.TestCase):
         self.assertEqual(float(value(a, "--vram-gib1")), 14.0)                                  # the second card holds back the same number
         a = Start(64, 60, (24.0,)).args(cfg("performance"), mine=["--vram-reserve-mib", "4096"])
         self.assertEqual(float(value(a, "--vram-gib")), 20.0)
+        self.assertNotIn("--vram-reserve-mib", a, "#10660: do not double-subtract reserve via both --vram-gib and --vram-reserve-mib")
         a = Start(64, 60, (24.0,)).args(cfg("performance", vram_reserve_mib=1536, ui_reserve_applied=1536))      # the app's own number is not the person's
         self.assertNotIn("--vram-gib", a)
         a = Start(64, 60, (24.0,)).args(cfg("performance", vram_reserve_mib=0))
@@ -298,7 +302,8 @@ class Plan(unittest.TestCase):
 
     def test_the_card_gives_all_but_the_engines_margin(self):
         p = N.plan("Ultra", [24.0], 64.0, profile="performance")
-        per_fixed = N.fixed_gib(1, p["dmtp5"]) + N.kv_gib(p["ctx"], p["kv"], p["dmtp5"]) + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
+        kv_now = N.kv_gib(min(p["ctx"], N.ELASTIC_KV_INIT_CTX) if p["elastic"] else p["ctx"], p["kv"], p["dmtp5"])
+        per_fixed = N.fixed_gib(1, p["dmtp5"], 24.0) + kv_now + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
         self.assertAlmostEqual(p["experts_vram_gib"], round(24.0 - per_fixed - F.ENGINE_VRAM_MARGIN_GIB, 2), delta=0.01)
 
     def test_the_persons_gpu_number_shrinks_the_card_only_then(self):
@@ -335,10 +340,14 @@ class Plan(unittest.TestCase):
         self.assertAlmostEqual(float(value(p["memory_args"], "--ram-gib")), EXPERTS, delta=0.01)
         self.assertNotIn("--vram-gib", p["memory_args"])
         self.assertNotIn("--ram-gib", p["args"])                                  # the run config carries none: serve makes it at every start
-        p = N.launch_plan("Ultra", [card(0, 24.0), card(1, 16.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        p = N.launch_plan("Compact", [card(0, 24.0), card(1, 24.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
         self.assertEqual(float(value(p["memory_args"], "--vram-gib")), 22.0)
-        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 14.0)
+        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 22.0)
         self.assertEqual(p["profile"], "work")
+        # Non-peer pair (2x12 GB Compact): single-GPU pool+RAM, no --vram-gib1
+        p2 = N.launch_plan("Compact", [card(0, 12.0), card(1, 12.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        self.assertEqual(float(value(p2["memory_args"], "--vram-gib")), 10.0)
+        self.assertNotIn("--vram-gib1", p2["memory_args"])
 
 
 class HostPin(unittest.TestCase):
@@ -346,7 +355,7 @@ class HostPin(unittest.TestCase):
 
     def test_the_numbers_are_plain_assignments_a_host_test_can_parse(self):
         src = (ROOT / "strata_control" / "nemochonk_family.py").read_text(encoding="utf-8")
-        for name, want in (("RAM_RESERVE_SYSTEM_MIB", "2048"), ("RAM_RESERVE_WORK_FRACTION", "0.2"), ("VRAM_RESERVE_WORK_MIB", "0")):
+        for name, want in (("RAM_RESERVE_SYSTEM_MIB", "2048"), ("RAM_RESERVE_WORK_FRACTION", "0.2"), ("VRAM_RESERVE_WORK_MIB", "1536")):
             m = re.search(rf"^{name}\s*=\s*([0-9.]+)", src, re.M)
             self.assertIsNotNone(m, name)
             self.assertEqual(m.group(1), want)

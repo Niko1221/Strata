@@ -81,6 +81,13 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// Cleanroom IEEE-754 zero-I2F conversion for signed |v| <= 4194303 (2^22 - 1):
+// 0x4B400000u is 1.5 * 2^23 = 12582912.0f; adding signed v never overflows the mantissa,
+// yielding bit-exact (float)v using full-rate ops instead of quarter-rate I2F on sm_86.
+__device__ __forceinline__ float i2f_fast(int v) {
+    return __uint_as_float(0x4B400000u + (uint32_t)v) - 12582912.0f;
+}
+
 // S3_K table: index = (low 8 bits: 4 two-bit fields) | (4 high bits) << 8 -> 4 signed bytes 2q-7, q = field + 4 * highbit
 __device__ __forceinline__ void init_s3_lut(uint32_t* lut) {
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
@@ -113,21 +120,23 @@ __device__ __forceinline__ int unit_int(const SbRaw& r, int x0, int x1, const ui
 }
 template <int C, bool X16>
 __device__ __forceinline__ float unit_val(const SbRaw& r, int2 xh, int2 xl, const uint32_t* lut) {
-    int s = unit_int<C>(r, xh.x, xh.y, lut);
-    if constexpr (X16) s = s * 256 + unit_int<C>(r, xl.x, xl.y, lut);
-    return (float)s * (C == DC_S3 ? 0.5f * r.eff : r.eff);
+    const float sh = i2f_fast(unit_int<C>(r, xh.x, xh.y, lut));
+    float fs = sh;
+    if constexpr (X16) fs = fmaf(sh, 256.0f, i2f_fast(unit_int<C>(r, xl.x, xl.y, lut)));
+    return fs * (C == DC_S3 ? 0.5f * r.eff : r.eff);
 }
 template <bool X16>
 __device__ __forceinline__ float mx_val(uint32_t w, int2 xh, int2 xl, uint32_t e) {
     const int m0 = mx4_i8(w), m1 = mx4_i8(w >> 16);
-    int s = __dp4a(m0, xh.x, 0);
+    int s = __dp4a(m0, xh.x, 0x4B400000);
     s = __dp4a(m1, xh.y, s);
+    float fs = __uint_as_float((uint32_t)s) - 12582912.0f;
     if constexpr (X16) {
-        int t = __dp4a(m0, xl.x, 0);
+        int t = __dp4a(m0, xl.x, 0x4B400000);
         t = __dp4a(m1, xl.y, t);
-        s = s * 256 + t;
+        fs = fmaf(fs, 256.0f, __uint_as_float((uint32_t)t) - 12582912.0f);
     }
-    return (float)s * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));  // the pack defines UE8M0 255 as 0 (not inf)
+    return fs * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));  // the pack defines UE8M0 255 as 0 (not inf)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -195,14 +204,15 @@ __device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, u
 template <bool X16>
 __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float clamp_scale,
-                                             int8_t* __restrict__ aq, float* __restrict__ asc) {
+                                             int8_t* __restrict__ aq, float* __restrict__ asc, int p_off = 0) {
     constexpr int COLS = 768;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
@@ -282,7 +292,7 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         float sc;
         uint32_t wh, wl;
         quant128<X16>(v, sc, wh, wl);
-        int8_t* ap = aq + (size_t)p * 8192;
+        int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
         *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
         if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
         if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
@@ -379,13 +389,14 @@ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, co
 template <int RW, bool X16>
 __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
-                                             float* __restrict__ y) {
+                                             float* __restrict__ y, int p_off = 0) {
     constexpr int ROWS = 768, COLS = 4096;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[32];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -395,7 +406,7 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     const bool mx = d.c2 == DC_MX;
     uint32_t wa[RW][8], ea[RW][8];
     if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
-    const int8_t* ap = aq + (size_t)p * 8192;
+    const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
     *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
     if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
     if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
@@ -421,13 +432,19 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
 inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                            ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
     if (mode != 2) {
-        if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
-        else k_w1q<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, chunk), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, p0);
+            else k_w1q<false><<<dim3(4096 / 128, chunk), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, p0);
+        }
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
-        else k_w2q<2, false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+            else k_w2q<2, false><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+        }
     }
 }
 

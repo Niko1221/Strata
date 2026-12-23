@@ -99,7 +99,16 @@ for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
-let apiKey = store.get("apikey", "");
+function normalizeApiKey(raw) {
+  // #10703: strip copy-paste whitespace/newlines, surrounding quotes, and an accidental leading "Bearer " prefix.
+  return String(raw || "")
+    .replace(/[\r\n\t]+/g, "")
+    .trim()
+    .replace(/^bearer\s+/i, "")
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+let apiKey = normalizeApiKey(store.get("apikey", ""));
 function headers(json = false) {
   const h = {};
   if (apiKey) h.Authorization = "Bearer " + apiKey;
@@ -108,11 +117,14 @@ function headers(json = false) {
 }
 $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
-  apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
+  apiKey = normalizeApiKey($("api-key").value);        // usable even when browser storage is blocked or full
+  if ($("api-key").value !== apiKey) $("api-key").value = apiKey;
+  if (typeof keyWarned !== "undefined") keyWarned = false;
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
     else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (typeof tab !== "undefined" && tab === "about" && typeof loadConfig === "function") loadConfig();
   }
 }
 $("api-key").oninput = () => saveApiKey();
@@ -588,7 +600,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;
-  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${ctxfmt(c.ctx)}` : "–";
+  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${kfmt(c.ctx)}` : "–";
   for (const k of ["cached", "read", "answer", "free"]) {
     $(`ctx-leg-${k}`).textContent = c.ctx || k !== "free" ? kfmt(c[k]) : "–";
     $(`ctx-row-${k}`).classList.toggle("is-now", c.now === k);

@@ -75,7 +75,13 @@ void pack_bf16(const uint16_t* w, int N, int K, CpuMat& m);
 // Y[M, N] (fp32) = X[M, K] W^T.  X rows have stride ldx >= K; X is transformed (FWHT / padding) into the pool scratch.
 void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, float* Y, std::vector<float>& xscratch);
 
+void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb,
+                    std::vector<float>& S, std::vector<float>& Pm, std::vector<float>& Oh, std::vector<float>& xs);
+
 bool avx2_available();
+
+// Positive caller settings take precedence. Zero on return means an invalid NCXV_THREADS limit.
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware);
 
 struct CpuVision {
     int threads = 0;

@@ -92,6 +92,13 @@ int main() {
     CHECK(wddm_late_alloc_mib(false, false) == 256);
     CHECK(wddm_late_alloc_mib(true, true) == 0);
 
+    // #10531: never suggest a --vram-reserve-mib that exceeds free VRAM at sizing time or when cache has 0 slots.
+    CHECK(!vram_reserve_advice_safe(812, 540, 151));
+    CHECK(!vram_reserve_advice_safe(540, 540, 151));
+    CHECK(!vram_reserve_advice_safe(400, 1200, 0));
+    CHECK(vram_reserve_advice_safe(912, 4096, 1200));
+    CHECK(vram_reserve_advice_safe(912, -1, 1200));
+
     if (fails == 0) std::printf("low_vram_rules_test: ok\n");
     return fails ? 1 : 0;
 }
