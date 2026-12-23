@@ -131,6 +131,10 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
                      float* out);
 void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
+void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif
 
 }  // namespace ncx::cpux

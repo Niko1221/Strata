@@ -206,7 +206,7 @@ class ServeParityTest(unittest.TestCase):
         server._autocorrect_shape_config(cfg)
         self.assertEqual(cfg.get("arch"), K.ARCH)
         self.assertEqual(http_api.default_model_name(cfg), "muse-glimmer")
-        self.assertEqual(http_api.model_card_sampling(cfg["arch"], thinking=False), {})
+        self.assertEqual(http_api.model_card_sampling(cfg["arch"], thinking=False), {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
 
     def test_write_images_cancels_after_final_load(self):
         import tempfile

@@ -1480,6 +1480,7 @@ struct GlimmerEngine::Impl {
     std::vector<int32_t> cached_prompt;
     bool kv_corrupted = false;
     int kv_valid_end = 0;
+    int cur_pos0 = 0;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
@@ -3325,7 +3326,10 @@ struct GlimmerEngine::Impl {
                 continue;
             }
 #ifdef _WIN32
-            const size_t reserve = std::max<size_t>(1280ull << 20, total_b / 12u);
+            // Keep enough Windows WDDM headroom for DWM, cuBLASLt prefill caches, and cond_loop graph upload
+            // so VidMm does not page allocations out on 16 GB discrete GPUs.
+            const size_t cond_extra = (model.num_gpus == 1 && model.df_cfg.enabled) ? (384ull << 20) : 0u;
+            const size_t reserve = std::max<size_t>(2048ull << 20, total_b / 8u) + cond_extra;
 #else
             const size_t reserve = (arch == GlimmerArchClass::Gb10)
                                        ? std::max<size_t>(4096ull << 20, total_b / 10u)
@@ -5138,20 +5142,23 @@ struct GlimmerEngine::Impl {
         if (T > 16 && gqa16_std &&
             fatc::available(w.sm_major, w.sm_minor) &&
             fatc::supports_kv_fmt(static_cast<int>(lfmt))) {
-            // Once-per-layer quantized global KV -> contiguous FP16 staging into tile_deq_buf unlocks BM=128 prefill!
+            // Once-per-layer quantized global KV -> contiguous FP16 staging into tile_deq_buf unlocks BM=128 prefill.
+            // Only engage above 1024 active KV tokens (below that, direct BM=64 avoids extra staging traffic and doubles CTAs),
+            // and size staging to active end_tokens rather than full max_ctx.
+            const int end_tokens = std::min(max_ctx, std::max(cur_pos0 + T, T));
             const size_t stage_half_bytes =
-                static_cast<size_t>(max_ctx) * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
-            if (T > 64 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
+                static_cast<size_t>(end_tokens) * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+            if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
                 w.tile_deq_buf != nullptr && w.tile_deq_pool_bytes >= 2u * stage_half_bytes) {
                 auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
                 auto* stage_v = reinterpret_cast<__half*>(w.tile_deq_buf + stage_half_bytes);
                 if (fatc::launch_stage_kv_to_fp16(
                         static_cast<int>(lfmt), ck_ptr, cv_ptr, stage_k, stage_v,
-                        w.d_pos, max_ctx, T, cfg.n_kv, w.stream) &&
+                        w.d_pos, end_tokens, T, cfg.n_kv, w.stream) &&
                     fatc::launch_flash_prefill_gqa16_tc(
                         fatc::kKvFp16, w.q, stage_k, stage_v, w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                        0, max_ctx, attn_scale, w.sm_major, w.stream)) {
+                        0, end_tokens, attn_scale, w.sm_major, w.stream)) {
                     return;
                 }
             }
@@ -5555,18 +5562,16 @@ struct GlimmerEngine::Impl {
 
             if (model.num_gpus == 2 && l == model.split_layer) {
                 const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 if (stage_h2d_pending) {
-                    if (stage_h2d_dev != 1) {
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                    }
-                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
                     stage_h2d_pending = false;
                 }
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
                                                    cudaMemcpyDeviceToHost, ws[0].stream));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), ws[0].stream));
                 GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tap[0].get(), 0));
                 try {
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
                                                        cudaMemcpyHostToDevice, ws[1].stream));
@@ -5891,18 +5896,18 @@ struct GlimmerEngine::Impl {
                         static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
                         cudaMemcpyDeviceToDevice, w.stream));
                 } else if (tap_pinned) {
-                    // Opt-in pinned-host bounce (#90) avoiding slow/stalling cudaMemcpyDefault on NODE topologies.
+                    // Async pinned-host bounce using cross-device stream events (zero host CPU sync stalls!).
                     const size_t t_bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                     if (stage_h2d_pending) {
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
                         stage_h2d_pending = false;
                     }
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                         h_stage_res.get(), w.res, t_bytes, cudaMemcpyDeviceToHost, w.stream));
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
                     GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
                     try {
                         GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
                             tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
@@ -5963,6 +5968,7 @@ struct GlimmerEngine::Impl {
             }
             return;
         }
+        cur_pos0 = pos0;
         const int H = model.cfg.n_embd;
         for (int d = 0; d < model.num_gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -5988,8 +5994,9 @@ struct GlimmerEngine::Impl {
             }
             return;
         }
+        cur_pos0 = pos0;
         const int H = model.cfg.n_embd;
-        const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && T <= kMaxSoloVerify;
+        const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && T <= std::max(kMaxChunk, kMaxSoloVerify);
         if (gpu_emb) {
             wait_h_tok();
             std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
@@ -7986,7 +7993,8 @@ void GlimmerEngine::invalidate_cache() {
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
@@ -8018,7 +8026,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);
@@ -8379,6 +8387,8 @@ std::vector<int32_t> GlimmerEngine::generate(
             chunk_cap = std::min(chunk_cap, kPp2MicroChunk);
         }
     }
+    bool prefill_argmax_ready = false;
+    int32_t prefill_argmax_tok = 0;
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
@@ -8408,8 +8418,18 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            if (is_last && greedy_fast) {
+                // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
+                    sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
+            }
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
-            if (need_taps && impl_->model.draft_device != td) {
+            if (is_last && greedy_fast) {
+                prefill_argmax_tok = impl_->h_out_ids.get()[0];
+                prefill_argmax_ready = true;
+            }
+            if (need_taps && impl_->model.draft_device != td && !is_last) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
@@ -8436,7 +8456,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     const uint64_t ze_seed = opts.seed ? opts.seed : 42ULL;
     int32_t tok = 0;
     if (greedy_fast) {
-        tok = impl_->read_argmax_one();
+        tok = prefill_argmax_ready ? prefill_argmax_tok : impl_->read_argmax_one();
     } else {
         if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
         if (impl_->use_ze_spec && opts.temperature > 0.0f) {

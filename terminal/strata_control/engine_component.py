@@ -1342,7 +1342,16 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     target = target or host_platform()
     found, problems = scan(base, component_id)
     if not found and not problems:
-        raise EngineMissing("the component folder holds no engine package", base)
+        msg = "the component folder holds no engine package"
+        if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+            # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
+            try:
+                has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+            except OSError:
+                has_shapes = False
+            if has_shapes:
+                msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+        raise EngineMissing(msg, base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:

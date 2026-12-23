@@ -757,7 +757,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                     const int cur_total = prior_pp_done + ctotal + rem_after;
                                     emit_pp_line(cur_done, cur_total, 0);
                                     return !control();
-                                })) {
+                                },
+                                control)) {
                             if (cancelled) {
                                 img_cancelled = true;
                                 break;

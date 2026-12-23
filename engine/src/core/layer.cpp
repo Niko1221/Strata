@@ -54,6 +54,7 @@
 #include <type_traits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -636,10 +637,56 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+// #10733: ROCm libamdhip64 can segfault instead of returning OOM when pinned host KV
+// exceeds the Linux AMDGPU TTM page limit (~50% RAM by default).  Query ttm.pages_limit
+// (falling back to 50% physical RAM) and keep a safe margin before calling hipHostAlloc /
+// hipHostRegister so oversized contexts fail cleanly with an actionable OOM message.
+static uint64_t hip_linux_ttm_pin_cap_bytes() {
+    uint64_t limit = 0;
+    if (std::FILE* f = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+        unsigned long long pages = 0;
+        if (std::fscanf(f, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+            limit = (uint64_t) pages * 4096ull;
+        }
+        std::fclose(f);
+    }
+    if (limit == 0) {
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (phys_pages > 0 && page_sz > 0) {
+            limit = ((uint64_t) phys_pages * (uint64_t) page_sz) / 2ull;
+        }
+    }
+    if (limit == 0) return 0;
+    const uint64_t margin = std::max<uint64_t>(1024ull << 20, limit / 8ull);
+    return limit > margin ? (limit - margin) : 0;
+}
+static std::atomic<uint64_t> g_hip_kv_pinned_bytes{0};
+#endif
+
 uint8_t* kv_host_alloc(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    {
+        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
+        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+        if (cap > 0 && (bytes > cap || cur + bytes > cap)) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: requested %.2f GiB (+ %.2f GiB already pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB); "
+                         "lower --max-context or raise ttm.pages_limit (#10733)\n",
+                         (double) bytes / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
+            return nullptr;
+        }
+    }
+#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
+        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+            g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
+            return h;
+        }
         (void) cudaGetLastError();
         return nullptr;
     };
@@ -673,6 +720,9 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             munmap(m, (size_t) n);
             return nullptr;
         }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
         static bool said = false;
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
@@ -731,6 +781,18 @@ bool kv_host_lazy_env() {
 // Kernels address the host copy by its host pointer (UVA): each registration must map at the identical address and
 // is noted in host_ranges so HIP async copies never span two separate registrations.
 bool kv_lazy_register(uint8_t* p, uint64_t n) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    {
+        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
+        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+        if (cap > 0 && (n > cap || cur + n > cap)) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: lazy pin %.2f GiB (+ %.2f GiB pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB) (#10733)\n",
+                         (double) n / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
+            return false;
+        }
+    }
+#endif
     void* dp = nullptr;
     if (cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -741,12 +803,21 @@ bool kv_lazy_register(uint8_t* p, uint64_t n) {
         (void) cudaHostUnregister(p);
         return false;
     }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
     strata::core::note_registered_range(p, static_cast<size_t>(n));
     return true;
 }
 
-void kv_lazy_unregister(uint8_t* p, uint64_t) {
+void kv_lazy_unregister(uint8_t* p, uint64_t n) {
     if (cudaHostUnregister(p) != cudaSuccess) (void) cudaGetLastError();
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+    while (cur >= n && !g_hip_kv_pinned_bytes.compare_exchange_weak(cur, cur - n, std::memory_order_relaxed)) {}
+#else
+    (void) n;
+#endif
     strata::core::forget_registered_range(p);
 }
 
@@ -2134,7 +2205,7 @@ namespace {}
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.n_embd = g.n_embd;    db.k = k;    uint64_t bytes = 0;
 // ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
 // bytes and no copy is needed to publish them.
-auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
+auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
 void doorbell_free(Doorbell& db) {    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);    if (db.h_ids) (void) cudaFreeHost(db.h_ids);    if (db.h_weights) (void) cudaFreeHost(db.h_weights);    if (db.h_seq) (void) cudaFreeHost(db.h_seq);    if (db.h_flag) (void) cudaFreeHost(db.h_flag);    db = Doorbell{};}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;

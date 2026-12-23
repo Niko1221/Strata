@@ -37,12 +37,12 @@ int main(int argc, char** argv) {
     const int lp = cx.compile({"qsa.metal", "qsa_prompt.metal"}, pre), ld = cx.compile({"qsa.metal", "qsa2.metal"}, pre);
     const uint32_t MAXC = pos + (uint32_t) T + 64, MB = MAXC / 4 + 2;
     std::printf("device %s, pos %u, T %d, %u blocks, QBUDGET %d\n", cx.device_name().c_str(), pos, T, (pos + T) / 4 + 1, QB);
-    mtl::Buffer qidx = cx.alloc(4 * (size_t) T * IH * ID), pooled = cx.alloc(4 * (size_t) MB * ID), dead = cx.alloc(4 * ID),
+    mtl::Buffer qidx = cx.alloc(4 * (size_t) T * IH * ID), pooled = cx.alloc(2 * (size_t) MB * ID), dead = cx.alloc(4 * ID),
                 sa = cx.alloc(4 * (size_t) T * MB), sb = cx.alloc(4 * (size_t) T * MB), ia = cx.alloc(4 * (size_t) T * QB),
                 ib = cx.alloc(4 * (size_t) T * QB);
     ref::Rng r(7);
     for (size_t i = 0; i < (size_t) T * IH * ID; ++i) qidx.as<float>()[i] = r.sym();
-    for (size_t i = 0; i < (size_t) MB * ID; ++i) pooled.as<float>()[i] = r.sym() * (0.5f + r.uni());
+    for (size_t i = 0; i < (size_t) MB * ID; ++i) pooled.as<uint16_t>()[i] = ref::f32_to_f16(r.sym() * (0.5f + r.uni()));
     for (int i = 0; i < ID; ++i) dead.as<float>()[i] = r.sym();
     auto D = [&](const mtl::Pipeline& p, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
         mtl::Dispatch d; d.p = &p; d.args = std::move(args); d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = 1; d.tg[0] = tg; return d;

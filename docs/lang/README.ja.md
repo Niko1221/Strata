@@ -28,6 +28,21 @@
 ## モデル
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| 提供元 | 選択肢 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+組み込みサイドカー: **DSpark-3 MoE ドラフター**（7.92 GiB、デフォルトで適応的オン）、**Engram テーブル**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF、または公式 1214 MXFP8 safetensors 189.1 GiB）、**Vision**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+
+NVIDIA、AMD、Intel Arc、Apple Silicon の **12 GiB 以上のグラフィックスカード**で GGUF から直接動作し、自動 RAM オーバーフローとホットエキスパート VRAM プールを備えます。
+
+[DeepSeek-V4.1-Flash-1214 モデルカード](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
 
 | 提供元 | 選択肢 |
@@ -161,7 +176,7 @@ SQ-20 は 24 GiB、SQ-15 は 16 GiB、SQ-10 は 12 GiB のグラフィックス�
 
 アプリをインストールし、モデルを選んで、チャットを始めましょう。インストーラーはシステムごとに1つです。初回起動時に、アプリがお使いのグラフィックスカード用のエンジンをダウンロードします。[インストーラーのヘルプ](../INSTALL.md#the-app)。
 
-<sub>ファイル: `Strata-0.2.38-windows-x64-setup.exe` · `Strata-0.2.38-linux-x86_64.AppImage` · `Strata-0.2.38-macos-arm64.dmg`</sub>
+<sub>ファイル: `Strata-0.2.40-windows-x64-setup.exe` · `Strata-0.2.40-linux-x86_64.AppImage` · `Strata-0.2.40-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="チャットとライブのコードプレビューを並べて表示した Strata デスクトップアプリ">

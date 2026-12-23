@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, RDNA4, RDNA3, RDNA35, RDNA2 };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2 };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -38,6 +38,7 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::TURING: return "Turing";
         case ArchClass::VOLTA: return "Volta";
         case ArchClass::PASCAL: return "Pascal";
+        case ArchClass::PASCAL_SM60: return "Pascal-sm60";
         case ArchClass::RDNA4: return "RDNA4";
         case ArchClass::RDNA3: return "RDNA3";
         case ArchClass::RDNA35: return "RDNA3.5";
@@ -113,7 +114,8 @@ inline ArchClass classify_arch(int sm, int sm_count, bool integrated) {
     if (sm == 86 || sm == 87 || sm == 80) return ArchClass::AMPERE;
     if (sm == 75) return ArchClass::TURING;
     if (sm == 70 || sm == 72) return ArchClass::VOLTA;
-    if (sm == 60 || sm == 61 || sm == 62) return ArchClass::PASCAL;
+    if (sm == 60) return ArchClass::PASCAL_SM60;
+    if (sm == 61 || sm == 62) return ArchClass::PASCAL;
     (void)integrated;
     return ArchClass::UNKNOWN;
 }
@@ -145,6 +147,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
                                                             {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
+                                                            {"pascal-sm60", ArchClass::PASCAL_SM60},
                                                             {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
@@ -177,6 +180,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_rho0 = 0.16;
             k.dcut = 0.20f;
             k.mtp_max_depth = 6;
+            // GSQ-RCO GGUF (2.75.gguf): PRO 6000 96G (100% R4, W2P=4) PP4096 5624.3 / dec 240.37 tok/s (vs raw IQ 3805.7 / 197.88);
+            // RTX 5090 32G (raw IQ, W2P=2) PP4096 3640.2 / plain 230.6 / DMTP-5 289.0 tok/s (code 340.6, 4/4 bit-exact, Golden-36 0.9202 / KL 0.0603).
             k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Full/Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-6)";
             break;
         case ArchClass::BW_SMALL:
@@ -197,6 +202,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.25f;
             k.mtp_max_depth = 4;
+            // GSQ-RCO GGUF (2.75.gguf): PRO 5000 72G (100% R4, W2P=4) PP4096 4791.1 / dec 216.72 (vs raw IQ 3820.0 / 196.60);
+            // RTX 5060 Ti 16G (pool 5887 slots, 76.8% hit, AVX2 CPU misses) PP4096 1390.3 / dec 65.19 tok/s (0 SSD reads).
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP";
             break;
         case ArchClass::ADA:
@@ -213,6 +220,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.22f;
             k.mtp_max_depth = 5;
+            // GSQ-RCO GGUF (2.75.gguf): RTX 4090 24G (pool 9578 slots, 90.5% hit, W2P=2, copy path beats 16t AVX2 90.58 vs 77.22) PP4096 2672.9 / dec 90.58 tok/s.
             k.source = "RTX 4090/4070 Ti (Ada): dp4a experts + Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-5)";
             break;
         case ArchClass::AMPERE:
@@ -233,6 +241,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.dcut = 0.25f;
             k.mtp_max_depth = 4;
             k.default_tmax = 2048;  // sp-moe 12-19 with the grouped pool prefill (3090, 4096-token prefill / decode): tmax 1024 1192 / 91.2, 2048 1348 / 90.7, 4096 1469 / 89.5. Before: 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            // GSQ-RCO GGUF (2.75.gguf): RTX 3090 24G (pool 10023 slots, 90.9% hit, copy path beats 16t AVX2 75.33 vs 69.11) PP4096 1759.5 / dec 75.33;
+            // RTX 3060 12G (pool 3888 slots, 73.7% hit, 16t AVX2 CPU misses, W2P=2) PP4096 841.0 / dec 37.35 tok/s.
             break;
         case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
             k.measured = true;
@@ -254,6 +264,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
             k.expert_i8 = 2;  // sp-fleet 05:15 (2080 Ti):16-bit-activation dp4a experts decode +6%, prefill +24%, golden 92.30 / 0.0846
             k.cpu_on_pool_frac = 0.40;  // sp-fleet 05:15: CPU experts (8 threads) decode +47% on a 12-thread host when the pool holds < 40% of the experts
+            // GSQ-RCO GGUF (2.75.gguf): RTX 2080 Ti 11G (pool 3300 slots, 70.0% hit, 6t AVX-512 CPU misses, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 493.1 / dec 66.00 tok/s.
             k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
             break;
         case ArchClass::VOLTA:
@@ -266,6 +277,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
+            // GSQ-RCO GGUF (2.75.gguf): Tesla V100-PCIE-32GB (pool 13761 slots, 99.3% hit, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 813.3 / dec 82.25 tok/s.
             k.source = "Tesla V100-SXM2 16 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K) & grouped experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
             break;
         case ArchClass::PASCAL:
@@ -274,6 +286,15 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            break;
+        case ArchClass::PASCAL_SM60:
+            // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
+            k.w1_rows_per_warp = 2; k.default_tmax = 1024;
+            k.expert_int8 = false; k.expert_i8 = 0; k.trunk_dp = false;
+            k.pp_dp4a = false; k.grouped_dp4a = 0;
+            k.bf16_f32 = true;
+            k.measured = true;
+            k.source = "Tesla P100 (sm_60, no DP4A): FP32 cuBLAS prefill + float expert path, W1R=2";
             break;
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
