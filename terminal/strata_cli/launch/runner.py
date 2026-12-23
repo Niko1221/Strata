@@ -3597,7 +3597,7 @@ class Runner:
             return None
 
     def serving_launches(self) -> list[dict]:
-        """Launch servers that are up now (this one included): [{profile, name, port, choices}]."""
+        """Launch servers that are up or loading now (this one included): [{profile, name, port, choices, state}]."""
         from strata_control import profiles, runtime
         out = []
         try:
@@ -3609,13 +3609,16 @@ class Runner:
             if not pid.startswith("launch-"):
                 continue
             try:
-                if runtime.status(pid).get("state") not in ("ready", "starting"):
+                st = runtime.status(pid)
+                # loaded, the port is open: the host runs its one-token check only once somebody asks for the status
+                state = "ready" if st.get("phase") == "verifying_generation" else st.get("state")
+                if state not in ("ready", "starting"):
                     continue
                 prof, _rev = profiles.load(pid)
             except Exception:                                # noqa: BLE001
                 continue
             port = int((prof.get("overrides") or {}).get("port", S.DEFAULT_PORT))
-            out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
+            out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid), "state": state})
         return out
 
     def engine_alive(self, row: dict) -> bool:
@@ -3671,6 +3674,9 @@ class Runner:
                 and own_alive:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
+            if own.get("state") == "starting":               # an earlier launch is still loading it: nothing answers on the port yet
+                raise LaunchError(f"The model is still loading with these choices (port {own['port']}); nothing was started or restarted.",
+                                  "Run this again in a minute to see its addresses, or stop it with `strata launch --stop`.", 6)
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
             self.emit("done", "Already serving these choices; nothing was restarted.", 100, urls=urls)
             return Result(self.profile, urls, self.s.api_key, None, self.notices, str(self.config_path), reused=True)
@@ -3774,6 +3780,7 @@ class Runner:
         self.check_port_free()
         self.probe_drafting()
         self._marks = self.log_marks()                       # what the logs already held: only this attempt's lines are ever quoted
+        self.save_choices()                                  # before the load: a second launch meanwhile compares with these, not with the last start's
         self.emit("start", "Starting the engine and loading the model. The first start can take a few minutes.", None)
         done = threading.Event()
         box: dict[str, Any] = {}
@@ -3788,14 +3795,19 @@ class Runner:
 
         threading.Thread(target=go, daemon=True).start()
         t0 = time.monotonic()
-        while not done.wait(1.0):
-            if self.cancel.is_set():
-                try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                            # noqa: BLE001
-                    pass
-                raise Cancelled()
-            self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
+        try:
+            while not done.wait(1.0):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
+        except (Cancelled, KeyboardInterrupt):               # Ctrl+C does not reach the background host: without a stop it goes on loading
+            self.emit("start", "Stopping the model that was loading. This can take a minute…", None)
+            ended = False
+            while not ended:                                 # the host may not exist yet (the engine files are checked first): stop until the start itself has ended
+                ended = done.is_set()
+                self.end_failed_start()                      # before any wait: a second Ctrl+C ends this loop
+                done.wait(0.5)
+            raise
         if "e" in box:
             self.end_failed_start()
             raise LaunchError(f"The server could not start: {box['e']}", self.helper_gone_next(box["e"]) or _log_hint(self.config_path, box["e"]), 6)
@@ -4608,7 +4620,6 @@ class Runner:
             if not start:
                 return Result(self.profile, [], self.s.api_key, self.tune_word, self.notices, str(cfg))
             self.start()
-            self.save_choices()
             tunnel = self.open_access()
             urls = acc.urls_for(self.s, tunnel_url=tunnel)
             res = Result(self.profile, urls, self.s.api_key, self.tune_word, self.notices, str(cfg), tunnel, last_run=self.last_run)
