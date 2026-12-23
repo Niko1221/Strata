@@ -315,7 +315,7 @@ def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = 
                 missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
                 return bool(missing), missing
         return False, []
-    if plat in ("win32", "cygwin") or os.name == "nt":
+    if plat in ("win32", "cygwin"):
         try:
             import ctypes
             # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Win10+ / Server 2016+); skip check if OS doesn't support the query.

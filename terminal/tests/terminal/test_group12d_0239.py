@@ -69,6 +69,7 @@ class CpuIsaPreDownloadCheckTest(unittest.TestCase):
         self.assertIn("Older CPUs", notices_ivy[0].next)
         self.assertEqual(S.check_cpu_isa(platform_name="linux", machine="x86_64", cpuinfo=haswell), [])
         self.assertEqual(S.check_cpu_isa(platform_name="darwin", machine="arm64"), [])
+        self.assertEqual(S.check_cpu_isa(platform_name="darwin", machine="x86_64"), [])   # raised NameError
 
     def test_install_md_documents_older_cpus_section(self):
         text = (REPO / "docs" / "INSTALL.md").read_text(encoding="utf-8")
