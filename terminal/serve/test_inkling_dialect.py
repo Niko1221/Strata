@@ -282,6 +282,21 @@ class TestInklingDialect(unittest.TestCase):
             self.assertIn('"layer_split"', got[1])
         self.assertEqual(start(2, "auto", backend="hip"), (None, ""))
 
+    def test_malformed_layer_split_ends_the_start_in_one_line_6809(self):
+        # setup's `--layer-split auto` keeps child_env from checking the value, so the budget warning's engine_args is the first to see it
+        import tempfile
+        from serve import server
+        for more in ({"gpu": [0, 1]}, {"gpu": [0, 1, 2, 3], "replicas": 2}):
+            with self.subTest(more), tempfile.TemporaryDirectory() as d:
+                for name, text in (("vocab.json", '{"a": 0}'), ("merges.txt", ""), ("token_type.json", "[1]")):
+                    (Path(d) / name).write_text(text, encoding="utf-8")
+                cfg = Path(d) / "c.json"
+                cfg.write_text(json.dumps({"arch": "inkling2_loop", "backend": "cuda", "exe": "strata-inkling", "tokenizer": d, "layer_split": "12,12", "drafting": "off",
+                                           "args": ["--native", "m.strata", "--gpus", "2", "--layer-split", "auto"], **more}), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                    server._main(["--engine", "strata", "--config", str(cfg), "--port", "0"])
+                self.assertIn('[strata] config "layer_split" is the first layer of each later GPU', str(stop.exception))
+
     def test_ram_experts_zero_from_a_full_vram_plan_is_dropped(self):
         # strata-inkling reads --ram-experts-gb 0 as GPU + SSD only: setup's 0.00 for a plan with every expert on the card
         # must not send the experts a --vram-experts-gb cap or a bigger context pushes off the card to the SSD

@@ -10823,7 +10823,10 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
-    warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
+    try:
+        warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
     if os.environ.get("STRATA_REPLICA_START", "") == "serial":
         for i in range(n):
             one(i)
@@ -11564,7 +11567,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
                 ap.error("each hy4-flash replica needs one distinct GPU")
         if not groups:  # start_replicas checks the per-engine budget on its own card group
-            warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+            try:
+                warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+            except ValueError as e:                     # #6809: an Inkling "layer_split" is checked in there
+                raise SystemExit(f"[strata] config {e}")
         note = None if groups else card_note(cfg, env)
         if note:
             print(note, flush=True)
