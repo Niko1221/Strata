@@ -1264,6 +1264,11 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) {
                 dvocab_n = (int64_t) (size / 4);
                 dhead_bytes = (uint64_t) dvocab_n * head_row_bytes + (uint64_t) size;
+                // STRATA_Q6_PACKED=1: bind() keeps a packed copy beside the Q6_K rows.  Not added where r9700_q4_draft_active():
+                // bind() then cuts the subset to about 50000 rows, so the default file's 106299 priced above cover both copies
+                if (head_row_bytes == (uint64_t) (g_->n_embd / 256 * 210) && !q4_head_ &&
+                    strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())
+                    dhead_bytes += strata::kernels::native_q6_k_packed_bytes((int) g_->n_embd, (int) dvocab_n);
             }
         }
     }
@@ -1577,8 +1582,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (q4_head_ && !make_q4_head(err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
-                strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
-                                                  "MTP draft head");
+                const int n_in = (int) (row_bytes / 210) * 256;
+                if (strata::kernels::native_q6_k_pack(dhead_, n_in, (int) n_dvocab_, "MTP draft head"))
+                    vram_ += strata::kernels::native_q6_k_packed_bytes(n_in, (int) n_dvocab_);
             }
             // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
