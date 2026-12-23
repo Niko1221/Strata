@@ -235,8 +235,8 @@ class Setup(unittest.TestCase):
         import importlib.util
         import io
         import types
-        root = Path(__file__).resolve().parents[2]
-        spec = importlib.util.spec_from_file_location("setup_mac_ud", root / "setup.py")
+        terminal_root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("setup_mac_ud", terminal_root / "setup.py")
         setup = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(setup)
         a = types.SimpleNamespace(model=model, models_dir="/nonexistent/models", yes=True, gguf_dir=None)
@@ -250,12 +250,13 @@ class Setup(unittest.TestCase):
 
     @hidden
     def test_a_mac_is_stopped_before_anything_else(self):
-        for model in UD:
+        model = "GSQ-RCO-IQ1_M"          # GSQ menu id; @hidden still tests the Mac gate mechanism via MAC_NOT_YET
+        with mock.patch.object(dsv41_fit, "MAC_NOT_YET", (model,)):
             exc, text = self.run_setup(model, "darwin")
-            self.assertEqual(exc, "SystemExit", (model, text[-400:]))
-            self.assertIn(LINE, text)
-            self.assertIn("ISTA-DAS-2.25bpw", text)   # the id as the screen spells it (the older spelling still works)
-            self.assertIn("nothing has been downloaded", text)
+        self.assertEqual(exc, "SystemExit", (model, text[-400:]))
+        self.assertIn(LINE, text)
+        self.assertIn("GSQ-RCO-IQ2_XXS", text)       # a size the menu still offers on a Mac
+        self.assertIn("nothing has been downloaded", text)
 
 
 SPARK_LINE = "Unsloth's 1-bit DeepSeek sets were not tested on a DGX Spark yet; the 2.00 and 2.25 sets were."
@@ -335,11 +336,13 @@ class SparkGate(unittest.TestCase):
             self.assertIn(SPARK_LINE.rstrip("."), plan["plain_issues"])
 
     def test_setup_stops_on_a_spark(self):
-        for model in UD:
-            exc, text = Setup().run_setup(model, "linux", machine="aarch64")
-            self.assertEqual(exc, "SystemExit", (model, text[-300:]))
-            self.assertIn(SPARK_LINE, text)
-            self.assertIn("nothing has been downloaded", text)
+        blocked = ("GSQ-RCO-IQ1_S", "GSQ-RCO-IQ1_M")
+        with mock.patch.object(dsv41_fit, "AARCH64_NOT_YET", blocked):
+            for model in blocked:
+                exc, text = Setup().run_setup(model, "linux", machine="aarch64")
+                self.assertEqual(exc, "SystemExit", (model, text[-300:]))
+                self.assertIn(SPARK_LINE, text)
+                self.assertIn("nothing has been downloaded", text)
 
 
 class SparkOffered(unittest.TestCase):

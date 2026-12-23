@@ -17963,6 +17963,10 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             say(f"  {i}) {magenta}{b:15s}{reset} {dsv41_family.BUILD_ABOUT[b]}{rec_tag}")
         rec_idx = str(menu.index(rec_model) + 1) if rec_model in menu else "1"
         model = menu[int(ask("Which size?", [str(i) for i in range(1, len(menu) + 1)], rec_idx, a.yes)) - 1]
+    line = dsv41_fit.not_here(model)
+    if line:
+        offered = [b for b in dsv41_family.BUILDS if not dsv41_fit.not_here(b)]
+        fail(line, "choose: " + ", ".join(offered) + "; nothing has been downloaded")
     ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC)"))
     tag = run_tag(a, family, fam, model)
     ctx = a.context or dsv41_family.DEFAULT_CONTEXT
