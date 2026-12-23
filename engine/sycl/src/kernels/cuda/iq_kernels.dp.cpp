@@ -7229,7 +7229,8 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
     if constexpr ((TG == 22 || TG == 18 || TG == 23) && LN == 8) {
         static const bool reuse = strata::bm_default_on(
             TG == 22 ? "STRATA_IQ2S_GU_ROW_REUSE" :
-            TG == 23 ? "STRATA_IQ4XS_ROW_REUSE" : "STRATA_IQ3XXS_GU_ROW_REUSE", s->get_device());
+            TG == 23 ? "STRATA_IQ4XS_ROW_REUSE" : "STRATA_IQ3XXS_GU_ROW_REUSE",
+            s->get_device(), TG != 23);
         if (reuse && !g_old_kernels && !g_split_multi &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
             static const bool note = [] {
@@ -7371,7 +7372,7 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
     }
 #if !STRATA_GRID_SLM
     if constexpr (TD == 23 && LN == 8) {
-        static const bool reuse = strata::bm_default_on("STRATA_IQ4XS_ROW_REUSE", s->get_device());
+        static const bool reuse = strata::bm_default_on("STRATA_IQ4XS_ROW_REUSE", s->get_device(), false);
         if (reuse && !g_old_kernels && !g_split_multi &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
             static const bool note = [] {

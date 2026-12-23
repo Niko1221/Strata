@@ -1934,6 +1934,12 @@ inline int wide_k_rpw() {   // STRATA_MMVQ_WIDE_K_RPW: rows per sub-group of the
     static const int v = std::getenv("STRATA_MMVQ_WIDE_K_RPW") ? std::atoi(std::getenv("STRATA_MMVQ_WIDE_K_RPW")) : 1;
     return v;
 }
+// Opt-in Battlemage SIMD16 wide-kernel paths (WideQ4K/WideQ5K wide RPW, Wide32 RPW, Q6_K planar RPW).
+// Off unless STRATA_BMG_MMVQ_SG16=1; the default SG32 kernels stay untouched.
+inline bool bmg_mmvq_sg16(const sycl::device& d) {
+    static const bool on = strata::bm_default_on("STRATA_BMG_MMVQ_SG16", d, false);
+    return on && strata::intel_gpu_gen(d) == strata::IntelGpuGen::Battlemage;
+}
 template <typename F, int NCOLS>
 void native_mmvq_wide_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                              float* __restrict__ y, int n_in, int n_out) {
@@ -2158,8 +2164,7 @@ void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, in
         }
     }
     if constexpr (std::is_same_v<F, WideQ4K> || std::is_same_v<F, WideQ5K>) {
-        static const bool sg16 = strata::bm_default_on("STRATA_MMVQ_WIDEK_SG16", s->get_device(), true);
-        if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+        if (bmg_mmvq_sg16(s->get_device())) {
             if (rpw == 2) {
                 const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
                 strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
@@ -2744,24 +2749,22 @@ void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
-        int rpw = std::getenv("STRATA_MMVQ_WIDE_32_RPW") != nullptr ? std::atoi(std::getenv("STRATA_MMVQ_WIDE_32_RPW"))
-                : (std::getenv("STRATA_MMVQ_WIDE_K_RPW") != nullptr ? wide_k_rpw() : 1);
+        int rpw = std::getenv("STRATA_MMVQ_WIDE_K_RPW") != nullptr ? wide_k_rpw() : 1;
         static const bool shape_reuse = strata::bm_default_on("STRATA_MMVQ_SHAPE_RPW", s->get_device());
-        if (shape_reuse && std::getenv("STRATA_MMVQ_WIDE_32_RPW") == nullptr && std::getenv("STRATA_MMVQ_WIDE_K_RPW") == nullptr &&
+        if (shape_reuse && std::getenv("STRATA_MMVQ_WIDE_K_RPW") == nullptr &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage &&
             NCOLS >= 2 && NCOLS <= 8 && n_out >= 512) {
             rpw = 2;
         }
-        static const bool sg16 = strata::bm_default_on("STRATA_MMVQ_WIDE32_SG16", s->get_device(), true);
-        if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
-            if (rpw == 2 && n_out >= 16) {
+        if (bmg_mmvq_sg16(s->get_device())) {
+            if (n_out >= 16) {
                 const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
                 strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
                     [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide32_rpw_kernel<F, NCOLS, 2, 16>(w, x, y, n_in, n_out); });
                 return;
             }
-            if (rpw == 1 && n_out >= 8) {
+            if (n_out >= 8) {
                 const unsigned b = unsigned((std::size_t(n_out) + 7) / 8);
                 strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<1>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
@@ -3779,34 +3782,18 @@ void native_mmvq_q6k_planar_rpw_kernel(const uint8_t* __restrict__ qlp, const ui
         }
 }
 
-inline int q6_planar_rpw() {
-    static const int v = std::getenv("STRATA_Q6_PLANAR_RPW") ? std::atoi(std::getenv("STRATA_Q6_PLANAR_RPW")) : 2;
-    return v;
-}
-
 template <int NCOLS>
 void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queue_ptr s) {
     const unsigned blocks = unsigned((std::size_t(w.n_out) + WARPS - 1) / WARPS);
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
-    const int rpw = q6_planar_rpw();
-    static const bool sg16 = strata::bm_default_on("STRATA_Q6_PLANAR_SG16", s->get_device(), true);
-    if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
-        if (rpw == 2) {
-            const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
-            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_sg16_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
-                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_planar_rpw_kernel<NCOLS, 2, 16>(ql, qh, sc, d, x, y, n_in, n_out); });
-            return;
-        }
-        if (rpw == 1) {
-            const unsigned b = unsigned((std::size_t(n_out) + 7) / 8);
-            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_sg16_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<1>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
-                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_planar_rpw_kernel<NCOLS, 1, 16>(ql, qh, sc, d, x, y, n_in, n_out); });
-            return;
-        }
+    if (bmg_mmvq_sg16(s->get_device())) {
+        const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_sg16_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_planar_rpw_kernel<NCOLS, 2, 16>(ql, qh, sc, d, x, y, n_in, n_out); });
+        return;
     }
     if constexpr (NCOLS > 1) {   // same rule as the GGUF-layout wide kernel (#2207): the multi-column kernel spills at 128 GRF on Alchemist
         if (mmvq_large_grf(s) || (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage)) {
