@@ -344,6 +344,238 @@ void test_block3_monotonicity_and_unity_probs() {
     }
 }
 
+void test_ctrl_v2_t14_bucket_and_snap_aware_ev() {
+    CHECK(is_tc_aligned_width_bucket_v2(14));
+    CHECK(!is_tc_aligned_width_bucket(14));
+    CHECK(!is_tc_aligned_width_bucket_v2(17));
+
+    // DFlash2 B1=7 + B2=6 = 13 drafts -> T=14:
+    // V1 snaps 14 down to 12 (throwing away 2 drafted B2 tokens); V2 preserves natural T=14!
+    SpecControllerConfig cfg_v1{};
+    cfg_v1.max_window_t = 32;
+    cfg_v1.bw_chain_enabled = true;
+    cfg_v1.ctrl_v2 = false;
+    SpeculativeController ctrl_v1(cfg_v1);
+
+    SpecControllerConfig cfg_v2 = cfg_v1;
+    cfg_v2.ctrl_v2 = true;
+    SpeculativeController ctrl_v2(cfg_v2);
+
+    std::vector<float> b12_probs(13, 0.98f);
+    CandidateSet cs{};
+    cs.dprob = b12_probs.data();
+    cs.avail_k = 13;
+    cs.n_b1 = 7;
+    cs.n_b2 = 6;
+    cs.from_lookup = false;
+    cs.first_window = false;
+
+    const auto dec_v1 = ctrl_v1.choose_window(cs);
+    const auto dec_v2 = ctrl_v2.choose_window(cs);
+    CHECK(dec_v1.chosen_t == 12);
+    CHECK(dec_v2.chosen_t == 14);
+    CHECK(is_tc_aligned_width_bucket_v2(dec_v2.chosen_t));
+
+    // Bucket-snap-aware Block-2 EV gate:
+    // When b1=7 + pre_dc=8 = 15 (b1_t=16) and max_window_t=24, adding 6 B2 drafts gives
+    // b2_t_raw=22 which snaps right back to T=16 (0 usable extra slots) -> V2 skips wasteful B2!
+    SpecControllerConfig cfg_snap{};
+    cfg_snap.max_window_t = 24;
+    cfg_snap.bw_chain_enabled = true;
+    cfg_snap.ctrl_v2 = true;
+    SpeculativeController ctrl_snap(cfg_snap);
+
+    std::vector<float> p15(15, 0.98f);
+    DraftContext ctx15{};
+    ctx15.df2_active = true;
+    ctx15.b1_count = 15;
+    ctx15.pre_dc_count = 8;
+    ctx15.b1_probs = p15.data();
+    ctx15.max_draft_k = 23;
+    CHECK(!ctrl_snap.plan_draft(ctx15).chain_block2);
+
+    // When b1=7 + pre_dc=4 = 11 (b1_t=12), adding B2 reaches b2_t=16 (+4 usable slots) -> V2 chains B2!
+    std::vector<float> p11(11, 0.96f);
+    DraftContext ctx11{};
+    ctx11.df2_active = true;
+    ctx11.b1_count = 11;
+    ctx11.pre_dc_count = 4;
+    ctx11.b1_probs = p11.data();
+    ctx11.max_draft_k = 23;
+    CHECK(ctrl_snap.plan_draft(ctx11).chain_block2);
+}
+
+void test_ctrl_v2_capture_spike_ema_guard() {
+    SpecControllerConfig cfg{};
+    cfg.max_window_t = 24;
+    cfg.bw_chain_enabled = true;
+    cfg.ctrl_v2 = true;
+    SpeculativeController ctrl(cfg);
+
+    // Warm T=8 at 4.8 ms.
+    ctrl.observe_verify(8, 4.8, 6, 7, 7, 0, false);
+    const double est16_before = ctrl.cost_of(16);
+
+    // First-ever T=16 hits an 85 ms CUDA graph capture spike -> MUST NOT poison cw_[16]!
+    ctrl.observe_verify(16, 85.0, 14, 15, 7, 6, false);
+    CHECK(ctrl.cost_of(16) < 10.0);
+    CHECK(std::fabs(ctrl.cost_of(16) - est16_before) < 1e-6);
+
+    // High-confidence candidates must STILL choose T=16 after the ignored capture spike.
+    std::vector<float> hot15(15, 0.99f);
+    CandidateSet cs{};
+    cs.dprob = hot15.data();
+    cs.avail_k = 15;
+    cs.n_b1 = 7;
+    cs.n_b2 = 6;
+    CHECK(ctrl.choose_window(cs).chosen_t == 16);
+
+    // Second T=16 runs warm at 7.1 ms -> commits cleanly!
+    ctrl.observe_verify(16, 7.1, 14, 15, 7, 6, false);
+    CHECK(std::fabs(ctrl.cost_of(16) - 7.1) < 1e-6);
+
+    // Mid-run OS stall (90 ms) on warm T=16 is clamped to 1.75x (12.425 ms), moving EMA by < 1.0 ms.
+    ctrl.observe_verify(16, 90.0, 14, 15, 7, 6, false);
+    CHECK(ctrl.cost_of(16) < 8.1);
+
+    // Genuinely slow GPU (two consecutive 22 ms samples on T=12) confirms and commits 22 ms.
+    ctrl.observe_verify(12, 22.0, 10, 11, 7, 4, false);
+    CHECK(ctrl.cost_of(12) < 12.0); // first spike held
+    ctrl.observe_verify(12, 22.0, 10, 11, 7, 4, false);
+    CHECK(std::fabs(ctrl.cost_of(12) - 22.0) < 1e-6); // confirmed on 2nd hit
+
+    // First-round draft CUDA graph capture spike (25 ms vs 0.45 ms prior) is ignored.
+    const double d0 = ctrl.draft_ms();
+    ctrl.observe_draft(25.0);
+    CHECK(std::fabs(ctrl.draft_ms() - d0) < 1e-9);
+    ctrl.observe_draft(0.55);
+    CHECK(ctrl.draft_ms() > d0 && ctrl.draft_ms() < 0.60);
+}
+
+void test_ctrl_v2_survival_censored_cal_alpha_and_b2_off() {
+    SpecControllerConfig cfg_v2{};
+    cfg_v2.max_window_t = 32;
+    cfg_v2.bw_chain_enabled = true;
+    cfg_v2.ctrl_v2 = true;
+    SpeculativeController ctrl_cal(cfg_v2);
+
+    // 1) Perfectly calibrated drafter at p=0.85 over 300 deterministic Bernoulli rounds:
+    //    cal_alpha_b1 must remain near 1.0 (zero cumulative collapse!).
+    std::array<float, 7> p85 = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+    double pred_sum85 = 0.0, sv = 1.0;
+    for (float p : p85) { sv *= static_cast<double>(p); pred_sum85 += sv; }
+    std::uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u01 = [&]() {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<double>((rng * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / static_cast<double>(1ULL << 53));
+    };
+    for (int r = 0; r < 300; ++r) {
+        int acc = 0;
+        while (acc < 7 && next_u01() < 0.85) ++acc;
+        ctrl_cal.observe_verify(8, 5.0, acc, 7, 7, 0, false, pred_sum85, 0.0, p85.data(), 7);
+    }
+    CHECK(ctrl_cal.cal_alpha_b1() > 0.80 && ctrl_cal.cal_alpha_b1() < 1.20);
+    CHECK(ctrl_cal.cal_b1() > 0.90 && ctrl_cal.cal_b1() < 1.10);
+
+    // 2) Slightly overconfident drafter (predicts 0.90, true acceptance 0.78):
+    //    V2 cal_alpha_b1 rises smoothly > 1.05 without collapsing cal_b1 to 0.50!
+    SpeculativeController ctrl_over(cfg_v2);
+    std::array<float, 7> p90 = {0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+    double pred_sum90 = 0.0; sv = 1.0;
+    for (float p : p90) { sv *= static_cast<double>(p); pred_sum90 += sv; }
+    for (int r = 0; r < 300; ++r) {
+        int acc = 0;
+        while (acc < 7 && next_u01() < 0.78) ++acc;
+        ctrl_over.observe_verify(8, 5.0, acc, 7, 7, 0, false, pred_sum90, 0.0, p90.data(), 7);
+    }
+    CHECK(ctrl_over.cal_alpha_b1() > 1.05 && ctrl_over.cal_alpha_b1() <= 1.50);
+    CHECK(ctrl_over.cal_b1() > 0.75);
+
+    // 3) STRATA_SPEC_DC_CHAIN_B2 b2_off separation:
+    //    b1=7, pre_dc=4 (b2_off=11), b2=6; rejection at accepted=8 (inside pre_dc!)
+    //    MUST NOT touch cal_alpha_b2 or cal_b2!
+    SpeculativeController ctrl_dc(cfg_v2);
+    const double alpha_b2_init = ctrl_dc.cal_alpha_b2();
+    const double cal_b2_init = ctrl_dc.cal_b2();
+    std::vector<float> dprob17(17, 0.94f);
+    for (int r = 0; r < 10; ++r) {
+        ctrl_dc.observe_verify(18, 7.0, 8, 17, 7, 6, false, 5.5, 4.8, dprob17.data(), 11);
+    }
+    CHECK(std::fabs(ctrl_dc.cal_alpha_b2() - alpha_b2_init) < 1e-9);
+    CHECK(std::fabs(ctrl_dc.cal_b2() - cal_b2_init) < 1e-9);
+
+    // Fallback without dprob[] under ctrl_v2 also stays stable (no cumulative collapse).
+    SpeculativeController ctrl_nodp(cfg_v2);
+    for (int r = 0; r < 300; ++r) {
+        int acc = 0;
+        while (acc < 7 && next_u01() < 0.85) ++acc;
+        ctrl_nodp.observe_verify(8, 5.0, acc, 7, 7, 0, false, pred_sum85, 0.0);
+    }
+    CHECK(ctrl_nodp.cal_alpha_b1() > 0.80 && ctrl_nodp.cal_alpha_b1() < 1.25);
+}
+
+void test_dinkelbach_global_surplus_selection() {
+    SpecControllerConfig cfg{};
+    cfg.max_window_t = 24;
+    cfg.bw_chain_enabled = true;
+    cfg.dinkelbach_enabled = true;
+    cfg.draft_conf = 0.35; // must be ignored/replaced by global Dinkelbach surplus!
+    cfg.default_global_rate = 0.55; // tok/ms
+    SpeculativeController ctrl(cfg);
+
+    // Smooth costs: T=1 -> 3.55 ms, +0.17 ms/row (break-even surv = 0.55 * 0.17 = 0.0935).
+    for (int t = 1; t <= 16; ++t) {
+        ctrl.set_cost_override(t, 3.55 + 0.17 * static_cast<double>(t - 1));
+    }
+
+    // Moderate-low probs (0.30, 0.30, 0.10, ...): static draft_conf=0.35 would prune to T=1,
+    // while global Dinkelbach keeps T=2 (surv=0.30 > 0.0935) and prunes T=3 (surv=0.09 < 0.0935)!
+    std::array<float, 7> mod_p = {0.30f, 0.30f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+    CandidateSet cs{};
+    cs.dprob = mod_p.data();
+    cs.avail_k = 7;
+    cs.n_b1 = 7;
+    const auto dec_mod = ctrl.choose_window(cs);
+    CHECK(dec_mod.chosen_t == 2);
+
+    // Truly hopeless first draft (0.05 < 0.0935) prunes cleanly to T=1.
+    std::array<float, 7> low_p = {0.05f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+    cs.dprob = low_p.data();
+    CHECK(ctrl.choose_window(cs).chosen_t == 1);
+
+    // Monotonicity in global rate R*: higher session throughput R* tightens window width.
+    std::array<float, 7> decay_p = {0.80f, 0.75f, 0.70f, 0.60f, 0.50f, 0.40f, 0.30f};
+    cs.dprob = decay_p.data();
+    ctrl.set_global_rate(0.40);
+    const int t_slow_session = ctrl.choose_window(cs).chosen_t;
+    ctrl.set_global_rate(1.60);
+    const int t_fast_session = ctrl.choose_window(cs).chosen_t;
+    CHECK(t_fast_session <= t_slow_session && t_fast_session < 7);
+
+    // Tile cliff at T=17 is cleanly avoided by Dinkelbach surplus.
+    ctrl.set_global_rate(0.75);
+    ctrl.set_cost_override(17, 10.50);
+    for (int t = 18; t <= 24; ++t) ctrl.set_cost_override(t, 10.50 + 0.40 * static_cast<double>(t - 17));
+    std::vector<float> hot23(23, 0.99f);
+    cs.dprob = hot23.data();
+    cs.avail_k = 23;
+    cs.n_b2 = 6;
+    CHECK(ctrl.choose_window(cs).chosen_t == 16);
+
+    // Online global_rate_ema updates from non-capture rounds and ignores capture spikes (ctrl_v2).
+    SpecControllerConfig cfg_both = cfg;
+    cfg_both.ctrl_v2 = true;
+    cfg_both.default_global_rate = 0.0;
+    SpeculativeController ctrl_online(cfg_both);
+    for (int r = 0; r < 6; ++r) {
+        ctrl_online.observe_verify(8, 5.0, 5, 7, 7, 0, false); // ~6 tok / 5.45 ms ~= 1.10 tok/ms
+    }
+    const double r_before_spike = ctrl_online.global_rate();
+    CHECK(r_before_spike > 0.95 && r_before_spike < 1.25);
+    ctrl_online.observe_verify(16, 95.0, 10, 15, 7, 6, false); // first-use capture spike
+    CHECK(std::fabs(ctrl_online.global_rate() - r_before_spike) < 1e-6);
+}
+
 } // namespace
 
 int main() {
@@ -353,6 +585,10 @@ int main() {
     test_low_acceptance_prose_and_first_window();
     test_observe_round_and_trace_replay();
     test_block3_monotonicity_and_unity_probs();
+    test_ctrl_v2_t14_bucket_and_snap_aware_ev();
+    test_ctrl_v2_capture_spike_ema_guard();
+    test_ctrl_v2_survival_censored_cal_alpha_and_b2_off();
+    test_dinkelbach_global_surplus_selection();
     std::printf("speculative_controller_test: PASS\n");
     return 0;
 }

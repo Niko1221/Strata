@@ -614,7 +614,6 @@ private:
             bool expecting_val = false;
             bool val_started = false;
             bool val_closed = false;
-            bool num_ws_ended = false;
             int obj_idx = -1;
             int field_idx = -1;
             bool in_array = false;
@@ -722,19 +721,11 @@ private:
             if (c == '\n') {
                 line_ws.clear();
                 line_has_non_ws = false;
-                if (json_v2 && !stack.empty() && stack.back().expecting_val &&
-                    stack.back().val_started && !stack.back().val_closed) {
-                    stack.back().num_ws_ended = true;
-                }
                 if (last_delim != 0 && ws_since_delim.size() < 24) ws_since_delim.push_back(c);
                 return;
             }
             if (c == ' ' || c == '\t' || c == '\r') {
                 if (!line_has_non_ws && c != '\r' && line_ws.size() < 24) line_ws.push_back(c);
-                if (json_v2 && !stack.empty() && stack.back().expecting_val &&
-                    stack.back().val_started && !stack.back().val_closed) {
-                    stack.back().num_ws_ended = true;
-                }
                 if (last_delim != 0 && ws_since_delim.size() < 24) ws_since_delim.push_back(c);
                 return;
             }
@@ -800,7 +791,6 @@ private:
                     fr.expecting_val = true;
                     fr.val_started = false;
                     fr.val_closed = false;
-                    fr.num_ws_ended = false;
                     fr.obj_idx = -1;
                     fr.field_idx = -1;
                     int best_oi = -1, best_fi = -1, best_score = -1;
@@ -827,7 +817,6 @@ private:
                     stack.back().expecting_val = false;
                     stack.back().val_started = false;
                     stack.back().val_closed = false;
-                    stack.back().num_ws_ended = false;
                     after_field_comma = true;
                 }
                 last_delim = ',';
@@ -1312,19 +1301,23 @@ private:
     void observe_committed_kv(const std::string& key, const std::string& val, size_t val_end_pos,
                               const char* val_type = "string") {
         if (val.empty()) return;
-        if (json_v2_ && val.size() <= 48 && const_field_vals_.size() < 64) {
-            auto& st = const_field_vals_[key];
-            if (!st.invalidated) {
-                if (st.streak == 0) {
-                    st.val = val;
-                    st.type = val_type;
-                    st.streak = 1;
-                } else if (st.val == val && st.type == val_type) {
-                    if (st.streak < 16) ++st.streak;
-                } else {
-                    st.invalidated = true;
-                    st.streak = 0;
+        if (json_v2_) {
+            auto it = const_field_vals_.find(key);
+            if (it != const_field_vals_.end()) {
+                auto& st = it->second;
+                if (!st.invalidated) {
+                    if (val.size() <= 48 && st.val == val && st.type == val_type) {
+                        if (st.streak < 16) ++st.streak;
+                    } else {
+                        st.invalidated = true;
+                        st.streak = 0;
+                    }
                 }
+            } else if (val.size() <= 48 && const_field_vals_.size() < 64) {
+                auto& st = const_field_vals_[key];
+                st.val = val;
+                st.type = val_type;
+                st.streak = 1;
             }
         }
         if (!csv_rows_.empty()) {

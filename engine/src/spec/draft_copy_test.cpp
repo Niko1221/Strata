@@ -1018,6 +1018,48 @@ void test_json_v2() {
         if (k_inv > 0) codec.api().decode(codec.api().ctx, out, (size_t) k_inv, dinv);
         check(dinv.find("USD") == std::string::npos,
               "JSON-v2 constant-value learner invalidates immediately on value mismatch (no stale USD)");
+
+        // 5e) Constant-value learner invalidates already-tracked key even when new value > 48B or table has 64 keys.
+        {
+            const std::string long_val(60, 'Z');
+            const auto after_long = codec.encode(
+                "[{\"id\": 1, \"tag\": \"OK\"}, "
+                "{\"id\": 2, \"tag\": \"OK\"}, "
+                "{\"id\": 3, \"tag\": \"" + long_val + "\"}, "
+                "{\"id\": 4, \"tag\": \"");
+            sfx_v2.reset();
+            sfx_v2.append(pt.data(), pt.size());
+            sfx_v2.set_prompt_len(pt.size());
+            sfx_v2.append(after_long.data(), after_long.size());
+            const int kl = sfx_v2.propose(16, out);
+            std::string dlong;
+            if (kl > 0) codec.api().decode(codec.api().ctx, out, (size_t) kl, dlong);
+            check(dlong.find("OK") == std::string::npos,
+                  "JSON-v2 constant-value learner invalidates tracked key when new value exceeds 48B");
+
+            // Fill 64 distinct constant keys, then mutate key k0 -> k0 must still invalidate!
+            std::string fill64 = "[{";
+            for (int i = 0; i < 64; ++i) {
+                if (i > 0) fill64 += ", ";
+                fill64 += "\"k" + std::to_string(i) + "\": \"C" + std::to_string(i) + "\"";
+            }
+            fill64 += "}, {";
+            for (int i = 0; i < 64; ++i) {
+                if (i > 0) fill64 += ", ";
+                fill64 += "\"k" + std::to_string(i) + "\": \"C" + std::to_string(i) + "\"";
+            }
+            fill64 += "}, {\"k0\": \"CHANGED\"}, {\"k0\": \"";
+            const auto full64_ids = codec.encode(fill64);
+            sfx_v2.reset();
+            sfx_v2.append(pt.data(), pt.size());
+            sfx_v2.set_prompt_len(pt.size());
+            sfx_v2.append(full64_ids.data(), full64_ids.size());
+            const int k64 = sfx_v2.propose(16, out);
+            std::string d64;
+            if (k64 > 0) codec.api().decode(codec.api().ctx, out, (size_t) k64, d64);
+            check(d64.find("C0") == std::string::npos,
+                  "JSON-v2 constant-value learner invalidates tracked key even when 64 keys are full");
+        }
     }
 }
 

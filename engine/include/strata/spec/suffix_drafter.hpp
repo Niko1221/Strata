@@ -120,6 +120,19 @@ public:
     /// Opt-in DraftCopy JSON-v2 schema/nested-object/constant-value mode (STRATA_DRAFT_COPY_JSON_V2=1, default off).
     void set_draft_copy_json_v2(bool on);
     bool draft_copy_json_v2_enabled() const { return draft_copy_json_v2_; }
+    /// Opt-in Table A/B prompt vs generated suffix separation + miss-cooldown hysteresis (STRATA_SFX_RAW_GUARD=1, default off).
+    static void set_raw_guard_default(bool on);
+    static bool raw_guard_default();
+    void set_raw_guard(bool on);
+    bool raw_guard_enabled() const { return raw_guard_; }
+    /// Advance miss-cooldown hysteresis after a non-raw verify round (e.g. DFlash2/MTP round).
+    void tick_raw_guard_round();
+    int raw_guard_cooldown() const;
+    /// Opt-in 8-gram long-order index for post-DFlash2 / mid-chain propose_after tails (STRATA_SPEC_MID_SPLICE=1, default off).
+    static void set_long8_default(bool on);
+    static bool long8_default();
+    void set_long8_index(bool on);
+    bool long8_index_enabled() const { return long8_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -185,12 +198,15 @@ private:
     };
     struct ShadowState;
     struct SamEngine;
+    struct RawGuardState;
+    struct Long8State;
 
     Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
                     std::vector<uint32_t>* touched = nullptr, bool* dense = nullptr);
     uint64_t key3_at(size_t end) const;
     uint64_t key6_at(size_t end) const;
-    int propose_plain(int max_k, int32_t* out);
+    int propose_plain(int max_k, int32_t* out, size_t committed_len);
+    int propose_raw_guarded(size_t committed_len, int max_k, int32_t* out, bool allow_cursor);
     int propose_consensus(int max_k, int32_t* out);
     int propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence);
     bool propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out);
@@ -202,9 +218,12 @@ private:
     bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
     bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
     bool draft_copy_json_v2_ = false; // opt-in STRATA_DRAFT_COPY_JSON_V2=1 nested/constant-value upgrades
+    bool raw_guard_ = false;          // opt-in STRATA_SFX_RAW_GUARD=1 Table A/B + miss_cooldown hysteresis
+    bool long8_ = false;              // opt-in STRATA_SPEC_MID_SPLICE=1 8-gram long-order index
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
+    size_t prompt_len_ = 0;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;         // 3-gram index
     std::vector<Slot> table6_;        // 6-gram index (unique matches in long code files!)
@@ -223,6 +242,8 @@ private:
     bool cursor_confirmed_ = false;
     std::unique_ptr<ShadowState> shadow_;
     std::unique_ptr<SamEngine> sam_;
+    std::unique_ptr<RawGuardState> raw_guard_state_;
+    std::unique_ptr<Long8State> long8_state_;
 };
 
 }  // namespace strata::spec
