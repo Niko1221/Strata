@@ -5961,6 +5961,14 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (ggml_type == 8 && q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w1, y1, n_out, w2, y2, n_out,
+                                      nullptr, nullptr, 0, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, 2 * n_out, ncols);
+        return true;
+    }
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     const int max_pair =
@@ -6061,6 +6069,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 #include "q8_tc_exact.cuh"
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (strata::core::halo_q4_fast() && !native_q8_0_is_inplace(weights)) {   // (these read the GGUF blocks)
         if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
@@ -6115,6 +6129,22 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (const int op_m = q8_tc_op_m16n8k32_mode();
+        op_m > 0 && ncols >= (op_m == 1 ? 9 : 1) && ncols <= 64 && ncols <= STRATA_VERIFY_MAX_T &&
+        n_in >= 256 && (n_in % 256) == 0) {
+        validate_shape(n_in, ncols, 32, STRATA_VERIFY_MAX_T);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x);
+        validate_pointer(scratch_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+        native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (strata::core::halo_q4_fast()) {
         validate_shape(n_in, ncols, 32);
@@ -6195,6 +6225,13 @@ bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
                                     const void* w1, float* y1, int n1,
                                     const void* w2, float* y2, int n2,
                                     void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+        return true;
+    }
+#endif
     return q8_tc_exact_w32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
 }
 
@@ -6215,6 +6252,13 @@ bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
                                      const void* w1, float* y1, int n1,
                                      const void* w2, float* y2, int n2,
                                      void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+        return true;
+    }
+#endif
     return t32_dense_exact_q8_multi_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
 }
 
@@ -6279,6 +6323,13 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (ggml_type == 8 && q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
     if (ncols > 16 && ncols <= 32 && (ggml_type == 8 || ggml_type == 14) &&
         t32_dense_exact_try_single(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {

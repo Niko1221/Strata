@@ -1,6 +1,7 @@
 // src/kernels/cuda/q8_tc_exact_v2.cuh - Clean-room MIT 0-ULP Q8_0 INT8 Tensor Core
 // v2 single & multi-matrix MMVQ kernel (sm_80+, opt-in via STRATA_Q8_TC_EXACT_V2=1|2|3,
-// ncols = 5..16).
+// ncols = 5..16) plus opt-in observable-op parity (rel_err < 1e-6) 1x mma.m16n8k32
+// kernel (sm_80+, opt-in via STRATA_Q8_TC_OP_M16N8K32=1|2, ncols = 9..64 / 1..64).
 //
 // MIT License
 // Copyright (c) 2026 Strata contributors
@@ -52,6 +53,24 @@ namespace {
     return mode;
 }
 
+// Strict opt-in parser for STRATA_Q8_TC_OP_M16N8K32 (observable-op parity, rel_err < 1e-6):
+//   unset / "" / "0" -> 0 (default OFF, 100% unchanged default path)
+//   "1"              -> 1 (1x mma.m16n8k32 per 32-elem Q8_0 block across T=9..64;
+//                          T=1..8 stays 0-ULP bit-exact; BM=8 for total_out <= 2048, BM=16 > 2048)
+//   "2"              -> 2 (same as 1, full T=1..64 range for DFlash2 head & ablation)
+//   anything else    -> 0 (safe reject)
+[[maybe_unused]] static int q8_tc_op_m16n8k32_parse_mode(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return 0;
+    if (v[0] == '1' && v[1] == '\0') return 1;
+    if (v[0] == '2' && v[1] == '\0') return 2;
+    return 0;
+}
+
+[[maybe_unused]] static int q8_tc_op_m16n8k32_mode() {
+    static const int mode = q8_tc_op_m16n8k32_parse_mode(std::getenv("STRATA_Q8_TC_OP_M16N8K32"));
+    return mode;
+}
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ float q8_v2_smem_fp16(const uint8_t* p) {
     const uint16_t bits = *reinterpret_cast<const uint16_t*>(p);
@@ -88,6 +107,119 @@ __device__ __forceinline__ void q8_v2_mma_m8n8k16_z(int32_t (&d)[2], uint32_t a0
         "{%0, %1}, {%2}, {%3}, {%4, %4};\n"
         : "=r"(d[0]), "=r"(d[1])
         : "r"(a0), "r"(b0), "r"(z));
+}
+
+// Output-only zero-C mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+, PTX 9.5).
+// Evaluates a full 32-element Q8_0 block dot product in a single INT8 Tensor Core instruction.
+__device__ __forceinline__ void q8_op_mma_m16n8k32_z(
+    int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    const int32_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z));
+}
+
+// Load both 16-elem halves of a 32-elem Q8_0 block from SMEM with 0-way bank conflict:
+// odd kw has 4B-aligned qs (direct LDS.32); even kw uses 4B-aligned LDS.32 + __funnelshift_r.
+__device__ __forceinline__ void q8_op_load_a_pair(
+    const uint8_t* blk, bool odd_kw, int tig, uint32_t& a_lo, uint32_t& a_hi) {
+    if (odd_kw) {
+        a_lo = q8_v2_ld32_odd(blk, 2 + tig * 4);
+        a_hi = q8_v2_ld32_odd(blk, 18 + tig * 4);
+    } else {
+        const auto* u = reinterpret_cast<const uint32_t*>(blk);
+        a_lo = __funnelshift_r(u[tig], u[tig + 1], 16u);
+        a_hi = __funnelshift_r(u[4 + tig], u[5 + tig], 16u);
+    }
+}
+
+// Zero-division 128-bit cp.async.cg weight loader for 256 threads (BM=8: 136 segs, BM=16: 272 segs).
+// Strict gr < n_out guards prevent OOB reads on odd n_out (e.g. DFlash2 106,299).
+template<int BM>
+__device__ __forceinline__ void q8_op_stage_w(
+    uint8_t (&sw_slot)[BM][272],
+    const uint8_t* w_base0, bool w_ok0, int wr0, int ws0,
+    const uint8_t* weights, size_t w_rbytes, int m0, int n_out,
+    int chunk, int tid) {
+    const size_t c_off = size_t(chunk) * 272u;
+    if constexpr (BM == 16) {
+        const unsigned sm = unsigned(__cvta_generic_to_shared(&sw_slot[wr0][ws0 * 16]));
+        const uint8_t* src = w_ok0 ? (w_base0 + c_off) : weights;
+        const int wz = w_ok0 ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(sm), "l"(src), "r"(wz) : "memory");
+        if (tid < 16) {
+            const int gr16 = m0 + tid;
+            const bool wok16 = (gr16 < n_out);
+            const unsigned sm16 = unsigned(__cvta_generic_to_shared(&sw_slot[tid][256]));
+            const uint8_t* src16 = wok16 ? (weights + size_t(gr16) * w_rbytes + c_off + 256u) : weights;
+            const int wz16 = wok16 ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sm16), "l"(src16), "r"(wz16) : "memory");
+        }
+    } else {
+        if (tid < 136) {
+            const unsigned sm = unsigned(__cvta_generic_to_shared(&sw_slot[wr0][ws0 * 16]));
+            const uint8_t* src = w_ok0 ? (w_base0 + c_off) : weights;
+            const int wz = w_ok0 ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sm), "l"(src), "r"(wz) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// Pre-zero inactive token slots (tk >= T) across all 3 ring stages before pdl_wait()
+// so stage_x skips tk >= T inside the hot loop while keeping SMEM fully initialized.
+template<int NTILES, int BN, int DX_STRIDE>
+__device__ __forceinline__ void q8_op_zero_inactive_x(
+    int8_t (&sxq)[3][BN][272],
+    __half (&sdx)[3][8][DX_STRIDE],
+    int T, int warp, int lane) {
+    const int b = lane >> 2;
+    const int ql = lane & 3;
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int tk = nt * 8 + warp;
+        if (tk >= T) {
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                *reinterpret_cast<uint2*>(&sxq[s][tk][b * 32 + ql * 8]) = make_uint2(0u, 0u);
+                if (ql == 0) {
+                    sdx[s][b][tk] = __float2half(0.0f);
+                }
+            }
+        }
+    }
+}
+
+// Warp-coalesced activation staging for active tokens (tk < T) with transposed __half sdx.
+// 8 warps stage 8*NTILES tokens (1 token/warp/tile), 4 lanes per 32-elem Q81Block (0 bank conflicts).
+template<int NTILES, int BN, int DX_STRIDE>
+__device__ __forceinline__ void q8_op_stage_x(
+    int8_t (&sxq_slot)[BN][272],
+    __half (&sdx_slot)[8][DX_STRIDE],
+    const Q81Block* STRATA_PDL_RESTRICT xq,
+    int nb32, int T, int chunk, int warp, int lane) {
+    const int b = lane >> 2;
+    const int ql = lane & 3;
+    const size_t blk_c_off = size_t(chunk * 8 + b);
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int tk = nt * 8 + warp;
+        if (tk < T) {
+            const Q81Block& blk = xq[size_t(tk) * size_t(nb32) + blk_c_off];
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            *reinterpret_cast<uint2*>(&sxq_slot[tk][b * 32 + ql * 8]) =
+                make_uint2(s32[ql * 2], s32[ql * 2 + 1]);
+            if (ql == 0) {
+                sdx_slot[b][tk] = __low2half(blk.ds);
+            }
+        }
+    }
 }
 
 // Zero-division 128-bit cp.async.cg weight loader for 272B (17 x 16B) Q8_0 chunks.
@@ -1241,6 +1373,314 @@ q8_0_tc_exact_v2_kernel(const uint8_t* __restrict__ w0, float* y0, int n0, int b
 #endif
 }
 
+// Opt-in observable-op parity (rel_err < 1e-6) 1x mma.m16n8k32 Q8_0 Tensor Core kernel
+// (STRATA_Q8_TC_OP_M16N8K32=1: ncols=9..64, =2: ncols=1..64 via 32-col host chunking,
+// 1/2/3-matrix fused, sm_80+, STACK:0 LOCAL:0).
+// 256 threads (8 warps: kw=0..7), 3-stage single-barrier cp.async.cg ring, zero-div staging,
+// transposed half2 dx, 0-way bank-conflict SMEM and XOR-swizzled epilogue.
+template<int BM, int NTILES>
+__global__ void __launch_bounds__(
+    256,
+    (NTILES == 4) ? 2 : ((NTILES == 2 && BM == 16) ? 3 : 4))
+q8_0_tc_op_m16n8k32_kernel(const uint8_t* __restrict__ w0, float* y0, int n0, int b0,
+                           const uint8_t* __restrict__ w1, float* y1, int n1, int b1,
+                           const uint8_t* __restrict__ w2, float* y2, int n2,
+                           const Q81Block* xq_,
+                           int n_in,
+                           int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    static_assert(BM == 8 || BM == 16, "BM must be 8 or 16");
+    static_assert(NTILES == 1 || NTILES == 2 || NTILES == 4, "NTILES must be 1, 2, or 4");
+    constexpr int BN = NTILES * 8;
+    constexpr int kDxStride = BN + 2;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+    constexpr int kEpiElems = BN * BM;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;   // 0..7 -> Q8_0 block index kw inside 256-elem chunk
+    const int lane = tid & 31;
+    const int kw = warp;
+    const int g = lane >> 2;     // 0..7 -> MMA groupID
+    const int tig = lane & 3;    // 0..3 -> MMA threadID_in_group
+
+    // Scalar-arg multi-matrix CTA routing (CTA-uniform, 0 spill)
+    const int bxi = int(blockIdx.x);
+    const uint8_t* __restrict__ weights = w0;
+    float* y_ = y0;
+    int n_out = n0;
+    int m0 = bxi * BM;
+    if (bxi >= b1) {
+        weights = w2;
+        y_ = y2;
+        n_out = n2;
+        m0 = (bxi - b1) * BM;
+    } else if (bxi >= b0) {
+        weights = w1;
+        y_ = y1;
+        n_out = n1;
+        m0 = (bxi - b0) * BM;
+    }
+
+    const int chunks = n_in >> 8;
+    const int nb32 = chunks << 3;
+    const size_t w_rbytes = size_t(chunks) * 272u;
+
+    __shared__ union {
+        struct {
+            alignas(16) uint8_t sw[3][BM][272];
+            alignas(16) int8_t sxq[3][BN][272];
+            alignas(16) __half sdx[3][8][kDxStride];
+        } st;
+        alignas(16) float red[8][kEpiElems];
+    } u;
+    static_assert(sizeof(u) <= 49152u, "q8_0_tc_op_m16n8k32_kernel SMEM must stay <= 48 KiB");
+
+    // Precompute zero-division primary weight transfer coordinates & base pointer.
+    int wr0 = 0;
+    int ws0 = 0;
+    bool w_ok0 = false;
+    if constexpr (BM == 16) {
+        wr0 = tid >> 4;
+        ws0 = tid & 15;
+        w_ok0 = (m0 + wr0) < n_out;
+    } else {
+        if (tid < 136) {
+            const bool tail = (tid >= 128);
+            wr0 = tail ? (tid - 128) : (tid >> 4);
+            ws0 = tail ? 16 : (tid & 15);
+            w_ok0 = (m0 + wr0) < n_out;
+        }
+    }
+    const uint8_t* const w_base0 =
+        w_ok0 ? (weights + size_t(m0 + wr0) * w_rbytes + size_t(ws0) * 16u) : weights;
+
+    // PDL: prefetch chunks 0 & 1 weights + zero inactive token slots before pdl_wait().
+    q8_op_stage_w<BM>(u.st.sw[0], w_base0, w_ok0, wr0, ws0, weights, w_rbytes, m0, n_out, 0, tid);
+    if (chunks > 1) {
+        q8_op_stage_w<BM>(u.st.sw[1], w_base0, w_ok0, wr0, ws0, weights, w_rbytes, m0, n_out, 1, tid);
+    }
+    q8_op_zero_inactive_x<NTILES, BN, kDxStride>(u.st.sxq, u.st.sdx, T, warp, lane);
+
+    pdl_wait();
+    pdl_trigger();
+
+    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    q8_op_stage_x<NTILES, BN, kDxStride>(u.st.sxq[0], u.st.sdx[0], xq, nb32, T, 0, warp, lane);
+    if (chunks > 1) {
+        q8_op_stage_x<NTILES, BN, kDxStride>(u.st.sxq[1], u.st.sdx[1], xq, nb32, T, 1, warp, lane);
+    }
+
+    const bool v0 = (m0 + g) < n_out;
+    const bool v1 = (BM == 16) ? ((m0 + 8 + g) < n_out) : false;
+    const bool odd_kw = (kw & 1) != 0;
+
+    float acc[NTILES][kNR];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        if constexpr (BM == 16) {
+            acc[nt][2] = 0.0f;
+            acc[nt][3] = 0.0f;
+        }
+    }
+    int slot = 0;
+
+#pragma unroll 1
+    for (int step = 0; step < chunks; ++step) {
+        if (step + 1 < chunks) {
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        if (step + 2 < chunks) {
+            const int nslot = (slot == 0) ? 2 : (slot - 1);
+            q8_op_stage_w<BM>(u.st.sw[nslot], w_base0, w_ok0, wr0, ws0, weights, w_rbytes, m0, n_out, step + 2, tid);
+            q8_op_stage_x<NTILES, BN, kDxStride>(u.st.sxq[nslot], u.st.sdx[nslot], xq, nb32, T, step + 2, warp, lane);
+        }
+
+        // Load weight block once and reuse across all NTILES token tiles in registers.
+        const uint8_t* const blk0 = u.st.sw[slot][g] + kw * 34;
+        const float dw0 = v0 ? q8_v2_smem_fp16(blk0) : 0.0f;
+        uint32_t a0 = 0u;
+        uint32_t a2 = 0u;
+        if (v0) {
+            q8_op_load_a_pair(blk0, odd_kw, tig, a0, a2);
+        }
+        float dw1 = 0.0f;
+        uint32_t a1 = 0u;
+        uint32_t a3 = 0u;
+        if constexpr (BM == 16) {
+            const uint8_t* const blk1 = u.st.sw[slot][g + 8] + kw * 34;
+            if (v1) {
+                dw1 = q8_v2_smem_fp16(blk1);
+                q8_op_load_a_pair(blk1, odd_kw, tig, a1, a3);
+            }
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int tg = nt * 8 + g;
+            const int t0 = nt * 8 + 2 * tig;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u.st.sxq[slot][tg][kw * 32 + tig * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u.st.sxq[slot][tg][kw * 32 + 16 + tig * 4]);
+            const half2 hdx = *reinterpret_cast<const half2*>(&u.st.sdx[slot][kw][t0]);
+            const float dx0 = __low2float(hdx);
+            const float dx1 = __high2float(hdx);
+
+            int32_t d[4];
+            q8_op_mma_m16n8k32_z(d, a0, a1, a2, a3, b0, b1);
+
+            acc[nt][0] = fmaf(dw0 * dx0, i2f_small(d[0] + kI2fMagic), acc[nt][0]);
+            acc[nt][1] = fmaf(dw0 * dx1, i2f_small(d[1] + kI2fMagic), acc[nt][1]);
+            if constexpr (BM == 16) {
+                acc[nt][2] = fmaf(dw1 * dx0, i2f_small(d[2] + kI2fMagic), acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * dx1, i2f_small(d[3] + kI2fMagic), acc[nt][3]);
+            }
+        }
+
+        slot = (slot == 2) ? 0 : (slot + 1);
+    }
+
+    // All warps finish reading u.st before epilogue writes into u.red.
+    __syncthreads();
+
+    if constexpr (BM == 16) {
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int t0 = nt * 8 + 2 * tig;
+            const int offset = (16 * t0 + g) ^ (tig << 3);
+            u.red[kw][offset]      = acc[nt][0];
+            u.red[kw][offset ^ 16] = acc[nt][1];
+            u.red[kw][offset ^ 8]  = acc[nt][2];
+            u.red[kw][offset ^ 24] = acc[nt][3];
+        }
+        __syncthreads();
+        if constexpr (kEpiElems <= 256) {
+            if (tid < kEpiElems) {
+                const int erow = tid & 15;
+                const int ecol = tid >> 4;
+                const int row = m0 + erow;
+                if (ecol < T && row < n_out) {
+                    const int addr = tid ^ ((ecol & 6) << 2);
+                    const float s =
+                        ((u.red[0][addr] + u.red[4][addr]) + (u.red[2][addr] + u.red[6][addr])) +
+                        ((u.red[1][addr] + u.red[5][addr]) + (u.red[3][addr] + u.red[7][addr]));
+                    y[size_t(ecol) * size_t(n_out) + size_t(row)] = s;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int idx = tid + pass * 256;
+                const int erow = idx & 15;
+                const int ecol = idx >> 4;
+                const int row = m0 + erow;
+                if (ecol < T && row < n_out) {
+                    const int addr = idx ^ ((ecol & 6) << 2);
+                    const float s =
+                        ((u.red[0][addr] + u.red[4][addr]) + (u.red[2][addr] + u.red[6][addr])) +
+                        ((u.red[1][addr] + u.red[5][addr]) + (u.red[3][addr] + u.red[7][addr]));
+                    y[size_t(ecol) * size_t(n_out) + size_t(row)] = s;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int t0 = nt * 8 + 2 * tig;
+            const int offset = (8 * t0 + g) ^ ((tig & 2) << 2);
+            u.red[kw][offset]     = acc[nt][0];
+            u.red[kw][offset ^ 8] = acc[nt][1];
+        }
+        __syncthreads();
+        if (tid < kEpiElems) {
+            const int erow = tid & 7;
+            const int ecol = tid >> 3;
+            const int row = m0 + erow;
+            if (ecol < T && row < n_out) {
+                const int addr = tid ^ ((ecol & 4) << 1);
+                const float s =
+                    ((u.red[0][addr] + u.red[4][addr]) + (u.red[2][addr] + u.red[6][addr])) +
+                    ((u.red[1][addr] + u.red[5][addr]) + (u.red[3][addr] + u.red[7][addr]));
+                y[size_t(ecol) * size_t(n_out) + size_t(row)] = s;
+            }
+        }
+    }
+#else
+    (void) w0; (void) y0; (void) n0; (void) b0;
+    (void) w1; (void) y1; (void) n1; (void) b1;
+    (void) w2; (void) y2; (void) n2;
+    (void) xq_; (void) n_in; (void) T;
+#endif
+}
+
+static bool q8_tc_op_m16n8k32_arch_ok(int& dev_out, cudaStream_t stream) {
+    int dev = 0;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> ready[64];
+    int cap = ready[dev].load(std::memory_order_acquire);
+    if (cap == 0) {
+        cudaFuncAttributes fa{};
+        const cudaError_t ferr = cudaFuncGetAttributes(&fa, q8_0_tc_op_m16n8k32_kernel<16, 1>);
+        if (ferr != cudaSuccess) {
+            (void) cudaGetLastError();
+            cap = -1;
+        } else {
+            cap = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80) ? 1 : -1;
+        }
+        ready[dev].store(cap, std::memory_order_release);
+    }
+    if (cap <= 0) return false;
+    // Best-effort SMEM carveout hint; strictly skip during CUDA graph capture.
+    static std::atomic<int> carveout[64];
+    if (carveout[dev].load(std::memory_order_acquire) == 0) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<16, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<8, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<16, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<8, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(q8_0_tc_op_m16n8k32_kernel<16, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaGetLastError();
+            carveout[dev].store(1, std::memory_order_release);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    dev_out = dev;
+    return true;
+}
+
+static bool q8_tc_op_m16n8k32_eligible_multi(
+    int mode, int n_in, int ncols, std::uintptr_t x_ptr,
+    std::uintptr_t w0, std::uintptr_t y0, int n0,
+    std::uintptr_t w1, std::uintptr_t y1, int n1,
+    std::uintptr_t w2, std::uintptr_t y2, int n2) noexcept {
+    if (mode < 1 || mode > 2) return false;
+    const int min_cols = (mode == 1) ? 9 : 1;
+    if (ncols < min_cols || ncols > 64) return false;
+    if (n_in < 256 || (n_in % 256) != 0) return false;
+    if (x_ptr == 0u || (x_ptr & 3u) != 0u) return false;
+    if (n0 <= 0 || w0 == 0u || (w0 & 15u) != 0u || y0 == 0u || (y0 & 3u) != 0u) return false;
+    if (n1 < 0 || n2 < 0) return false;
+    if (n1 == 0 && n2 > 0) return false;
+    if (n1 > 0 && (w1 == 0u || (w1 & 15u) != 0u || y1 == 0u || (y1 & 3u) != 0u)) return false;
+    if (n2 > 0 && (w2 == 0u || (w2 & 15u) != 0u || y2 == 0u || (y2 & 3u) != 0u)) return false;
+    const std::int64_t total_out = std::int64_t(n0) + std::int64_t(n1) + std::int64_t(n2);
+    if (total_out <= 0 || total_out > 0x3fffffff) return false;
+    return true;
+}
+
 static bool q8_tc_exact_v2_arch_ok(int& dev_out, cudaStream_t stream) {
     int dev = 0;
     const cudaError_t derr = cudaGetDevice(&dev);
@@ -1325,12 +1765,115 @@ static bool q8_tc_exact_v2_ptr_local_vram(const void* ptr, int dev) {
     return pattr.type == cudaMemoryTypeDevice && pattr.device == dev;
 }
 
+static bool q8_tc_op_m16n8k32_launch_impl(
+    const void* x_q8_1, int n_in, int ncols,
+    const void* w0, float* y0, int n0,
+    const void* w1, float* y1, int n1,
+    const void* w2, float* y2, int n2,
+    void* stream) {
+    const int mode = q8_tc_op_m16n8k32_mode();
+    if (mode == 0 || stream == nullptr) return false;
+    if (!q8_tc_op_m16n8k32_eligible_multi(
+            mode, n_in, ncols,
+            reinterpret_cast<std::uintptr_t>(x_q8_1),
+            reinterpret_cast<std::uintptr_t>(w0), reinterpret_cast<std::uintptr_t>(y0), n0,
+            reinterpret_cast<std::uintptr_t>(w1), reinterpret_cast<std::uintptr_t>(y1), n1,
+            reinterpret_cast<std::uintptr_t>(w2), reinterpret_cast<std::uintptr_t>(y2), n2)) {
+        return false;
+    }
+    // Decline in-place / packed Q8_0 weights (their bytes are not standard 34B Q80Block).
+    if (!q8_packed_registry().empty()) {
+        const auto& reg = q8_packed_registry();
+        if (reg.count(w0) || (n1 > 0 && reg.count(w1)) || (n2 > 0 && reg.count(w2))) return false;
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    int dev = -1;
+    if (!q8_tc_op_m16n8k32_arch_ok(dev, s)) return false;
+    if (!q8_tc_exact_v2_ptr_local_vram(x_q8_1, dev) ||
+        !q8_tc_exact_v2_ptr_local_vram(w0, dev) ||
+        (n1 > 0 && !q8_tc_exact_v2_ptr_local_vram(w1, dev)) ||
+        (n2 > 0 && !q8_tc_exact_v2_ptr_local_vram(w2, dev))) {
+        return false;
+    }
+
+    const int total_out = n0 + n1 + n2;
+    const bool bm8 = (total_out <= 2048);
+    const int bm = bm8 ? 8 : 16;
+    const int b0 = q8_tc_exact_v2::cta_count(n0, bm);
+    const int b1 = b0 + q8_tc_exact_v2::cta_count(n1, bm);
+    const int total_blocks = b1 + q8_tc_exact_v2::cta_count(n2, bm);
+
+    const auto* pw0 = static_cast<const uint8_t*>(w0);
+    const auto* pw1 = static_cast<const uint8_t*>(w1);
+    const auto* pw2 = static_cast<const uint8_t*>(w2);
+    const auto* px = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 grid(static_cast<unsigned>(total_blocks));
+    const dim3 block(256u);
+    const size_t x_col_blocks = size_t(n_in / 32);
+
+    for (int col0 = 0; col0 < ncols; col0 += 32) {
+        const int rem = std::min(32, ncols - col0);
+        const auto* px_col = px + size_t(col0) * x_col_blocks;
+        float* y0_col = y0 + size_t(col0) * size_t(n0);
+        float* y1_col = (n1 > 0) ? (y1 + size_t(col0) * size_t(n1)) : nullptr;
+        float* y2_col = (n2 > 0) ? (y2 + size_t(col0) * size_t(n2)) : nullptr;
+
+        if (rem <= 8) {
+            if (bm8) {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<8, 1>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            } else {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<16, 1>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            }
+        } else if (rem <= 16) {
+            if (bm8) {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<8, 2>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            } else {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<16, 2>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            }
+        } else {
+            if (bm8) {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<8, 4>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            } else {
+                launch_pdl(q8_0_tc_op_m16n8k32_kernel<16, 4>, grid, block, 0, s,
+                           pw0, y0_col, n0, b0, pw1, y1_col, n1, b1, pw2, y2_col, n2, px_col, n_in, rem);
+            }
+        }
+    }
+    launch_check();
+    if (ncols <= 8) {
+        strata::dispatch::note(n1 > 0 ? "q8_tc_op_m16n8k32_multi_t8" : "q8_tc_op_m16n8k32_t8");
+    } else if (ncols <= 16) {
+        strata::dispatch::note(n1 > 0 ? "q8_tc_op_m16n8k32_multi_t16" : "q8_tc_op_m16n8k32_t16");
+    } else if (ncols <= 32) {
+        strata::dispatch::note(n1 > 0 ? "q8_tc_op_m16n8k32_multi_t32" : "q8_tc_op_m16n8k32_t32");
+    } else {
+        strata::dispatch::note(n1 > 0 ? "q8_tc_op_m16n8k32_multi_t64" : "q8_tc_op_m16n8k32_t64");
+    }
+    return true;
+}
+
+[[maybe_unused]] static bool q8_tc_op_m16n8k32_launch(
+    const void* weights, const void* x_q8_1, float* y,
+    int n_in, int n_out, int ncols, void* stream) {
+    return q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, weights, y, n_out,
+                                         nullptr, nullptr, 0, nullptr, nullptr, 0, stream);
+}
+
 static bool q8_tc_exact_v2_launch_impl(
     const void* x_q8_1, int n_in, int ncols,
     const void* w0, float* y0, int n0,
     const void* w1, float* y1, int n1,
     const void* w2, float* y2, int n2,
     void* stream, int mode_override = 0) {
+    if (q8_tc_op_m16n8k32_mode() > 0 &&
+        q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        return true;
+    }
     const int mode = (mode_override > 0) ? mode_override : q8_tc_exact_v2_mode();
     if (mode == 0) return false;
     if (stream == nullptr) return false;
@@ -1489,6 +2032,10 @@ static void q8_tc_exact_v2_prepare_impl(void* stream) {
     if (stream == nullptr) return;
     int dev = -1;
     const auto s = static_cast<cudaStream_t>(stream);
+    if (q8_tc_op_m16n8k32_mode() > 0) {
+        int op_dev = -1;
+        (void) q8_tc_op_m16n8k32_arch_ok(op_dev, s);
+    }
     if (!q8_tc_exact_v2_arch_ok(dev, s)) return;
     const int r3 = q8_tc_exact_v2_ring3_mode();
     if (r3 == 1 || r3 == 3) {
@@ -1509,6 +2056,19 @@ static bool q8_tc_exact_v2_launch(const void* weights, const void* x_q8_1, float
 [[maybe_unused]] static int q8_tc_exact_v2_ring3_mode() { return 0; }
 
 [[maybe_unused]] static int q8_tc_exact_v2_mode() { return 0; }
+
+[[maybe_unused]] static int q8_tc_op_m16n8k32_mode() { return 0; }
+
+[[maybe_unused]] static bool q8_tc_op_m16n8k32_launch_impl(
+    const void*, int, int, const void*, float*, int, const void*, float*, int,
+    const void*, float*, int, void*) {
+    return false;
+}
+
+[[maybe_unused]] static bool q8_tc_op_m16n8k32_launch(
+    const void*, const void*, float*, int, int, int, void*) {
+    return false;
+}
 
 [[maybe_unused]] static void q8_tc_exact_v2_prepare_impl(void*) {}
 
