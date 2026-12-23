@@ -3320,7 +3320,14 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
         }
     }
     const bool use_multi = (super_T > T);
-    if (peer_pp_on && (!use_multi || nscr_total < 2)) return tmax;
+    if (peer_pp_on && (!use_multi || nscr_total < 2)) {
+        // Report the first fallback only, even when serving repeated requests.
+        static const int reported = std::fprintf(stderr,
+            "NCX_PEER_PP=1: falling back to regular prefill (%s, tokens=%d T=%d super_T=%d nscr_total=%d)\n",
+            !use_multi ? "no multi-chunk plan" : "need at least 2 scratch slots", n_tokens, T, super_T, nscr_total);
+        (void)reported;
+        return tmax;
+    }
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
     const size_t need = row_need + extra + tab_need + lm_need;
 
