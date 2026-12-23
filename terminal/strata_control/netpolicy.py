@@ -455,18 +455,37 @@ class _ReuseResponse:
         if self._released:
             return
         self._released = True
-        # Drain the response body: http.client leaves the connection in _CS_REQ_SENT until the
-        # body is consumed, so a socket reused without this raises CannotSendRequest on the next
-        # request. For a fully-read download this is a no-op; for a short error response it
-        # discards the body and returns the connection to the idle state.
+        # Only reuse the connection when the response body is already completely read (or is a
+        # small HTTP error body). Never drain an unfinished/aborted download stream (e.g. a
+        # crawling worker dropped by transfer.py's end-game watchdog), or close() would block
+        # waiting for the slow server instead of tearing down the socket immediately.
+        finished = False
         try:
-            self._resp.read()
+            isclosed = getattr(self._resp, "isclosed", None)
+            if isclosed is None:
+                self._resp.read()
+                finished = True
+            else:
+                finished = bool(isclosed()) or (
+                    not getattr(self._resp, "chunked", False) and getattr(self._resp, "length", None) == 0
+                )
+                if not finished and getattr(self._resp, "status", 200) >= 400:
+                    rem = getattr(self._resp, "length", None)
+                    if isinstance(rem, int) and 0 <= rem <= 65536:
+                        self._resp.read()
+                        finished = True
+                elif finished and not isclosed():
+                    self._resp.read()
         except Exception:
-            pass
-        if getattr(self._conn, "sock", None) is not None:
+            finished = False
+        if finished and getattr(self._conn, "sock", None) is not None and not getattr(self._resp, "will_close", False):
             self._pool[self._host] = self._conn
         else:
             self._pool.pop(self._host, None)
+            try:
+                self._resp.close()
+            except Exception:
+                pass
             try:
                 self._conn.close()
             except Exception:

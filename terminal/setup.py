@@ -5667,12 +5667,19 @@ def amd_gpus(sysfs="/sys", dev=None):
     return found
 
 
-def amd_problem(g, *, shape: bool = False):
+def amd_problem(g):
     if g["arch"] not in AMD_ARCHS:
         return (f"not supported - Strata's AMD backend runs on {AMD_CARDS} only, this is {g['arch']}"
                 + (" (an integrated Radeon, not Strix Halo)" if g["arch"] in ("gfx1150", "gfx1152", "gfx1103") else ""))
-    if g.get("cannot_run") and not shape:              # Windows: the installed main engine's own check (--list-devices); shape models run on their own shape engine (#11165)
+    if g.get("cannot_run"):                            # Windows: the installed engine's own check (--list-devices)
         return g["cannot_run"]
+    return None
+
+
+def amd_shape_problem(g):
+    """amd_problem for shape-engine families (#11165): ignore the installed main engine's cannot_run flag on supported AMD archs."""
+    if g["arch"] not in AMD_ARCHS:
+        return amd_problem(g)
     return None
 
 
@@ -5697,7 +5704,8 @@ def amd_parse_gpus(text, amd, *, shape: bool = False) -> list:
     """--gpus with AMD cards, numbered as HIP numbers them (setup's list): "1,0", or "all" (every supported card, the
     most VRAM first).  Every chosen card must be one Strata supports (AMD_ARCHS; they may be of different
     architectures: the engine is compiled for each).  Returns the cards, the main one first."""
-    usable = [g for g in amd if amd_problem(g, shape=shape) is None]
+    check = amd_shape_problem if shape else amd_problem
+    usable = [g for g in amd if check(g) is None]
     if str(text).strip().lower() == "all":
         # "all" means the cards that help: a Strix Halo / APU beside a card with memory of its own adds no memory (its memory is the RAM),
         # draws the desktop, and as a stage it only slows the split down.  Named by number (--gpus 1,0) it is still taken as asked.
@@ -5719,7 +5727,7 @@ def amd_parse_gpus(text, amd, *, shape: bool = False) -> list:
     byid = {g["index"]: g for g in amd}
     for i in sel:
         g = byid.get(i)
-        p = "not found on this PC" if g is None else amd_problem(g, shape=shape)
+        p = "not found on this PC" if g is None else check(g)
         if p is not None:
             fail(f"AMD GPU {i}{'' if g is None else ' (' + g['name'] + ')'} cannot be used: {p}",
                  ("use these together: --gpus " + ",".join(str(x["index"]) for x in usable)) if len(usable) >= 2 else
@@ -17843,7 +17851,8 @@ def main() -> int:
     amd = amd_gpus()
     is_shape_fam = bool(a.family and any(a.family in tbl for tbl in (
         HY4_FAMILIES, INKLING_FAMILIES, LING32_FAMILIES, NEMOCHONK_FAMILIES, QWEN4_FAMILIES, GLIMMER_FAMILIES, DSV41_FAMILIES)))
-    amd_ok = [g for g in amd if amd_problem(g, shape=is_shape_fam) is None]
+    amd_check = amd_shape_problem if is_shape_fam else amd_problem
+    amd_ok = [g for g in amd if amd_check(g) is None]
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
     is_ling = a.family in LING32_FAMILIES
     is_qwen4 = a.family in QWEN4_FAMILIES
@@ -17887,13 +17896,13 @@ def main() -> int:
         say("  Your AMD GPUs:" if amd else "  No AMD GPU found (" + ("Windows lists no AMD display adapter)." if WIN
                                                                    else "the amdgpu driver's KFD topology is empty)."))
         for g in amd:
-            say(f"    GPU {g['index']}: {g['name']}, {amd_mem_text(g)} - " + (amd_problem(g, shape=is_shape_fam) or "can be used"))
+            say(f"    GPU {g['index']}: {g['name']}, {amd_mem_text(g)} - " + (amd_check(g) or "can be used"))
         if not WIN:                                    # WSL: the Linux HIP engines hang there; a warning, the run goes on
             from strata_control.engine_component import wsl_amd_note
             wsl_note = wsl_amd_note("hip", wsl=is_wsl())
             if wsl_note:
                 warn(wsl_note)
-        usable = [g for g in amd if amd_problem(g, shape=is_shape_fam) is None]
+        usable = [g for g in amd if amd_check(g) is None]
         if not WIN and (amd or amd_pci_devices()):     # a warning only: recommend, never force
             acc = amd_device_access_problem()
             if acc:

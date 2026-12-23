@@ -82,10 +82,10 @@ class TestWindowsMultiGenAmdShapeCheck(unittest.TestCase):
         igpu = {"index": 2, "name": "Radeon Graphics", "arch": "gfx1036", "vram_gb": 2.0,
                 "cannot_run": "unsupported"}
         # Main engine family still honors cannot_run
-        self.assertIsNotNone(setup.amd_problem(rdna2, shape=False))
+        self.assertIsNotNone(setup.amd_problem(rdna2))
         # Shape family ignores main-engine cannot_run for supported AMD_ARCHS, still rejects unsupported arch
-        self.assertIsNone(setup.amd_problem(rdna2, shape=True))
-        self.assertIsNotNone(setup.amd_problem(igpu, shape=True))
+        self.assertIsNone(setup.amd_shape_problem(rdna2))
+        self.assertIsNotNone(setup.amd_shape_problem(igpu))
         chosen = setup.amd_parse_gpus("0,1", [rdna3, rdna2, igpu], shape=True)
         self.assertEqual([g["index"] for g in chosen], [0, 1])
 

@@ -9192,11 +9192,21 @@ class _ChunkedWriter:
     def write(self, data: bytes) -> int:
         if not data or self._finished:
             return 0
-        self._raw.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        try:
+            self._raw.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        except OSError:
+            self._finished = True
+            raise
         return len(data)
 
     def flush(self) -> None:
-        self._raw.flush()
+        if self._finished:
+            return
+        try:
+            self._raw.flush()
+        except OSError:
+            self._finished = True
+            raise
 
     def finish(self) -> None:
         if self._finished:

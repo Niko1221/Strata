@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from serve import nemochonk_dialect  # noqa: E402
+from serve import frontend, nemochonk_dialect  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import HOLD_KEY, ByteTokenizer, Service, StrataEngine  # noqa: E402
 
@@ -119,6 +119,8 @@ class TestNemochonkServeHold(unittest.TestCase):
 
         eng = HoldCapableNemochonkEngine(tok)
         svc = Service(eng, tok, ChatTemplate(TEMPLATE), "nemochonk-test")
+        prev_family = frontend._FAMILY
+        self.addCleanup(frontend.use_family, prev_family)
         svc.set_family("nemochonk")
 
         ids, thinking, max_new = svc.prepare(
