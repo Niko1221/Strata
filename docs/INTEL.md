@@ -492,6 +492,12 @@ prefill path (`moe_mmq.cu`) is not built. `--peer-device` (a second GPU as an ex
 message. The sm_90 thread-block-cluster sampler and QSA top-k have no SYCL counterpart. Images on the llama.cpp config are not wired;
 on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
+## Flash-Next on Battlemage
+
+Flash-Next groups the 12 query heads per KV head into groups of eight and four for the default two-level ESIMD prompt attention on BMG-only AOT builds. It reuses the same selected cells and keeps the order of the 128-cell updates. Other precision settings and the ESIMD debug path keep the generic kernel.
+
+For native 2,560 by 640 experts, the BMG decode kernels share input loads across gate and up for IQ2_XXS, IQ2_S and IQ1_M. The corresponding Q2_0 down projection processes two output channels together. For IQ4_XS projections with 2,560 inputs, each token’s partial sums are contiguous in local memory. These kernels use the existing weight layout. See the switch table below for optional HC fusion.
+
 ## Qwen4-35B-A3B GGUF on Battlemage
 
 The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
@@ -726,6 +732,7 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
 | `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
 | `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
+| `STRATA_HC_UPMIX=1` | off (Flash-Next) | On BMG-only AOT builds, fuse the BF16 HC up projection and residual mix on supported prompt chunks of 512–32,768 rows. Native single-request verification can combine HC and Q8_1 packing for one to four rows. Explicit GR choices take precedence in verification. |
 | `STRATA_HC_Q8=1` | off (SYCL) | Read GGUF `Q8_0` hyper-connection down/up/inject projections directly in decode |
 | `STRATA_GR_FUSED=1` | off | Fused hyper-connection RMSNorm + projection read kernel in `fused_gr` |
 | `STRATA_PF_BATCH_COPY=1` | off | Coalesce adjacent prefill ring expert uploads into batched host-to-device DMA copies |

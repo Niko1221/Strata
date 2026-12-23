@@ -5240,6 +5240,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 18,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 650,
      "backend": "sycl",
@@ -8115,6 +8121,12 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 4285,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 5149,
      "backend": "sycl",
      "fn": "getenv"
@@ -9097,6 +9109,12 @@
     {
      "file": "engine/sycl/src/prefill/bmg_hc_upmix.cpp",
      "line": 28,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -13004,13 +13022,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
-     "line": 425,
+     "line": 691,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
-     "line": 425,
+     "line": 691,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -13049,7 +13067,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
-     "line": 420,
+     "line": 686,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -22243,6 +22261,12 @@
      "fn": "set_rdna23_env"
     },
     {
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 477,
      "backend": "sycl",
@@ -22329,7 +22353,8 @@
     "docs/STRIX_HALO_WINDOWS.md:76",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
-    "docs/bench-results/2026-10-12-community-gfx1103/README.md:154"
+    "docs/bench-results/2026-10-12-community-gfx1103/README.md:154",
+    "docs/INTEL.md:715"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -22338,7 +22363,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "core",
-   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it",
+   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it. On SYCL Flash-Next, opt in to the BMG BF16 prompt mix and the fused verifier for one to four rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22360,6 +22385,12 @@
      "file": "engine/src/prefill/prefill.cpp",
      "line": 6556,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 18,
+     "backend": "sycl",
      "fn": "getenv"
     },
     {
@@ -71339,7 +71370,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
-     "line": 408,
+     "line": 674,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -95502,6 +95533,12 @@
     {
      "file": "engine/sycl/src/prefill/bmg_hc_upmix.cpp",
      "line": 29,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
      "backend": "sycl",
      "fn": "getenv"
     },
