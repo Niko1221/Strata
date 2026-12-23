@@ -26,7 +26,6 @@ namespace strata::execution {
 enum class WidthKernelFamily : std::uint8_t {
     vhead_bitplane = 0,
     fused_gr = 1,
-    moe_nvfp4 = 2,
 };
 
 struct KernelWidthTier {
@@ -34,7 +33,7 @@ struct KernelWidthTier {
     int tile_cols = 8;
     int n_passes = 1;
     int gr_groups = 1;
-    std::size_t scratch_bytes = 0;
+    std::size_t vhead_tile_hi_bytes = 0;
     bool single_pass = true;
 };
 
@@ -98,7 +97,7 @@ inline KernelWidthTier select_kernel_width_tier(int runtime_max_rows,
         tier.n_passes = (rows + cap_r - 1) / cap_r;
         tier.single_pass = (tier.n_passes == 1);
         tier.gr_groups = 1;
-        tier.scratch_bytes =
+        tier.vhead_tile_hi_bytes =
             static_cast<std::size_t>(vtiles) *
             static_cast<std::size_t>(width_contract_detail::vhead_scratch_rows(max_r)) *
             sizeof(std::uint32_t);
@@ -111,20 +110,7 @@ inline KernelWidthTier select_kernel_width_tier(int runtime_max_rows,
         tier.n_passes = (rows + max_per_pass - 1) / max_per_pass;
         tier.single_pass = (tier.n_passes == 1);
         tier.tile_cols = pass_rows;
-        tier.scratch_bytes =
-            static_cast<std::size_t>(width_contract_detail::fused_gr_groups_for(max_r)) *
-            8u * 256u * sizeof(float);
-        break;
-    }
-    case WidthKernelFamily::moe_nvfp4: {
-        const int cap_r = (std::min)(max_r, 64);
-        const bool use_tc = (rows >= 8 && max_r >= 8);
-        tier.tile_cols = use_tc ? 16 : 4;
-        tier.n_passes = (rows + cap_r - 1) / cap_r;
-        tier.single_pass = (tier.n_passes == 1);
-        tier.gr_groups = 1;
-        tier.scratch_bytes =
-            static_cast<std::size_t>(tier.tile_cols) * 2048u * sizeof(std::uint16_t);
+        tier.vhead_tile_hi_bytes = 0u;
         break;
     }
     }

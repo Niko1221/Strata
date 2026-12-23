@@ -150,6 +150,23 @@ struct FrozenSettings {
     bool dense_fp4_enabled = true;
 };
 
+struct CampaignKnobs {
+    int q8_tc_exact_v2 = -1;
+    int sh_q8_reuse = -1;
+    int gdn_pipe_t8 = -1;
+    int qsa_split_attn = -1;
+    int select_f16_exact = -1;
+    int pf_mxfp8_n512 = -1;
+    int pf_mxfp8_hcup = -1;
+    int nvfp4_dec_sm120 = 0;
+
+    constexpr bool any_override() const noexcept {
+        return q8_tc_exact_v2 >= 0 || sh_q8_reuse >= 0 || gdn_pipe_t8 >= 0 ||
+               qsa_split_attn >= 0 || select_f16_exact >= 0 || pf_mxfp8_n512 >= 0 ||
+               pf_mxfp8_hcup >= 0 || nvfp4_dec_sm120 != 0;
+    }
+};
+
 struct CompiledEngine {
     bool valid = false;
     BuildError error = BuildError::ok;
@@ -162,6 +179,7 @@ struct CompiledEngine {
     bool provider_nvfp4_prefill_w4a8 = false;
     bool provider_nvfp4_prefill_w4a4 = false;
     FrozenSettings frozen{};
+    CampaignKnobs knobs{};
     std::vector<PrefillLayerPlan> prefill_layers{};
     std::vector<LayerWeightFact> layer_facts{};
     std::vector<PlanNotice> notices{};

@@ -24,9 +24,7 @@ cache_paths = [
   "tools/validators/qwen4_nvfp4_contract_gate.py",
   "engine/include/strata/execution/engine_builder.hpp",
   "engine/include/strata/execution/qwen4_engine.hpp",
-  "engine/include/strata/execution/decode_window_planner.hpp",
   "engine/include/strata/execution/window_width_contract.hpp",
-  "engine/include/strata/execution/graph_budget.hpp",
   "engine/include/strata/scheduler/admission.hpp",
   "engine/include/strata/spec/speculative_controller.hpp",
   "engine/include/strata/quant/nvfp4_math.hpp",
@@ -71,9 +69,7 @@ cache_paths = [
   "engine/include/strata/prefill/workspace_plan.hpp",
   "engine/include/strata/prefill/dispatch_plan.hpp",
   "engine/include/strata/prefill/moe_runner.hpp",
-  "engine/include/strata/execution/decode_window_planner.hpp",
   "engine/include/strata/execution/window_width_contract.hpp",
-  "engine/include/strata/execution/graph_budget.hpp",
   "engine/include/strata/spec/speculative_controller.hpp",
 ]
 
@@ -86,7 +82,7 @@ requires = ["cpu"]
 run_policy = "automatic"
 cache_policy = "content"
 description = "Syntax-check portable headers with clang++ -std=c++17 and -std=c++20 -Wall -Wextra -Werror and Windows macro defines"
-command = "sh -c 'set -e; HDRS=\"engine/include/strata/quant/nvfp4_math.hpp engine/include/strata/quant/nvfp4_recipe.hpp engine/include/strata/scheduler/admission.hpp engine/include/strata/execution/engine_builder.hpp engine/include/strata/execution/qwen4_engine.hpp engine/include/strata/execution/cpu_nvfp4_adapter.hpp engine/include/strata/execution/decode_window_planner.hpp engine/include/strata/execution/window_width_contract.hpp engine/include/strata/execution/graph_budget.hpp engine/include/strata/prefill/workspace_plan.hpp engine/include/strata/prefill/dispatch_plan.hpp engine/include/strata/prefill/moe_runner.hpp engine/include/strata/spec/speculative_controller.hpp engine/include/strata/models/model_family.hpp engine/src/backends/cuda/provider.hpp engine/src/backends/hip/provider.hpp engine/src/backends/metal/provider.hpp engine/src/backends/sycl/provider.hpp\"; for STD in c++17 c++20; do clang++ -std=$STD -Wall -Wextra -Werror -fsyntax-only -DDeviceCapabilities=DeviceCapabilitiesA -D\"min(a,b)=((a)<(b)?(a):(b))\" -D\"max(a,b)=((a)>(b)?(a):(b))\" -x c++-header -Iengine/include -Iengine/src $HDRS; done'"
+command = "sh -c 'set -e; HDRS=\"engine/include/strata/quant/nvfp4_math.hpp engine/include/strata/quant/nvfp4_recipe.hpp engine/include/strata/scheduler/admission.hpp engine/include/strata/execution/engine_builder.hpp engine/include/strata/execution/qwen4_engine.hpp engine/include/strata/execution/cpu_nvfp4_adapter.hpp engine/include/strata/execution/window_width_contract.hpp engine/include/strata/prefill/workspace_plan.hpp engine/include/strata/prefill/dispatch_plan.hpp engine/include/strata/prefill/moe_runner.hpp engine/include/strata/spec/speculative_controller.hpp engine/include/strata/models/model_family.hpp engine/src/backends/cuda/provider.hpp engine/src/backends/hip/provider.hpp engine/src/backends/metal/provider.hpp engine/src/backends/sycl/provider.hpp\"; for STD in c++17 c++20; do clang++ -std=$STD -Wall -Wextra -Werror -fsyntax-only -DDeviceCapabilities=DeviceCapabilitiesA -D\"min(a,b)=((a)<(b)?(a):(b))\" -D\"max(a,b)=((a)>(b)?(a):(b))\" -x c++-header -Iengine/include -Iengine/src $HDRS; done'"
 timeout_secs = 60
 watts = 45.0
 est_duration_s = 1.5
@@ -98,9 +94,7 @@ cache_paths = [
   "engine/include/strata/execution/engine_builder.hpp",
   "engine/include/strata/execution/qwen4_engine.hpp",
   "engine/include/strata/execution/cpu_nvfp4_adapter.hpp",
-  "engine/include/strata/execution/decode_window_planner.hpp",
   "engine/include/strata/execution/window_width_contract.hpp",
-  "engine/include/strata/execution/graph_budget.hpp",
   "engine/include/strata/prefill/workspace_plan.hpp",
   "engine/include/strata/prefill/dispatch_plan.hpp",
   "engine/include/strata/prefill/moe_runner.hpp",
@@ -145,8 +139,8 @@ requires = ["cpu"]
 depends_on = ["qwen4-nvfp4-contract-gate", "qwen4-cpp17-header-portability"]
 run_policy = "automatic"
 cache_policy = "content"
-description = "Build in TMPDIR and run 16 CPU CTest suites covering Stage 1A deep modules and L0 fixes"
-command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=q4_lite >/dev/null; cmake --build \"$TMPB\" -j4 --target nv_defaults_test adapt_fetch_default_test nvfp4_recipe_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test engine_builder_test model_family_registry_test qwen4_nvfp4_e2e_cpu_test prefill_workspace_plan_test prefill_dispatch_plan_test prefill_moe_runner_test decode_window_planner_test speculative_controller_test window_width_graph_bank_test >/dev/null; ctest --test-dir \"$TMPB\" --output-on-failure -R \"^(nv_defaults_test|adapt_fetch_default_test|nvfp4_recipe_test|backend_provider_test|hip_provider_test|metal_provider_test|sycl_provider_test|engine_builder_test|model_family_registry_test|qwen4_nvfp4_e2e_cpu_test|prefill_workspace_plan_test|prefill_dispatch_plan_test|prefill_moe_runner_test|decode_window_planner_test|speculative_controller_test|window_width_graph_bank_test)$\"'"
+description = "Build in TMPDIR and run 15 CPU CTest suites covering Stage 1A deep modules and L0 fixes"
+command = "sh -c 'set -e; TMPB=$(mktemp -d); trap \"rm -rf $TMPB\" EXIT; cmake -S engine -B \"$TMPB\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_GEOMETRY=q4_lite >/dev/null; cmake --build \"$TMPB\" -j4 --target nv_defaults_test adapt_fetch_default_test nvfp4_recipe_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test engine_builder_test model_family_registry_test qwen4_nvfp4_e2e_cpu_test prefill_workspace_plan_test prefill_dispatch_plan_test prefill_moe_runner_test speculative_controller_test window_width_graph_bank_test >/dev/null; ctest --test-dir \"$TMPB\" --output-on-failure -R \"^(nv_defaults_test|adapt_fetch_default_test|nvfp4_recipe_test|backend_provider_test|hip_provider_test|metal_provider_test|sycl_provider_test|engine_builder_test|model_family_registry_test|qwen4_nvfp4_e2e_cpu_test|prefill_workspace_plan_test|prefill_dispatch_plan_test|prefill_moe_runner_test|speculative_controller_test|window_width_graph_bank_test)$\"'"
 timeout_secs = 120
 watts = 45.0
 est_duration_s = 3.0
@@ -156,9 +150,7 @@ cache_paths = [
   "engine/include/strata/prefill/workspace_plan.hpp",
   "engine/include/strata/prefill/dispatch_plan.hpp",
   "engine/include/strata/prefill/moe_runner.hpp",
-  "engine/include/strata/execution/decode_window_planner.hpp",
   "engine/include/strata/execution/window_width_contract.hpp",
-  "engine/include/strata/execution/graph_budget.hpp",
   "engine/include/strata/spec/speculative_controller.hpp",
   "engine/include/strata/execution/engine_builder.hpp",
   "engine/include/strata/scheduler/admission.hpp",
@@ -168,7 +160,6 @@ cache_paths = [
   "engine/tests/core/prefill_workspace_plan_test.cpp",
   "engine/tests/core/prefill_dispatch_plan_test.cpp",
   "engine/tests/core/prefill_moe_runner_test.cpp",
-  "engine/tests/core/decode_window_planner_test.cpp",
   "engine/tests/core/speculative_controller_test.cpp",
   "engine/tests/core/window_width_graph_bank_test.cpp",
   "engine/tests/core/nvfp4_recipe_test.cpp",

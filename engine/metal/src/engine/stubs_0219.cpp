@@ -25,7 +25,7 @@ namespace strata::kernels {
 
 bool vhead_bitplane_supported() { return false; }
 bool vhead_bitplane_enabled() { return false; }
-BitplaneHeadHandle* vhead_bitplane_create(int, const void*, int, int) { return nullptr; }
+BitplaneHeadHandle* vhead_bitplane_create(int, const void*, int, int, int) { return nullptr; }
 void vhead_bitplane_destroy(BitplaneHeadHandle*) {}
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle*) { return 0; }
 bool vhead_bitplane_argmax(BitplaneHeadHandle*, const void*, int, int32_t*, void*, uint32_t*, int) { return false; }

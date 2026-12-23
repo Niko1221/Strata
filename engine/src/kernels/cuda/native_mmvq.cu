@@ -6230,6 +6230,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
 #if !defined(__HIPCC__)
+    // Allow opt-in 0-ULP q8_tc_exact_v2 (STRATA_Q8_TC_EXACT_V2=1|2) to run ahead of kqp_exact
+    // so T=8..16 is not shadowed by dense_i8_tc_mmvq_exact_cuda; returns false when unset/0.
+    if (ggml_type == 8 && ncols <= MAX_NCOLS &&
+        q8_tc_exact_v2_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
     // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1:
     // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A,
     // preserving 100% lossless bit-exact speculative parity across T=1..17 even when STRATA_KQP_CUDA_FAST=1 is active.

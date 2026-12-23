@@ -25,6 +25,27 @@ bool launch_routed(const PreparedRoutedOp& op, const kernels::NativeExpertLayout
     };
     mark(0);
     switch (op.path) {
+    case RoutedPath::nvfp4_tc_sm120: {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GPU_METAL)
+        if (!is_nvfp4 || L.tail_off == 0 || op.threads != 256 || (grid && grid < cap) || op.streaming) return false;
+        if (nvfp4_decode_sm120_available() &&
+            nvfp4_decode_sm120_grouped(L, ptr, start, count, dst, tok, cap, entries, x, scratch, out, stream)) {
+            mark(2);
+            return true;
+        }
+        // Fallback cleanly to subwarp_m8 when TC kernel declines the shape or device.
+        const dim3 gg(16, unsigned(cap)), gd(32, unsigned(cap)), nt(256);
+        const size_t sg = LDS_NT * 64 * sizeof(block_q8_1), sd = LDS_NT * 16 * sizeof(block_q8_1);
+        const int32_t* index = nullptr;
+        launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gg, nt, sg, s, ptr, start, count, tok, X, L, hq, index);
+        check("routed/nvfp4_gu");
+        mark(1);
+        launch_pdl(native_down_lds_kernel<40, 256, false, true>, gd, nt, sd, s, ptr, start, count, dst, hq, L, out, index);
+        break;
+#else
+        return false;
+#endif
+    }
     case RoutedPath::nvfp4_subwarp_m8: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
         if (!is_nvfp4 || L.tail_off == 0 || op.threads != 256 || (grid && grid < cap) || op.streaming) return false;

@@ -56,7 +56,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     ScopedDev on_dev(device_);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > min_free_bytes) {
-        bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+        bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_, max_rows_);
         if (bitplane_ != nullptr) {
             ++bitplane_gen_;
             std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
@@ -301,7 +301,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
-                bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+                bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_, max_rows_);
                 if (bitplane_ != nullptr) {
                     ++bitplane_gen_;
                     std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",

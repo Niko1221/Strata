@@ -159,6 +159,7 @@ constexpr ProviderPolicy resolve_policy(PolicyInputs in) noexcept {
 struct ExpertDefaults {
     int requested = -1, table = -1, nt512 = -1;
     bool legacy_routes = false;
+    bool nvfp4_dec_sm120 = false;
     bool malformed = false;
     bool p100 = true, p40 = true, volta = false, turing = true, gb10 = true;
 };
@@ -200,7 +201,7 @@ struct CudaExecutionConfig {
     Tier ceiling;
 };
 
-enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0, nvfp4_subwarp_m8 };
+enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0, nvfp4_subwarp_m8, nvfp4_tc_sm120 };
 struct RoutedCall {
     const operations::MoEBlockDesc& op;
     std::int64_t capacity, grid;
@@ -217,7 +218,8 @@ struct PreparedRoutedOp {
     bool direct() const noexcept {
         return (path == RoutedPath::fused_gu_m8 && threads == 512) ||
                (path == RoutedPath::split_m0 && threads == 256) ||
-               (path == RoutedPath::nvfp4_subwarp_m8 && threads == 256);
+               (path == RoutedPath::nvfp4_subwarp_m8 && threads == 256) ||
+               (path == RoutedPath::nvfp4_tc_sm120 && threads == 256);
     }
 };
 
@@ -292,7 +294,7 @@ class Provider {
     ProviderPolicy policy_;
     int toolkit_;
     int routes_;
-    bool vector_default_, wide_, nt512_, legacy_routes_;
+    bool vector_default_, wide_, nt512_, legacy_routes_, nvfp4_dec_sm120_;
     // Only these two already-linked reference implementations may run
     // without a qualification. No public API accepts a stock key.
     struct Reference {
@@ -427,9 +429,9 @@ public:
         if(!p.valid())return {};
         return p;
     }
-    constexpr Provider(Profile profile, ProviderPolicy policy, int toolkit, int routes, bool vector_default, bool wide, bool nt512 = false, bool legacy_routes = false)
+    constexpr Provider(Profile profile, ProviderPolicy policy, int toolkit, int routes, bool vector_default, bool wide, bool nt512 = false, bool legacy_routes = false, bool nvfp4_dec_sm120 = false)
         : profile_(profile), policy_(policy), toolkit_(toolkit), routes_(routes),
-          vector_default_(vector_default), wide_(wide), nt512_(nt512), legacy_routes_(legacy_routes) {}
+          vector_default_(vector_default), wide_(wide), nt512_(nt512), legacy_routes_(legacy_routes), nvfp4_dec_sm120_(nvfp4_dec_sm120) {}
     const Profile& profile() const noexcept { return profile_; }
     ProviderPolicy policy() const noexcept { return policy_; }
     PreparedRoutedOp prepare_routed(const RoutedCall& call, int bench = -1) const noexcept {
@@ -448,7 +450,10 @@ public:
         if (!mode.supported) return {};
         if (is_nvfp4) {
             if (mode.gate != 8 || call.strided() || 256 > profile_.graph_threads) return {};
-            return {RoutedPath::nvfp4_subwarp_m8, 8, 8, 256, 40, 40, call.capacity, call.grid, false};
+            const auto nv_path = (nvfp4_dec_sm120_ && op.rows >= 2)
+                ? RoutedPath::nvfp4_tc_sm120
+                : RoutedPath::nvfp4_subwarp_m8;
+            return {nv_path, 8, 8, 256, 40, 40, call.capacity, call.grid, false};
         }
         RoutedPath path = RoutedPath::legacy_passthrough;
         if (mode.gate == 8) path = RoutedPath::fused_gu_m8;
@@ -496,7 +501,7 @@ inline std::optional<Provider> make_cuda_provider(const CudaExecutionConfig& cfg
     const int reported = cfg.device.reported_code;
     const auto policy = resolve_experts(reported, profile.policy_code, knobs, cfg.ceiling);
     const bool nt512 = knobs.nt512 >= 0 ? knobs.nt512 != 0 : (reported == 120 || reported == 89);
-    return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes);
+    return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes, knobs.nvfp4_dec_sm120);
 }
 
 // Non-breaking conformance adapters from cuda_provider types to the backend-neutral

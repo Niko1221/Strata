@@ -54,6 +54,7 @@
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
+namespace strata::execution { struct CompiledEngine; }
 namespace strata::core {
 
 class PeerExperts;
@@ -115,6 +116,8 @@ public:
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
 #endif
+    void bind_compiled_engine(const execution::CompiledEngine* engine) noexcept { compiled_engine_ = engine; }
+    const execution::CompiledEngine* compiled_engine() const noexcept { return compiled_engine_; }
     Verifier() = default;
     explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}
     ~Verifier();
@@ -902,6 +905,7 @@ private:
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const cuda_provider::DeviceProviders* providers_ = nullptr;
+    const execution::CompiledEngine* compiled_engine_ = nullptr;
     const cuda_provider::Provider* provider_ = nullptr;
     bool prepare_window(int T, bool indexed, bool tree, cuda_provider::WindowPlan& plan, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& plan);

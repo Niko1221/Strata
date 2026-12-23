@@ -6812,6 +6812,26 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", compiled_engine.reason);
             return 2;
         }
+        auto read_knob_int = [](const char* name, int unset) {
+            const char* v = ::strata::program::RuntimeConfig::value(name);
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : unset;
+        };
+        compiled_engine.knobs.q8_tc_exact_v2 = read_knob_int("STRATA_Q8_TC_EXACT_V2", -1);
+        compiled_engine.knobs.sh_q8_reuse = read_knob_int("STRATA_SH_Q8_REUSE", -1);
+        compiled_engine.knobs.gdn_pipe_t8 = read_knob_int("STRATA_GDN_PIPE_T8", -1);
+        compiled_engine.knobs.qsa_split_attn = read_knob_int("STRATA_QSA_SPLIT_ATTN", -1);
+        compiled_engine.knobs.select_f16_exact = read_knob_int("STRATA_SELECT_F16_EXACT", -1);
+        compiled_engine.knobs.pf_mxfp8_n512 = read_knob_int("STRATA_PF_MXFP8_N512", -1);
+        compiled_engine.knobs.pf_mxfp8_hcup = read_knob_int("STRATA_PF_MXFP8_HCUP", -1);
+        compiled_engine.knobs.nvfp4_dec_sm120 = read_knob_int("STRATA_NVFP4_DEC_SM120", 0);
+        if (compiled_engine.knobs.any_override()) {
+            const auto& k = compiled_engine.knobs;
+            std::fprintf(stderr,
+                         "strata generate: campaign knobs active (q8_tc_v2=%d sh_q8_reuse=%d gdn_pipe_t8=%d "
+                         "qsa_split=%d sel_f16_ex=%d pf_mx_n512=%d pf_mx_hcup=%d nvfp4_dec_sm120=%d)\n",
+                         k.q8_tc_exact_v2, k.sh_q8_reuse, k.gdn_pipe_t8, k.qsa_split_attn,
+                         k.select_f16_exact, k.pf_mxfp8_n512, k.pf_mxfp8_hcup, k.nvfp4_dec_sm120);
+        }
         std::vector<const char*> seen_notice_codes;
         for (const auto& note : compiled_engine.notices) {
             if (note.severity != strata::execution::NoticeSeverity::warning) continue;
@@ -11431,6 +11451,7 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
+        native_head.set_max_rows(o.spec);
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
@@ -17916,6 +17937,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     ver_same.bind_providers(cuda_providers);
 #endif
+                    ver_same.bind_compiled_engine(&compiled_engine);
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -17937,6 +17959,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     gs.ver.bind_providers(cuda_providers);
 #endif
+                    gs.ver.bind_compiled_engine(&compiled_engine);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -17994,6 +18017,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 gs.ver_b.bind_providers(cuda_providers);
 #endif
+                gs.ver_b.bind_compiled_engine(&compiled_engine);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -18019,6 +18043,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
             ver_b.bind_providers(cuda_providers);
 #endif
+            ver_b.bind_compiled_engine(&compiled_engine);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -18061,6 +18086,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        ver.bind_compiled_engine(&compiled_engine);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -37085,6 +37111,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        ver.bind_compiled_engine(&compiled_engine);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

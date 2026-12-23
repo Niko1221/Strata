@@ -20,6 +20,7 @@
 //   - Stage 2 scans `tile_hi[t][tile] >= d_max_lo[t]` across all SMs (in L2, ~3 us) and evaluates the exact dot
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
+#include "strata/execution/window_width_contract.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/bw_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -1002,7 +1003,8 @@ bool vhead_bitplane_enabled() {
     return false;
 }
 
-BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
+BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out,
+                                          int runtime_max_rows) {
     if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0)
         return nullptr;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ4_K && ggml_type != kTypeQ5_K && ggml_type != kTypeQ6_K)
@@ -1021,7 +1023,10 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     const size_t d_bytes = (size_t) h->n_tiles * (size_t) h->nb32 * 16u * sizeof(uint16_t);
     const size_t m_bytes = has_off ? d_bytes : 0u;
     const size_t rho_bytes = (size_t) n_out * (size_t) kRhoGroups * sizeof(uint16_t);
-    h->rows_cap = vhead_rows_cap();
+    const int compile_cap = vhead_rows_cap();
+    h->rows_cap = (runtime_max_rows > 0)
+        ? (std::min)(compile_cap, strata::execution::width_contract_detail::vhead_scratch_rows(runtime_max_rows))
+        : compile_cap;
     const size_t scratch_xnorm = (size_t) h->rows_cap * sizeof(float);
     const size_t scratch_xnorm_sb = (size_t) h->rows_cap * (size_t) kRhoGroups * sizeof(float);
     const size_t scratch_xsum = (size_t) h->rows_cap * (size_t) h->nb32 * sizeof(float);
