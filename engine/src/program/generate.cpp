@@ -305,6 +305,11 @@ inline bool spec_dinkelbach_from_env() {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
+inline bool spec_df2_nprefix4_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_DF2_NPREFIX4");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
 inline bool spec_mid_splice_from_env() {
     const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_MID_SPLICE");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -31030,23 +31035,37 @@ int main(int argc, char** argv) {
 #endif
                         // Opt-in Layer-39 terminal dead-row pruning: the target stores KV for every
                         // prompt row; only the drafter reads the terminal hidden rows.
-                        // STRATA_PF_PRUNE_L39=1 also unlocks serve mode when !use_mtp (including DFlash2,
-                        // whose BlockInput tap runs before layer-39 QSA projections).
+                        // STRATA_PF_PRUNE_L39=1 unlocks serve mode whenever !use_mtp && !multi_gpu:
+                        // sp.on_chunk never reads R_rows when !use_mtp (DFlash2 taps run on BlockInput
+                        // before L39 QSA projections; prompt-cache checkpoints copy KV/GDN/PLE only),
+                        // so default o.prompt_cache=6, pp_next_check, q>0, o.batch>1, and req_imgs do not block it.
                         const char* prune_l39_env = ::strata::program::RuntimeConfig::value("STRATA_PF_PRUNE_L39");
                         const bool prune_l39_on = prune_l39_env != nullptr && prune_l39_env[0] != '\0' && std::strcmp(prune_l39_env, "0") != 0;
                         const bool single_base = !multi_gpu && q==0 && o.batch<=1 && o.prompt_cache==0 &&
                             pp_next_check==INT64_MAX && req_imgs.empty() && co_set.empty();
                         const bool single = single_base
 #if defined(STRATA_HAVE_DFLASH2)
-                            && (!use_df2 || (prune_l39_on && !use_mtp))
+                            && !use_df2
 #endif
                             ;
-                        const auto first = !single ? 0 : !use_mtp ? int64_t(r) :
-                            (active_mtp().window()==32768 && active_mtp().cell_floor()==0 ?
-                                active_mtp().first_needed() : int64_t(0));
+                        const bool prune_l39_serve = prune_l39_on && !use_mtp && !multi_gpu;
+                        const auto first = prune_l39_serve ? int64_t(r)
+                            : (!single ? 0 : !use_mtp ? int64_t(r) :
+                               (active_mtp().window()==32768 && active_mtp().cell_floor()==0 ?
+                                   active_mtp().first_needed() : int64_t(0)));
                         const char* term_prune_env = ::strata::program::RuntimeConfig::value("STRATA_PF_TERMINAL_PRUNE");
-                        const bool term_prune_on = prune_l39_on ||
+                        const bool term_prune_on =
                             (term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0);
+                        if (prune_l39_on) {
+                            static bool l39_serve_logged = false;
+                            if (!l39_serve_logged) {
+                                l39_serve_logged = true;
+                                std::fprintf(stderr,
+                                    "strata serve: STRATA_PF_PRUNE_L39=1 terminal_first=%lld (r=%lld q=%lld use_mtp=%d multi_gpu=%d prompt_cache=%d pp_next_check=%s batch=%d)\n",
+                                    (long long) first, (long long) r, (long long) q, (int) use_mtp, (int) multi_gpu,
+                                    o.prompt_cache, pp_next_check == INT64_MAX ? "none" : "set", o.batch);
+                            }
+                        }
                         strata::prefill::TerminalRead consumer(&sp, first, term_prune_on);
                         run_ok = sp.run(ids.data() + q, r - q, q, e, admit_slot < 0);
                     }
@@ -33639,6 +33658,7 @@ int main(int argc, char** argv) {
             static const int srv_sfx_raw_max_t = sfx_raw_max_t_from_env();
             static const bool srv_spec_ctrl_v2 = spec_ctrl_v2_from_env();
             static const bool srv_spec_dinkelbach = spec_dinkelbach_from_env();
+            [[maybe_unused]] static const bool srv_df2_nprefix4 = spec_df2_nprefix4_from_env();
             [[maybe_unused]] static const bool srv_mid_splice_on = spec_mid_splice_from_env();
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_GPU_METAL)
@@ -33941,13 +33961,16 @@ int main(int argc, char** argv) {
                     const bool want_b2 = bw_chain && srv_bw_avail_k >= 2 && srv_bw_avail_k < max_k &&
                                          srv_bw_spec.plan_draft(srv_dctx).chain_block2;
                     if (want_b2) {
-                        const int rope_off = (srv_b2_rope_fix || srv_bw_prov.pre_dc > 0) ? 1 : 2;
-                        const int32_t pfx2[2] = {drafts[(size_t) (srv_bw_avail_k - 2)], drafts[(size_t) (srv_bw_avail_k - 1)]};
+                        const int np2 = (srv_df2_nprefix4 && srv_bw_avail_k >= 4) ? 4 : 2;
+                        const int rope_off = (np2 > 2) ? (np2 - 1) : ((srv_b2_rope_fix || srv_bw_prov.pre_dc > 0) ? 1 : 2);
+                        int32_t pfx2[4] = {};
+                        for (int i = 0; i < np2; ++i) pfx2[i] = drafts[(size_t) (srv_bw_avail_k - np2 + i)];
                         const int64_t s2_start = base_s + srv_bw_avail_k - rope_off;
                         int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                         float pp2[strata::core::Dflash2Drafter::kDrafts];
                         int b2_nout = 0;
-                        const bool allow_fused_b23 = !(srv_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
+                        const bool allow_fused_b23 = !srv_df2_nprefix4 &&
+                                                     !(srv_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
                                                      srv_bw_prov.pre_dc == 0;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
                         if (allow_fused_b23 && srv_bw_b1_n + 6 < max_k && srv_bw_spec.should_pipeline_block3(pp_in, srv_bw_b1_n, max_k)) {
@@ -33955,7 +33978,7 @@ int main(int argc, char** argv) {
                             int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
                             float pp3[strata::core::Dflash2Drafter::kDrafts];
                             int b3_nout = 0;
-                            const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, 2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                            const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, np2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
                             const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
                             srv_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
                             srv_bw_draft_ms += b23_ms;
@@ -33983,7 +34006,7 @@ int main(int argc, char** argv) {
 #endif
                         {
                             const Clock::time_point tb2_0 = Clock::now();
-                            bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, 2, dd2, pp2, b2_nout, err);
+                            bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, np2, dd2, pp2, b2_nout, err);
                             if (!b2_ok || b2_nout <= 0) {
                                 b2_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd2, pp2, err);
                                 b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
@@ -34032,8 +34055,11 @@ int main(int argc, char** argv) {
                                     int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
                                     float pp3[strata::core::Dflash2Drafter::kDrafts];
                                     int b3_nout = 0;
-                                    const int32_t pfx3[2] = {drafts[(size_t) (srv_bw_avail_k - 2)], drafts[(size_t) (srv_bw_avail_k - 1)]};
-                                    bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - rope_off, pfx3, 2, dd3, pp3, b3_nout, err);
+                                    const int np3 = (srv_df2_nprefix4 && srv_bw_avail_k >= 4) ? 4 : 2;
+                                    const int rope_off3 = (np3 > 2) ? (np3 - 1) : ((srv_b2_rope_fix || srv_bw_prov.pre_dc > 0) ? 1 : 2);
+                                    int32_t pfx3[4] = {};
+                                    for (int i = 0; i < np3; ++i) pfx3[i] = drafts[(size_t) (srv_bw_avail_k - np3 + i)];
+                                    bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - rope_off3, pfx3, np3, dd3, pp3, b3_nout, err);
                                     if (!b3_ok || b3_nout <= 0) {
                                         b3_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd3, pp3, err);
                                         b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
@@ -38497,6 +38523,7 @@ int main(int argc, char** argv) {
         static const int cli_sfx_raw_max_t = sfx_raw_max_t_from_env();
         static const bool cli_spec_ctrl_v2 = spec_ctrl_v2_from_env();
         static const bool cli_spec_dinkelbach = spec_dinkelbach_from_env();
+        [[maybe_unused]] static const bool cli_df2_nprefix4 = spec_df2_nprefix4_from_env();
         [[maybe_unused]] static const bool cli_mid_splice_on = spec_mid_splice_from_env();
         strata::spec::SpeculativeController cli_bw_spec([&] {
             strata::spec::SpecControllerConfig c{};
@@ -38657,13 +38684,16 @@ int main(int argc, char** argv) {
                         const bool want_b2 = bw_chain && cli_bw_avail_k >= 2 && cli_bw_avail_k < max_k &&
                                              cli_bw_spec.plan_draft(cli_dctx).chain_block2;
                         if (want_b2) {
-                            const int rope_off = (cli_b2_rope_fix || cli_bw_prov.pre_dc > 0) ? 1 : 2;
-                            const int32_t pfx2[2] = {drafts[(size_t) (cli_bw_avail_k - 2)], drafts[(size_t) (cli_bw_avail_k - 1)]};
+                            const int np2 = (cli_df2_nprefix4 && cli_bw_avail_k >= 4) ? 4 : 2;
+                            const int rope_off = (np2 > 2) ? (np2 - 1) : ((cli_b2_rope_fix || cli_bw_prov.pre_dc > 0) ? 1 : 2);
+                            int32_t pfx2[4] = {};
+                            for (int i = 0; i < np2; ++i) pfx2[i] = drafts[(size_t) (cli_bw_avail_k - np2 + i)];
                             const int64_t s2_start = base_s + cli_bw_avail_k - rope_off;
                             int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                             float pp2[strata::core::Dflash2Drafter::kDrafts];
                             int b2_nout = 0;
-                            const bool allow_fused_b23 = !(cli_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
+                            const bool allow_fused_b23 = !cli_df2_nprefix4 &&
+                                                         !(cli_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
                                                          cli_bw_prov.pre_dc == 0;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
                             if (allow_fused_b23 && cli_bw_b1_n + 6 < max_k && cli_bw_spec.should_pipeline_block3(pp, cli_bw_b1_n, max_k)) {
@@ -38671,7 +38701,7 @@ int main(int argc, char** argv) {
                                 int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
                                 float pp3[strata::core::Dflash2Drafter::kDrafts];
                                 int b3_nout = 0;
-                                const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, 2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                                const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, np2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
                                 const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
                                 cli_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
                                 cli_bw_draft_ms += b23_ms;
@@ -38699,7 +38729,7 @@ int main(int argc, char** argv) {
 #endif
                             {
                                 const Clock::time_point tb2_0 = Clock::now();
-                                bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, 2, dd2, pp2, b2_nout, err);
+                                bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, np2, dd2, pp2, b2_nout, err);
                                 if (!b2_ok || b2_nout <= 0) {
                                     b2_ok = df2.draft_block_only(base_s + cli_bw_avail_k, drafts[(size_t) (cli_bw_avail_k - 1)], dd2, pp2, err);
                                     b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
@@ -38747,8 +38777,11 @@ int main(int argc, char** argv) {
                                         int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
                                         float pp3[strata::core::Dflash2Drafter::kDrafts];
                                         int b3_nout = 0;
-                                        const int32_t pfx3[2] = {drafts[(size_t) (cli_bw_avail_k - 2)], drafts[(size_t) (cli_bw_avail_k - 1)]};
-                                        bool b3_ok = df2.draft_block_overlap(base_s + cli_bw_avail_k - rope_off, pfx3, 2, dd3, pp3, b3_nout, err);
+                                        const int np3 = (cli_df2_nprefix4 && cli_bw_avail_k >= 4) ? 4 : 2;
+                                        const int rope_off3 = (np3 > 2) ? (np3 - 1) : ((cli_b2_rope_fix || cli_bw_prov.pre_dc > 0) ? 1 : 2);
+                                        int32_t pfx3[4] = {};
+                                        for (int i = 0; i < np3; ++i) pfx3[i] = drafts[(size_t) (cli_bw_avail_k - np3 + i)];
+                                        bool b3_ok = df2.draft_block_overlap(base_s + cli_bw_avail_k - rope_off3, pfx3, np3, dd3, pp3, b3_nout, err);
                                         if (!b3_ok || b3_nout <= 0) {
                                             b3_ok = df2.draft_block_only(base_s + cli_bw_avail_k, drafts[(size_t) (cli_bw_avail_k - 1)], dd3, pp3, err);
                                             b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
