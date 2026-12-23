@@ -734,6 +734,12 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
   if(_q4s_gdn_c16)
+    if(_i8_esimd)
+      add_executable(qwen4_gguf_i8_parity src/prefill/qwen4_gguf_i8_parity.cpp)
+      target_link_libraries(qwen4_gguf_i8_parity PRIVATE strata_prefill strata_engine strata_kernels)
+      add_test(NAME qwen4_gguf_i8_parity COMMAND qwen4_gguf_i8_parity)
+      set_tests_properties(qwen4_gguf_i8_parity PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_executable(qwen4_prompt_projections_test src/prefill/qwen4_prompt_projections_test.cpp)
     target_compile_definitions(qwen4_prompt_projections_test PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
     target_link_libraries(qwen4_prompt_projections_test PRIVATE strata_prefill)
