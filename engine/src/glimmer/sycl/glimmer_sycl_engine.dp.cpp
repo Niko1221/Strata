@@ -564,6 +564,8 @@ struct GlimmerEngine::Impl {
     // Exact 2-stage Xe2 ESIMD bitplane LM head & load-time SOA-16 prepack registry
     sycl_kernels::SyclBitplaneHead bp_head;
     bool use_bitplane_head = false;
+    void* d_cloned_draft_lm = nullptr;
+    int cloned_draft_lm_dev = -1;
     std::unordered_set<const void*> repacked_ptrs_;
 
     SyclDeviceWorkspace ws[2];
@@ -647,6 +649,11 @@ struct GlimmerEngine::Impl {
             if (d_pen_rows) sycl::free(d_pen_rows, *ws[td].q);
             if (d_pen_ids)  sycl::free(d_pen_ids,  *ws[td].q);
             if (d_pen_cnts) sycl::free(d_pen_cnts, *ws[td].q);
+        }
+        if (d_cloned_draft_lm && cloned_draft_lm_dev >= 0 && ws[cloned_draft_lm_dev].q) {
+            try { ws[cloned_draft_lm_dev].q->wait(); } catch (...) {}
+            sycl::free(d_cloned_draft_lm, *ws[cloned_draft_lm_dev].q);
+            d_cloned_draft_lm = nullptr;
         }
         bp_head.reset();
     }
@@ -1259,6 +1266,31 @@ struct GlimmerEngine::Impl {
             try_repack(tail_dev, model.output_weight);
             if (model.df_cfg.enabled) {
                 const int dd = model.draft_device;
+                // When bp_head keeps model.output_weight in raw GGUF format for T=1 exact argmax,
+                // clone output_weight_draft into a dedicated SOA-16 buffer (if free VRAM allows) so
+                // DFlash-2 draft (T=15) and verify/raw lm_head (T>1) run on Xe2 XMX instead of scalar gemv_q8_1.
+                if (use_bitplane_head && model.output_weight_draft.d_ptr &&
+                    model.output_weight_draft.d_ptr == model.output_weight.d_ptr &&
+                    sycl_kernels::is_soa16_qtype(model.output_weight_draft.qtype) &&
+                    !sycl_kernels::is_fast_iq_qtype(model.output_weight_draft.qtype) &&
+                    (model.output_weight_draft.n_in % 256) == 0 && (model.output_weight_draft.n_out % 16) == 0) {
+                    size_t free_d = 0, total_d = 0;
+                    const size_t db = model.output_weight_draft.bytes;
+                    if (sycl_rt::query_vram(dd, free_d, total_d) && free_d > db + (512ull << 20)) {
+                        sycl_rt::set_current_device(dd);
+                        void* clone_ptr = sycl::aligned_alloc_device(256, db, *ws[dd].q);
+                        if (clone_ptr) {
+                            ws[dd].q->memcpy(clone_ptr, model.output_weight.d_ptr, db).wait();
+                            d_cloned_draft_lm = clone_ptr;
+                            cloned_draft_lm_dev = dd;
+                            model.output_weight_draft.d_ptr = clone_ptr;
+                            model.output_weight_draft.owns_mem = false;
+                            std::fprintf(stderr,
+                                         "[glimmer-sycl] Cloned shared output_weight_draft (%.1f MiB, qt=%d) for SOA-16 XMX\n",
+                                         static_cast<double>(db) / 1048576.0, model.output_weight_draft.qtype);
+                        }
+                    }
+                }
                 try_repack(dd, model.df_fc);
                 try_repack(dd, model.df_sel_hidden);
                 try_repack(dd, model.output_weight_draft);
@@ -1634,8 +1666,13 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_lm_q8 = (all_rows || T == 1) && w.q8_1_valid;
+        const bool use_soa_draft_lm = use_bitplane_head && model.df_cfg.enabled &&
+            model.draft_device == w.dev && model.output_weight_draft.d_ptr &&
+            model.output_weight_draft.d_ptr != model.output_weight.d_ptr &&
+            repacked_ptrs_.count(model.output_weight_draft.d_ptr) > 0;
+        const GpuMatrix& lm_mat = use_soa_draft_lm ? model.output_weight_draft : model.output_weight;
         prof_op_cat = 5;
-        project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8);
+        project(w, lm_mat, logit_x, w.logits, logit_rows, reuse_lm_q8);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
