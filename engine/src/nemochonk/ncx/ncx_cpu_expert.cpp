@@ -223,8 +223,42 @@ struct NcxCpuExpertPool::Impl {
     std::vector<float> zh_buf;                     // [n][768] when a job has no zh
     std::vector<const float*> x1;                  // W1 input per job
     std::vector<float> a_buf;                      // [n][4096]
+    // Ensure 64-byte alignment for _mm512_load_ps / _mm512_store_ps on x1_xp / a_xp
+    struct AlignedF32 {
+        float* ptr = nullptr;
+        size_t cap = 0;
+        ~AlignedF32() { reset(); }
+        void reset() {
+            if (!ptr) return;
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            cap = 0;
+        }
+        void resize(size_t n) {
+            if (n <= cap) return;
+            reset();
+            const size_t bytes = ((n * sizeof(float)) + 63) & ~(size_t)63;
+#if defined(_WIN32)
+            ptr = (float*)_aligned_malloc(bytes, 64);
+#else
+            ptr = (float*)std::aligned_alloc(64, bytes);
+#endif
+            cap = n;
+        }
+        float* data() const { return ptr; }
+    };
+    AlignedF32 x1_xp;                              // [n][768] pre-deinterleaved W1 inputs for AVX-512 MXFP4
+    std::vector<uint8_t> x1_nz;                    // [n][24]  nonzero 32-block flags for W1
+    std::vector<int> x1_xp_idx;                    // job -> row of x1_xp (-1 if not prepped)
+    AlignedF32 a_xp;                               // [n][4096] pre-deinterleaved W2 inputs written directly after post128
+    std::vector<uint8_t> a_nz;                     // [n][128]  nonzero 32-block flags for W2
     std::unique_ptr<std::atomic<int>[]> p1_left;   // per job
     int p1_cap = 0;
+    bool mx_prep_avx512 = false;                   // true when active ISA is avx512 (prepped MXFP4 fast path)
 
     // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
     RowsDotQFn qdot = nullptr;
@@ -275,11 +309,34 @@ struct NcxCpuExpertPool::Impl {
             }
         }
         const int pmode = 1 | ((j0.flags & 2) ? 2 : 0);
+#if defined(NCX_CPUX_HAVE_X86)
+        alignas(64) float xp1_local[W1_COLS];
+        uint8_t nz1_local[W1_COLS >> 5];
+        const float* xp1_ptr = nullptr;
+        const uint8_t* nz1_ptr = nullptr;
+        if (M == 1 && mx_prep_avx512 && !use_q && j0.c1 == DC_MX) {
+            const int j = mj[0];
+            if (x1_xp_idx[(size_t)j] >= 0) {
+                const size_t xi = (size_t)x1_xp_idx[(size_t)j];
+                xp1_ptr = x1_xp.data() + xi * W1_COLS;
+                nz1_ptr = x1_nz.data() + xi * (W1_COLS >> 5);
+            } else {
+                prep_mx_avx512(xs[0], W1_COLS, xp1_local, nz1_local);
+                xp1_ptr = xp1_local;
+                nz1_ptr = nz1_local;
+            }
+        }
+#endif
         for (int bb = b; bb < b + nb; ++bb) {
             alignas(64) float h[UMAX][P1_BLK];
             if (M == 1) {
                 const int j = mj[0];
                 if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+#if defined(NCX_CPUX_HAVE_X86)
+                else if (xp1_ptr) {
+                    rows_dot_mx_prepped_avx512(T, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xp1_ptr, nz1_ptr, h[0]);
+                }
+#endif
                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
@@ -290,7 +347,14 @@ struct NcxCpuExpertPool::Impl {
                 float* hm = h[m];
                 post(hm, pmode);
                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
-                std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
+#if defined(NCX_CPUX_HAVE_X86)
+                if (mx_prep_avx512 && !use_q && M == 1 && j0.c2 == DC_MX) {
+                    prep_mx_avx512(hm, P1_BLK, a_xp.data() + off, a_nz.data() + (off >> 5));
+                } else
+#endif
+                {
+                    std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
+                }
                 if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
             }
         }
@@ -305,6 +369,11 @@ struct NcxCpuExpertPool::Impl {
             if (use_q && !is_gguf_iq_code(j0.c2))
                 qdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
+#if defined(NCX_CPUX_HAVE_X86)
+            else if (mx_prep_avx512 && !use_q && j0.c2 == DC_MX)
+                rows_dot_mx_prepped_avx512(T, w2_base, W2_ROWS, W2_COLS, r0, nr,
+                                           a_xp.data() + (size_t)j * W1_ROWS, a_nz.data() + (size_t)j * (W1_ROWS >> 5), j0.y + r0);
+#endif
             else
                 dot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
@@ -393,7 +462,9 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) {
+        I.workers.emplace_back([&I] { I.worker_main(); });
+    }
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
@@ -410,13 +481,14 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
+    I.mx_prep_avx512 = false;
     if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
 #if defined(NCX_CPUX_HAVE_X86)
     if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
         I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
     }
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; I.mx_prep_avx512 = true; return true;
     }
     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
         I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
@@ -492,6 +564,11 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.n = n;
     I.x1.resize((size_t)n);
     I.a_buf.resize((size_t)n * W1_ROWS);
+    if (I.mx_prep_avx512) {
+        I.a_xp.resize((size_t)n * W1_ROWS);
+        I.a_nz.resize((size_t)n * (W1_ROWS >> 5));
+        I.x1_xp_idx.assign((size_t)n, -1);
+    }
     if (I.p1_cap < nu) {
         I.p1_left.reset(new std::atomic<int>[(size_t)nu]);
         I.p1_cap = nu;
@@ -519,6 +596,27 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         for (int b = 0; b < W1_COLS; b += 128) I.post(d + b, 2);
         I.x1[(size_t)j] = d;
     }
+#if defined(NCX_CPUX_HAVE_X86)
+    if (I.mx_prep_avx512 && !I.whole) {
+        // Pre-deinterleave each distinct W1 input once per batch instead of 32x per expert across row-split items.
+        I.x1_xp.resize((size_t)n * W1_COLS);
+        I.x1_nz.resize((size_t)n * (W1_COLS >> 5));
+        int nxp = 0;
+        for (int j = 0; j < n; ++j) {
+            if (jobs[j].c1 != DC_MX || !I.x1[(size_t)j]) continue;
+            int found = -1;
+            for (int k = std::max(0, j - 16); k < j; ++k) {
+                if (I.x1_xp_idx[(size_t)k] >= 0 && I.x1[(size_t)k] == I.x1[(size_t)j]) { found = I.x1_xp_idx[(size_t)k]; break; }
+            }
+            if (found < 0) {
+                found = nxp++;
+                prep_mx_avx512(I.x1[(size_t)j], W1_COLS, I.x1_xp.data() + (size_t)found * W1_COLS,
+                               I.x1_nz.data() + (size_t)found * (W1_COLS >> 5));
+            }
+            I.x1_xp_idx[(size_t)j] = found;
+        }
+    }
+#endif
     if (I.use_q) {
         // quantise each distinct W1 input once
         I.q1idx.resize((size_t)n);

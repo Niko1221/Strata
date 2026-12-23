@@ -80,19 +80,33 @@ inline float row_s3(const uint8_t* rowp, int nsb, const float* x) {
     return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
 }
 
-inline __m512 mx_blk(const uint8_t* wp, const float* xp, __m512 lut) {
+inline __m512 mx_blk_pre(__m512 xl, __m512 xh, const uint8_t* wp, __m512 lut) {
     const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)wp));
     const __m512 wl = _mm512_permutexvar_ps(v, lut);                          // vpermps uses index bits 3:0
     const __m512 wh = _mm512_permutexvar_ps(_mm512_srli_epi32(v, 4), lut);
-    return _mm512_fmadd_ps(wl, _mm512_load_ps(xp), _mm512_mul_ps(wh, _mm512_load_ps(xp + 16)));
+    return _mm512_fmadd_ps(wl, xl, _mm512_mul_ps(wh, xh));
 }
 
-inline float row_mx_sp(const Tables& T, const uint8_t* w, const uint8_t* sc, int nb, const float* xp, const uint8_t* nz) {
+inline float row_mx_dense(const Tables& T, const uint8_t* w, const uint8_t* sc, const float* xp, int nb) {
     const __m512 lut = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
     __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-    for (int b = 0; b < nb; ++b) {
-        if (!nz[b]) continue;
-        const __m512 d = mx_blk(w + 16 * b, xp + 32 * b, lut);
+    for (int b = 0; b < nb; b += 2) {
+        const __m512 d0 = mx_blk_pre(_mm512_load_ps(xp + 32 * b), _mm512_load_ps(xp + 32 * b + 16), w + 16 * b, lut);
+        const __m512 d1 = mx_blk_pre(_mm512_load_ps(xp + 32 * b + 32), _mm512_load_ps(xp + 32 * b + 48), w + 16 * b + 16, lut);
+        acc0 = _mm512_fmadd_ps(d0, _mm512_set1_ps(T.mx_one[sc[b]]), acc0);
+        acc1 = _mm512_fmadd_ps(d1, _mm512_set1_ps(T.mx_one[sc[b + 1]]), acc1);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+inline float row_mx_sp_idx(const Tables& T, const uint8_t* w, const uint8_t* sc, const float* xp, const uint16_t* nz_idx, int nnz) {
+    const __m512 lut = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    for (int k = 0; k < nnz; ++k) {
+        const int b = nz_idx[k];
+        const __m512 xl = _mm512_load_ps(xp + 32 * b);
+        const __m512 xh = _mm512_load_ps(xp + 32 * b + 16);
+        const __m512 d = mx_blk_pre(xl, xh, w + 16 * b, lut);
         const __m512 s = _mm512_set1_ps(T.mx_one[sc[b]]);
         if (b & 1) acc1 = _mm512_fmadd_ps(d, s, acc1);
         else acc0 = _mm512_fmadd_ps(d, s, acc0);
@@ -102,31 +116,54 @@ inline float row_mx_sp(const Tables& T, const uint8_t* w, const uint8_t* sc, int
 
 }  // namespace
 
+void prep_mx_avx512(const float* x, int K, float* xp, uint8_t* nz) {
+    const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m512 z = _mm512_setzero_ps();
+    const int nb = K >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const __m512 a = _mm512_loadu_ps(x + 32 * b), c = _mm512_loadu_ps(x + 32 * b + 16);
+        const uint16_t m = (uint16_t)(_mm512_cmp_ps_mask(a, z, _CMP_NEQ_OQ) | _mm512_cmp_ps_mask(c, z, _CMP_NEQ_OQ));
+        nz[b] = m ? 1u : 0u;
+        if (m) {
+            _mm512_store_ps(xp + 32 * b, _mm512_permutex2var_ps(a, ie, c));
+            _mm512_store_ps(xp + 32 * b + 16, _mm512_permutex2var_ps(a, io, c));
+        }
+    }
+}
+
+void rows_dot_mx_prepped_avx512(const Tables& T, const uint8_t* base, int rows, int K, int r0, int nrows,
+                                const float* xp, const uint8_t* nz, float* out) {
+    const int nb = K >> 5;
+    uint16_t nz_idx[256];
+    int nnz = 0;
+    for (int b = 0; b < nb; ++b) if (nz[b]) nz_idx[nnz++] = (uint16_t)b;
+    if (nnz == 0) {
+        std::memset(out, 0, (size_t)nrows * sizeof(float));
+        return;
+    }
+    const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
+    const uint8_t* scb = base + (size_t)rows * rb;
+    if (nnz == nb) {
+        for (int i = 0; i < nrows; ++i) {
+            const int r = r0 + i;
+            out[i] = row_mx_dense(T, base + (size_t)r * rb, scb + (size_t)r * sb, xp, nb);
+        }
+        return;
+    }
+    for (int i = 0; i < nrows; ++i) {
+        const int r = r0 + i;
+        out[i] = row_mx_sp_idx(T, base + (size_t)r * rb, scb + (size_t)r * sb, xp, nz_idx, nnz);
+    }
+}
+
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out) {
     if (code == DC_MX && (K & 63) == 0 && K <= 8192) {
-        // even/odd de-interleave of x per 32-block + zero-block mask for ReLU^2 sparsity in W2
         alignas(64) float xp[8192];
         uint8_t nz[256];
-        const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-        const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-        const __m512 z = _mm512_setzero_ps();
-        const int nb = K >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const __m512 a = _mm512_loadu_ps(x + 32 * b), c = _mm512_loadu_ps(x + 32 * b + 16);
-            const uint16_t m = (uint16_t)(_mm512_cmp_ps_mask(a, z, _CMP_NEQ_OQ) | _mm512_cmp_ps_mask(c, z, _CMP_NEQ_OQ));
-            nz[b] = m ? 1u : 0u;
-            if (m) {
-                _mm512_store_ps(xp + 32 * b, _mm512_permutex2var_ps(a, ie, c));
-                _mm512_store_ps(xp + 32 * b + 16, _mm512_permutex2var_ps(a, io, c));
-            }
-        }
-        const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
-        const uint8_t* scb = base + (size_t)rows * rb;
-        for (int i = 0; i < nrows; ++i) {
-            const int r = r0 + i;
-            out[i] = row_mx_sp(T, base + (size_t)r * rb, scb + (size_t)r * sb, nb, xp, nz);
-        }
+        prep_mx_avx512(x, K, xp, nz);
+        rows_dot_mx_prepped_avx512(T, base, rows, K, r0, nrows, xp, nz, out);
         return;
     }
     if ((code == DC_E8P || code == DC_S3) && (K & 255) == 0) {

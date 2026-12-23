@@ -129,6 +129,9 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out);
+void prep_mx_avx512(const float* x, int K, float* xp, uint8_t* nz);
+void rows_dot_mx_prepped_avx512(const Tables& T, const uint8_t* base, int rows, int K, int r0, int nrows,
+                                const float* xp, const uint8_t* nz, float* out);
 void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
