@@ -737,7 +737,9 @@ void row_hints_follow_the_lock(const std::string& dir) {
             if (!lock_is_true(c, vm0)) ::_exit(14);
             if (c.locked()) ::_exit(3);   // CAP_IPC_LOCK locks past the limit: nothing to test
             const long b = hints(c, large);
-            ::_exit(b < 0 ? 12 : b == 0 ? 13 : 0);
+            if (b <= 0) ::_exit(b < 0 ? 12 : 13);
+            const long a = hints(c, small);   // the decode window's size
+            ::_exit(a < 0 ? 12 : a == 0 ? 15 : 0);
         }
         int status = 0;
         CHECK(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status), "the refused-lock child did not run");
@@ -746,10 +748,11 @@ void row_hints_follow_the_lock(const std::string& dir) {
             std::fprintf(stderr, "note: locked with RLIMIT_MEMLOCK at 0 (CAP_IPC_LOCK), a refused lock is not tested\n");
         } else {
             CHECK(code == 0, "a refused lock: %s", code == 13 ? "gather_batch made no row hints on the threaded path"
+                                                  : code == 15 ? "gather_batch made no row hints on the small-batch path"
                                                   : code == 12 ? "gather_batch failed or gave other values"
                                                   : code == 14 ? "locked() does not say what VmLck says"
                                                                : "the child could not set the limit or open the table");
-            if (code == 0) done += ", some on a table whose lock was refused (threaded path)";
+            if (code == 0) done += ", some on a table whose lock was refused (both paths)";
         }
     }
     std::error_code ec;
