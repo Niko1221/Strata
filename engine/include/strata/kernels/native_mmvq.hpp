@@ -188,6 +188,20 @@ bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
                                    const void* w2, float* y2, int n2,
                                    void* stream);
 
+/// Opt-in lossless in-place Q8_0 SoA + fused multi-matrix MMVQ (STRATA_Q8_SOA_SM120=1|2|3,
+/// CUDA sm_80+, +0.0 MiB VRAM, default OFF):
+///   =1: T=1..4 0-ULP bit-exact 128-bit dp4a SoA + T=5..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
+///   =2: T=1..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
+///   =3: T=1..8 0-ULP bit-exact 128-bit dp4a SoA + T=9..64 observable-op (rel_err < 1e-6) m16n8k32 SoA
+/// Eligible shapes: n_in >= 512 && (n_in % 256) == 0 && n_out >= 512 (shexp excluded for moe_sh9_q4).
+bool native_q8_0_soa_sm120_enabled() noexcept;
+bool native_q8_0_soa_sm120_eligible(int n_in, int n_out) noexcept;
+bool native_q8_0_soa_sm120_multi(const void* x_q8_1, int n_in, int ncols,
+                                 const void* w0, float* y0, int n0,
+                                 const void* w1, float* y1, int n1,
+                                 const void* w2, float* y2, int n2,
+                                 void* stream);
+
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).

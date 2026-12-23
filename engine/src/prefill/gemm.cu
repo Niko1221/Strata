@@ -13,6 +13,8 @@
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#endif
+#if !defined(__HIPCC__) || defined(STRATA_PREFILL_MMQ)
 #include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
@@ -2253,7 +2255,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
-    if (strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
+    const bool q8_inplace = (ggml_type == 8) && strata::kernels::native_q8_0_is_inplace(W_blocks);
+    if (!q8_inplace &&
+        strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
                                              scratch_, scratch_elems_, stream_)) {
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
         return;
@@ -2290,8 +2294,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             c->used_scratch = true;
             return true;
         };
+        // In-place Q8_0 SoA weights have split qs/d planes, not raw 34B blocks: pass w_type=-8 to skip
+        // raw-block direct_dequant_to_mxfp8 and dequant via dequant_f16 (which reads SoA planes directly).
+        const int mxfp8_w_type = q8_inplace ? -8 : ggml_type;
         if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, false, W_blocks, ggml_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
+            ms->run_16(X, false, W_blocks, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
                        deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
@@ -2310,7 +2317,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
                 return v != nullptr && std::strcmp(v, "block32") == 0;
             }();
-            if (use_b32 && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
+            if (use_b32 && !q8_inplace && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
                 const size_t need_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
                 constexpr size_t kMaxQ81Cache = 80ull << 20;   // fits T=32K, K=2048 (72 MiB) & T=16K, K=4096 (72 MiB)!
                 if (need_bytes > 0 && need_bytes <= kMaxQ81Cache) {
@@ -2383,7 +2390,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     bool ok = false;
                     if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
                         dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
-                        if (ggml_type == 8 && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                        if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
                             ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
                                             (cudaStream_t) stream_);
                         } else if (N * K <= scratch_elems_) {

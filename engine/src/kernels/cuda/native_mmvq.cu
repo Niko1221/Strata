@@ -3964,8 +3964,22 @@ bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_k
            n_out >= 2048;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+[[maybe_unused]] static int q8_soa_sm120_mode();
+[[maybe_unused]] static bool q8_soa_sm120_launch_single(
+    const void* weights, const void* x_q8_1, float* y,
+    int n_in, int n_out, int ncols, void* stream);
+#endif
+
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() > 0 && !registry.empty()) {
+        if (q8_soa_sm120_launch_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            return true;
+        }
+    }
+#endif
 #if !defined(__HIPCC__)
     if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
         const auto found = registry.find(weights);
@@ -5017,6 +5031,7 @@ bool native_q8_0_packed_enabled() {
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
     if (q8_sm60_on()) return n_in >= 128 && n_in % 32 == 0 && n_out > 0;   // the Pascal kernel takes any of them
+    if (native_q8_0_soa_sm120_enabled() && native_q8_0_soa_sm120_eligible(n_in, n_out)) return true;
     if (q8_inplace_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
     return q8_packed_shape(n_in, n_out);
 }
@@ -5918,6 +5933,47 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 #include "q8_tc_exact_v2.cuh"
 
+bool native_q8_0_soa_sm120_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() == 0) return false;
+    int dev = -1;
+    return q8_soa_sm120_arch_ok(dev, nullptr);
+#else
+    return false;
+#endif
+}
+
+bool native_q8_0_soa_sm120_eligible(int n_in, int n_out) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    return q8_soa_sm120_shape_eligible(n_in, n_out);
+#else
+    (void) n_in;
+    (void) n_out;
+    return false;
+#endif
+}
+
+bool native_q8_0_soa_sm120_multi(const void* x_q8_1, int n_in, int ncols,
+                                 const void* w0, float* y0, int n0,
+                                 const void* w1, float* y1, int n1,
+                                 const void* w2, float* y2, int n2,
+                                 void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (!q8_soa_sm120_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        return false;
+    }
+    strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+    return true;
+#else
+    (void) x_q8_1; (void) n_in; (void) ncols;
+    (void) w0; (void) y0; (void) n0;
+    (void) w1; (void) y1; (void) n1;
+    (void) w2; (void) y2; (void) n2;
+    (void) stream;
+    return false;
+#endif
+}
+
 bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
                                    const void* w0, float* y0, int n0,
                                    const void* w1, float* y1, int n1,
@@ -5962,6 +6018,12 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (ggml_type == 8 && q8_soa_sm120_mode() > 0 &&
+        q8_soa_sm120_launch_impl(x_q8_1, n_in, ncols, w1, y1, n_out, w2, y2, n_out,
+                                 nullptr, nullptr, 0, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, 2 * n_out, ncols);
+        return true;
+    }
     if (ggml_type == 8 && q8_tc_op_m16n8k32_mode() > 0 &&
         q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w1, y1, n_out, w2, y2, n_out,
                                       nullptr, nullptr, 0, stream)) {
@@ -6070,6 +6132,10 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() > 0 &&
+        q8_soa_sm120_launch_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
     if (q8_tc_op_m16n8k32_mode() > 0 &&
         q8_tc_op_m16n8k32_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
@@ -6130,6 +6196,19 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() > 0 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) &&
+        ncols >= 1 && ncols <= STRATA_VERIFY_MAX_T && q8_soa_sm120_shape_eligible(n_in, n_out)) {
+        validate_shape(n_in, ncols, 32, STRATA_VERIFY_MAX_T);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x);
+        validate_pointer(scratch_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+        native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
     if (const int op_m = q8_tc_op_m16n8k32_mode();
         op_m > 0 && ncols >= (op_m == 1 ? 9 : 1) && ncols <= 64 && ncols <= STRATA_VERIFY_MAX_T &&
         n_in >= 256 && (n_in % 256) == 0) {
@@ -6226,6 +6305,11 @@ bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
                                     const void* w2, float* y2, int n2,
                                     void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() > 0 &&
+        q8_soa_sm120_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+        return true;
+    }
     if (q8_tc_op_m16n8k32_mode() > 0 &&
         q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
@@ -6253,6 +6337,11 @@ bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
                                      const void* w2, float* y2, int n2,
                                      void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (q8_soa_sm120_mode() > 0 &&
+        q8_soa_sm120_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+        return true;
+    }
     if (q8_tc_op_m16n8k32_mode() > 0 &&
         q8_tc_op_m16n8k32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
@@ -6324,6 +6413,11 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (ggml_type == 8 && q8_soa_sm120_mode() > 0 &&
+        q8_soa_sm120_launch_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
     if (ggml_type == 8 && q8_tc_op_m16n8k32_mode() > 0 &&
         q8_tc_op_m16n8k32_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
@@ -6403,7 +6497,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 #endif
     // W=128 (ncols in 65..128): run ceil(ncols / 64) passes of dense_i8_tc_mmvq(64) instead of falling through to MAX_NCOLS=16.
     if (ncols > 64 && n_out >= 256 && dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        dense_i8_tc_q8_only_allow(ggml_type, n_out, 64)) {
+        dense_i8_tc_q8_only_allow(ggml_type, n_out, 64) &&
+        !(ggml_type == 8 && native_q8_0_is_inplace(weights))) {
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += 64) {
             const int nj = (ncols - j < 64) ? (ncols - j) : 64;
