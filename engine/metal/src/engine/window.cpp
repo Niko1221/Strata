@@ -764,6 +764,8 @@ private:
     int64_t pg_tok_ = 0;
 public:
     bool prompt_gemm_on(int64_t n) const;
+    // STRATA_METAL_PROMPT_GEMM=0/1; the default is on, except on a discrete GPU (below)
+    bool prompt_gemm_enabled() const { return prompt_gemm_env_on(); }
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
@@ -845,6 +847,7 @@ public:
     void stream_report(FILE* f) const {
         if (!st_) return;
         st_->report(f);
+        seg_report(f);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -862,6 +865,15 @@ public:
     bool profile_save_replace_ = false;
     bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
+    void seg_report(FILE* f) const {   // where run_graph_seg's wall time went, over the whole run (STRATA_METAL_SEG_REPORT=1)
+        const auto& t = cx_->seg_timing();
+        if (!t.n_cb) return;
+        int nw = 0;
+        for (int i = 1; i <= MAXT; ++i) nw += win_n_[i];
+        std::fprintf(f, "seg timing: %d windows, %llu cbs, %llu cuts, %llu dispatches | per window: encode %.2f ms, commit %.2f ms, host waits for the GPU %.2f ms, at_cut %.2f ms, final wait %.2f ms, GPU spans %.2f ms\n",
+                     nw, (unsigned long long) t.n_cb, (unsigned long long) t.n_cut, (unsigned long long) t.n_dis, t.encode_ms / std::max(1, nw),
+                     t.commit_ms / std::max(1, nw), t.spin_ms / std::max(1, nw), t.cut_ms / std::max(1, nw), t.wait_ms / std::max(1, nw), t.gpu_ms / std::max(1, nw));
+    }
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
     void at_cut(int s) {
@@ -956,6 +968,7 @@ public:
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+        st_->twin_flush(*cx_);   // (a no-op unless the arena lives in the card memory)
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -1051,6 +1064,16 @@ private:
     void mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR, int n, const int32_t* tokens,
                           int slice, bool full);
     bool coop_k4();
+    // the prompt GEMM kernels use MetalPerformancePrimitives, which the RDNA4 translator cannot lower: off by default on a discrete GPU
+    bool prompt_gemm_env_on() const {
+        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
+        if (e && *e) return std::string(e) != "0";
+        return cx_->unified_memory();
+    }
+    bool vram_arena_default() const {
+        const char* e = std::getenv("STRATA_METAL_VRAM_ARENA");
+        return !(e && *e == '0') && !prompt_gemm_env_on();
+    }
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
     const float* img_row(int64_t pos) const { return g_embd_rows ? g_embd_rows[pos] : nullptr; }
@@ -1230,6 +1253,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         {   // the compiled shape's layers (Flash-Next 48; q4_lite 40: ExpertStream::open(f, err) assumes 48 and stops at "blk.40. has no routed experts")
             std::vector<std::string> pfx((size_t) G_NL);
             for (int l = 0; l < G_NL; ++l) pfx[(size_t) l] = "blk." + std::to_string(l) + ".";
+            // a discrete GPU: the experts are copied to the card, so the host keeps them in the page cache (with F_NOCACHE every miss is a
+            // synchronous SSD read: 13 ms a window on a RX 9070 XT build with 64 GB of RAM); STRATA_METAL_NOCACHE=1 restores it
+            if (!cx_->unified_memory()) st_->set_nocache(0);
             if (!st_->open(f_, pfx, err)) return false;
         }
     } else {
@@ -1536,6 +1562,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (hc_q8_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
+        {   // a discrete GPU: the dense weights (read by every token) in the card's memory, not over PCIe; STRATA_METAL_VRAM_DENSE=0 keeps host memory
+            const char* e = std::getenv("STRATA_METAL_VRAM_DENSE");
+            if (!cx_->unified_memory() && !(e && *e == '0')) cx_->to_vram(W_);
+        }
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
         if (st_pred_) predL_ = A(4 * (size_t) G_NL * MAXT * 512);
@@ -2536,7 +2566,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
         const bool tq_ = tg_.type >= 144;
-        int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
+        int gl = tq_ || !cx_->unified_memory() ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;   // a discrete GPU: 16 lanes keep the kernel off scratch (so on the ring), +6 % decode
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
         // 24-36 GB/s, mac-kern 513fc615)
         const bool m4 = !m5_layout();
@@ -3337,6 +3367,9 @@ bool Window::stream_arena(std::string& err) {
         am.ple_mapped = std::max((double) ss_->ple.table->rows() * 192.0, (double) ss_->ple.table->table_bytes());
     if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
+    // a discrete GPU: the arena lives in the card memory (STRATA_METAL_VRAM_ARENA=0 and STRATA_METAL_PROMPT_GEMM=1 keep it in host memory), so the
+    // planner host footprint cap does not apply: 6 GB by default (4 GB: 19 instead of 28 tok/s; STRATA_METAL_ARENA_GB sets it)
+    if (!std::getenv("STRATA_METAL_ARENA_GB") && !cx_->unified_memory() && vram_arena_default()) am.arena_gb = 6.0;
     const bool addback = !(std::getenv("STRATA_METAL_ARENA_ADDBACK") && std::atoi(std::getenv("STRATA_METAL_ARENA_ADDBACK")) == 0);   // 0: the fill counts its own chunk buffers as pressure (the old behaviour; for measuring)
     am.from_avail = std::getenv("STRATA_METAL_ARENA_FROM_AVAIL") && std::atoi(std::getenv("STRATA_METAL_ARENA_FROM_AVAIL")) != 0;   // the old plan for a Mac under 64 GB (arena_budget.h)
     if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
@@ -3372,12 +3405,12 @@ bool Window::stream_arena(std::string& err) {
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
                                                      "resident of 128)" : "");
     }
-    const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    const bool pg_on = prompt_gemm_env_on();
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
+        if (!pg_on && !cx_->unified_memory() && vram_arena_default()) st_->use_vram_arena();
         if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
             break;
@@ -3395,6 +3428,12 @@ bool Window::stream_arena(std::string& err) {
                              "planned %.1f GB, cap %.1f GB%s\n", pm1.footprint / gb, pm1.rss / gb,
                      footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cap / gb,
                      pm1.footprint > cap ? " - OVER THE CAP" : "");
+    }
+    if (st_->vram_arena()) {   // what the fill read goes to the card now; the first segment is queued behind the upload
+        st_->twin_flush(*cx_);
+        if (!std::getenv("STRATA_METAL_UPLOAD_THREAD") || *std::getenv("STRATA_METAL_UPLOAD_THREAD") != '0') st_->twin_start(*cx_);
+        std::fprintf(stderr, "strata metal stream: the arena (%.2f GB) lives in the card memory (the kernels read it there)\n",
+                     st_->arena_used_bytes() / 1e9);
     }
     g_stream_window = this;
     std::atexit(stream_atexit);
@@ -5274,10 +5313,7 @@ struct Window::PromptGemm {
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
 
 bool Window::prompt_gemm_on(int64_t n) const {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
-        return e ? std::string(e) != "0" : true;
-    }();
+    const bool on = prompt_gemm_enabled();
     static const int64_t mn = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         return e ? (int64_t) std::atoll(e) : (int64_t) 64;
@@ -6299,10 +6335,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
-        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;
-        if (!(e && std::string(e) == "0") && n >= mn) {
+        if (g_window->prompt_gemm_enabled() && n >= mn) {
             if (!g_window->prompt_gemm_init(err)) return false;
             const int C = g_window->prompt_chunk_rows();
             std::vector<int32_t> tk32((size_t) C);

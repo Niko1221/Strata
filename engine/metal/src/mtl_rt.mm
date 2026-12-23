@@ -75,6 +75,9 @@ struct Context::Impl {
     std::mutex arch_mu;
     uint64_t arch_hits = 0, arch_misses = 0;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
+    id<MTLBuffer> stage = nil;      // upload()'s staging buffer (Shared), two halves
+    id<MTLCommandBuffer> stage_cb[2] = {nil, nil};   // the last blit that reads each half
+    int stage_half = 0;
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
     // next command buffer waits before it starts (M5 Ultra: 0.9-1.1 s between commit and GPUStartTime; M5 Max, Q2_0, a 21-token
@@ -186,7 +189,7 @@ struct Context::Impl {
 static inline id<MTLBuffer> B(const Buffer& b) { return (__bridge id<MTLBuffer>)b.handle; }
 // the MTLBuffer and offset that bind byte `off` of b (a chunked buffer: the chunk the offset selects)
 static inline id<MTLBuffer> BO(const Buffer& b, size_t off, size_t& o) {
-    if (!b.chunks) { o = off + b.bias; return B(b); }   // (bias: a view onto part of a bigger allocation; 0 otherwise)
+    if (!b.chunks) { o = off + b.bias; return b.twin ? (__bridge id<MTLBuffer>)b.twin : B(b); }   // (bias: a view onto part of a bigger allocation; 0 otherwise)
     if (b.starts) {
         size_t k = b.starts->size() - 1;
         while (k > 0 && (*b.starts)[k] > off) --k;
@@ -1049,6 +1052,105 @@ Buffer Context::wrap(void* p, size_t bytes) {
     return r;
 }
 
+bool Context::unified_memory() const { return impl_->dev.hasUnifiedMemory; }
+
+Buffer Context::wrap_private(void* host, size_t bytes) {
+    Buffer r;
+    @autoreleasepool {
+        id<MTLBuffer> p = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!p) return r;
+        r.handle = (__bridge_retained void*)p;
+    }
+    r.ptr = host;
+    r.bytes = bytes;
+    return r;
+}
+
+bool Context::upload(const Buffer& dst, const std::vector<Upload>& items) {
+    if (!dst.handle || items.empty()) return dst.handle != nullptr;
+    const size_t kStage = (size_t) 512 << 20, kHalf = kStage / 2;
+    @autoreleasepool {
+        if (impl_->stage == nil) {
+            impl_->stage = [impl_->dev newBufferWithLength:kStage options:MTLResourceStorageModeShared];
+            if (impl_->stage == nil) return false;
+        }
+        id<MTLBuffer> d = B(dst);
+        size_t i = 0;
+        while (i < items.size()) {
+            const int h = impl_->stage_half;
+            impl_->stage_half ^= 1;
+            if (impl_->stage_cb[h] != nil) {   // this half is read by the blit made from it two batches ago, until that is done
+                [impl_->stage_cb[h] waitUntilCompleted];
+                impl_->stage_cb[h] = nil;
+            }
+            char* base = (char*) [impl_->stage contents] + (size_t) h * kHalf;
+            id<MTLCommandBuffer> cb = [impl_->q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            size_t pos = 0;
+            const size_t i0 = i;
+            std::vector<size_t> at;   // each item's offset in this half of the staging buffer
+            for (; i < items.size() && pos + items[i].len <= kHalf; ++i) {
+                at.push_back(pos);
+                [bl copyFromBuffer:impl_->stage sourceOffset:(size_t) h * kHalf + pos toBuffer:d destinationOffset:items[i].off size:items[i].len];
+                pos += (items[i].len + 255) / 256 * 256;
+            }
+            // the host slots to the staging buffer, in parallel (one thread moves ~10 GB/s; a window uploads 100-400 MB)
+            const char* ep = std::getenv("STRATA_METAL_UPLOAD_PAR");
+            const size_t par = std::max<size_t>(1, ep ? (size_t) std::atoi(ep) : 4);
+            if (par > 1 && at.size() > 1) {
+                dispatch_apply(par, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+                    for (size_t k = w; k < at.size(); k += par) std::memcpy(base + at[k], items[i0 + k].src, items[i0 + k].len);
+                });
+            } else {
+                for (size_t k = 0; k < at.size(); ++k) std::memcpy(base + at[k], items[i0 + k].src, items[i0 + k].len);
+            }
+            [bl endEncoding];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    std::fprintf(stderr, "mtl: upload failed: %s\n", [[c.error localizedDescription] UTF8String]);
+                    std::_Exit(5);
+                }
+            }];
+            [cb commit];
+            impl_->touch();
+            impl_->stage_cb[h] = cb;
+        }
+    }
+    return true;
+}
+
+bool Context::to_vram(Buffer& b) {
+    if (impl_->dev.hasUnifiedMemory) return false;   // one memory: nothing to copy
+    if (b.chunks || b.twin || !b.handle || b.bias) {
+        std::fprintf(stderr, "mtl: to_vram: not applicable (chunks %d twin %d handle %d bias %zu)\n", b.chunks != nullptr, b.twin != nullptr, b.handle != nullptr, b.bias);
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> src = B(b);
+        const size_t n = src.length;
+        id<MTLBuffer> dst = [impl_->dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+        if (!dst) { std::fprintf(stderr, "mtl: to_vram: no Private buffer of %.2f GB\n", n / 1e9); return false; }
+        const double t0 = now_s();
+        const size_t step = (size_t) 256 << 20;
+        for (size_t off = 0; off < n; off += step) {
+            id<MTLCommandBuffer> cb = [impl_->q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:off size:std::min(step, n - off)];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: to_vram: the copy failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                return false;
+            }
+        }
+        impl_->touch();
+        b.twin = (__bridge_retained void*)dst;
+        std::fprintf(stderr, "mtl: %.2f GB of a buffer copied to the card's memory in %.0f ms\n", n / 1e9, (now_s() - t0) * 1e3);
+    }
+    return true;
+}
+
 void Context::free(Buffer& b) {
 #if defined(STRATA_DS4_RUNTIME)
     std::lock_guard<std::recursive_mutex> lk_(impl_->mu);
@@ -1061,6 +1163,7 @@ void Context::free(Buffer& b) {
         b = Buffer{};
         return;
     }
+    if (b.twin) { id<MTLBuffer> t = (__bridge_transfer id<MTLBuffer>)b.twin; t = nil; b.twin = nullptr; }
     if (b.handle) {
         if (hold) impl_->graveyard.push_back(b.handle);
         else { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle; x = nil; }
@@ -1761,6 +1864,92 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
     const int fill = fill_ == nullptr ? 0 : fill_->armed.load(std::memory_order_acquire);
     if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
     @autoreleasepool {
+        // ONE COMMAND BUFFER PER SEGMENT (no shared event).  A driver that cannot order encodeSignalEvent /
+        // encodeWaitForEvent inside a command buffer (the RDNA4 one runs every wait first and every signal last: each
+        // wait then times out after a second and the GPU runs on with the experts not in place) gets the handshake from
+        // the queue instead: segment s is its own command buffer, committed; the work between the old signal and the old
+        // wait (waits[s] > cuts[s]) is a second one, committed straight behind it, so it runs while the host takes its
+        // turn; the host waits for segment s alone, runs at_cut, and only then is the next segment committed.  A queue
+        // runs its command buffers in order, so the next one starts after the overlap work, as the old wait implied.
+        // STRATA_METAL_SEG_CB=1/0 forces it on/off; the default is on for a discrete GPU (hasUnifiedMemory == NO).
+        static const bool seg_cb = [&] {
+            const char* e = std::getenv("STRATA_METAL_SEG_CB");
+            if (e != nullptr && *e != 0) return std::string(e) != "0";
+            return !impl_->dev.hasUnifiedMemory;
+        }();
+        if (seg_cb) {
+            size_t i = 0;
+            std::vector<id<MTLCommandBuffer>> all;
+            id<MTLCommandBuffer> last = nil;
+            auto make_cb = [&](size_t end) {
+                id<MTLCommandBuffer> c = [impl_->q commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                const size_t first = i;
+                for (; i < end; ++i) {
+                    if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    encode(enc, ds[i]);
+                }
+                [enc endEncoding];
+                ++seg_tm_.n_enc;
+                return c;
+            };
+            auto commit_cb = [&](id<MTLCommandBuffer> c) {
+                const double t0 = now_s();
+                [c commit];
+                impl_->touch();
+                seg_tm_.commit_ms += (now_s() - t0) * 1e3;
+                ++seg_tm_.n_cb;
+                all.push_back(c);
+            };
+            const double t_enc0 = now_s();
+            for (size_t s = 0; s < cuts.size(); ++s) {
+                if (i < (size_t) cuts[s]) {
+                    last = make_cb((size_t) cuts[s]);
+                    commit_cb(last);
+                }
+                if (!waits.empty() && waits[s] > cuts[s]) commit_cb(make_cb((size_t) waits[s]));
+                const double t_spin0 = now_s();
+                if (last != nil) {
+                    while (last.status < MTLCommandBufferStatusCompleted && now_s() - t_spin0 < spin_budget_s()) {}
+                    if (last.status < MTLCommandBufferStatusCompleted) [last waitUntilCompleted];
+                    if (last.status != MTLCommandBufferStatusCompleted) {
+                        std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[last.error localizedDescription] UTF8String]);
+                        std::exit(5);
+                    }
+                }
+                seg_tm_.spin_ms += (now_s() - t_spin0) * 1e3;
+                const double t_cut0 = now_s();
+                if (fill == 1) fill_->want.fetch_add(1, std::memory_order_release);
+                at_cut(user, (int) s);
+                if (fill == 1) fill_->want.fetch_sub(1, std::memory_order_release);
+                if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
+                const double cut = (now_s() - t_cut0) * 1e3;
+                seg_tm_.cut_ms += cut;
+                ++seg_tm_.n_cut;
+                const size_t k = cut_period_ > 0 ? (seg_tm_.n_cut - 1) % (size_t) cut_period_ : s;
+                if (k < (size_t) kMaxCuts) {
+                    seg_tm_.spin_at[k] += (now_s() - t_spin0) * 1e3 - cut;
+                    seg_tm_.cut_at[k] += cut;
+                    ++seg_tm_.n_at[k];
+                }
+            }
+            if (i < ds.size()) commit_cb(make_cb(ds.size()));
+            seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
+            const double t_wait0 = now_s();
+            if (!all.empty()) [all.back() waitUntilCompleted];
+            seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;
+            double gpu = 0;
+            for (id<MTLCommandBuffer> c : all) {
+                if (c.status != MTLCommandBufferStatusCompleted) {
+                    std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[c.error localizedDescription] UTF8String]);
+                    std::exit(5);
+                }
+                gpu += c.GPUEndTime - c.GPUStartTime;
+            }
+            seg_tm_.n_dis += ds.size();
+            seg_tm_.gpu_ms += gpu * 1e3;
+            return gpu;
+        }
         if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
         id<MTLSharedEvent> ev = impl_->ev;
         const uint64_t base = impl_->ev_v;

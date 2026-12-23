@@ -70,6 +70,19 @@ public:
                     const std::function<uint64_t()>& recheck = {},
                     const std::function<bool(uint64_t)>& grow = {});
     uint64_t shrink_to() const { return shrink_to_; }
+    // THE ARENA IN THE CARD MEMORY (a discrete GPU).  Each chunk is a Private buffer the kernels bind; the host slots stay plain memory
+    // the I/O threads fill.  Call before make_arena.  twin_flush, called in the host turn after the layer experts are in, uploads the slots
+    // that completed since the last turn (the first call after the fill uploads them all).  Not with prompt buffers in the arena (a
+    // kernel writes those).
+    bool vram_arena() const { return vram_; }
+    void use_vram_arena() { vram_ = true; twin_ = true; }
+    void twin_flush(mtl::Context& cx);
+    // 0: the expert file stays in the page cache (a discrete GPU copies the experts to the card, so the host has memory to spare);
+    // 1 (default): F_NOCACHE, the arena is the cache.  STRATA_METAL_NOCACHE overrides.  Call before open().
+    void set_nocache(int v) { nocache_ = v; }
+    // An uploader thread (vram arena): every slot a read completes is copied to the card at once, beside the GPU work and the other reads;
+    // twin_flush then only waits for it.  Started after the first twin_flush.
+    void twin_start(mtl::Context& cx);
     uint64_t arena_used_bytes() const { return arena_live_; }   // the arena's bytes in use (its retired slots left out)
     uint64_t arena_unfilled() const { return arena_bytes_ > fill_progress_ ? arena_bytes_ - fill_progress_ : 0; }
     bool ready() const { return !chunks_.empty(); }
@@ -220,6 +233,16 @@ private:
     std::vector<uint8_t> retired_;   // slots left unused when the stepped fill stopped at macOS's floor (never in an LRU)
     std::vector<int32_t> where_;      // (l * 512 + e) -> slot, -1
     std::vector<mtl::Buffer> chunks_;
+    bool twin_ = false;
+    bool vram_ = false;
+    int nocache_ = 1;
+    std::thread up_;
+    std::condition_variable up_cv_, up_done_cv_;
+    bool up_busy_ = false, up_run_ = false;
+    mtl::Context* up_cx_ = nullptr;
+    void upload_slots(mtl::Context& cx, std::vector<int>& d);
+    void up_main();
+    std::vector<int> dirty_;   // slots whose read completed since the last twin_flush (guarded by mu_)
     std::vector<int> region_slots_;
     uint8_t* region_ = nullptr;
     // How many bytes at region_ hold_region(true) must memset - NOT how much was borrowed from the arena (region()
