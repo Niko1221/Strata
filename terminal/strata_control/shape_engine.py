@@ -716,7 +716,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                           emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if event.get("event") == "progress" else
                           (emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None))
     try:
-        deadline = time.monotonic() + (0.0 if automatic else LOCK_WAIT_S)
+        deadline = time.monotonic() + (0.0 if automatic or acquisition.is_forbidden() else LOCK_WAIT_S)
         while True:
             try:
                 with updater.update_lock(components):

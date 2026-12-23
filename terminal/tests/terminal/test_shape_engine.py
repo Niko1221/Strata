@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -569,6 +570,21 @@ class Update(Base):
             lines = []
             self.assertTrue(self.ensure(lines).is_file())
         self.assertEqual(lines, [])
+
+    def test_the_setup_child_of_an_update_does_not_wait_for_the_lock_it_runs_under(self):
+        """The update holds update_lock for its whole run: the setup.py child it spawns (STRATA_NO_ACQUIRE=1) must not wait for it."""
+        self.installed("0.1.59")
+        from strata_control import acquisition
+        with updater.update_lock(self.comp), mock.patch.object(shape_engine, "LOCK_WAIT_S", 30.0), \
+                mock.patch.dict(os.environ, {acquisition.ENV: "1"}):
+            lines = []
+            t0 = time.monotonic()
+            exe = self.ensure(lines)
+            waited = time.monotonic() - t0
+        self.assertTrue(exe.is_file(), "the installed engine still runs the model")
+        self.assertLess(waited, 5.0, "the child waited for the lock its own update runs under")
+        self.assertTrue(all("Still using 0.1.59" in line for line in lines), lines)
+        self.assertEqual(self.folders(), ["0.1.59"])
 
     def test_an_unreachable_feed_leaves_an_installed_engine_alone_and_says_nothing(self):
         from tests.terminal import net_dead
