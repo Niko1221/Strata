@@ -4563,11 +4563,8 @@ bool iq_nvfp4_fast_unpack_on() {
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_IQ_NVFP4_FAST_UNPACK");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_IQ_NVFP4_FAST_UNPACK");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
 #endif
 }
 
@@ -10440,7 +10437,7 @@ bool native_expert_sh9_enabled() {
     if (!sh9_dev_cc_ok()) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const int env_tri = native_expert_sh9_env_tri();
     if (env_tri >= 0) return env_tri != 0;
-    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || kqp_sh9_active();
+    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || kqp_sh9_active() || moe_sh9_nvfp4_enabled();
 #else
     return false;
 #endif
@@ -10451,17 +10448,21 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
     if (!sh9_dev_cc_ok()) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const bool kqp_en = kqp_sh9_active();
     const bool iq_en = iq3_sh9_env();
+    const bool nvfp4_en = moe_sh9_nvfp4_enabled();
+    const bool nvfp4_pair = nvfp4_en && gu_type == 40 && d_type == 40;
     const bool gu_base = kqp_en ? moe_sh9_kqp_type_ok(gu_type) : moe_sh9_type_ok(gu_type);
     const bool dn_base = kqp_en ? moe_sh9_kqp_type_ok(d_type) : moe_sh9_type_ok(d_type);
     const bool gu_iq = (iq_en || kqp_en) && moe_sh9_iq_type_ok(gu_type);
     const bool dn_iq = (iq_en || kqp_en) && moe_sh9_iq_type_ok(d_type);
-    const bool types_ok = kqp_en
+    const bool base_ok = native_expert_sh9_base_enabled(native_expert_sh9_env_tri());
+    const bool base_types_ok = kqp_en
         ? ((gu_base || gu_iq) && (dn_base || dn_iq))
         : (iq_en
-            ? ((gu_base || gu_iq) && (dn_base || dn_iq) && (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || gu_iq || dn_iq))
-            : (gu_base && dn_base));
+            ? ((gu_base || gu_iq) && (dn_base || dn_iq) && (base_ok || gu_iq || dn_iq))
+            : (gu_base && dn_base && (!nvfp4_en || base_ok)));
+    const bool types_ok = nvfp4_pair || base_types_ok;
     return n_embd == 2048 && n_ff == 512 && types_ok &&
-           !g_grouped_v1 && exp_mode() == 8 && iq3_sh9_nt512_ok(iq_en || kqp_en) && g_exp_phase == 0;
+           !g_grouped_v1 && exp_mode() == 8 && iq3_sh9_nt512_ok(iq_en || kqp_en || nvfp4_pair) && g_exp_phase == 0;
 #else
     (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
     return false;
@@ -10475,7 +10476,8 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                int sh_ntok, void* stream) {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
     const int max_sh_ntok = kqp_sh9_active() ? 16 : 8;
-    if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
+    const bool tail_ok = (L.tail_off == 0) || (L.gu_type == 40 && L.d_type == 40);
+    if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || !tail_ok ||
         nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
         !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
         return false;
@@ -10488,6 +10490,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     const uint8_t* sh_u = (const uint8_t*) sh_up;
     const uint8_t* sh_d = (const uint8_t*) sh_down;
     block_q8_1* sh_hq_p = (block_q8_1*) sh_hq;
+    const bool nvfp4_fast = (L.gu_type == 40 || L.d_type == 40) && iq_nvfp4_fast_unpack_on();
 
     const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) (cap_groups + 1));
     const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -10500,6 +10503,12 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #ifdef STRATA_Q6K_EXPERTS
         case 14: launch_pdl(native_gu_fused_sh9_kernel<14>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
 #endif
+        case 40:
+            if (nvfp4_fast)
+                launch_pdl(native_gu_fused_sh9_kernel<40, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok);
+            else
+                launch_pdl(native_gu_fused_sh9_kernel<40, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok);
+            break;
         case 42: launch_pdl(native_gu_fused_sh9_kernel<42>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 18: launch_pdl(native_gu_fused_iq_sh9_kernel<18, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 21: launch_pdl(native_gu_fused_iq_sh9_kernel<21, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
@@ -10518,6 +10527,12 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #ifdef STRATA_Q6K_EXPERTS
         case 14: launch_pdl(native_down_lds_sh9_kernel<14>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
 #endif
+        case 40:
+            if (nvfp4_fast)
+                launch_pdl(native_down_lds_sh9_kernel<40, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok);
+            else
+                launch_pdl(native_down_lds_sh9_kernel<40, false>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok);
+            break;
         case 42: launch_pdl(native_down_lds_sh9_kernel<42>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 18: launch_pdl(native_down_lds_iq_sh9_kernel<18, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 21: launch_pdl(native_down_lds_iq_sh9_kernel<21, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
