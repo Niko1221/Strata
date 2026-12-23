@@ -65,7 +65,7 @@ class ContextOverflow(unittest.TestCase):
                             status, content_type, body = self.post(path, key, prompt, budget, stream)
                         generate.assert_not_called()
                         self.assertEqual(status, 400, body)
-                        self.assertIn("application/json", content_type)
+                        self.assertEqual(content_type, "application/json; charset=utf-8")
                         error = body["error"]
                         self.assertEqual(error["type"], "invalid_request_error")
                         message = error["message"]

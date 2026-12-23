@@ -9413,7 +9413,7 @@ def make_handler(svc: Service):
                         if key in obj:
                             self.record[key] = obj[key]
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             for k, v in (headers or {}).items():
                 self.send_header(k, str(v))
             if retry_after is not None:
@@ -10281,7 +10281,7 @@ def make_handler(svc: Service):
         def _sse(self):
             self._note(http_status=200)
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()

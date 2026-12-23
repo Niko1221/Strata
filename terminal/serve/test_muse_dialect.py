@@ -887,5 +887,49 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
                 got = "".join(e.text for e in ev if e.kind == "content")
                 self.assertEqual(got, text, f"size={size} sample={text!r}")
 
+    def test_number_parameters_preserve_integers_and_reject_non_finite_floats(self):
+        """#11144: declared `number` preserves exact integers (no float precision loss) and keeps NaN/Infinity/1e999 as text."""
+        cases = (
+            ("1234567890123456789", 1234567890123456789),
+            ("5", 5),
+            ("-42", -42),
+            ("3.5", 3.5),
+            ("nan", "nan"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("inf", "inf"),
+            ("1e999", "1e999"),
+            ("", ""),
+            ("null", "null"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                got = D._coerced(raw, "number")
+                self.assertEqual(got, expected)
+                self.assertIs(type(got), type(expected))
+                json.dumps({"id": got}, allow_nan=False)
+
+        # End-to-end streamed & non-streamed tool_call event through MuseOutputParser (including frontend re-coercion)
+        schema = {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "number"}}}}
+        for raw, expected in (("1234567890123456789", 1234567890123456789), ("5", 5), ("NaN", "NaN"),
+                              ("Infinity", "Infinity"), ("1e999", "1e999"), ("nan", "nan")):
+            text = (
+                ' to=lookup' + MSG + '<atem:function_calls>\n<atem:invoke name="lookup">\n'
+                f'<atem:parameter name="id">{raw}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+            )
+            for stream_tools in (False, True):
+                for step in (1, 7, len(text)):
+                    with self.subTest(raw=raw, stream=stream_tools, step=step):
+                        p = MuseOutputParser(declared_only=True, tools=[schema], stream_tools=stream_tools)
+                        ev = []
+                        for i in range(0, len(text), step):
+                            ev += p.feed(text[i:i + step])
+                        ev += p.finish("stop")
+                        calls = [e.call.arguments for e in ev if e.kind == "tool_call"]
+                        self.assertEqual(calls, [{"id": expected}])
+                        self.assertIs(type(calls[0]["id"]), type(expected))
+                        json.dumps(calls[0], allow_nan=False)
+
 if __name__ == "__main__":
     unittest.main()

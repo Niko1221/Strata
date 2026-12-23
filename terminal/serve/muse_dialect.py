@@ -18,6 +18,7 @@ A literal ` to=...<|message|>` that is not at a channel boundary is text: the di
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 
@@ -248,9 +249,19 @@ def _coerced(value: str, want: str | None):
             return json.loads(text)
         except ValueError:
             return value
-    if want in ("number", "integer"):
+    if want == "integer":
         try:
-            return int(text) if want == "integer" else float(text)
+            return int(text)
+        except ValueError:
+            return value
+    if want == "number":
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            n = float(text)
+            return n if math.isfinite(n) else value
         except ValueError:
             return value
     return _typed(value)
