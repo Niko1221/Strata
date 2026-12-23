@@ -114,9 +114,14 @@ if(APPLE)
   set(_glimmer_metallib        "${_glimmer_metal_gen_dir}/glimmer_kernels.metallib")
   set(_glimmer_metallib_hdr    "${_glimmer_metal_gen_dir}/glimmer_metallib_embedded.h")
 
+  set(_glimmer_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(NOT _glimmer_macos_min)
+    set(_glimmer_macos_min "15.0")
+  endif()
+
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_macos_min} -O3
             -I "${_glimmer_engine_root}/include"
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
             -o "${_glimmer_metal_quant_air}"
@@ -129,7 +134,7 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_macos_min} -O3
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
             -o "${_glimmer_metal_ops_air}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
