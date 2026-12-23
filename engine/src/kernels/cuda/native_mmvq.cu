@@ -6060,8 +6060,30 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
             rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
 #endif
-    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (ncols > 16 && ncols <= 32 &&
+        native_t32_dense_exact_q8_multi(x_q8_1, n_in, ncols, weights, y, n_out,
+                                        nullptr, nullptr, 0, nullptr, nullptr, 0, stream)) {
+        return;
+    }
+#endif
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    if (ncols > MAX_NCOLS) {
+        validate_shape(n_in, ncols, 32, ncols);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        const std::size_t col_blocks = std::size_t(n_in / Q8K);
+        for (int j = 0; j < ncols; j += MAX_NCOLS) {
+            const int nj = (ncols - j < MAX_NCOLS) ? (ncols - j) : MAX_NCOLS;
+            native_q8_0_mmvq(weights, static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * col_blocks,
+                             y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, stream);
+        }
+        return;
+    }
+    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (ncols == 1 && n_in == 512 && n_out > 0 && (strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec())) {
         const auto* w = static_cast<const Q80Block*>(weights);
@@ -6092,6 +6114,35 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
         return;
     }
 #endif
+    static const bool t32_q8_on = t32_dense_exact::q8_enabled(
+        t32_dense_exact::parse_mode(std::getenv("STRATA_T32_DENSE_EXACT")));
+    if (t32_q8_on && STRATA_VERIFY_MAX_T > 16 && ncols > 16 && ncols <= 32 && ncols <= STRATA_VERIFY_MAX_T) {
+        validate_shape(n_in, ncols, 32, STRATA_VERIFY_MAX_T);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x);
+        validate_pointer(scratch_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+        native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
+    if (ncols > MAX_NCOLS) {
+        validate_shape(n_in, ncols, 32, ncols);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x);
+        validate_pointer(scratch_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        for (int j = 0; j < ncols; j += MAX_NCOLS) {
+            const int nj = (ncols - j < MAX_NCOLS) ? (ncols - j) : MAX_NCOLS;
+            native_q8_0_f32(weights, x + std::size_t(j) * std::size_t(n_in), scratch_q8_1,
+                            y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, stream);
+        }
+        return;
+    }
     if ((!q8_packed_registry().empty() && q8_packed_registry().count(weights)) ||
         (q8_tc_exact_mode() > 0 && ncols > 8 && ncols <= q8_tc_exact::kTileCols)) {
         validate_shape(n_in, ncols, 32);

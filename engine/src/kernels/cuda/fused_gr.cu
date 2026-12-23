@@ -6515,6 +6515,19 @@ static bool hc_bf16tc_pdl_on() {
 #endif
 }
 
+// Opt-in single-pass NG=4 BF16TC wide HC read for T = 25..32 (STRATA_HC_BF16TC_NG4=1, requires STRATA_HC_BF16TC=1).
+static bool hc_bf16tc_ng4_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_HC_BF16TC_NG4");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env_on && hc_bf16tc_native_on();
+#endif
+}
+
 template <int T>
 __global__ void __launch_bounds__(THREADS) gr_down_bf16_tc_pdl_kernel(GrMulti m_, float* part_, float* ssg_) {
 #if STRATA_GR_Q8_TC_SM80
@@ -6851,8 +6864,8 @@ static void launch_bf16tc_native(const GrMulti& m, float* xn_scratch, cudaStream
 }
 
 #if !defined(__HIPCC__) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
-// Single-pass wide BF16 TC hyper-connection read for T = 9..24 (reads w_down and w_up once instead of 2-3x slicing).
-// Compact per-token struct keeps kernel params well under the 4 KiB CUDA launch limit (24 * 72 + 56 = 1784 B).
+// Single-pass wide BF16 TC hyper-connection read for T = 9..24 (NG=2,3) and opt-in T = 25..32 (NG=4).
+// Compact per-token struct keeps kernel params well under the 4 KiB CUDA launch limit (32 * 80 + 56 = 2616 B).
 struct GrTokWide {
     const float* R;
     float* R_out;
@@ -6866,7 +6879,7 @@ struct GrTokWide {
     int apply;
 };
 struct GrMultiWide {
-    GrTokWide a[24];
+    GrTokWide a[32];
     const float* w_norm;
     const uint16_t* w_down;
     const uint16_t* w_up;
@@ -6875,9 +6888,25 @@ struct GrMultiWide {
     float eps;
     int T;
 };
+static_assert(sizeof(GrMultiWide) <= 4096u, "GrMultiWide exceeds 4 KiB CUDA launch parameter limit");
+
+template <int NG>
+struct alignas(16) GrDownWideSmem {
+    alignas(16) uint16_t xs_bf[NG * 8][BF_KC];
+    alignas(16) uint32_t s_w[WARPS][16][BF_SW_STRIDE];
+    union {
+        float red_b[NG * 8][BF_NB];
+        float p_acc[WARPS][8][16];
+    } scratch;
+};
+struct GrDownDummySmem {
+    uint4 pad;
+};
 
 __device__ __forceinline__ void gr_q8_tail_wide(const GrMultiWide& m, int d0) {
     __shared__ bool last;
+    __threadfence();
+    __syncthreads();
     if (threadIdx.x == 0) {
         unsigned* c = m.q8_cnt + d0 / 32;
         last = atomicAdd(c, 1u) == 1u;
@@ -6908,12 +6937,15 @@ __global__ void __launch_bounds__(THREADS) gr_down_bf16_tc_wide_kernel(GrMultiWi
                                                                        float* __restrict__ ssg) {
 #if STRATA_GR_Q8_TC_SM80
     constexpr int MT = NG * 8;
-    __shared__ alignas(16) uint16_t xs_bf[MT][BF_KC];
-    __shared__ alignas(16) uint32_t s_w[WARPS][16][BF_SW_STRIDE];
-    __shared__ union {
-        float red_b[MT][BF_NB];
-        float p_acc[WARPS][8][16];
-    } scratch;
+    constexpr bool kUseDynSmem = sizeof(GrDownWideSmem<NG>) > 48u * 1024u;
+    __shared__ typename std::conditional<kUseDynSmem, GrDownDummySmem, GrDownWideSmem<NG>>::type static_sm;
+    extern __shared__ __align__(16) uint8_t dyn_sm_raw[];
+    GrDownWideSmem<NG>* const sm = kUseDynSmem
+        ? reinterpret_cast<GrDownWideSmem<NG>*>(dyn_sm_raw)
+        : reinterpret_cast<GrDownWideSmem<NG>*>(&static_sm);
+    auto& xs_bf = sm->xs_bf;
+    auto& s_w = sm->s_w;
+    auto& scratch = sm->scratch;
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / BF_CPS;
@@ -7229,12 +7261,15 @@ template <int NG>
 __global__ void __launch_bounds__(THREADS) gr_down_bf16_tc_wide_pdl_kernel(GrMultiWide m_, float* part_, float* ssg_) {
 #if STRATA_GR_Q8_TC_SM80
     constexpr int MT = NG * 8;
-    __shared__ alignas(16) uint16_t xs_bf[MT][BF_KC];
-    __shared__ alignas(16) uint32_t s_w[WARPS][16][BF_SW_STRIDE];
-    __shared__ union {
-        float red_b[MT][BF_NB];
-        float p_acc[WARPS][8][16];
-    } scratch;
+    constexpr bool kUseDynSmem = sizeof(GrDownWideSmem<NG>) > 48u * 1024u;
+    __shared__ typename std::conditional<kUseDynSmem, GrDownDummySmem, GrDownWideSmem<NG>>::type static_sm;
+    extern __shared__ __align__(16) uint8_t dyn_sm_raw[];
+    GrDownWideSmem<NG>* const sm = kUseDynSmem
+        ? reinterpret_cast<GrDownWideSmem<NG>*>(dyn_sm_raw)
+        : reinterpret_cast<GrDownWideSmem<NG>*>(&static_sm);
+    auto& xs_bf = sm->xs_bf;
+    auto& s_w = sm->s_w;
+    auto& scratch = sm->scratch;
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / BF_CPS;
@@ -7566,9 +7601,83 @@ __global__ void __launch_bounds__(THREADS) gr_up_bf16_tc_wide_pdl_kernel(GrMulti
 #endif
 }
 
+template <int NG>
+static bool ensure_bf16tc_wide_down_smem(int dev, bool pdl) {
+    constexpr size_t sm_bytes = sizeof(GrDownWideSmem<NG>);
+    if constexpr (sm_bytes <= 48u * 1024u) {
+        (void) dev; (void) pdl;
+        return true;
+    } else {
+        static std::mutex mu;
+        static int ok_dev[64][2] = {};   // 0=unknown, 1=ok, -1=fail
+        if (dev < 0 || dev >= 64) return false;
+        const int idx = pdl ? 1 : 0;
+        std::lock_guard<std::mutex> lk(mu);
+        if (ok_dev[dev][idx] != 0) return ok_dev[dev][idx] > 0;
+        int optin = 0;
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+            optin < (int) sm_bytes + 1024) {
+            (void) cudaGetLastError();
+            ok_dev[dev][idx] = -1;
+            return false;
+        }
+        cudaError_t err = cudaSuccess;
+        if (pdl) {
+            err = cudaFuncSetAttribute(gr_down_bf16_tc_wide_pdl_kernel<NG>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_bytes);
+            if (err == cudaSuccess) {
+                (void) cudaFuncSetAttribute(gr_down_bf16_tc_wide_pdl_kernel<NG>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            }
+        } else {
+            err = cudaFuncSetAttribute(gr_down_bf16_tc_wide_kernel<NG>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_bytes);
+            if (err == cudaSuccess) {
+                (void) cudaFuncSetAttribute(gr_down_bf16_tc_wide_kernel<NG>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            }
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok_dev[dev][idx] = -1;
+            return false;
+        }
+        ok_dev[dev][idx] = 1;
+        return true;
+    }
+}
+
+template <int NG>
+static bool launch_bf16tc_wide_ng(const GrMultiWide& mw, float* part, float* ssg, cudaStream_t st,
+                                  unsigned long long* stamp_buf, int stamp_i0, bool pdl) {
+    constexpr size_t dyn_sm = (sizeof(GrDownWideSmem<NG>) > 48u * 1024u) ? sizeof(GrDownWideSmem<NG>) : 0u;
+    if constexpr (dyn_sm > 0u) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || !ensure_bf16tc_wide_down_smem<NG>(dev, pdl)) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (pdl) {
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        launch_pdl(gr_down_bf16_tc_wide_pdl_kernel<NG>, dim3(BF_RG64 + 1, BF_NKC), dim3(THREADS), dyn_sm, st, mw, part, ssg);
+        launch_pdl(gr_part_reduce_bf16_wide_pdl_kernel, dim3(mw.T), dim3(THREADS), 0, st, mw, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        launch_pdl(gr_up_bf16_tc_wide_pdl_kernel<NG>, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, mw);
+    } else {
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        gr_down_bf16_tc_wide_kernel<NG><<<dim3(BF_RG64 + 1, BF_NKC), THREADS, dyn_sm, st>>>(mw, part, ssg);
+        gr_part_reduce_bf16_wide_kernel<<<mw.T, THREADS, 0, st>>>(mw, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        gr_up_bf16_tc_wide_kernel<NG><<<UPM_BLOCKS, THREADS, 0, st>>>(mw);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static bool launch_bf16tc_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t st,
                                unsigned long long* stamp_buf, int stamp_i0) {
-    if (n_tok <= 8 || n_tok > 24 || a == nullptr || xn_scratch == nullptr) return false;
+    const int max_t = (STRATA_VERIFY_MAX_T >= 32 && hc_bf16tc_ng4_on()) ? 32 : 24;
+    if (n_tok <= 8 || n_tok > max_t || a == nullptr || xn_scratch == nullptr) return false;
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr || a[0].w_down == nullptr || a[0].w_up == nullptr) return false;
     if (a[0].q8_mixed != nullptr && a[0].q8_cnt == nullptr) return false;
     for (int k = 1; k < n_tok; ++k) {
@@ -7593,36 +7702,72 @@ static bool launch_bf16tc_wide(const FusedGrArgs* a, int n_tok, float* xn_scratc
     float* part = xn_scratch;
     float* ssg = xn_scratch + (size_t) n_tok * BF_NKC * PR;
     strata::dispatch::kernel(strata::dispatch::kHc, 40, 0, N, LR, n_tok);
-    if (hc_bf16tc_pdl_on()) {
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-        if (n_tok <= 16) {
-            launch_pdl(gr_down_bf16_tc_wide_pdl_kernel<2>, dim3(BF_RG64 + 1, BF_NKC), dim3(THREADS), 0, st, mw, part, ssg);
-            launch_pdl(gr_part_reduce_bf16_wide_pdl_kernel, dim3(n_tok), dim3(THREADS), 0, st, mw, part, ssg);
-            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-            launch_pdl(gr_up_bf16_tc_wide_pdl_kernel<2>, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, mw);
-        } else {
-            launch_pdl(gr_down_bf16_tc_wide_pdl_kernel<3>, dim3(BF_RG64 + 1, BF_NKC), dim3(THREADS), 0, st, mw, part, ssg);
-            launch_pdl(gr_part_reduce_bf16_wide_pdl_kernel, dim3(n_tok), dim3(THREADS), 0, st, mw, part, ssg);
-            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-            launch_pdl(gr_up_bf16_tc_wide_pdl_kernel<3>, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, mw);
-        }
-        return cudaGetLastError() == cudaSuccess;
-    }
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    if (n_tok <= 16) {
-        gr_down_bf16_tc_wide_kernel<2><<<dim3(BF_RG64 + 1, BF_NKC), THREADS, 0, st>>>(mw, part, ssg);
-        gr_part_reduce_bf16_wide_kernel<<<n_tok, THREADS, 0, st>>>(mw, part, ssg);
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        gr_up_bf16_tc_wide_kernel<2><<<UPM_BLOCKS, THREADS, 0, st>>>(mw);
-    } else {
-        gr_down_bf16_tc_wide_kernel<3><<<dim3(BF_RG64 + 1, BF_NKC), THREADS, 0, st>>>(mw, part, ssg);
-        gr_part_reduce_bf16_wide_kernel<<<n_tok, THREADS, 0, st>>>(mw, part, ssg);
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        gr_up_bf16_tc_wide_kernel<3><<<UPM_BLOCKS, THREADS, 0, st>>>(mw);
-    }
-    return cudaGetLastError() == cudaSuccess;
+    const bool pdl = hc_bf16tc_pdl_on();
+    if (n_tok <= 16) return launch_bf16tc_wide_ng<2>(mw, part, ssg, st, stamp_buf, stamp_i0, pdl);
+    if (n_tok <= 24) return launch_bf16tc_wide_ng<3>(mw, part, ssg, st, stamp_buf, stamp_i0, pdl);
+#if STRATA_VERIFY_MAX_T >= 32
+    return launch_bf16tc_wide_ng<4>(mw, part, ssg, st, stamp_buf, stamp_i0, pdl);
+#else
+    return false;
+#endif
 }
 #endif
+
+template <bool Pdl>
+__global__ void gr_stamp_accum_down_kernel(unsigned long long* buf, int i0, unsigned long long* tmp) {
+#if !defined(__HIPCC__)
+    if constexpr (Pdl) {
+        pdl_trigger();
+        pdl_wait();
+    }
+#endif
+    const unsigned long long t0 = tmp[0];
+    const unsigned long long t1 = tmp[1];
+    if (t0 != 0ull && t1 >= t0) {
+        buf[i0 + 1] += (t1 - t0);
+    }
+    tmp[0] = 0ull;
+    tmp[1] = 0ull;
+}
+
+static unsigned long long* gr_stamp_tmp_ptr(cudaStream_t st) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    static std::mutex mu;
+    static unsigned long long* ptrs[64] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (ptrs[dev] != nullptr) return ptrs[dev];
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
+    unsigned long long* p = nullptr;
+    if (cudaMalloc((void**) &p, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    (void) cudaMemsetAsync(p, 0, 2 * sizeof(unsigned long long), st);
+    ptrs[dev] = p;
+    return p;
+}
+
+static void gr_stamp_accum_down(unsigned long long* stamp_buf, int stamp_i0, unsigned long long* d_tmp,
+                                cudaStream_t st) {
+    if (stamp_buf == nullptr || d_tmp == nullptr) return;
+#if !defined(__HIPCC__)
+    if (pdl_scope()) {
+        launch_pdl(gr_stamp_accum_down_kernel<true>, dim3(1), dim3(1), 0, st, stamp_buf, stamp_i0, d_tmp);
+        return;
+    }
+#endif
+    gr_stamp_accum_down_kernel<false><<<1, 1, 0, st>>>(stamp_buf, stamp_i0, d_tmp);
+}
 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
@@ -12474,10 +12619,12 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
         bool q8_0 = false;
         if (fused_gr_q8_wide(a, 64, xn_scratch, stream, stamp_buf, stamp_i0, &q8_0)) {
             bool all_q8 = q8_0;
+            unsigned long long* const d_tmp = (stamp_buf != nullptr) ? gr_stamp_tmp_ptr((cudaStream_t) stream) : nullptr;
             for (int c0 = 64; c0 < n_tok; c0 += 64) {
                 const int ct = n_tok - c0 < 64 ? n_tok - c0 : 64;
                 bool q8_s = false;
-                if (ct > kFusedGrMaxT && fused_gr_q8_wide(a + c0, ct, xn_scratch + (size_t) c0 * D, stream, nullptr, stamp_i0, &q8_s)) {
+                if (ct > kFusedGrMaxT && fused_gr_q8_wide(a + c0, ct, xn_scratch + (size_t) c0 * D, stream, d_tmp, 0, &q8_s)) {
+                    if (d_tmp != nullptr) gr_stamp_accum_down(stamp_buf, stamp_i0, d_tmp, (cudaStream_t) stream);
                     all_q8 = all_q8 && q8_s;
                 } else {
                     for (int k0 = 0; k0 < ct; k0 += kFusedGrMaxT) {
@@ -12485,7 +12632,8 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
                         FusedGrArgs s[kFusedGrMaxT];
                         for (int k = 0; k < kt; ++k) s[k] = a[c0 + k0 + k];
                         s[0].q8_cnt = a[0].q8_cnt;
-                        all_q8 = fused_gr_read_multi_slice(s, kt, xn_scratch + (size_t) (c0 + k0) * D, stream, nullptr, stamp_i0) && all_q8;
+                        all_q8 = fused_gr_read_multi_slice(s, kt, xn_scratch + (size_t) (c0 + k0) * D, stream, d_tmp, 0) && all_q8;
+                        if (d_tmp != nullptr) gr_stamp_accum_down(stamp_buf, stamp_i0, d_tmp, (cudaStream_t) stream);
                     }
                 }
             }
@@ -12493,12 +12641,18 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
         }
     }
 #if !defined(__HIPCC__) && defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 16
-    if (n_tok > kFusedGrMaxT && n_tok <= 24 && hc_bf16tc_native_on() &&
-        a[0].q8_down == nullptr && a[0].q8_up == nullptr) {
-        if (launch_bf16tc_wide(a, n_tok, xn_scratch, (cudaStream_t) stream, stamp_buf, stamp_i0))
-            return a[0].q8_mixed != nullptr;
+    {
+        const int max_bf16tc_t = (STRATA_VERIFY_MAX_T >= 32 && hc_bf16tc_ng4_on()) ? 32 : 24;
+        if (n_tok > kFusedGrMaxT && n_tok <= max_bf16tc_t && hc_bf16tc_native_on() &&
+            a[0].q8_down == nullptr && a[0].q8_up == nullptr) {
+            if (launch_bf16tc_wide(a, n_tok, xn_scratch, (cudaStream_t) stream, stamp_buf, stamp_i0))
+                return a[0].q8_mixed != nullptr;
+        }
     }
 #endif
+    unsigned long long* const d_tmp = (stamp_buf != nullptr && n_tok > kFusedGrMaxT)
+        ? gr_stamp_tmp_ptr((cudaStream_t) stream)
+        : nullptr;
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && CUDART_VERSION >= 13000
         // Preserve the two ordered eight-row slices, sharing the up weights.
@@ -12516,7 +12670,12 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
         FusedGrArgs s[kFusedGrMaxT];
         for (int k = 0; k < ct; ++k) s[k] = a[c0 + k];
         s[0].q8_cnt = a[0].q8_cnt;
-        q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, c0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        if (c0 == 0) {
+            q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, stamp_buf, stamp_i0);
+        } else {
+            q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, d_tmp, 0);
+            if (d_tmp != nullptr) gr_stamp_accum_down(stamp_buf, stamp_i0, d_tmp, (cudaStream_t) stream);
+        }
     }
     return q8;
 }
@@ -13054,7 +13213,15 @@ void fused_gr_check() {
             q8_carve_done[dev] = true;
         }
     }
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T >= 32
+    if (dev >= 0 && dev < 64 && hc_bf16tc_ng4_on()) {
+        (void) ensure_bf16tc_wide_down_smem<4>(dev, hc_bf16tc_pdl_on());
+    }
 #endif
+#endif
+    if (std::getenv("STRATA_VERIFY_PROFILE") != nullptr) {
+        (void) gr_stamp_tmp_ptr(nullptr);
+    }
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
     const int want = env_variant();
     int v70 = 0;
