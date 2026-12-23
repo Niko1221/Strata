@@ -46,7 +46,7 @@ import { NativeTuneBadge } from './NativeTuneBadge';
 import { V3UpdateCard } from './V3UpdateCard';
 import { loadsAsIs, moveNote, movesOnly } from '../lib/load-decision';
 import { commitWarning } from '../lib/commit-warning';
-import { nativeCatalogModels, catalogVersionLabel, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, LING_FAMILY, NEMOCHONK_FAMILY, NEMOCHONK_CONTEXTS, GLIMMER_FAMILY, GLIMMER_CONTEXTS, isNativeStrataFamily } from '../lib/native-catalog';
+import { nativeCatalogModels, catalogVersionLabel, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, INKLING_FAMILY, LING_FAMILY, MUSE_GLIMMER_FAMILY, NEMOCHONK_FAMILY, NEMOCHONK_CONTEXTS, GLIMMER_FAMILY, GLIMMER_CONTEXTS, isNativeStrataFamily } from '../lib/native-catalog';
 import { nemochonkNotOfferedNote, nemochonkDraftingWanted, nemochonkDraftFitHardware, nemochonkKeepFitHardware, nemochonkRamKeepGib, nemochonkPeerFallbackNotice } from '../lib/nemochonk-catalog';
 import { glimmerNotOfferedNote } from '../lib/glimmer-catalog';
 import { nemochonkPicturesDevice, nemochonkFitHardware, nemochonkPicturesNote } from '../lib/nemochonk-pictures';

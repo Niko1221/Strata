@@ -3,7 +3,7 @@ import {tr} from './i18n';
 import {nvfp4Version} from './native-names';
 import {QWEN4_FAMILY,QWEN4_GGUF_TITLES,qwen4GgufBuildOf,orderQwen4Sizes} from './qwen4';
 import {GLIMMER_FAMILY_ID,orderGlimmerSizes,glimmerVersionLabel} from './glimmer-catalog';
-import {DSV41_FAMILY_ID,orderDsv41Sizes,dsv41VersionLabel} from './dsv41-catalog';
+import {DSV41_FAMILY_ID} from './dsv41-catalog';
 import {withCustomBuilds,type CustomRow} from './custom-models';
 export interface CatalogVersion extends NativeSize{sourceFamily:string;edition:string;images:boolean;localProfile?:boolean}
 export interface CatalogModel extends Omit<NativeFamily,'sizes'>{sizes:CatalogVersion[]}
