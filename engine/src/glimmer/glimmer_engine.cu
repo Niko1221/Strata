@@ -6106,6 +6106,12 @@ struct GlimmerEngine::Impl {
                 evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, need_bytes * 4u));
                 ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
             }
+            // CUDA vision caches weights and scratch on device 0 after image encoding.
+            // The projected rows are already on the host. Drop the cache only on a failed growth.
+            if (!ok && d == 0 && vision && vision->use_gpu()) {
+                vision->release_gpu_cache();
+                ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
+            }
             if (!ok) {
                 throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
             }
