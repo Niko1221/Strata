@@ -255,9 +255,9 @@ function NativeFieldInput({ field, value, onChange, loopReady, mtpReady, dflash2
     if (field.id === 'effort')    // Qwen4-35B-A3B's four thinking levels, in words (High is the default)
         return <Select ariaLabel={tr(field.label)} value={value ?? 'high'} options={QWEN4_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
     if (field.id === 'glimmer_effort')    // Meta Muse-Glimmer 1.5's four ATEM effort levels (X-High is the default)
-        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? 'xhigh'} options={GLIMMER_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
+        return <Select disabled={field.supported != null && !field.supported} ariaLabel={tr(field.label)} value={value ?? 'xhigh'} options={GLIMMER_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
     if (field.id === 'dsv41_effort')    // DeepSeek-V4.1-Flash-1214's five effort levels (High is the default)
-        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? 'high'} options={DSV41_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
+        return <Select disabled={field.supported != null && !field.supported} ariaLabel={tr(field.label)} value={value ?? 'high'} options={DSV41_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
     if (field.id === 'q4_mtp' && mtpReady === false)    // a .strata build: no draft layer yet
         return <Select disabled ariaLabel={tr(field.label)} value="off" options={[{ value: 'off', label: tr("Off") }]} onChange={() => {}}/>;
     if (field.id === 'q4_mtp') {
