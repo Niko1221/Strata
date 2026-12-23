@@ -2124,15 +2124,16 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
 int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence) {
     last_source_ = 0;
     int eff_digit0 = digit0_;
-    const bool dc_eligible = draft_copy_ && tick_silence && hist_.size() == committed_len &&
-                             shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
-                             committed_len > shadow_->prompt_len;
-    if (dc_eligible) {
+    const bool has_dc_ctx = draft_copy_ && shadow_ && shadow_->codec.encode != nullptr &&
+                            shadow_->prompt_len > 0 && committed_len > shadow_->prompt_len;
+    const bool dc_committed = has_dc_ctx && tick_silence && hist_.size() == committed_len;
+    const bool dc_tail = has_dc_ctx && !tick_silence && hist_.size() > committed_len;
+    if (dc_committed || dc_tail) {
         if (!shadow_->draft_copy) shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
         const bool digit_cue = shadow_->draft_copy->scan_reply_tokens(
             hist_, shadow_->prompt_len, committed_len, shadow_->codec);
         if (eff_digit0 < 0) {
-            if (!shadow_->auto_digit0_checked && digit_cue) {
+            if (dc_committed && !shadow_->auto_digit0_checked && digit_cue) {
                 shadow_->auto_digit0_checked = true;
                 shadow_->auto_digit0 = DraftCopyEngine::detect_digit0(shadow_->codec);
             }
@@ -2201,7 +2202,8 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         want_diff = d_probe.triggered;
     }
     const bool want_line = v3_;
-    const bool want_dc = dc_eligible && shadow_->draft_copy && shadow_->draft_copy->json_armed();
+    const bool want_dc = (dc_committed || dc_tail) && shadow_->draft_copy &&
+                         shadow_->draft_copy->json_armed();
     if (!want_json && !want_diff && !want_line && !want_dc) return nl;
 
     int cur_k = nl;
@@ -2286,8 +2288,11 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
             dc_buf = dc_dyn.data();
         }
         int dc_src = 0, dc_match = 0;
-        const int dc_k = shadow_->draft_copy->propose(
-            hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
+        const int dc_k = dc_tail
+            ? shadow_->draft_copy->propose_on_tail(
+                  hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match)
+            : shadow_->draft_copy->propose(
+                  hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
         const bool take_dc = dc_k > 0 && (cur_k == 0 ||
             (last_source_ == 1 && dc_k >= 2 && (last_match_ < 12 || dc_k > cur_k)) ||
             (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));

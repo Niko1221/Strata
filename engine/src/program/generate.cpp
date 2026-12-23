@@ -32345,7 +32345,7 @@ int main(int argc, char** argv) {
             }
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
             std::vector<float> dprob(DS, 0.0f);
-            std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
+            std::array<float, strata::kernels::kWindowMaxT> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
             static std::FILE* const df2_trace = [] { const char* tf = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
             static const bool trace_nopick = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE_NOPICK") != nullptr;   // the lookup draft is logged but never taken
@@ -33629,51 +33629,57 @@ int main(int argc, char** argv) {
                         return v != nullptr && v[0] != '\0' && v[0] != '0';
                     }();
                     const int max_k = std::min<int>((int) drafts.size(), std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT) - 1);
+                    // Evaluate CPU suffix + stateless DraftCopyEngine::propose_on_tail BEFORE launching GPU B2.
+                    int32_t ltail_pre[strata::spec::SpeculativeController::kMaxTrackedT];
+                    int lk_pre = 0, lm_pre = 0, lsrc_pre = 0;
+                    bool pre_dc_ok = false, pre_valid = false, skip_gpu_b2 = false;
+                    if (o.suffix_draft > 0 && srv_bw_b1_n >= 2 && srv_bw_b1_n < max_k) {
+                        lk_pre = sfx.propose_after(drafts.data(), srv_bw_b1_n, max_k - srv_bw_b1_n, ltail_pre, &lm_pre, &lsrc_pre);
+                        pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
+                                     lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == 2);
+                        pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= srv_sfx_tail_min_match);
+                        skip_gpu_b2 = (lk_pre >= 4) && (pre_dc_ok || lm_pre >= srv_sfx_tail_min_match);
+                    }
+                    if (skip_gpu_b2) {
+                        for (int i = 0; i < lk_pre; ++i) {
+                            drafts[(size_t) (srv_bw_b1_n + i)] = ltail_pre[i];
+                            dprob[(size_t) (srv_bw_b1_n + i)] = 0.92f;
+                        }
+                        srv_bw_avail_k = srv_bw_b1_n + lk_pre;
+                        for (size_t i = (size_t) srv_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                        return;
+                    }
                     strata::spec::DraftContext srv_dctx{};
                     srv_dctx.df2_active = true;
                     srv_dctx.b1_count = srv_bw_b1_n;
                     srv_dctx.b1_probs = pp_in;
                     srv_dctx.max_draft_k = max_k;
                     if (bw_chain && srv_bw_spec.plan_draft(srv_dctx).chain_block2) {
-                        const Clock::time_point tb2_0 = Clock::now();
+                        const int32_t pfx2[2] = {dd_in[strata::core::Dflash2Drafter::kDrafts - 2], dd_in[strata::core::Dflash2Drafter::kDrafts - 1]};
+                        const int64_t s2_start = base_s + strata::core::Dflash2Drafter::kDrafts - 2;
                         int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                         float pp2[strata::core::Dflash2Drafter::kDrafts];
                         int b2_nout = 0;
-                        const int32_t pfx2[2] = {dd_in[strata::core::Dflash2Drafter::kDrafts - 2], dd_in[strata::core::Dflash2Drafter::kDrafts - 1]};
-                        bool b2_ok = df2.draft_block_overlap(base_s + strata::core::Dflash2Drafter::kDrafts - 2, pfx2, 2, dd2, pp2, b2_nout, err);
-                        if (!b2_ok || b2_nout <= 0) {
-                            b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd_in[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
-                            b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
-                        }
-                        const double b2m = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
-                        srv_bw_spec.observe_draft(0.0, b2m);
-                        srv_bw_draft_ms += b2m;
-                        if (b2_ok && b2_nout > 0) {
-                            const int take = std::min<int>(b2_nout, max_k - srv_bw_b1_n);
-                            for (int i = 0; i < take; ++i) {
-                                drafts[(size_t) (srv_bw_b1_n + i)] = dd2[i];
-                                dprob[(size_t) (srv_bw_b1_n + i)] = pp2[i];
-                            }
-                            srv_bw_b2_n = take;
-                            srv_bw_avail_k = srv_bw_b1_n + take;
-                            if (srv_bw_b2_n >= 2 && srv_bw_avail_k < max_k &&
-                                srv_bw_spec.should_chain_block3(dprob.data(), srv_bw_b1_n,
-                                                                  dprob.data() + srv_bw_b1_n, srv_bw_b2_n,
-                                                                  srv_bw_avail_k, max_k)) {
-                                const Clock::time_point tb3_0 = Clock::now();
-                                int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
-                                float pp3[strata::core::Dflash2Drafter::kDrafts];
-                                int b3_nout = 0;
-                                const int32_t pfx3[2] = {drafts[(size_t) (srv_bw_avail_k - 2)], drafts[(size_t) (srv_bw_avail_k - 1)]};
-                                bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - 2, pfx3, 2, dd3, pp3, b3_nout, err);
-                                if (!b3_ok || b3_nout <= 0) {
-                                    b3_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd3, pp3, err);
-                                    b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                        if (srv_bw_b1_n + 6 < max_k && srv_bw_spec.should_pipeline_block3(pp_in, srv_bw_b1_n, max_k)) {
+                            const Clock::time_point tb23_0 = Clock::now();
+                            int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                            float pp3[strata::core::Dflash2Drafter::kDrafts];
+                            int b3_nout = 0;
+                            const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, 2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                            const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
+                            srv_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
+                            srv_bw_draft_ms += b23_ms;
+                            if (b23_ok && b2_nout > 0) {
+                                const int take = std::min<int>(b2_nout, max_k - srv_bw_b1_n);
+                                for (int i = 0; i < take; ++i) {
+                                    drafts[(size_t) (srv_bw_b1_n + i)] = dd2[i];
+                                    dprob[(size_t) (srv_bw_b1_n + i)] = pp2[i];
                                 }
-                                const double b3m = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
-                                srv_bw_spec.observe_draft(0.0, b3m);
-                                srv_bw_draft_ms += b3m;
-                                if (b3_ok && b3_nout > 0) {
+                                srv_bw_b2_n = take;
+                                srv_bw_avail_k = srv_bw_b1_n + take;
+                                if (b3_nout > 0 && srv_bw_avail_k < max_k) {
                                     const int take3 = std::min<int>(b3_nout, max_k - srv_bw_avail_k);
                                     for (int i = 0; i < take3; ++i) {
                                         drafts[(size_t) (srv_bw_avail_k + i)] = dd3[i];
@@ -33683,16 +33689,73 @@ int main(int argc, char** argv) {
                                     srv_bw_avail_k += take3;
                                 }
                             }
+                        } else
+#endif
+                        {
+                            const Clock::time_point tb2_0 = Clock::now();
+                            bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, 2, dd2, pp2, b2_nout, err);
+                            if (!b2_ok || b2_nout <= 0) {
+                                b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd_in[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
+                                b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                            }
+                            const double b2m = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
+                            srv_bw_spec.observe_draft(0.0, b2m);
+                            srv_bw_draft_ms += b2m;
+                            if (b2_ok && b2_nout > 0) {
+                                const int take = std::min<int>(b2_nout, max_k - srv_bw_b1_n);
+                                for (int i = 0; i < take; ++i) {
+                                    drafts[(size_t) (srv_bw_b1_n + i)] = dd2[i];
+                                    dprob[(size_t) (srv_bw_b1_n + i)] = pp2[i];
+                                }
+                                srv_bw_b2_n = take;
+                                srv_bw_avail_k = srv_bw_b1_n + take;
+                                if (srv_bw_b2_n >= 2 && srv_bw_avail_k < max_k &&
+                                    srv_bw_spec.should_chain_block3(dprob.data(), srv_bw_b1_n,
+                                                                      dprob.data() + srv_bw_b1_n, srv_bw_b2_n,
+                                                                      srv_bw_avail_k, max_k)) {
+                                    const Clock::time_point tb3_0 = Clock::now();
+                                    int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                    float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                    int b3_nout = 0;
+                                    const int32_t pfx3[2] = {drafts[(size_t) (srv_bw_avail_k - 2)], drafts[(size_t) (srv_bw_avail_k - 1)]};
+                                    bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - 2, pfx3, 2, dd3, pp3, b3_nout, err);
+                                    if (!b3_ok || b3_nout <= 0) {
+                                        b3_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd3, pp3, err);
+                                        b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                    }
+                                    const double b3m = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                    srv_bw_spec.observe_draft(0.0, 0.0, b3m);
+                                    srv_bw_draft_ms += b3m;
+                                    if (b3_ok && b3_nout > 0) {
+                                        const int take3 = std::min<int>(b3_nout, max_k - srv_bw_avail_k);
+                                        for (int i = 0; i < take3; ++i) {
+                                            drafts[(size_t) (srv_bw_avail_k + i)] = dd3[i];
+                                            dprob[(size_t) (srv_bw_avail_k + i)] = pp3[i];
+                                        }
+                                        srv_bw_b3_n = take3;
+                                        srv_bw_avail_k += take3;
+                                    }
+                                }
+                            }
                         }
                     }
-                    // Dual-table SuffixDrafter LOOK tail extension up to K=16 (T=17) when drafted suffix enters history!
+                    // Dual-table SuffixDrafter / DraftCopy tail extension when drafted suffix enters history.
                     if (o.suffix_draft > 0) {
                         const int tail_base = bw_chain ? srv_bw_avail_k : std::min(srv_bw_b1_n, S_mtp - 1);
-                        if (tail_base >= 2 && tail_base < max_k) {
+                        if (tail_base == srv_bw_b1_n && pre_valid) {
+                            for (int i = 0; i < lk_pre; ++i) {
+                                drafts[(size_t) (tail_base + i)] = ltail_pre[i];
+                                dprob[(size_t) (tail_base + i)] = 0.92f;
+                            }
+                            srv_bw_avail_k = tail_base + lk_pre;
+                        } else if (tail_base >= 2 && tail_base < max_k) {
                             int32_t ltail[strata::spec::SpeculativeController::kMaxTrackedT];
-                            int lm = 0;
-                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm);
-                            if (lk > 0 && lm >= srv_sfx_tail_min_match) {
+                            int lm = 0, lsrc = 0;
+                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm, &lsrc);
+                            const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
+                                                lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == 2);
+                            if (lk > 0 && ((dc_ok && lk >= 2) || lm >= srv_sfx_tail_min_match)) {
                                 for (int i = 0; i < lk; ++i) {
                                     drafts[(size_t) (tail_base + i)] = ltail[i];
                                     dprob[(size_t) (tail_base + i)] = 0.92f;
@@ -34486,7 +34549,7 @@ int main(int argc, char** argv) {
                         T = t;
                     }
                 }
-                std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
+                std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), dwin_s.size()), dwin_s.begin());
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
@@ -35376,6 +35439,15 @@ int main(int argc, char** argv) {
                     }
                     return ok;
                 };
+#if defined(STRATA_HAVE_DFLASH2)
+                if (req_df2) {
+                    srv_bw_draft_ms = 0.0;
+                    srv_bw_b1_n = 0;
+                    srv_bw_b2_n = 0;
+                    srv_bw_b3_n = 0;
+                    srv_bw_avail_k = 0;
+                }
+#endif
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
                                (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
                 if (!drafted && !req_df2 && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -35487,9 +35559,10 @@ int main(int argc, char** argv) {
                         if (req_df2 && !merged) srv_dink.observe(T, sam_fast_skip_round ? (r_ms + (df2.sparse_kv_enabled() ? 1.48 : 1.25)) : r_ms);
                         if (o.bw_deep_spec && req_df2 && !merged) {
                             double pb1 = 0.0, pb2 = 0.0, sv = 1.0;
-                            const int n1 = std::min(T - 1, srv_bw_b1_n);
+                            const int max_dwin = (int) dwin_s.size();
+                            const int n1 = std::min({T - 1, srv_bw_b1_n, max_dwin});
                             for (int i = 0; i < n1; ++i) { sv *= std::clamp((double) dwin_s[(size_t) i], 0.0, 1.0); pb1 += sv; }
-                            const int n2 = std::max(0, std::min(T - 1 - n1, srv_bw_b2_n));
+                            const int n2 = std::max(0, std::min({T - 1 - n1, srv_bw_b2_n, max_dwin - n1}));
                             double sv2 = 1.0;
                             for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin_s[(size_t) (n1 + i)], 0.0, 1.0); pb2 += sv2; }
                             srv_bw_spec.observe_verify(T, std::max(0.1, r_ms - srv_bw_draft_ms), a, T - 1, n1, n2, from_sfx, pb1, pb2);
@@ -38022,26 +38095,54 @@ int main(int argc, char** argv) {
             const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
+        static const bool cli_spec_b3_on = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_BLOCK3");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool cli_spec_snap_wide = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SNAP_WIDE");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        static const double cli_spec_b2_ev_gain = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_EV_GAIN");
+            const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : 1.02;
+            return (g > 0.0) ? g : 1.02;
+        }();
+        static const double cli_spec_b3_ev_gain = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B3_EV_GAIN");
+            const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : cli_spec_b2_ev_gain;
+            return (g > 0.0) ? g : cli_spec_b2_ev_gain;
+        }();
+        static const int cli_sfx_tail_min_match = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SFX_TAIL_MIN_MATCH");
+            return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 2, 16) : 8;
+        }();
         strata::spec::SpeculativeController cli_bw_spec([&] {
             strata::spec::SpecControllerConfig c{};
             c.max_window_t = std::min<int>({o.spec, (int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT});
             c.bw_chain_enabled = cli_bw_chain_on;
+            c.chain_block3_enabled = cli_spec_b3_on;
+            c.snap_wide_buckets = cli_spec_snap_wide;
+            c.min_block2_ev_gain = cli_spec_b2_ev_gain;
+            c.min_block3_ev_gain = cli_spec_b3_ev_gain;
             c.draft_copy_enabled = sfx.draft_copy_enabled();
             c.df2_skip_min = df2_skip_min;
             c.shadow_skip_min = shadow_skip_min;
             c.draft_conf = o.draft_conf;
             return c;
         }());
-        int cli_bw_avail_k = 0, cli_bw_b1_n = 0, cli_bw_b2_n = 0;
+        int cli_bw_avail_k = 0, cli_bw_b1_n = 0, cli_bw_b2_n = 0, cli_bw_b3_n = 0;
         double cli_bw_draft_ms = 0.0;
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
+                cli_bw_draft_ms = 0.0;
                 if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
                     const int ks = sfx_propose_once(o.spec - 1);
                     if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+                        cli_bw_b1_n = 0; cli_bw_b2_n = 0; cli_bw_b3_n = 0; cli_bw_avail_k = 0;
                         return true;
                     }
                 }
@@ -38061,6 +38162,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 cli_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
                 cli_bw_b2_n = 0;
+                cli_bw_b3_n = 0;
                 cli_bw_avail_k = cli_bw_b1_n;
 #if defined(STRATA_GPU_METAL)
                 static const bool metal_df2_chain_cli = [] {
@@ -38112,43 +38214,131 @@ int main(int argc, char** argv) {
                         return v != nullptr && v[0] != '\0' && v[0] != '0';
                     }();
                     const int max_k = std::min<int>((int) drafts.size(), std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT) - 1);
-                    strata::spec::DraftContext cli_dctx{};
-                    cli_dctx.df2_active = true;
-                    cli_dctx.b1_count = cli_bw_b1_n;
-                    cli_dctx.b1_probs = pp;
-                    cli_dctx.max_draft_k = max_k;
-                    if (bw_chain && cli_bw_spec.plan_draft(cli_dctx).chain_block2) {
-                        const Clock::time_point tb2_0 = Clock::now();
-                        int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
-                        float pp2[strata::core::Dflash2Drafter::kDrafts];
-                        int b2_nout = 0;
-                        const int64_t base_s = p + (a_ + 1);
-                        const int32_t pfx2[2] = {dd[strata::core::Dflash2Drafter::kDrafts - 2], dd[strata::core::Dflash2Drafter::kDrafts - 1]};
-                        bool b2_ok = df2.draft_block_overlap(base_s + strata::core::Dflash2Drafter::kDrafts - 2, pfx2, 2, dd2, pp2, b2_nout, err);
-                        if (!b2_ok || b2_nout <= 0) {
-                            b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
-                            b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
-                        }
-                        const double b2_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
-                        cli_bw_spec.observe_draft(0.0, b2_ms);
-                        cli_bw_draft_ms += b2_ms;
-                        if (b2_ok && b2_nout > 0) {
-                            const int take = std::min<int>(b2_nout, max_k - cli_bw_b1_n);
-                            for (int i = 0; i < take; ++i) {
-                                drafts[(size_t) (cli_bw_b1_n + i)] = dd2[i];
-                                dprob[(size_t) (cli_bw_b1_n + i)] = pp2[i];
+                    const int64_t base_s = p + (a_ + 1);
+                    int32_t ltail_pre[strata::spec::SpeculativeController::kMaxTrackedT];
+                    int lk_pre = 0, lm_pre = 0, lsrc_pre = 0;
+                    bool pre_dc_ok = false, pre_valid = false, skip_gpu_b2 = false;
+                    if (o.suffix_draft > 0 && cli_bw_b1_n >= 2 && cli_bw_b1_n < max_k) {
+                        lk_pre = sfx.propose_after(drafts.data(), cli_bw_b1_n, max_k - cli_bw_b1_n, ltail_pre, &lm_pre, &lsrc_pre);
+                        pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
+                                     lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == 2);
+                        pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= cli_sfx_tail_min_match);
+                        skip_gpu_b2 = (lk_pre >= 4) && (pre_dc_ok || lm_pre >= cli_sfx_tail_min_match);
+                    }
+                    if (!skip_gpu_b2) {
+                        strata::spec::DraftContext cli_dctx{};
+                        cli_dctx.df2_active = true;
+                        cli_dctx.b1_count = cli_bw_b1_n;
+                        cli_dctx.b1_probs = pp;
+                        cli_dctx.max_draft_k = max_k;
+                        if (bw_chain && cli_bw_spec.plan_draft(cli_dctx).chain_block2) {
+                            const int32_t pfx2[2] = {dd[strata::core::Dflash2Drafter::kDrafts - 2], dd[strata::core::Dflash2Drafter::kDrafts - 1]};
+                            const int64_t s2_start = base_s + strata::core::Dflash2Drafter::kDrafts - 2;
+                            int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
+                            float pp2[strata::core::Dflash2Drafter::kDrafts];
+                            int b2_nout = 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                            if (cli_bw_b1_n + 6 < max_k && cli_bw_spec.should_pipeline_block3(pp, cli_bw_b1_n, max_k)) {
+                                const Clock::time_point tb23_0 = Clock::now();
+                                int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                int b3_nout = 0;
+                                const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, 2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                                const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
+                                cli_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
+                                cli_bw_draft_ms += b23_ms;
+                                if (b23_ok && b2_nout > 0) {
+                                    const int take = std::min<int>(b2_nout, max_k - cli_bw_b1_n);
+                                    for (int i = 0; i < take; ++i) {
+                                        drafts[(size_t) (cli_bw_b1_n + i)] = dd2[i];
+                                        dprob[(size_t) (cli_bw_b1_n + i)] = pp2[i];
+                                    }
+                                    cli_bw_b2_n = take;
+                                    cli_bw_avail_k = cli_bw_b1_n + take;
+                                    if (b3_nout > 0 && cli_bw_avail_k < max_k) {
+                                        const int take3 = std::min<int>(b3_nout, max_k - cli_bw_avail_k);
+                                        for (int i = 0; i < take3; ++i) {
+                                            drafts[(size_t) (cli_bw_avail_k + i)] = dd3[i];
+                                            dprob[(size_t) (cli_bw_avail_k + i)] = pp3[i];
+                                        }
+                                        cli_bw_b3_n = take3;
+                                        cli_bw_avail_k += take3;
+                                    }
+                                }
+                            } else
+#endif
+                            {
+                                const Clock::time_point tb2_0 = Clock::now();
+                                bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, 2, dd2, pp2, b2_nout, err);
+                                if (!b2_ok || b2_nout <= 0) {
+                                    b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
+                                    b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                }
+                                const double b2_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
+                                cli_bw_spec.observe_draft(0.0, b2_ms);
+                                cli_bw_draft_ms += b2_ms;
+                                if (b2_ok && b2_nout > 0) {
+                                    const int take = std::min<int>(b2_nout, max_k - cli_bw_b1_n);
+                                    for (int i = 0; i < take; ++i) {
+                                        drafts[(size_t) (cli_bw_b1_n + i)] = dd2[i];
+                                        dprob[(size_t) (cli_bw_b1_n + i)] = pp2[i];
+                                    }
+                                    cli_bw_b2_n = take;
+                                    cli_bw_avail_k = cli_bw_b1_n + take;
+                                    if (cli_bw_b2_n >= 2 && cli_bw_avail_k < max_k &&
+                                        cli_bw_spec.should_chain_block3(dprob.data(), cli_bw_b1_n,
+                                                                          dprob.data() + cli_bw_b1_n, cli_bw_b2_n,
+                                                                          cli_bw_avail_k, max_k)) {
+                                        const Clock::time_point tb3_0 = Clock::now();
+                                        int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                        float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                        int b3_nout = 0;
+                                        const int32_t pfx3[2] = {drafts[(size_t) (cli_bw_avail_k - 2)], drafts[(size_t) (cli_bw_avail_k - 1)]};
+                                        bool b3_ok = df2.draft_block_overlap(base_s + cli_bw_avail_k - 2, pfx3, 2, dd3, pp3, b3_nout, err);
+                                        if (!b3_ok || b3_nout <= 0) {
+                                            b3_ok = df2.draft_block_only(base_s + cli_bw_avail_k, drafts[(size_t) (cli_bw_avail_k - 1)], dd3, pp3, err);
+                                            b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                        }
+                                        const double b3_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                        cli_bw_spec.observe_draft(0.0, 0.0, b3_ms);
+                                        cli_bw_draft_ms += b3_ms;
+                                        if (b3_ok && b3_nout > 0) {
+                                            const int take3 = std::min<int>(b3_nout, max_k - cli_bw_avail_k);
+                                            for (int i = 0; i < take3; ++i) {
+                                                drafts[(size_t) (cli_bw_avail_k + i)] = dd3[i];
+                                                dprob[(size_t) (cli_bw_avail_k + i)] = pp3[i];
+                                            }
+                                            cli_bw_b3_n = take3;
+                                            cli_bw_avail_k += take3;
+                                        }
+                                    }
+                                }
                             }
-                            cli_bw_b2_n = take;
-                            cli_bw_avail_k = cli_bw_b1_n + take;
                         }
                     }
-                    if (o.suffix_draft > 0) {
+                    if (skip_gpu_b2) {
+                        for (int i = 0; i < lk_pre; ++i) {
+                            drafts[(size_t) (cli_bw_b1_n + i)] = ltail_pre[i];
+                            dprob[(size_t) (cli_bw_b1_n + i)] = 0.92f;
+                        }
+                        cli_bw_avail_k = cli_bw_b1_n + lk_pre;
+                    } else if (o.suffix_draft > 0) {
                         const int tail_base = bw_chain ? cli_bw_avail_k : std::min(cli_bw_b1_n, S_mtp - 1);
-                        if (tail_base >= 2 && tail_base < max_k) {
+                        if (tail_base == cli_bw_b1_n && pre_valid) {
+                            for (int i = 0; i < lk_pre; ++i) {
+                                drafts[(size_t) (tail_base + i)] = ltail_pre[i];
+                                dprob[(size_t) (tail_base + i)] = 0.92f;
+                            }
+                            cli_bw_avail_k = tail_base + lk_pre;
+                        } else if (tail_base >= 2 && tail_base < max_k) {
                             int32_t ltail[strata::spec::SpeculativeController::kMaxTrackedT];
-                            int lm = 0;
-                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm);
-                            if (lk > 0 && lm >= 8) {
+                            int lm = 0, lsrc = 0;
+                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm, &lsrc);
+                            const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
+                                                lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == 2);
+                            if (lk > 0 && ((dc_ok && lk >= 2) || lm >= cli_sfx_tail_min_match)) {
                                 for (int i = 0; i < lk; ++i) {
                                     drafts[(size_t) (tail_base + i)] = ltail[i];
                                     dprob[(size_t) (tail_base + i)] = 0.92f;
@@ -38292,6 +38482,7 @@ int main(int argc, char** argv) {
                 bw_cs.avail_k = cli_bw_avail_k;
                 bw_cs.n_b1 = cli_bw_b1_n;
                 bw_cs.n_b2 = cli_bw_b2_n;
+                bw_cs.n_b3 = cli_bw_b3_n;
                 bw_cs.room_t = bw_room;
                 bw_cs.from_lookup = false;
                 bw_cs.first_window = first_window;
@@ -38622,9 +38813,12 @@ int main(int argc, char** argv) {
                 double sv2 = 1.0;
                 for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin[(size_t) (n1 + i)], 0.0, 1.0); pb2 += sv2; }
                 cli_bw_spec.observe_verify(T, std::max(0.1, round_ms - cli_bw_draft_ms), a, T - 1, n1, n2, from_sfx, pb1, pb2);
+                cli_bw_draft_ms = 0.0;
 #if defined(STRATA_HAVE_DFLASH2)
                 df2.shortlist_observe_tokens(outv.data(), a + 1);
 #endif
+            } else {
+                cli_bw_draft_ms = 0.0;
             }
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);

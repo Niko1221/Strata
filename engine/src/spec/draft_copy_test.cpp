@@ -816,6 +816,93 @@ void test_adversarial_and_isolation() {
         check(sexp.dc_hits >= 3 && sexp.dc_acc >= 12,
               "JSON scientific exponents (1e5/-2.5E-3/3.14e+2) & \\r/\\t/] delimiters copy cleanly");
     }
+
+    // 4l) propose_on_tail across committed '}' (csv_row_done_ == true) and >= 2 CSV rows
+    {
+        const std::string p_csv =
+            "Convert CSV to JSON:\n"
+            "id,region,sales\n"
+            "101,north,420\n"
+            "102,south,515\n"
+            "103,east,310\n"
+            "104,west,690\n";
+        const std::string r_done = "[{\"id\": 101, \"region\": \"north\", \"sales\": 420}, ";
+        const auto pt = codec.encode(p_csv);
+        const auto rt = codec.encode(r_done);
+        std::vector<int32_t> hist = pt;
+        hist.insert(hist.end(), rt.begin(), rt.end());
+        const size_t plen = pt.size();
+        const size_t clen = hist.size();
+
+        DraftCopyEngine dc;
+        int32_t out[32]{};
+        int src = 0, match = 0;
+        // Sync committed state through the closed '}' (sets csv_row_cursor_ = 1, csv_row_done_ = true).
+        (void) dc.propose(hist, plen, clen, codec.api(), 16, out, src, match);
+
+        // Speculative tail crosses row 102 and row 103 ('}' x 2) and opens row 104.
+        const auto tail_2rows = codec.encode(
+            "{\"id\": 102, \"region\": \"south\", \"sales\": 515}, "
+            "{\"id\": 103, \"region\": \"east\", \"sales\": 310}, "
+            "{\"id\": 104, \"region\": \"");
+        std::vector<int32_t> spec_hist = hist;
+        spec_hist.insert(spec_hist.end(), tail_2rows.begin(), tail_2rows.end());
+        const int kt = dc.propose_on_tail(spec_hist, plen, clen, codec.api(), 16, out, src, match);
+        std::string dec;
+        if (kt > 0) codec.api().decode(codec.api().ctx, out, (size_t) kt, dec);
+        check(kt >= 3 && (src == strata::spec::kSourceDraftCopySchema || src == strata::spec::kSourceDraftCopySource) &&
+              dec.find("west") != std::string::npos && dec.find("690") != std::string::npos &&
+              dec.find("south") == std::string::npos && dec.find("east") == std::string::npos,
+              "propose_on_tail tracks multi-row '}' rolls past committed '}' (row 104 -> west/690)");
+
+        // Committed CSV cursor remains unchanged at row 102 after speculative multi-row probe.
+        const auto tail_1row = codec.encode("{\"id\": 102, \"region\": \"");
+        std::vector<int32_t> spec_hist2 = hist;
+        spec_hist2.insert(spec_hist2.end(), tail_1row.begin(), tail_1row.end());
+        int32_t out2[32]{};
+        int src2 = 0, match2 = 0;
+        const int kt2 = dc.propose_on_tail(spec_hist2, plen, clen, codec.api(), 16, out2, src2, match2);
+        std::string dec2;
+        if (kt2 > 0) codec.api().decode(codec.api().ctx, out2, (size_t) kt2, dec2);
+        check(kt2 >= 3 && dec2.find("south") != std::string::npos && dec2.find("515") != std::string::npos,
+              "propose_on_tail leaves committed csv_row_cursor_ untouched at row 102");
+    }
+
+    // 4m) SilenceState::on_json_cue() wakes immediately when new committed JSON cues arrive
+    {
+        const std::string prompt =
+            "{\"properties\": {\"alpha\": {\"type\": \"string\"}, \"beta\": {\"type\": \"string\"}, "
+            "\"gamma\": {\"type\": \"string\"}}}\n";
+        const auto pt = codec.encode(prompt);
+        const auto r0 = codec.encode("{\"alpha\": \"ok\"");
+        std::vector<int32_t> hist = pt;
+        hist.insert(hist.end(), r0.begin(), r0.end());
+
+        DraftCopyEngine dc;
+        int32_t out[32]{};
+        int src = 0, match = 0;
+        int fired = 0;
+        for (int miss = 0; miss < 3; ++miss) {
+            const int k = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+            if (k > 0) {
+                ++fired;
+                dc.observe(k, 0);
+            }
+        }
+        check(fired == 3 && dc.is_silenced(), "3 zero-accept misses silence DraftCopy");
+        // Without new committed tokens, propose() stays silenced.
+        const int k_still = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+        check(k_still == 0 && dc.is_silenced(), "silenced DraftCopy stays silent when no new JSON cue is committed");
+
+        // Committing new JSON structural tokens ('"' and ':' outside string) wakes SilenceState via on_json_cue().
+        const auto r1 = codec.encode(", \"beta\": \"ok\"");
+        hist.insert(hist.end(), r1.begin(), r1.end());
+        const int k_wake = dc.propose(hist, pt.size(), hist.size(), codec.api(), 16, out, src, match);
+        std::string dec;
+        if (k_wake > 0) codec.api().decode(codec.api().ctx, out, (size_t) k_wake, dec);
+        check(!dc.is_silenced() && k_wake > 0 && dec.find("gamma") != std::string::npos,
+              "SilenceState::on_json_cue() wakes immediately on newly committed JSON cues");
+    }
 }
 
 // Optional end-to-end replay over suite_18_traces.txt using the REAL SuffixDrafter + DraftPolicy + veto bypass.

@@ -19,6 +19,7 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/core/green_ctx.hpp"
@@ -42,7 +43,10 @@ class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
-    static constexpr int kSpecCtxMaxRows = 16; ///< max rows for speculative context overlap graphs (STRATA_DF2_OVERLAP_CTX=1)
+    static constexpr int kSpecCtxMaxRows = (strata::kernels::kWindowMaxT < 32) ? strata::kernels::kWindowMaxT : 32; ///< max rows for speculative context overlap graphs (STRATA_DF2_OVERLAP_CTX=1)
+    static constexpr int kSpecCtxMetaEpochIdx = kSpecCtxMaxRows;
+    static constexpr int kSpecCtxMetaInts =
+        (((kSpecCtxMaxRows + 4 + 15) / 16) * 16) < 32 ? 32 : (((kSpecCtxMaxRows + 4 + 15) / 16) * 16);
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -228,6 +232,12 @@ public:
     void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
     bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
+    /// Non-blocking overlap block launch/finish and pipelined B2->B3 chaining without intermediate cudaStreamSynchronize.
+    bool draft_block_overlap_launch(int64_t s_start, const int32_t* prefix_toks, int n_prefix, std::string& err);
+    bool draft_block_overlap_finish(int n_prefix, int32_t* drafts, float* probs, int& n_out, std::string& err);
+    bool draft_block_overlap_b2_b3(int64_t s2_start, const int32_t* pfx2, int n_prefix2,
+                                   int32_t* dd2, float* pp2, int& n2_out,
+                                   int32_t* dd3, float* pp3, int& n3_out, std::string& err);
 #endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -290,6 +300,7 @@ private:
     bool capture(int n, const float* taps, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
+    bool capture_blk_dev(std::string& err);
     cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
     void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
 #endif
@@ -450,6 +461,7 @@ private:
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
     cudaGraphExec_t ctx_exec_[kSpecCtxMaxRows + 1] = {};
+    cudaGraphExec_t exec_blk_dev_ = nullptr;
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
     int32_t* m_ctx_meta_ = nullptr;

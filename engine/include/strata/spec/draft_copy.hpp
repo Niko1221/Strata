@@ -120,7 +120,10 @@ public:
 
     void observe(int proposed, int accepted) {
         if (proposed <= 0) return;
-        silence_.observe(proposed, accepted);
+        const bool at_boundary = !lex_.in_str &&
+                                 (lex_.last_delim == '}' || lex_.last_delim == ']' ||
+                                  lex_.last_delim == '{' || lex_.last_delim == ',');
+        silence_.observe(proposed, accepted, at_boundary);
     }
 
     /// Auto-detect contiguous single-digit token IDs ('0'..'9') via ShadowCodec::encode("0123456789").
@@ -146,10 +149,16 @@ public:
 
         (void) scan_reply_tokens(hist, prompt_len, committed_len, codec);
         if (!cue_.json_armed) return 0;
-        if (silence_.check_and_tick()) return 0;
-
-        ensure_prompt_init(hist, prompt_len, codec);
-        sync_reply(hist, prompt_len, committed_len, codec);
+        if (silence_.is_silenced()) {
+            if (reply_decoded_to_ < committed_len) {
+                ensure_prompt_init(hist, prompt_len, codec);
+                sync_reply(hist, prompt_len, committed_len, codec);
+            }
+            if (silence_.check_and_tick()) return 0;
+        } else {
+            ensure_prompt_init(hist, prompt_len, codec);
+            sync_reply(hist, prompt_len, committed_len, codec);
+        }
         if (objects_.empty() || reply_utf8_.size() < 4) return 0;
 
         // Clone tiny incremental JSON cursor and chain schema keys + source-offset value spans.
@@ -157,96 +166,51 @@ public:
         std::string tail_view = reply_utf8_.size() > 160
             ? reply_utf8_.substr(reply_utf8_.size() - 160)
             : reply_utf8_;
-        std::string accum_text;
-        accum_text.reserve(kMaxAccumBytes + 64);
+        return propose_from_sim(hist, prompt_len, committed_len, codec, max_k, out, src_out, match_out,
+                                sim_lex, tail_view, 0);
+    }
 
-        int dc_kind = 0;
-        size_t csv_delta = 0;
-        size_t virt_doc_anchor = last_record_anchor_pos_;
-        size_t virt_doc_cur = prompt_byte_cursor_;
+    /// Stateless/read-only tail proposal over speculative `hist[committed_len..hist.size())`:
+    /// refreshes committed state up to `committed_len` if needed, clones `lex_` over the tail,
+    /// and never mutates committed `cue_`, `silence_`, `lex_`, `learn_`, or KV cursors.
+    int propose_on_tail(const std::vector<int32_t>& hist, size_t prompt_len, size_t committed_len,
+                        const ShadowCodec& codec, int max_k, int32_t* out, int& src_out, int& match_out) {
+        src_out = 0;
+        match_out = 0;
+        if (max_k <= 0 || out == nullptr || codec.encode == nullptr || codec.decode == nullptr) return 0;
+        if (prompt_len == 0 || committed_len <= prompt_len || hist.size() <= committed_len) return 0;
 
-        for (int step = 0; step < kMaxChainSteps && accum_text.size() < kMaxAccumBytes; ++step) {
-            bool progressed = false;
-            std::string akey, atype, val_pref;
-            bool in_str = false;
-            if (active_value_key(tail_view, sim_lex, akey, atype, in_str, val_pref)) {
-                std::string vtxt;
-                bool matched_complete_num = false;
-                if (propose_value_for_key(akey, atype, in_str, val_pref, csv_delta, virt_doc_anchor, virt_doc_cur,
-                                          vtxt, matched_complete_num)) {
-                    if (!vtxt.empty()) {
-                        accum_text.append(vtxt);
-                        tail_view.append(vtxt);
-                        sim_lex.feed_str(vtxt, objects_);
-                    }
-                    if ((!in_str && (atype == "number" || atype == "integer" || atype == "boolean")) ||
-                        matched_complete_num) {
-                        sim_lex.mark_value_closed();
-                    }
-                    if (!vtxt.empty()) {
-                        if (dc_kind == 0) dc_kind = kSourceDraftCopySource;
-                        progressed = true;
-                    }
-                }
-            }
-            if (!progressed) {
-                std::string ktxt;
-                bool rolled = false;
-                if (propose_next_key_text(sim_lex, csv_delta, ktxt, rolled)) {
-                    accum_text.append(ktxt);
-                    tail_view.append(ktxt);
-                    sim_lex.feed_str(ktxt, objects_);
-                    if (rolled) ++csv_delta;
-                    if (dc_kind == 0) dc_kind = kSourceDraftCopySchema;
-                    progressed = true;
-                }
-            }
-            if (!progressed) break;
-            if (tail_view.size() > 384) tail_view.erase(0, tail_view.size() - 192);
+        (void) scan_reply_tokens(hist, prompt_len, committed_len, codec);
+        if (!cue_.json_armed) return 0;
+
+        ensure_prompt_init(hist, prompt_len, codec);
+        sync_reply(hist, prompt_len, committed_len, codec);
+        if (silence_.is_silenced()) return 0;
+        if (objects_.empty() || reply_utf8_.size() < 4) return 0;
+
+        std::string tail_delta;
+        if (!codec.decode(codec.ctx, hist.data() + committed_len, hist.size() - committed_len, tail_delta)) {
+            return 0;
         }
 
-        if (accum_text.empty() || dc_kind == 0) return 0;
-
-        // Re-tokenize (committed_tail + accum_text) and require exact prefix equality on the committed tail.
-        const size_t reply_toks = committed_len - prompt_len;
-        const size_t try_lens[3] = {
-            reply_toks < 4 ? reply_toks : size_t{4},
-            reply_toks < 2 ? reply_toks : size_t{2},
-            size_t{1}
-        };
-        std::string tail_txt;
-        std::string combined;
-        std::vector<int32_t> merged;
-        for (int ti = 0; ti < 3; ++ti) {
-            const size_t tail_toks = try_lens[ti];
-            if (tail_toks == 0) continue;
-            if (ti > 0 && tail_toks == try_lens[ti - 1]) continue;
-            tail_txt.clear();
-            if (!codec.decode(codec.ctx, hist.data() + (committed_len - tail_toks), tail_toks, tail_txt)) continue;
-            combined.clear();
-            combined.reserve(tail_txt.size() + accum_text.size());
-            combined.append(tail_txt);
-            combined.append(accum_text);
-            merged.clear();
-            if (!codec.encode(codec.ctx, combined.data(), combined.size(), merged)) continue;
-            if (merged.size() <= tail_toks) continue;
-            bool prefix_ok = true;
-            for (size_t j = 0; j < tail_toks; ++j) {
-                if (merged[j] != hist[committed_len - tail_toks + j]) {
-                    prefix_ok = false;
-                    break;
-                }
-            }
-            if (!prefix_ok) continue;
-            const size_t avail = merged.size() - tail_toks;
-            const int dk = (int) (avail < (size_t) max_k ? avail : (size_t) max_k);
-            if (dk <= 0) return 0;
-            for (int j = 0; j < dk; ++j) out[j] = merged[tail_toks + (size_t) j];
-            src_out = dc_kind;
-            match_out = (dk >= 3) ? 20 : (dk == 2 ? 6 : 3);
-            return dk;
+        JsonLexState sim_lex = lex_;
+        size_t init_csv_delta = 0;
+        for (char c : tail_delta) {
+            const bool closing_row_obj = csv_locked_ && !sim_lex.in_str && c == '}' &&
+                                         !sim_lex.stack.empty() &&
+                                         (sim_lex.stack.back().in_array || sim_lex.stack.size() == 1);
+            sim_lex.feed(c, objects_);
+            if (closing_row_obj) ++init_csv_delta;
         }
-        return 0;
+
+        std::string tail_view = reply_utf8_.size() > 160
+            ? reply_utf8_.substr(reply_utf8_.size() - 160)
+            : reply_utf8_;
+        tail_view.append(tail_delta);
+        if (tail_view.size() > 384) tail_view.erase(0, tail_view.size() - 192);
+
+        return propose_from_sim(hist, prompt_len, hist.size(), codec, max_k, out, src_out, match_out,
+                                sim_lex, tail_view, init_csv_delta);
     }
 
 private:
@@ -332,6 +296,8 @@ private:
             cooldown_len = 32;
         }
 
+        bool is_silenced() const { return silent_for > 0; }
+
         bool check_and_tick() {
             if (silent_for > 0) {
                 --silent_for;
@@ -340,9 +306,21 @@ private:
             return false;
         }
 
-        void observe(int proposed, int accepted) {
-            if (accepted <= 0) ++consec_zero;
-            else consec_zero = 0;
+        void on_json_cue() {
+            if (silent_for > 0) {
+                silent_for = 0;
+                consec_zero = 0;
+                win_prop = win_acc = win_n = 0;
+                cooldown_len = 32;
+            }
+        }
+
+        void observe(int proposed, int accepted, bool boundary_transition = false) {
+            if (accepted <= 0) {
+                if (!(boundary_transition && proposed <= 2)) ++consec_zero;
+            } else {
+                consec_zero = 0;
+            }
             win_prop += proposed;
             win_acc += accepted;
             ++win_n;
@@ -1083,10 +1061,14 @@ private:
             if (codec.decode(codec.ctx, hist.data() + reply_decoded_to_, committed_len - reply_decoded_to_, delta)) {
                 const size_t old_sz = reply_utf8_.size();
                 reply_utf8_.append(delta);
+                bool saw_json_cue = false;
                 for (size_t i = old_sz; i < reply_utf8_.size(); ++i) {
-                    learn_.feed(reply_utf8_[i], objects_);
-                    lex_.feed(reply_utf8_[i], objects_);
+                    const char ch = reply_utf8_[i];
+                    if (!lex_.in_str && (ch == '{' || ch == '"' || ch == ':')) saw_json_cue = true;
+                    learn_.feed(ch, objects_);
+                    lex_.feed(ch, objects_);
                 }
+                if (saw_json_cue) silence_.on_json_cue();
             }
             reply_decoded_to_ = committed_len;
         }
@@ -1223,11 +1205,12 @@ private:
         }
 
         if (val.size() < 2 || prompt_raw_.empty()) return;
+        static constexpr size_t kAnchorHorizonBytes = 4096;
         if (record_start_key_.empty()) record_start_key_ = key;
         const size_t search_from = (key == record_start_key_) ? prompt_byte_cursor_ : last_record_anchor_pos_;
-        size_t p = bounded_find(prompt_raw_, val, search_from, 450);
+        size_t p = bounded_find(prompt_raw_, val, search_from, kAnchorHorizonBytes);
         if (p == std::string::npos) {
-            p = bounded_find(prompt_raw_, val, last_record_anchor_pos_, 500);
+            p = bounded_find(prompt_raw_, val, last_record_anchor_pos_, kAnchorHorizonBytes);
         }
         if (p == std::string::npos && last_record_anchor_pos_ == 0) {
             size_t doc_pos = prompt_raw_.find("Document:\n");
@@ -1239,7 +1222,7 @@ private:
             if (key == record_start_key_ || last_record_anchor_pos_ == 0) {
                 last_record_anchor_pos_ = p > 12 ? (p - 12) : 0;
             }
-            if (p + val.size() > prompt_byte_cursor_ && p < prompt_byte_cursor_ + 500) {
+            if (p + val.size() > prompt_byte_cursor_ && p < prompt_byte_cursor_ + kAnchorHorizonBytes) {
                 prompt_byte_cursor_ = p + val.size();
             }
             if (p >= 2 && key_prompt_anchor_.find(key) == key_prompt_anchor_.end() && key_prompt_anchor_.size() < 64) {
@@ -1450,7 +1433,7 @@ private:
             const std::string& cue = ait->second;
             const size_t start_search = (key == record_start_key_) ? virt_doc_cur : virt_doc_anchor;
             if (start_search < prompt_raw_.size()) {
-                const size_t cp = bounded_find(prompt_raw_, cue, start_search, 450);
+                const size_t cp = bounded_find(prompt_raw_, cue, start_search, 4096);
                 if (cp != std::string::npos) {
                     const size_t vs = cp + cue.size();
                     size_t ve = vs;
@@ -1487,6 +1470,100 @@ private:
             }
         }
         return false;
+    }
+
+    int propose_from_sim(const std::vector<int32_t>& hist, size_t prompt_len, size_t end_len,
+                         const ShadowCodec& codec, int max_k, int32_t* out, int& src_out, int& match_out,
+                         JsonLexState& sim_lex, std::string& tail_view, size_t csv_delta) const {
+        std::string accum_text;
+        accum_text.reserve(kMaxAccumBytes + 64);
+
+        int dc_kind = 0;
+        size_t virt_doc_anchor = last_record_anchor_pos_;
+        size_t virt_doc_cur = prompt_byte_cursor_;
+
+        for (int step = 0; step < kMaxChainSteps && accum_text.size() < kMaxAccumBytes; ++step) {
+            bool progressed = false;
+            std::string akey, atype, val_pref;
+            bool in_str = false;
+            if (active_value_key(tail_view, sim_lex, akey, atype, in_str, val_pref)) {
+                std::string vtxt;
+                bool matched_complete_num = false;
+                if (propose_value_for_key(akey, atype, in_str, val_pref, csv_delta, virt_doc_anchor, virt_doc_cur,
+                                          vtxt, matched_complete_num)) {
+                    if (!vtxt.empty()) {
+                        accum_text.append(vtxt);
+                        tail_view.append(vtxt);
+                        sim_lex.feed_str(vtxt, objects_);
+                    }
+                    if ((!in_str && (atype == "number" || atype == "integer" || atype == "boolean")) ||
+                        matched_complete_num) {
+                        sim_lex.mark_value_closed();
+                    }
+                    if (!vtxt.empty()) {
+                        if (dc_kind == 0) dc_kind = kSourceDraftCopySource;
+                        progressed = true;
+                    }
+                }
+            }
+            if (!progressed) {
+                std::string ktxt;
+                bool rolled = false;
+                if (propose_next_key_text(sim_lex, csv_delta, ktxt, rolled)) {
+                    accum_text.append(ktxt);
+                    tail_view.append(ktxt);
+                    sim_lex.feed_str(ktxt, objects_);
+                    if (rolled) ++csv_delta;
+                    if (dc_kind == 0) dc_kind = kSourceDraftCopySchema;
+                    progressed = true;
+                }
+            }
+            if (!progressed) break;
+            if (tail_view.size() > 384) tail_view.erase(0, tail_view.size() - 192);
+        }
+
+        if (accum_text.empty() || dc_kind == 0) return 0;
+
+        // Re-tokenize (end_tail + accum_text) and require exact prefix equality on the tail.
+        const size_t reply_toks = end_len - prompt_len;
+        const size_t try_lens[3] = {
+            reply_toks < 4 ? reply_toks : size_t{4},
+            reply_toks < 2 ? reply_toks : size_t{2},
+            size_t{1}
+        };
+        std::string tail_txt;
+        std::string combined;
+        std::vector<int32_t> merged;
+        for (int ti = 0; ti < 3; ++ti) {
+            const size_t tail_toks = try_lens[ti];
+            if (tail_toks == 0) continue;
+            if (ti > 0 && tail_toks == try_lens[ti - 1]) continue;
+            tail_txt.clear();
+            if (!codec.decode(codec.ctx, hist.data() + (end_len - tail_toks), tail_toks, tail_txt)) continue;
+            combined.clear();
+            combined.reserve(tail_txt.size() + accum_text.size());
+            combined.append(tail_txt);
+            combined.append(accum_text);
+            merged.clear();
+            if (!codec.encode(codec.ctx, combined.data(), combined.size(), merged)) continue;
+            if (merged.size() <= tail_toks) continue;
+            bool prefix_ok = true;
+            for (size_t j = 0; j < tail_toks; ++j) {
+                if (merged[j] != hist[end_len - tail_toks + j]) {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if (!prefix_ok) continue;
+            const size_t avail = merged.size() - tail_toks;
+            const int dk = (int) (avail < (size_t) max_k ? avail : (size_t) max_k);
+            if (dk <= 0) return 0;
+            for (int j = 0; j < dk; ++j) out[j] = merged[tail_toks + (size_t) j];
+            src_out = dc_kind;
+            match_out = (dk >= 3) ? 20 : (dk == 2 ? 6 : 3);
+            return dk;
+        }
+        return 0;
     }
 
     CueState cue_;

@@ -48,6 +48,7 @@ struct SpecControllerConfig {
     double default_t1_ms = 3.55;
     double default_draft_ms = 0.45;
     double default_b2_ms = 0.35;
+    double default_b3_ms = 0.35;
     double draft_conf = 0.0;
 };
 
@@ -96,6 +97,7 @@ struct RoundOutcome {
     double verify_ms = 0.0;
     double b1_ms = 0.0;
     double b2_ms = 0.0;
+    double b3_ms = 0.0;
     double pred_sum_b1 = 0.0;
     int b1_n = 0;
     double pred_sum_b2 = 0.0;
@@ -109,7 +111,8 @@ public:
     explicit SpeculativeController(SpecControllerConfig cfg = {}) noexcept
         : cfg_(cfg),
           draft_ms_((cfg.default_draft_ms > 0.01) ? cfg.default_draft_ms : 0.45),
-          b2_ms_((cfg.default_b2_ms > 0.01) ? cfg.default_b2_ms : 0.35) {
+          b2_ms_((cfg.default_b2_ms > 0.01) ? cfg.default_b2_ms : 0.35),
+          b3_ms_((cfg.default_b3_ms > 0.01) ? cfg.default_b3_ms : ((cfg.default_b2_ms > 0.01) ? cfg.default_b2_ms : 0.35)) {
         if (cfg_.max_window_t < 1) cfg_.max_window_t = 1;
         if (cfg_.max_window_t > kMaxTrackedT) cfg_.max_window_t = kMaxTrackedT;
         reset_costs((cfg.default_t1_ms > 0.05) ? cfg.default_t1_ms : 3.55);
@@ -192,16 +195,23 @@ public:
             ctx.b1_probs != nullptr && ctx.b1_count > 0 &&
             plan.target_k_cap > ctx.b1_count) {
             double reach = 1.0;
+            double b1_exp_tok = 1.0;
             for (int i = 0; i < ctx.b1_count; ++i) {
                 const double p = clamp_double(static_cast<double>(ctx.b1_probs[i]) * cal_b1_,
                                               0.0, 0.995);
                 reach *= p;
+                b1_exp_tok += reach;
             }
-            const double gain_tok = reach * 4.2 * cal_b2_;
             const int b1_t = clamp_int(ctx.b1_count + 1, 1, kMaxTrackedT);
-            const int b2_t = (std::min)(cfg_.max_window_t, 16);
+            const int b2_t = (std::min)(
+                cfg_.max_window_t,
+                clamp_int((std::min)(plan.target_k_cap + 1, ctx.b1_count + 7), b1_t, kMaxTrackedT));
+            const int avail_slots = b2_t - b1_t;
+            if (avail_slots <= 0) return plan;
+            const double slot_scale = static_cast<double>(avail_slots) / 6.0;
+            const double gain_tok = reach * (std::min)(static_cast<double>(avail_slots), 4.2 * cal_b2_ * slot_scale);
             const double base_rate =
-                (1.0 + 4.0 * acc_ema_) / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
+                b1_exp_tok / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
             const double marg_verify_ms = (std::max)(0.05, cost_of(b2_t) - cost_of(b1_t));
             const double extra_cost = (std::max)(0.01, b2_ms_) + marg_verify_ms;
             plan.chain_block2 =
@@ -220,20 +230,59 @@ public:
             return false;
         }
         double reach = 1.0;
+        double b1_exp_tok = 1.0;
         for (int i = 0; i < b1_count; ++i) {
             reach *= clamp_double(static_cast<double>(b1_probs[i]) * cal_b1_, 0.0, 0.995);
+            b1_exp_tok += reach;
         }
         for (int j = 0; j < b2_count; ++j) {
             reach *= clamp_double(static_cast<double>(b2_probs[j]) * cal_b2_, 0.0, 0.995);
         }
-        const double gain_tok = reach * 4.0 * cal_b2_;
         const int b1_t = clamp_int(b1_count + 1, 1, kMaxTrackedT);
-        const int b2_t = (std::min)(cfg_.max_window_t, 16);
-        const int b3_t = (std::min)(cfg_.max_window_t, 24);
+        const int b2_t = (std::min)(
+            cfg_.max_window_t,
+            clamp_int(b1_count + b2_count + 1, b1_t + 1, kMaxTrackedT));
+        const int b3_t = (std::min)(
+            cfg_.max_window_t,
+            clamp_int((std::min)(max_draft_k + 1, b1_count + b2_count + 7), b2_t, kMaxTrackedT));
+        const int avail_slots = b3_t - b2_t;
+        if (avail_slots <= 0) return false;
+        const double slot_scale = static_cast<double>(avail_slots) / 6.0;
+        const double gain_tok = reach * (std::min)(static_cast<double>(avail_slots), 4.5 * cal_b2_ * slot_scale);
         const double base_rate =
-            (1.0 + 4.0 * acc_ema_) / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
+            b1_exp_tok / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
         const double marg_ms = (std::max)(0.05, cost_of(b3_t) - cost_of(b2_t));
-        const double extra_cost = (std::max)(0.01, b2_ms_) + marg_ms;
+        const double extra_cost = (std::max)(0.01, b3_ms_) + marg_ms;
+        return (gain_tok / extra_cost) > (base_rate * cfg_.min_block3_ev_gain);
+    }
+
+    bool should_pipeline_block3(const float* b1_probs, int b1_count,
+                                int max_draft_k) const noexcept {
+        if (!cfg_.bw_chain_enabled || !cfg_.chain_block3_enabled ||
+            b1_probs == nullptr || b1_count <= 0 || max_draft_k <= b1_count + 6) {
+            return false;
+        }
+        double reach = 1.0;
+        double b1_exp_tok = 1.0;
+        for (int i = 0; i < b1_count; ++i) {
+            reach *= clamp_double(static_cast<double>(b1_probs[i]) * cal_b1_, 0.0, 0.995);
+            b1_exp_tok += reach;
+        }
+        if (reach < 0.72) return false;
+        // Conservative B2 projection assuming high continuation (p ~= 0.98 * cal_b2_) over 6 overlap tokens.
+        const double p2_step = clamp_double(0.98 * cal_b2_, 0.0, 0.995);
+        double proj_reach = reach;
+        for (int j = 0; j < 6; ++j) proj_reach *= p2_step;
+        const int b1_t = clamp_int(b1_count + 1, 1, kMaxTrackedT);
+        const int b2_t = (std::min)(cfg_.max_window_t, clamp_int(b1_count + 7, b1_t + 1, kMaxTrackedT));
+        const int b3_t = (std::min)(cfg_.max_window_t, clamp_int((std::min)(max_draft_k + 1, b1_count + 13), b2_t, kMaxTrackedT));
+        const int avail_slots = b3_t - b2_t;
+        if (avail_slots <= 0) return false;
+        const double slot_scale = static_cast<double>(avail_slots) / 6.0;
+        const double gain_tok = proj_reach * (std::min)(static_cast<double>(avail_slots), 4.5 * cal_b2_ * slot_scale);
+        const double base_rate = b1_exp_tok / (std::max)(0.5, cost_of(b1_t) + draft_ms_);
+        const double marg_ms = (std::max)(0.05, cost_of(b3_t) - cost_of(b2_t));
+        const double extra_cost = (std::max)(0.01, b3_ms_) + marg_ms;
         return (gain_tok / extra_cost) > (base_rate * cfg_.min_block3_ev_gain);
     }
 
@@ -274,6 +323,15 @@ public:
         double surv = 1.0;
         double exp_tok = 1.0;
 
+        // Current-round draft GPU work (B1 + executed B2/B3) is already sunk when choosing
+        // truncation width within this round; hold it fixed across k = 1..eval_cap_t-1.
+        const double sunk_draft_ms =
+            cs.from_lookup
+                ? 0.01
+                : (draft_ms_ +
+                   ((cs.n_b2 > 0) ? b2_ms_ : 0.0) +
+                   ((cs.n_b3 > 0) ? b3_ms_ : 0.0));
+
         for (int k = 1; k < eval_cap_t; ++k) {
             const double cal =
                 cs.from_lookup
@@ -288,13 +346,7 @@ public:
             surv *= pk;
             exp_tok += surv;
             const int t = k + 1;
-            const double round_draft_ms =
-                cs.from_lookup
-                    ? 0.01
-                    : (draft_ms_ +
-                       ((k > cs.n_b1 && cs.n_b2 > 0) ? b2_ms_ : 0.0) +
-                       ((k > cs.n_b1 + cs.n_b2 && cs.n_b3 > 0) ? b2_ms_ : 0.0));
-            const double rate = exp_tok / (std::max)(0.25, cost_of(t) + round_draft_ms);
+            const double rate = exp_tok / (std::max)(0.25, cost_of(t) + sunk_draft_ms);
             rates[static_cast<std::size_t>(t)] = rate;
             if (is_allowed(t) && rate > best_rate) {
                 best_rate = rate;
@@ -328,12 +380,15 @@ public:
         return dec;
     }
 
-    void observe_draft(double b1_ms, double b2_ms = 0.0) noexcept {
+    void observe_draft(double b1_ms, double b2_ms = 0.0, double b3_ms = 0.0) noexcept {
         if (std::isfinite(b1_ms) && b1_ms > 0.01 && b1_ms < 50.0) {
             draft_ms_ = 0.85 * draft_ms_ + 0.15 * b1_ms;
         }
         if (std::isfinite(b2_ms) && b2_ms > 0.01 && b2_ms < 50.0) {
             b2_ms_ = 0.85 * b2_ms_ + 0.15 * b2_ms;
+        }
+        if (std::isfinite(b3_ms) && b3_ms > 0.01 && b3_ms < 50.0) {
+            b3_ms_ = 0.85 * b3_ms_ + 0.15 * b3_ms;
         }
     }
 
@@ -384,7 +439,7 @@ public:
     }
 
     void observe_round(const RoundOutcome& o) noexcept {
-        observe_draft(o.b1_ms, o.b2_ms);
+        observe_draft(o.b1_ms, o.b2_ms, o.b3_ms);
         observe_verify(o.chosen_t, o.verify_ms, o.accepted, o.drafted,
                        o.b1_n, o.b2_n, o.from_lookup, o.pred_sum_b1, o.pred_sum_b2);
     }
@@ -396,6 +451,7 @@ public:
     double acc_ema() const noexcept { return acc_ema_; }
     double draft_ms() const noexcept { return draft_ms_; }
     double b2_ms() const noexcept { return b2_ms_; }
+    double b3_ms() const noexcept { return b3_ms_; }
     std::int64_t rounds() const noexcept { return rounds_; }
 
 private:
@@ -428,6 +484,7 @@ private:
     std::array<bool, kMaxTrackedT + 1> has_override_{};
     double draft_ms_ = 0.45;
     double b2_ms_ = 0.35;
+    double b3_ms_ = 0.35;
     double cal_b1_ = 1.0;
     double cal_b2_ = 0.92;
     double cal_look_ = 0.94;

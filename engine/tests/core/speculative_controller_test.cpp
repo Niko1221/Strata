@@ -287,6 +287,63 @@ void test_observe_round_and_trace_replay() {
     CHECK(split.choose_window(cs).chosen_t == 16);
 }
 
+void test_block3_monotonicity_and_unity_probs() {
+    SpecControllerConfig cfg{};
+    cfg.max_window_t = 32;
+    cfg.bw_chain_enabled = true;
+    cfg.chain_block3_enabled = true;
+    SpeculativeController ctrl(cfg);
+
+    // Unity B1/B2 probs must reach both should_pipeline_block3 and should_chain_block3 under default config.
+    const std::array<float, 7> p1_unity = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 6> p2_unity = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    CHECK(ctrl.should_pipeline_block3(p1_unity.data(), 7, 23));
+    CHECK(ctrl.should_chain_block3(p1_unity.data(), 7, p2_unity.data(), 6, 13, 23));
+
+    // Monotonicity across max_draft_k: no inversion where smaller room (e.g. 14) accepts while larger (23) declines.
+    for (float p : {0.90f, 0.94f, 0.96f, 0.98f, 1.0f}) {
+        const std::array<float, 7> b1 = {p, p, p, p, p, p, p};
+        const std::array<float, 6> b2 = {p, p, p, p, p, p};
+        bool pipe_seen_true = false;
+        bool chain_seen_true = false;
+        for (int k = 14; k <= 31; ++k) {
+            const bool pipe_k = ctrl.should_pipeline_block3(b1.data(), 7, k);
+            const bool chain_k = ctrl.should_chain_block3(b1.data(), 7, b2.data(), 6, 13, k);
+            if (pipe_seen_true) CHECK(pipe_k);
+            if (chain_seen_true) CHECK(chain_k);
+            pipe_seen_true = pipe_seen_true || pipe_k;
+            chain_seen_true = chain_seen_true || chain_k;
+        }
+    }
+
+    // Specific regression check on p=0.96^7 (> 0.72 reach): k=14 must not be true while k=23 is false.
+    const std::array<float, 7> b1_96 = {0.96f, 0.96f, 0.96f, 0.96f, 0.96f, 0.96f, 0.96f};
+    const std::array<float, 6> b2_96 = {0.96f, 0.96f, 0.96f, 0.96f, 0.96f, 0.96f};
+    CHECK(!ctrl.should_pipeline_block3(b1_96.data(), 7, 14) ||
+          ctrl.should_pipeline_block3(b1_96.data(), 7, 23));
+    CHECK(!ctrl.should_chain_block3(b1_96.data(), 7, b2_96.data(), 6, 13, 14) ||
+          ctrl.should_chain_block3(b1_96.data(), 7, b2_96.data(), 6, 13, 23));
+
+    // plan_draft Block-2 monotonicity across max_window_t=9..16 (max_draft_k=8..15).
+    for (float p : {0.80f, 0.85f, 0.90f, 0.95f, 1.0f}) {
+        const std::array<float, 7> b1 = {p, p, p, p, p, p, p};
+        bool b2_seen_true = false;
+        for (int max_t = 9; max_t <= 16; ++max_t) {
+            SpecControllerConfig c_t = cfg;
+            c_t.max_window_t = max_t;
+            SpeculativeController ctrl_t(c_t);
+            DraftContext ctx{};
+            ctx.df2_active = true;
+            ctx.b1_count = 7;
+            ctx.b1_probs = b1.data();
+            ctx.max_draft_k = max_t - 1;
+            const bool b2 = ctrl_t.plan_draft(ctx).chain_block2;
+            if (b2_seen_true) CHECK(b2);
+            b2_seen_true = b2_seen_true || b2;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +352,7 @@ int main() {
     test_tile_cliff_prefers_16_over_17_and_24();
     test_low_acceptance_prose_and_first_window();
     test_observe_round_and_trace_replay();
+    test_block3_monotonicity_and_unity_probs();
     std::printf("speculative_controller_test: PASS\n");
     return 0;
 }
