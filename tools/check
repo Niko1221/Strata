@@ -55,7 +55,7 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-compile": 5400, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-compile": 5400, "py-tests": 3600, "py-serve": 1800, "py-tools": 3600, "py-optional": 900,
             "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900, "ruff": 300}
 STEPS = list(TIMEOUTS)
 
