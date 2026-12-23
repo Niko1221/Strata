@@ -2,7 +2,8 @@
 
 Supports direct GGUF loading (`--model`), automatic 3-format Engram resolution (`--engram`: IQ4_NL GGUF default ->
 Q8_0 GGUF -> official 1214 MXFP8 safetensors model-00047/00048), DSpark-3 MoE drafter (`--dspark-gguf` / `--dspark`),
-and Vision (`--mmproj` + `--vision-mode cpu|gpu`, CPU default on < 22 GB discrete cards, GPU on >= 24 GB / UMA).
+and Vision (`--mmproj` + `--vision-mode cpu|gpu`, CPU default on < 22 GB discrete cards, GPU on >= 24 GB / UMA),
+and `--parallel N` (1..8 conversations at once: READY ... multi=N, GEN rid=<id>).
 """
 from __future__ import annotations
 
@@ -114,6 +115,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if ds:
             args += ["--dspark-gguf", str(ds)]
 
+    # --parallel <n>: several requests at once (READY ... multi=<n>): the engine takes 1..8 conversations
+    par = cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
+        args += ["--parallel", str(min(par, fam.PARALLEL_MAX))]
     # Vision: honor explicit off, else wire --mmproj + --vision-mode cpu|gpu
     if cfg.get("ui_vision_enabled") is False:
         args = _strip_flag_pair(args, "--mmproj", "--vision-mode", "--vision")
