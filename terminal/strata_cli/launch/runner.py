@@ -1352,9 +1352,35 @@ def launch_dir(*, create: bool = True) -> Path:
     return d
 
 
-def launch_name_of(s) -> str:
+def launch_name_of(s, catalog=None) -> str:
     """The name of the launch these settings make (Runner.name): its run config is launch/<name>.json."""
-    return S.slug(s.name or S.unnamed_hy4_gguf_name(s) or (getattr(s, "custom_id", None) or s.model or "model") + "-" + S.context_label(s.context).lower())      # a custom build never shares the official build's launch profile
+    fixed = s.name or S.unnamed_hy4_gguf_name(s)
+    if fixed:
+        return S.slug(fixed)
+    custom = getattr(s, "custom_id", None)
+    context = S.context_label(s.context).lower()
+    name = S.slug(f"{custom or s.model or 'model'}-{context}")
+    if custom or not catalog or not s.family or not s.model:
+        return name
+
+    folder = launch_dir(create=False)
+    qualified = S.slug(f"{s.family}-{name}")
+
+    def owner(key):
+        try:
+            saved = read_config(folder / f"{key}.json")
+        except (OSError, ValueError):
+            return None
+        return saved.get("model_name") if isinstance(saved, dict) else None
+
+    # Keep using the separate launch even if the original file was later removed.
+    existing = owner(name)
+    separate = owner(qualified)
+    if existing or separate:
+        wanted = catalog.model_name_of(s.family, s.model)
+        if wanted and (separate == wanted or (existing and existing != wanted)):
+            return qualified
+    return name
 
 
 def saved_launch_word(name: str) -> str | None:
@@ -1531,7 +1557,7 @@ class Runner:
 
     @property
     def name(self) -> str:
-        return launch_name_of(self.s)
+        return launch_name_of(self.s, self.catalog)
 
     @property
     def profile(self) -> str:

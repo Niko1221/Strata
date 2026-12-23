@@ -1510,7 +1510,7 @@ def drafting_launch_word(ctx) -> str | None:
     keep_saved_off), so the Drafting step shows it and an Auto picked there is written to replace it."""
     try:
         from strata_cli.launch import runner
-        return runner.saved_launch_word(runner.launch_name_of(ctx.settings))
+        return runner.saved_launch_word(runner.launch_name_of(ctx.settings, ctx.catalog))
     except Exception:                                        # noqa: BLE001 - no readable file, no word
         return None
 

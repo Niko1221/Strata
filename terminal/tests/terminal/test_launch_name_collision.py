@@ -37,3 +37,27 @@ def test_a_first_launch_and_an_unreadable_earlier_one_are_left_alone():
     refuse_other_models_launch(None, {"model_name": "qwen4-35b-a3b-ud-iq4-xs"}, PATH)
     refuse_other_models_launch({}, {"model_name": "x"}, PATH)
     refuse_other_models_launch({"other": 1}, {"model_name": "x"}, PATH)
+
+
+def test_shared_quant_and_context_keep_separate_launches(tmp_path, monkeypatch):
+    from strata_cli.launch import runner
+    from strata_cli.launch.catalog import Catalog
+    from strata_cli.launch.settings import LaunchSettings
+
+    monkeypatch.setattr(runner, "launch_dir", lambda create: tmp_path)
+    catalog = Catalog()
+    s = LaunchSettings(family="qwen4-35b-a3b", model="GSQ-RCO-IQ3_XXS", context=131072)
+    original = "gsq-rco-iq3_xxs-128k"
+    assert runner.launch_name_of(s, catalog) == original
+    path = tmp_path / f"{original}.json"
+    path.write_text('{"model_name":"qwen4-35b-a3b-gsq-rco-iq3_xxs"}')
+    assert runner.launch_name_of(s, catalog) == original
+
+    s.family = "glimmer"
+    separate = "glimmer-gsq-rco-iq3_xxs-128k"
+    assert runner.launch_name_of(s, catalog) == separate
+    (tmp_path / f"{separate}.json").write_text('{"model_name":"glimmer-gsq-rco-iq3_xxs"}')
+    path.unlink()
+    assert runner.launch_name_of(s, catalog) == separate
+    s.name = original
+    assert runner.launch_name_of(s, catalog) == original
