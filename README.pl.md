@@ -2,6 +2,8 @@
 
 > Wersja testowa `Strata-0.13.6a-windows-x64-setup.exe` dla systemu Windows nie została jeszcze opublikowana.
 
+> **Release:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (Control) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · Szczegóły: [English](README.md) / [日本語](README.ja.md)
+
 > **Hakua 0.13.0 jest opublikowana jako niepodpisane ręczne wydanie dla Windows x64, podobnie jak pakiet all-in-one All-Engines 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)

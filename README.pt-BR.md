@@ -2,6 +2,8 @@
 
 > A versão de teste `Strata-0.13.6a-windows-x64-setup.exe` para Windows ainda não foi publicada.
 
+> **Release:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (Control) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · Detalhes: [English](README.md) / [日本語](README.ja.md)
+
 > **A Hakua 0.13.0 foi publicada como uma versão manual para Windows x64, sem assinatura, e o pacote All-Engines tudo-em-um 0.13.0a também.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)

@@ -2,6 +2,8 @@
 
 > Der Windows-Build `Strata-0.13.6a-windows-x64-setup.exe` ist eine unveröffentlichte Testversion.
 
+> **Release:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (Control) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · Details: [English](README.md) / [日本語](README.ja.md)
+
 > **Hakua 0.13.0 ist als unsignierte manuelle Windows-x64-Veröffentlichung erschienen, ebenso das All-Engines-All-in-One-Paket 0.13.0a.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
