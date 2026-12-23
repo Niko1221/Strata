@@ -905,13 +905,13 @@ private:
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const cuda_provider::DeviceProviders* providers_ = nullptr;
-    const execution::CompiledEngine* compiled_engine_ = nullptr;
     const cuda_provider::Provider* provider_ = nullptr;
     bool prepare_window(int T, bool indexed, bool tree, cuda_provider::WindowPlan& plan, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& plan);
 #else
     bool record_window(int T, cudaStream_t cs, std::string& err);
 #endif
+    const execution::CompiledEngine* compiled_engine_ = nullptr;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

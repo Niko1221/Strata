@@ -3516,7 +3516,11 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
             const auto zvp = ZV + (pf_pad() ? ZV_PAD : 0);
-            if (m.schedule.gdn_inline_double_stage && pf_gdn_double_stage_env_ok()) {
+            bool use_disjoint_gdn_y = false;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+            use_disjoint_gdn_y = m.schedule.gdn_inline_double_stage && pf_gdn_double_stage_env_ok();
+#endif
+            if (use_disjoint_gdn_y) {
                 const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, zvp);
                 uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.total_bytes, ok);
                 m.qkv = reinterpret_cast<float*>(u_gdn);
