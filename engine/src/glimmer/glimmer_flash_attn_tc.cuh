@@ -614,13 +614,17 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
 //     Halves K/V HBM traffic across all 13 global layers at 128K with direct exp2f (MUFU.EX2).
 //     Requires cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, 65536).
 // ============================================================================
+// SEG = true processes keys [seg_beg, seg_end) only (seg_beg % 64 == 0, cache row 0 = key seg_beg). Between segments the
+// unnormalized accumulators live in `out` and the per-row running max / denominator in st_m / st_l [T, n_head].
+template <bool SEG>
 __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
     const float* __restrict__ q_in,
     const void* __restrict__ cache_k,
     const void* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos,
-    int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale) {
+    int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
+    float* __restrict__ st_m, float* __restrict__ st_l, int seg_beg, int seg_end, bool seg_last) {
 #if GLIMMER_FATC_SM80
     constexpr int BM = 128;
     constexpr int BN = 64;
@@ -690,8 +694,34 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
 
     const int q_end = min(T, q_base + BM);
     const bool is_swa = (sw_win > 0);
-    const int k_beg = is_swa ? max(0, pos0 + q_base - sw_win + 1) : 0;
-    const int k_end = pos0 + q_end;
+    const int k_beg = SEG ? seg_beg : (is_swa ? max(0, pos0 + q_base - sw_win + 1) : 0);
+    const int k_end = SEG ? min(pos0 + q_end, seg_end) : (pos0 + q_end);
+    const int k_org = SEG ? seg_beg : 0;
+    const size_t st0 = static_cast<size_t>(qr0) * n_head + h;
+    const size_t st1 = static_cast<size_t>(qr1) * n_head + h;
+    if constexpr (SEG) {
+        // Tile ends before this segment: its state is already stored; only the last segment still has to normalize.
+        if (k_beg >= k_end && !seg_last) return;
+        if (seg_beg > 0) {
+            if (vq0) {
+                m_row0 = st_m[st0]; l_row0 = st_l[st0];
+#pragma unroll
+                for (int jd = 0; jd < 16; ++jd) {
+                    const float2 f = *reinterpret_cast<const float2*>(out + st0 * D + jd * 8 + 2 * tig);
+                    acc_f[jd][0] = f.x; acc_f[jd][1] = f.y;
+                }
+            }
+            if (vq1) {
+                m_row1 = st_m[st1]; l_row1 = st_l[st1];
+#pragma unroll
+                for (int jd = 0; jd < 16; ++jd) {
+                    const float2 f = *reinterpret_cast<const float2*>(out + st1 * D + jd * 8 + 2 * tig);
+                    acc_f[jd][2] = f.x; acc_f[jd][3] = f.y;
+                }
+            }
+            __syncthreads();
+        }
+    }
 
     // 256 threads load 16 rows per cp.async.cg iteration (NK16 = 4 passes -> 64 rows).
     const int ld_r0 = tid >> 4; // 0..15
@@ -703,7 +733,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
             const int ki = rep * 16 + ld_r0;
             uint16_t* dptr = &s_dst[ki][swiz(ki, ld_c8)];
             if (ki < n_k) {
-                const int slot = sw_slot_fast(kt + ki, kv_cap, kv_mask);
+                const int slot = SEG ? (kt + ki - k_org) : sw_slot_fast(kt + ki, kv_cap, kv_mask);
                 const __half* sp = g_ptr + (static_cast<size_t>(slot) * n_kv + kvh) * D + ld_c8 * 8;
                 cp16_async(dptr, sp);
             } else {
@@ -913,8 +943,18 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
         }
     }
 
-    const float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
-    const float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+    float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
+    float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+    if constexpr (SEG) {
+        if (!seg_last) {
+            inv0 = 1.0f;
+            inv1 = 1.0f;
+            if (tig == 0) {
+                if (vq0) { st_m[st0] = m_row0; st_l[st0] = l_row0; }
+                if (vq1) { st_m[st1] = m_row1; st_l[st1] = l_row1; }
+            }
+        }
+    }
     if (vq0) {
         float* ob = out + (static_cast<size_t>(qr0) * n_head + h) * D;
 #pragma unroll
@@ -934,6 +974,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
 #else
     (void)q_in; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
     (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale;
+    (void)st_m; (void)st_l; (void)seg_beg; (void)seg_end; (void)seg_last;
 #endif
 }
 
@@ -1460,7 +1501,7 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
 
 // ============================================================================
 // 4. Once-per-layer Quantized Global KV -> Contiguous FP16 Staging (for bm128 prefill).
-//    Decodes [0, n_tokens) x n_kv x 128 from Q8_0 / Q4_1 / NvFp4 into contiguous FP16 K & V.
+//    Decodes tokens [tok0, tok0 + grid tokens) (bounded by *d_pos + T) x n_kv x 128 from Q8_0 / Q4_1 / NvFp4 into contiguous FP16 K & V.
 // ============================================================================
 template <int KV_FMT>
 __global__ void __launch_bounds__(256) k_stage_kv_to_fp16(
@@ -1469,8 +1510,8 @@ __global__ void __launch_bounds__(256) k_stage_kv_to_fp16(
     __half* __restrict__ out_k,
     __half* __restrict__ out_v,
     const int* __restrict__ d_pos,
-    int T, int n_kv) {
-    const int n_tokens = *d_pos + T;
+    int T, int n_kv, int tok0) {
+    const int n_tokens = *d_pos + T - tok0;
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int piece = tid & 7;      // 8 pieces of 16 elems per 128-dim head
     const int row_idx = tid >> 3;   // tok * n_kv + kvh
@@ -1479,8 +1520,8 @@ __global__ void __launch_bounds__(256) k_stage_kv_to_fp16(
     const int kvh = row_idx - tok * n_kv;
 
     uint4 klo, khi, vlo, vhi;
-    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_k), tok, n_kv, kvh, piece, klo, khi);
-    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_v), tok, n_kv, kvh, piece, vlo, vhi);
+    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_k), tok0 + tok, n_kv, kvh, piece, klo, khi);
+    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_v), tok0 + tok, n_kv, kvh, piece, vlo, vhi);
     const size_t dst_off = (static_cast<size_t>(tok) * n_kv + kvh) * kHeadDim + piece * 16;
     *reinterpret_cast<uint4*>(out_k + dst_off + 0) = klo;
     *reinterpret_cast<uint4*>(out_k + dst_off + 8) = khi;
@@ -1865,6 +1906,22 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce_gated(
 
 } // namespace detail
 
+// Raises the dynamic SMEM limit of the BM=128 kernels to 64 KiB (once); false when the device rejects it.
+inline bool prefill_bm128_ready() {
+    static int state = 0; // 0=untried, 1=ok, -1=failed
+    if (state == 0) {
+        state = 1;
+        if (cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess ||
+            cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
+            (void)cudaGetLastError();
+            state = -1;
+        }
+    }
+    return state == 1;
+}
+
 // 1. Launch 419-TFLOPS FP16-accum FlashAttention-2 Prefill (SWA BN=32 FP16-accum; Global BN=64 FP32-outer-accum).
 inline bool launch_flash_prefill_gqa16_tc(
     int kv_fmt,
@@ -1883,23 +1940,11 @@ inline bool launch_flash_prefill_gqa16_tc(
 
     // Use BM=128, BN=64 (64 KiB dyn SMEM) for Global FP16 KV when T > 64 to halve K/V HBM traffic.
     if (use_bn64 && kv_fmt == kKvFp16 && T > 64) {
-        static int bm128_attr_state = 0; // 0=untried, 1=ok, -1=failed
-        if (bm128_attr_state == 0) {
-            const cudaError_t ae = cudaFuncSetAttribute(
-                detail::k_flash_prefill_gqa16_tc_bm128,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                65536);
-            if (ae == cudaSuccess) {
-                bm128_attr_state = 1;
-            } else {
-                (void)cudaGetLastError();
-                bm128_attr_state = -1;
-            }
-        }
-        if (bm128_attr_state == 1) {
+        if (prefill_bm128_ready()) {
             const dim3 grid128(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 127) / 128));
-            detail::k_flash_prefill_gqa16_tc_bm128<<<grid128, 256, 65536, stream>>>(
-                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            detail::k_flash_prefill_gqa16_tc_bm128<false><<<grid128, 256, 65536, stream>>>(
+                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale,
+                nullptr, nullptr, 0, 0, true);
             return cudaGetLastError() == cudaSuccess;
         }
     }
@@ -1949,6 +1994,24 @@ inline bool launch_flash_prefill_gqa16_tc(
                 return false;
         }
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// 1b. One key segment [seg_beg, seg_end) of the global FP16 BM=128 prefill (cache row 0 = key seg_beg).
+//     Launch segments in ascending order from 0; `out`, st_m and st_l ([T, n_head] each) carry the state.
+inline bool launch_flash_prefill_gqa16_seg(
+    const float* q, const __half* seg_k, const __half* seg_v, float* out, float* st_m, float* st_l,
+    const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+    int seg_beg, int seg_end, bool seg_last, float scale, cudaStream_t stream) {
+    if (!q || !seg_k || !seg_v || !out || !st_m || !st_l || !d_pos) return false;
+    if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    if (seg_beg < 0 || (seg_beg & 63) != 0 || seg_end <= seg_beg || (!seg_last && (seg_end & 63) != 0)) return false;
+    if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(seg_k) | reinterpret_cast<uintptr_t>(seg_v)) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out) & 7u) != 0u) return false;
+    if (!prefill_bm128_ready()) return false;
+    const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 127) / 128));
+    detail::k_flash_prefill_gqa16_tc_bm128<true><<<grid, 256, 65536, stream>>>(
+        q, seg_k, seg_v, out, d_pos, T, n_head, n_kv, 0, 0, scale, st_m, st_l, seg_beg, seg_end, seg_last);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2026,23 +2089,23 @@ inline bool launch_dflash_gqa4_splitk_tc(
     return cudaGetLastError() == cudaSuccess;
 }
 
-// 4. Stage quantized global KV [0, pos0 + T) into contiguous FP16 buffers for bm128 prefill.
+// 4. Stage max_tokens rows of quantized global KV, starting at tok0 and bounded by pos0 + T, into contiguous FP16.
 inline bool launch_stage_kv_to_fp16(
     int kv_fmt, const void* cache_k, const void* cache_v,
-    __half* out_k, __half* out_v, const int* d_pos, int max_end_tokens, int T, int n_kv, cudaStream_t stream) {
+    __half* out_k, __half* out_v, const int* d_pos, int max_tokens, int T, int n_kv, cudaStream_t stream, int tok0 = 0) {
     if (kv_fmt == kKvFp16 || !supports_kv_fmt(kv_fmt) || !cache_k || !cache_v || !out_k || !out_v || !d_pos) return false;
-    if (max_end_tokens <= 0 || n_kv <= 0) return false;
-    const size_t total_threads = static_cast<size_t>(max_end_tokens) * static_cast<size_t>(n_kv) * 8u;
+    if (max_tokens <= 0 || tok0 < 0 || n_kv <= 0) return false;
+    const size_t total_threads = static_cast<size_t>(max_tokens) * static_cast<size_t>(n_kv) * 8u;
     const unsigned blocks = static_cast<unsigned>((total_threads + 255u) / 256u);
     switch (kv_fmt) {
         case kKvQ8_0:
-            detail::k_stage_kv_to_fp16<kKvQ8_0><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv);
+            detail::k_stage_kv_to_fp16<kKvQ8_0><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv, tok0);
             break;
         case kKvQ4_1:
-            detail::k_stage_kv_to_fp16<kKvQ4_1><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv);
+            detail::k_stage_kv_to_fp16<kKvQ4_1><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv, tok0);
             break;
         case kKvNvFp4:
-            detail::k_stage_kv_to_fp16<kKvNvFp4><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv);
+            detail::k_stage_kv_to_fp16<kKvNvFp4><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv, tok0);
             break;
         default:
             return false;

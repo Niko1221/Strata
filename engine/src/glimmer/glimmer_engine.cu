@@ -5162,6 +5162,32 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
+            // When end_tokens exceeds the FP16 staging pool (>163,840 tokens for a 160 MiB pool), stage and attend in
+            // pool-sized key segments so global prefill stays on the BM=128 kernel at zero extra VRAM, bit-exact with
+            // the single-shot path.
+            const size_t tok_bytes = 2u * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+            const int seg_tokens = static_cast<int>(std::min<size_t>(w.tile_deq_pool_bytes / tok_bytes, 1u << 30)) & ~63;
+            if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
+                w.tile_deq_buf != nullptr && w.branch != nullptr && seg_tokens >= 1024 &&
+                fatc::prefill_bm128_ready()) {
+                auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
+                auto* stage_v = stage_k + static_cast<size_t>(seg_tokens) * cfg.n_kv * cfg.head_dim;
+                float* st_m = w.branch;
+                float* st_l = w.branch + static_cast<size_t>(T) * cfg.n_head;
+                for (int s0 = 0; s0 < end_tokens; s0 += seg_tokens) {
+                    const int s1 = std::min(end_tokens, s0 + seg_tokens);
+                    if (!fatc::launch_stage_kv_to_fp16(
+                            static_cast<int>(lfmt), ck_ptr, cv_ptr, stage_k, stage_v,
+                            w.d_pos, s1 - s0, T, cfg.n_kv, w.stream, s0) ||
+                        !fatc::launch_flash_prefill_gqa16_seg(
+                            w.q, stage_k, stage_v, w.attn_out, st_m, st_l, w.d_pos, T,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, s0, s1, s1 == end_tokens,
+                            attn_scale, w.stream)) {
+                        throw std::runtime_error("segmented KV prefill attention failed");
+                    }
+                }
+                return;
+            }
             if (fatc::launch_flash_prefill_gqa16_tc(
                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                     w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
