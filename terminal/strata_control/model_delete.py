@@ -1,7 +1,7 @@
 """Safe planning and deletion of an installed model's local files from disk (#10925).
 
 Safety invariants:
-  * Never touches files while a Strata engine is running that model (unless caller verified stopped).
+  * Never touches files while any Strata engine is running (unless caller verified stopped).
   * Never deletes files inside a Hugging Face Hub cache (`discovery.in_hf_cache`).
   * Never deletes user-supplied external weights (custom builds or files outside Strata's managed
     `models/` / `packs/` folders): for those, only Strata's run config and sidecars can be removed.
@@ -322,17 +322,12 @@ def _prune_empty(start: Path, stops: list[Path]) -> None:
 
 
 def _is_model_running(config_path: Path) -> bool:
-    """Best-effort check whether a running Strata server is currently serving `config_path`."""
+    """True while any Strata engine is serving (which model it runs is not always known), or when the check itself fails."""
     try:
-        from strata_control import procs
-        target = _norm(config_path)
-        for p in procs.strata_processes():
-            cmd = " ".join(str(x) for x in (p.get("cmdline") or []))
-            if target in os.path.normcase(cmd) or config_path.name.lower() in cmd.lower():
-                return True
+        from strata_control import updater
+        return bool(updater.serving_now())
     except Exception:  # noqa: BLE001
-        return False
-    return False
+        return True
 
 
 def apply_delete(plan: dict[str, Any], *, delete_files: bool = False,
@@ -345,7 +340,7 @@ def apply_delete(plan: dict[str, Any], *, delete_files: bool = False,
     cfg_path = Path(plan["config"])
     check = _is_model_running if running_check is None else running_check
     if delete_files and check(cfg_path):
-        raise ModelDeleteError("Stop this model before deleting its files from disk.")
+        raise ModelDeleteError("A Strata model is running. Stop it before deleting model files from disk.")
 
     deleted_files: list[Path] = []
     deleted_dirs: list[Path] = []
