@@ -474,6 +474,9 @@ target_link_libraries(strata_prefill PUBLIC strata_engine)
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next"
    AND STRATA_SYCL_AOT MATCHES "^bmg(-g(21|31))?(,bmg(-g(21|31))?)*$")
   set(_fn_bmg_aot ON)
+  target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+  set_property(SOURCE src/core/verify.cpp src/kernels/cuda/fused_gr.dp.cpp
+               APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_FN_HC_UPMIX=1)
 endif()
 
 # The native Qwen4 kernels use the Xe2 DPAS layout. Keep their images out of portable
@@ -770,6 +773,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME sampler_parity_one_block_argmax COMMAND ${CMAKE_COMMAND} -E env STRATA_ARGMAX_MULTI=0
            $<TARGET_FILE:sampler_parity> --selftest)
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
+  if(_fn_bmg_aot)
+    target_compile_definitions(gr_fused_parity PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    add_executable(fn_hc_upmix_test src/prefill/fn_hc_upmix_test.cpp)
+    target_compile_definitions(fn_hc_upmix_test PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    target_link_libraries(fn_hc_upmix_test PRIVATE strata_prefill)
+    add_test(NAME fn_hc_upmix_parity COMMAND fn_hc_upmix_test)
+    set_tests_properties(fn_hc_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
   if(_q4s_gdn_c16)
     if(_i8_esimd)
