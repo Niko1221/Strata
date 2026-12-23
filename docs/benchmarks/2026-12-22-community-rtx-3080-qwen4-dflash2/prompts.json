@@ -1,0 +1,14 @@
+{
+  "warmup": "Describe how to set up an automated test suite for a large Python project.",
+  "coding": {
+    "python": "Write a complete thread-safe Python LRU cache with TTL expiration using only the standard library. Include type annotations, unit tests and usage examples. Output only code.",
+    "typescript": "Implement a TypeScript async task queue with concurrency limits, retries, exponential backoff, cancellation via AbortSignal and tests. Output only code.",
+    "cpp": "Write a complete C++20 header-only fixed capacity ring buffer template with iterators, move support, bounds checking, and unit tests. Output only code.",
+    "rust": "Implement a streaming CSV parser in Rust using only the standard library. Handle quoted fields, escaped quotes, CRLF, and tests. Output only code."
+  },
+  "general": {
+    "database": "请详细描述数据库主从复制出现延迟的原因，并提供排查步骤、SQL 示例和两个案例。",
+    "math": "Write a detailed proof of the Chinese remainder theorem with a complete worked example.",
+    "design": "Compare three designs for a retry queue in a distributed system. Give precise failure recovery instructions."
+  }
+}
