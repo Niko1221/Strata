@@ -120,7 +120,7 @@ class ContextOverflow(unittest.TestCase):
                         with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
                             status, _, body = self.post(path, key, 1024, CTX, stream)
                         self.assertEqual(status, 200, body)
-                        self.assertEqual(generate.call_args.args[1], CTX - CTX_SLACK - 1024)
+                        self.assertEqual(generate.call_args_list[0].args[1], CTX - CTX_SLACK - 1024)
                     status, _, body = self.post(path, key, CTX - CTX_SLACK, CTX, stream)
                     self.assertEqual(status, 400, body)
                     self.assertIn("no room to answer", body["error"]["message"])
@@ -157,12 +157,12 @@ class ContextOverflow(unittest.TestCase):
                 with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
                     status, _, body = self.post(path, key, CTX - CTX_SLACK - FIT_MIN_ROOM, 4096)
                 self.assertEqual(status, 200, body)
-                self.assertEqual(generate.call_args.args[1], FIT_MIN_ROOM)
+                self.assertEqual(generate.call_args_list[0].args[1], FIT_MIN_ROOM)
             with self.subTest(path=path, case="fits"):
                 with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
                     status, _, body = self.post(path, key, tight, 200)
                 self.assertEqual(status, 200, body)
-                self.assertEqual(generate.call_args.args[1], 200)
+                self.assertEqual(generate.call_args_list[0].args[1], 200)
 
     def test_one_token_of_room_still_answers_but_zero_is_rejected(self):
         for path, key in APIS:
