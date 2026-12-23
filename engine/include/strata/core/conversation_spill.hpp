@@ -374,7 +374,8 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
@@ -394,7 +395,7 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        const bool ok = session_file_write(f.string(), image, id, written, error, write_opts);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);

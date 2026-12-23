@@ -275,6 +275,44 @@ class Config(unittest.TestCase):
         self.assertNotIn("--vision", off["args"])
         self.assertEqual(value(off["args"], "--ple-gguf"), "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf")
 
+    def test_vision_off_keeps_the_server_from_restoring_the_reader(self):
+        from serve import server
+
+        with tempfile.TemporaryDirectory() as folder:
+            paths = F.main_paths(Path(folder), "Compact")
+            paths["vision_dir"].mkdir(parents=True)
+            paths["mmproj"].touch()
+            base = {**BASE, "backend": "cuda",
+                    "args": F.main_engine_args(paths, "ple.gguf", vision=True, build="Compact", backend="cuda"),
+                    "vision": F.main_vision_section("strata-vision", paths, 1024)}
+            for choice in ("off", "no", "on", "cpu", "gpu", None):
+                with self.subTest(vision=choice):
+                    enabled = choice not in ("off", "no")
+                    cfg = derive(base, vision=choice)
+                    self.assertEqual("--vision" in cfg["args"], enabled)
+                    args = server.engine_args(cfg, announce=False)
+                    self.assertEqual("--vision" in args, enabled)
+                    self.assertEqual("vision" in cfg, enabled)
+                    if not enabled:
+                        self.assertNotIn("--vram-reserve-mib", args)
+
+    def test_vision_off_overrides_saved_arguments(self):
+        from strata_control import arg_layers
+
+        base = {**BASE, "args": ["--native", "model.gguf"], "user_args": ["--prefill", "512"]}
+        saved = derive({**base, "user_args": ["--vision", *base["user_args"]]}, vision="off")
+        prev = {"args": list(base["args"])}
+        arg_layers.stamp(prev)
+        prev["args"].extend(["--vision", "Vision.strata"])
+        settings = S.LaunchSettings(family=FAM, port=8123, vision="off")
+        edited = R.derive_config(base, settings, bool_flags=tune_knobs.BOOL_FLAGS, prev=prev)
+        for source, cfg in (("installed", saved), ("previous", edited)):
+            with self.subTest(source=source):
+                self.assertNotIn("--vision", cfg["args"])
+                self.assertNotIn("Vision.strata", cfg["args"])
+                self.assertEqual(value(cfg["args"], "--prefill"), "512")
+                self.assertEqual(cfg["user_args"], ["--prefill", "512"])
+
     def test_apply_choices_uses_ctx_and_the_vision_flag(self):
         cfg = R.apply_choices(BASE, S.LaunchSettings(family=FAM, context=65536, vision="off"))
         self.assertEqual(value(cfg["args"], "--max-context"), "65536")              # 0.2.34: every Qwen4 build runs on the main engine, which takes --max-context and exits 2 on --max-ctx (QA0234 GHV-N-9766)

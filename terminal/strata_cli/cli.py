@@ -1984,7 +1984,18 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
             expect=a.api_expect, port=a.api_port, boot_timeout_s=a.boot_timeout,
             request_timeout_s=a.request_timeout)
     else:
-        measure = tune_engine.make_measure(engine, workload=workload)
+        base_args: list[str] = []
+        base_cwd: Path | None = None
+        base_env: dict[str, str] | None = None
+        if a.config:
+            # #10608: resolve the run config's model flags and environment so protocol mode boots the configured model.
+            from serve import server as _serve
+            cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
+            base_args = _serve.engine_args(cfg, str(engine), announce=False)
+            base_cwd = Path(cfg["cwd"]) if cfg.get("cwd") else None
+            base_env = _serve.child_env(cfg)
+        measure = tune_engine.make_measure(engine, workload=workload, cwd=base_cwd,
+                                           base_args=base_args, env=base_env)
 
     if a.output != "json":
         searched = ", ".join(d["id"] for d in plan.dimensions) or "(nothing)"
@@ -2021,7 +2032,7 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     else:
         print(f"  trials    {ran} of {plan.max_trials}")
     for f in rep.get("failures") or []:
-        print(f"  failed    #{f['index']} {f['status']}: {f['reason'][:90]}")
+        print(f"  failed    #{f['index']} {f['status']}: {f['reason']}")
     if rep.get("drift") and rep.get("drift_material"):
         d = rep["drift"]
         print(f"  drift     baseline {d['first']:.1f} -> {d['last']:.1f} "

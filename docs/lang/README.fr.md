@@ -28,6 +28,38 @@
 ## Modèles
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| Fournisseur | Choix |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+Fichiers intégrés : **modèle de brouillon MoE DSpark-3** (7.92 GiB, activé de façon adaptative par défaut), **table Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF ou safetensors MXFP8 officiels 1214 de 189.1 GiB) et **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+
+Fonctionne directement depuis GGUF sur **cartes graphiques de 12 GiB et plus** (NVIDIA, AMD, Intel Arc et Apple Silicon) avec débordement automatique en RAM et pool VRAM d'experts actifs.
+
+[Fiche modèle DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
+<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| Fournisseur | Choix |
+| --- | --- |
+| **ISTA-DASLab · recommandé** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+
+Fichiers intégrés : **modèle de brouillon DFlash-2** (1.53 GiB) et **Vision** (1.91 GiB).
+
+S'adapte aux cartes graphiques de 11 à 32 GiB sur NVIDIA, AMD, Intel Arc et Apple Silicon, et démarre sur des cartes plus modestes avec débordement en RAM.
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
 | Paquet | Taille | Conçu pour |
@@ -144,7 +176,7 @@ Vous ne savez pas ce qui tient ? [Choisir un modèle pour votre ordinateur](../M
 
 Installez l'application, choisissez un modèle et commencez à discuter. Il y a un seul installateur par système. Au premier lancement, l'application télécharge le moteur de votre carte graphique. [Aide pour l'installateur](../INSTALL.md#the-app).
 
-<sub>Fichiers: `Strata-0.2.37-windows-x64-setup.exe` · `Strata-0.2.37-linux-x86_64.AppImage` · `Strata-0.2.37-macos-arm64.dmg`</sub>
+<sub>Fichiers: `Strata-0.2.41-windows-x64-setup.exe` · `Strata-0.2.41-linux-x86_64.AppImage` · `Strata-0.2.41-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Application de bureau Strata avec une discussion et un aperçu du code en direct côte à côte">
@@ -202,7 +234,7 @@ Suivez les invites pour télécharger et démarrer un modèle. [Guide du Termina
 | **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [Installation AMD](../AMD_HIP.md) |
 | **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [Installation RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
 | **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Installation Strix Halo](../STRIX_HALO.md) |
-| **Intel Arc Pro B70 / série B** · Windows & Linux | [Installation Intel](../INTEL_ARC.md) |
+| **Intel Arc Pro B70 / série B** · [Maxsun](https://www.maxsun.com/) · Windows & Linux | [Installation Intel](../INTEL_ARC.md) |
 | **Apple Silicon · M1 ou plus récent** · macOS | [Installation sur Mac](../MAC.md) |
 | **NVIDIA DGX Spark** · Linux ARM64 | [Installation DGX Spark](../DGX_SPARK_LINUX.md) |
 
@@ -229,6 +261,8 @@ Lancez **`strata connect`** pour voir la configuration de votre outil. [Guide de
 <!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
 <p align="center">
   <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/linger-logo-white.svg"><img src="../media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.maxsun.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/maxsun-logo-white.png"><img src="../media/sponsors/maxsun-logo-color.png" alt="Maxsun" title="Maxsun" width="140" align="middle"></picture></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/olares-logo-white.svg"><img src="../media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
 </p>

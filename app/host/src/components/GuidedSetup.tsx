@@ -22,6 +22,7 @@ import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
 import { withoutUnofferedNemochonk } from '../lib/nemochonk-catalog';
+import { withoutUnofferedGlimmer } from '../lib/glimmer-catalog';
 import { nemochonkPicturesDevice, nemochonkPicturesNote } from '../lib/nemochonk-pictures';
 import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, NEMOCHONK_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
@@ -30,7 +31,7 @@ function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'A
 const steps = ['Welcome', 'Your model', 'Prepare', 'Make it yours'];
 export function GuidedSetup() {
     const native = useNative(), setup = useStore(s => s.setup), hardware = useStore(s => s.hardware);
-    const families = withoutUnofferedNemochonk(nativeCatalogModels(native?.catalog?.families ?? []));
+    const families = withoutUnofferedGlimmer(withoutUnofferedNemochonk(nativeCatalogModels(native?.catalog?.families ?? [])));
     const saved = !setup?.complete && !setup?.choices?.onboarding?.manual ? setup?.choices?.onboarding : undefined;
     const [step, setStep] = useState(saved?.manual || setup?.complete ? 1 : saved?.step ?? 1);
     /* Only what the person (or an earlier visit) chose is state. Until then the start is worked out from the catalog on every render: a model already

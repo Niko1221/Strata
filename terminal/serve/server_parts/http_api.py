@@ -346,7 +346,7 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,13 +371,14 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
+                          muse: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -395,11 +396,11 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            elif qwen4 and value == "max":
-                value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
+            elif (qwen4 or muse) and value == "max":
+                value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4's template also has max (so does Ling's config check); Qwen4 and Muse have xhigh
                 raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
-                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
+                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
@@ -667,7 +668,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -698,6 +699,16 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+}
+# DeepSeek-V4.1-Flash-1214 (strata_control/dsv41_family.py SAMPLING_DEFAULTS): official temperature 1.0, top_p 1.0.
+MODEL_CARD_SAMPLING["deepseek41"] = {
+    "thinking": {"temperature": 1.0, "top_p": 1.0},
+    "instruct": {"temperature": 1.0, "top_p": 1.0},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
@@ -805,7 +816,7 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
 
 
 #: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
-_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels", "--mmproj")
 
 
 def _say_line(line: str) -> None:
@@ -813,7 +824,7 @@ def _say_line(line: str) -> None:
 
 
 def strip_vision_flags(args) -> list:
-    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels / --mmproj (and their values)."""
     out, items, i = [], [str(a) for a in args or []], 0
     while i < len(items):
         item = items[i]
@@ -822,6 +833,8 @@ def strip_vision_flags(args) -> list:
             i += 2 if nxt is not None and not nxt.startswith("--") else 1
         elif item in _VISION_FLAGS_WITH_VALUE:
             i += 2 if nxt is not None else 1
+        elif any(item.startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE):
+            i += 1
         else:
             out.append(item)
             i += 1
@@ -835,7 +848,11 @@ def vision_policy(cfg: dict, say=None) -> dict:
     if cfg.get("ui_vision_enabled") is not False:
         return cfg
     args = list(cfg.get("args") or [])
-    if not cfg.get("vision") and "--vision" not in args:
+    has_flag = "--vision" in args or any(
+        str(a) in _VISION_FLAGS_WITH_VALUE or any(str(a).startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE)
+        for a in args
+    )
+    if not cfg.get("vision") and not has_flag:
         return cfg
     out = {k: v for k, v in cfg.items() if k != "vision"}
     out["args"] = strip_vision_flags(args)

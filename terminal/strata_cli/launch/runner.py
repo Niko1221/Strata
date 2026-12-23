@@ -277,14 +277,14 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     if s.context and desc.get("context") != s.context:
         return False
     want_mtp = S.nemochonk_mtp_choice(s) if s.family == "nemochonk" else s.mtp
-    if s.family in ("ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and want_mtp in ("on", "off") and desc.get("mtp") not in (None, want_mtp):
+    if s.family in ("ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer") and want_mtp in ("on", "off") and desc.get("mtp") not in (None, want_mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
     q36 = arch == "qwen35moe" or s.family in ("qwen36", "ornith")
     q36_kv = own_path_fit.kv_format(s.kv) if q36 else None
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -294,9 +294,32 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
+
+
+def qwen4_ple_changed(cfg: dict, s: S.LaunchSettings) -> bool:
+    """True when the launch explicitly asks for a different Qwen4 word table (`--ple default|bf16|q4|q8`) than the installed run config uses (#10702)."""
+    from strata_control import qwen4_family as q4
+    if s.family != q4.FAMILY or not s.ple:
+        return False
+    build = q4.build_of_config(cfg)
+    if not build:
+        return False
+    if q4.is_gguf_build(build):
+        if not q4.gguf_ple_options(build):
+            return False
+        want = q4.gguf_ple_choice(build, s.ple)
+        have = q4.gguf_ple_choice(build, cfg.get(q4.PLE_CHOICE_KEY))
+        return want != have
+    want_kind = str(s.ple).strip().upper()
+    if want_kind in q4.PLE_KINDS:
+        want_name = q4.PLE_FILES[want_kind].lower()
+        args = [str(x) for x in (cfg.get("args") or [])]
+        cur = next((Path(args[i + 1]).name.lower() for i, x in enumerate(args[:-1]) if x == "--ple-gguf"), None)
+        return cur is not None and cur != want_name
+    return False
 
 
 def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
@@ -460,6 +483,33 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
 
     if s.family in ("nemochonk",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --ctx (a pack: ncx, nemochonk_fit.PACK_ENGINE_FLAGS; a GGUF: the PR engine, --kv bf16|q8_0|q4_0), --dmtp5 FILE on opt-in, --vision FILE --vision-mode
         return apply_nemochonk_choices(cfg, args, s)
+    if s.family in ("glimmer",) or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+        from strata_control import glimmer_family as GF
+        if s.context:
+            put("--ctx", str(max(4096, min(int(s.context), GF.MAX_CONTEXT))))
+        if s.parallel:
+            put("--parallel", str(max(1, min(int(s.parallel), GF.PARALLEL_MAX))))
+        if s.kv and str(s.kv).lower() in GF.KV_FORMATS:
+            put("--kv", str(s.kv).lower())
+        if s.vision in ("off", "no"):
+            cfg.pop(GF.VISION_CONFIG_KEY, None)
+            cfg.pop(GF.VISION_DEVICE_KEY, None)
+            for fl in ("--mmproj", "--vision-mode"):
+                while fl in args:
+                    i = args.index(fl)
+                    del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        elif s.vision in ("cpu", "gpu"):
+            cfg[GF.VISION_DEVICE_KEY] = s.vision
+            put("--vision-mode", s.vision)
+        if s.mtp == "off":
+            cfg.pop(GF.DRAFT_CONFIG_KEY, None)
+            while "--draft" in args:
+                i = args.index("--draft")
+                del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        if s.effort:
+            cfg["reasoning_effort"] = GF.reasoning_level(s.effort)
+        cfg["args"] = args
+        return cfg
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
         if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
             from strata_control import qwen4_family as _q4
@@ -1061,7 +1111,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         from strata_control import intel_spec                # own choices (user_args, an extra option below) come after it and win
         intel_spec.apply_for_launch(cfg)
     # #6469: match app/host's --prompt-cache-spread default on Flash-Next/Gyro engines so all entry points agree and CLI/TUI gets spread cache compaction.
-    if not is_native_strata and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
+    # #10827 / #11095 / #11110: shape engines (strata-glimmer / strata-muse / strata-dsv41, plus is_native_strata) do not take --prompt-cache-spread.
+    is_muse = (cfg.get("arch") == "muse-glimmer" or cfg.get("exe") in ("component:strata-glimmer", "component:strata-muse")
+               or exe_low.startswith(("strata-glimmer", "strata-muse")) or s.family in ("muse-glimmer", "glimmer"))
+    is_dsv41 = (cfg.get("arch") in ("deepseek41", "deepseek4", "deepseek-v4.1-flash")
+                or cfg.get("exe") == "component:strata-dsv41"
+                or exe_low.startswith("strata-dsv41")
+                or s.family in ("deepseek41", "deepseek-v4.1-flash"))
+    if not is_native_strata and not is_muse and not is_dsv41 and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
         if cfg.get("prompt_cache_spread") is False:
             cfg["args"] = [a for a in cfg["args"] if a != "--prompt-cache-spread"]
         elif "--prompt-cache-spread" not in cfg["args"]:
@@ -1224,6 +1281,9 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
+    if is_qwen4 and s.vision in ("off", "no"):
+        cfg.pop("vision", None)                             # Serve adds --vision whenever it finds the reader section.
+        a_changes["--vision"] = None                        # Override saved arguments and hand edits for this launch.
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off
@@ -1650,9 +1710,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+        from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
         if S.is_hy4_gguf(self.s):
             return None
+        if getattr(self.s, "family", None) == glimmer_family.FAMILY:     # Meta Muse-Glimmer 1.5 30B: its engine is strata-glimmer (shape "glimmer")
+            return glimmer_family.SHAPE
         if getattr(self.s, "family", None) == nemochonk_family.FAMILY:   # Mistral 5 NemoChonk-Nano-95B-A7B: its engine is strata-nemochonk (shape "nemochonk")
             return nemochonk_family.SHAPE
         if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)
@@ -1695,9 +1757,14 @@ class Runner:
         from strata_control import qwen4_family
         return self.s.family == qwen4_family.FAMILY
 
+    def is_glimmer(self) -> bool:
+        """The chosen model is Meta Muse-Glimmer 1.5 30B (strata-glimmer)."""
+        from strata_control import glimmer_family
+        return self.s.family == glimmer_family.FAMILY
+
     def is_native_strata_family(self) -> bool:
-        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4()
+        """A custom native engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, NemoChonk, Qwen4-35B-A3B, or Muse-Glimmer 1.5)."""
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4() or self.is_glimmer()
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1710,6 +1777,8 @@ class Runner:
                      or (getattr(mod, "LING32_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "QWEN4_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "NEMOCHONK_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "GLIMMER_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "DSV41_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
@@ -1905,7 +1974,7 @@ class Runner:
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
-        if self.is_nemochonk():                              # NemoChonk: `gpu` / `cpu` (the person's, or the 24 GB rule's) go to setup, which writes nemochonk_vision_device
+        if self.is_nemochonk() or self.is_glimmer():         # NemoChonk / Muse-Glimmer: `gpu` / `cpu` go to setup directly
             return s.vision if s.vision in ("gpu", "cpu") else "yes"
         if self.is_native_strata_family():
             return "yes"
@@ -1942,7 +2011,7 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
-        if s.kv and (not self.is_native_strata_family() or self.is_qwen4() or (self.is_nemochonk() and str(s.kv).lower() in ("bf16", "q8_0", "q4_0"))):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
+        if s.kv and (not self.is_native_strata_family() or self.is_qwen4() or (self.is_nemochonk() and str(s.kv).lower() in ("bf16", "q8_0", "q4_0")) or (self.is_glimmer() and str(s.kv).lower() in ("auto", "fp16", "q8_0", "q5_0", "q4_1", "nvfp4", "q4_0"))):      # Qwen/Gyro/Qwen4/NemoChonk/Glimmer KV formats
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
             be = None
@@ -1956,8 +2025,8 @@ class Runner:
                 args += ["--kv", eff_kv]
         if self.is_inkling() and str(s.drafting or "").strip().lower() == "off":
             args += ["--drafter", "off"]
-        if self.is_inkling() and s.parallel and int(s.parallel) > 1:
-            args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
+        if (self.is_inkling() or self.is_glimmer()) and s.parallel and int(s.parallel) > 1:
+            args += ["--parallel", str(int(s.parallel))]     # setup plans slots cleanly for Inkling-2-Mini and Muse-Glimmer 1.5
         if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
@@ -1976,7 +2045,7 @@ class Runner:
         mtp_word = s.mtp if resolved != "off" else "off"
         if mtp_word is None and (layer_fetch or self.layer_back()):
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
-        if self.is_ling32() or self.is_qwen4() or self.is_nemochonk():     # Ling-3.2-Air, Qwen4-35B-A3B and NemoChonk (its DMTP5 shard): --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer)
+        if self.is_ling32() or self.is_qwen4() or self.is_nemochonk() or self.is_glimmer():     # Ling-3.2-Air, Qwen4-35B-A3B, NemoChonk and Muse-Glimmer: --mtp on|off controls the draft sidecar
             mtp_word = S.nemochonk_mtp_choice(s) if self.is_nemochonk() else s.mtp
             if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
                 # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
@@ -1990,8 +2059,10 @@ class Runner:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
-        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk()):
+        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk() or self.is_glimmer()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer (NemoChonk 0.2.35.1: the 1 GiB DMTP5 shard, on by default on big cards)
+        if self.is_glimmer() and s.effort:
+            args += ["--effort", str(s.effort)]
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer
         data = s.data_dir or self.existing_data_dir()
@@ -2414,7 +2485,8 @@ class Runner:
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)
-                and not self.qwen4_loop_adapter_needed(path)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
+                and not self.qwen4_loop_adapter_needed(path)
+                and not qwen4_ple_changed(installed, s)):     # (the draft-layer repair and --ple switch run setup again: #10702)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)

@@ -1377,6 +1377,7 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
 void Dflash2Drafter::set_tree_mode(bool, bool) {}
 void Dflash2Drafter::shortlist_observe_tokens(const int32_t*, int64_t) {}
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const { plan = {}; }
+const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int) { return sel_row_dev; }
 
 }  // namespace strata::core
 

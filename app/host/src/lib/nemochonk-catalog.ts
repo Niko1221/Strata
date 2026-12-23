@@ -6,6 +6,30 @@
  */
 export const NEMOCHONK_FAMILY_ID = 'nemochonk';
 
+/** Kujirachan CHiPS-Abliterated .strata packs (exact same sizes as official Ultra/Compact; share DMTP5, Vision, and tokenizer). */
+export const NEMOCHONK_CHIPS_MODELS = ['CHiPS-Ultra', 'CHiPS-Compact'] as const;
+export const NEMOCHONK_CHIPS_META = {
+  'CHiPS-Ultra': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata', bytes: 50_699_124_736, gib: 47.22 },
+  'CHiPS-Compact': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata', bytes: 38_153_666_560, gib: 35.53 },
+} as const;
+export const isNemochonkChipsModel = (model: string | null | undefined): boolean =>
+  !!model && (NEMOCHONK_CHIPS_MODELS as readonly string[]).includes(model);
+export function nemochonkVersionLabel(model: string): string {
+  if (/^CHiPS-/i.test(model)) return `Kujirachan CHiPS · ${model.replace(/^CHiPS-/i, '')}`;
+  return model;
+}
+
+/** GSQ-RCO GGUF builds (unified ncx runtime; single metadata mirror of terminal/strata_control/nemochonk_family.py). */
+export const NEMOCHONK_GSQRCO_MODELS = ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25'] as const;
+export const NEMOCHONK_GSQRCO_RELEASED = false;
+export const NEMOCHONK_GSQRCO_META = {
+  'GSQ-2.75': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf', bytes: 34_051_706_368, gib: 31.71, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86 },
+  'GSQ-3.0': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf', bytes: 37_009_231_360, gib: 34.47, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49 },
+  'GSQ-3.25': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf', bytes: 39_965_122_048, gib: 37.22, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16 },
+} as const;
+export const isNemochonkGsqrcoModel = (model: string | null | undefined): boolean =>
+  !!model && (NEMOCHONK_GSQRCO_MODELS as readonly string[]).includes(model);
+
 export const NEMOCHONK_ROW_KEYS = [
   'tier', 'tier_word', 'placement', 'mode', 'words', 'recommended', 'unified', 'context', 'warnings', 'feasible', 'need_more_gb', 'vision', 'dmtp5', 'kv', 'elastic', 'resident_pct',
   'backend', 'mac', 'no_card', 'cards', 'shipped', 'backend_words', 'vision_words', 'vision_device', 'vision_ram_gib', 'drafting_words',
@@ -45,6 +69,21 @@ export const nemochonkNotOffered = (size: NemochonkSizeLike | null | undefined):
 /** The sentence that says why (Control's `offered_note`, else the row's `backend_words`), or null when the size is offered. */
 export const nemochonkNotOfferedNote = (size: NemochonkSizeLike | null | undefined): string | null =>
   nemochonkNotOffered(size) ? (size?.offered_note || size?.nemochonk?.backend_words || 'NemoChonk-Nano-95B-A7B has no engine for this computer in this release yet.') : null;
+
+/** #10744: when multiple GPUs are enabled for NemoChonk but the planner fell back to single-GPU RAM offload, surface its warning. */
+export function nemochonkPeerFallbackNotice(
+  nemochonk: { warnings?: unknown[]; cards?: number } | null | undefined,
+  activeCardCount: number,
+): string | null {
+  if (!nemochonk || activeCardCount < 2) return null;
+  const warnings = Array.isArray(nemochonk.warnings) ? nemochonk.warnings : [];
+  const hit = warnings.find(w => typeof w === 'string' && /multi-gpu peer mode/i.test(w));
+  if (typeof hit === 'string' && hit.trim()) return hit.trim();
+  if (nemochonk.cards === 1) {
+    return 'Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead.';
+  }
+  return null;
+}
 
 /** The model groups for the setup screen: a NemoChonk size that is not offered is left out (a size already on the disk stays), and a group with no size left goes. */
 export function withoutUnofferedNemochonk<G extends { family: string; sizes: NemochonkSizeLike[] }>(groups: G[]): G[] {

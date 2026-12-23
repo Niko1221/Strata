@@ -1,0 +1,332 @@
+"""Muse image parsing and template expansion without a GPU or a model."""
+import io
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import muse_vision as vision
+
+
+class MuseImages(unittest.TestCase):
+    def test_inline_only(self):
+        self.assertEqual(vision.inline("data:image/png;base64,YQ=="), b"a")
+        for source in ("http://example.com", "file:///tmp/img", "/tmp/img",
+                       "data:image/svg+xml;base64,YQ==", "data:image/jpeg;base64,!", ""):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                vision.validate([source])
+
+    def test_tool_history_cannot_block_user_images(self):
+        good = "data:image/png;base64,YQ=="
+        sources = ["strata-tool-media:" + "a" * 64 + ".png", "https://example.org/x", "/tmp/x",
+                   "data:image/png;base64,!", good, good]
+        parts = [{"type": "image", "source": source} for source in sources]
+        messages = [{"role": "tool", "content": parts}]
+        vision.prepare_tool_images(messages, [good] * 3)
+        self.assertEqual(parts[4], {"type": "image", "source": good})
+        for part in parts[:4] + parts[5:]:
+            self.assertTrue(part["text"].startswith("[image omitted:"))
+        with self.assertRaises(ValueError):
+            vision.prepare_tool_images(messages, ["/tmp/x"])
+
+    def test_bounds(self):
+        with self.assertRaises(ValueError):
+            vision.validate(["data:image/png;base64,YQ=="] * 5)
+        with self.assertRaises(ValueError):
+            vision.inline("data:image/png;base64," + "a" * (12 * 1024 * 1024))
+
+    def test_interleaved(self):
+        wrapped = [200080, 200092, 200081]
+        self.assertEqual(vision.markers([1, 200092, 2, 200092, 3], 2),
+                         [1] + wrapped + [2] + wrapped + [3])
+        with self.assertRaises(ValueError):
+            vision.markers([200092], 2)
+
+    def test_rgb(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 1), "red").save(buf, "PNG")
+        self.assertEqual(vision.rgb(buf.getvalue()), struct.pack("<II", 2, 1) + b"\xff\0\0" * 2)
+        with self.assertRaises(ValueError):
+            vision.rgb(b"not a picture")
+        buf = io.BytesIO()
+        Image.new("RGB", (8193, 1)).save(buf, "PNG")
+        with self.assertRaises(ValueError):
+            vision.rgb(buf.getvalue())
+
+
+class MuseGlimmerServingVision(unittest.TestCase):
+    def _png_bytes(self, w=16, h=16):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), "blue").save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_normalize_image_rejects_gif_and_truncated_png(self):
+        from serve import muse_kind
+        gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+        with self.assertRaises(ValueError):
+            muse_kind.normalize_image(gif)
+        with self.assertRaises(ValueError):
+            muse_kind.normalize_image(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        good = self._png_bytes()
+        self.assertEqual(muse_kind.normalize_image(good), good)
+
+    def test_tool_image_validation_replaces_gif_and_truncated_png_with_omission(self):
+        import base64
+        from serve import server
+        gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+        trunc = b"\x89PNG\r\n\x1a\ntruncated"
+        good = self._png_bytes()
+        b64 = lambda b, mime: f"data:{mime};base64,{base64.b64encode(b).decode()}"
+        parts = [
+            {"type": "image", "source": b64(gif, "image/gif")},
+            {"type": "image", "source": b64(trunc, "image/png")},
+            {"type": "image", "source": b64(good, "image/png")},
+        ]
+        messages = [{"role": "tool", "content": parts}]
+        eng = type("E", (), {"muse_engine": True, "info": {"images": 1}})()
+        tok = type("T", (), {"encode": lambda self, s, parse_special=False: []})()
+        tpl = type("P", (), {"source": ""})()
+        svc = server.Service(eng, tok, tpl, model_name="muse-glimmer")
+        svc._note_unreadable_tool_images(messages)
+        self.assertEqual(parts[0]["type"], "text")
+        self.assertTrue(parts[0]["text"].startswith("[image omitted:"))
+        self.assertEqual(parts[1]["type"], "text")
+        self.assertTrue(parts[1]["text"].startswith("[image omitted:"))
+        self.assertEqual(parts[2]["type"], "image")
+
+    def test_muse_vision_sidecar_path_reachable_in_prepare(self):
+        import base64
+        import tempfile
+        from serve import server
+        png = self._png_bytes()
+        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        class _Sidecar(server.MuseVision):
+            def __init__(self, tmp_dir):
+                self.dir = tmp_dir
+                self.seen = []
+            def encode(self, s, keep=False):
+                self.seen.append(s)
+                return (str(Path(self.dir) / "img.sve"), 64)
+            def batch(self):
+                import contextlib
+                return contextlib.nullcontext()
+            def all_cached(self, imgs):
+                return True
+        class _Eng:
+            muse_engine = True
+            max_context = 4096
+            info = {}
+        class _Tok:
+            def encode(self, text, parse_special=False):
+                return [1, vision.PATCH, 2] if parse_special else [99]
+        class _Tpl:
+            source = ""
+            def render(self, messages, tools, **kwargs):
+                return "stub"
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = _Sidecar(tmp)
+            (Path(tmp) / "img.sve").write_bytes(b"\x00" * 16)
+            svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer", vision=sidecar)
+            svc.encode_prompt = lambda messages, tools, kwargs: [1, vision.PATCH, 2]
+            ids, _, max_new = svc.prepare(
+                [{"role": "user", "content": [{"type": "image", "source": src}]}],
+                None, {}, max_new=64,
+            )
+            self.assertEqual(ids.count(vision.PATCH), 64)
+            self.assertIn(vision.START, ids)
+            self.assertIn(vision.END, ids)
+            self.assertEqual(max_new, 64)
+            svc.drop_embeddings()
+
+    def test_default_image_budget_accounts_for_projected_rows(self):
+        import base64
+        from serve import server
+        png = self._png_bytes(16, 16)
+        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        class _Eng:
+            muse_engine = True
+            max_context = 4096
+            info = {"images": 1}
+        class _Tok:
+            def encode(self, text, parse_special=False):
+                return [1, vision.PATCH, 2] if parse_special else [99]
+        class _Tpl:
+            source = ""
+        svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
+        svc.encode_prompt = lambda messages, tools, kwargs: [1, vision.PATCH, 2]
+        ids, _, max_new = svc.prepare(
+            [{"role": "user", "content": [{"type": "image", "source": src}]}],
+            None, {}, max_new=None,
+        )
+        # 3 tokens + (64 projected rows + 2 boundaries - 1 placeholder) = 68 positions; slack 8 -> room 4020
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(max_new, 4096 - server.CTX_SLACK - 68)
+        svc.drop_embeddings()
+
+    def test_muse_image_request_runs_exclusive_solo_gen_in_batch_mode(self):
+        import queue
+        import threading
+        from serve import server
+        eng = object.__new__(server.StrataEngine)
+        eng.muse_engine = True
+        eng.hy4_engine = False
+        eng.inkling_engine = False
+        eng.ling32_engine = False
+        eng.nemochonk_engine = False
+        eng.split_engine = False
+        eng.batch = 2
+        eng.gen = 1
+        eng.ctl = threading.Lock()
+        eng.ctl_epoch = 0
+        eng.slot_cv = threading.Condition()
+        eng.slot_busy = [False, False]
+        eng.slot_claims = set()
+        eng.slot_releasing = set()
+        eng.slot_held = [[], []]
+        eng.slot_prompt = [[], []]
+        eng.slot_used = [0.0, 0.0]
+        eng.slot_live = [None, None]
+        eng.waiting = 0
+        eng.admitting = 0
+        eng.wait_lens = []
+        eng.arrivals = []
+        eng.lines = queue.Queue()
+        eng.slot_q = [queue.Queue(), queue.Queue()]
+        eng.info = {"images": 1}
+        eng.alive = lambda: True
+        sent = []
+        eng._send = sent.append
+        eng._send_for = lambda born, line: sent.append(line)
+        eng._last_done = None
+        eng._ctl_mode = None
+        eng._ctl_result = None
+        eng._yielded = None
+        eng._ctl_erred = False
+        eng.last = {}
+        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
+            # Must NOT allow stop_when interruption / promotion to BGEN
+            assert stop_when is None
+            assert on_quiet is None
+            arrived(42)
+            eng._last_done = "DONE 1 68 1.0 1.0 stop 0 0 0"
+            eng.last = {"finish": "stop", "generated": 1, "prompt_tokens": 68}
+            yield True
+        eng._control = fake_control
+        toks = list(eng.generate_batched([1, vision.PATCH, 2], 1, {"strata_hy4_images": ["sample.png"]}, threading.Event()))
+        self.assertEqual(toks, [42])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("GEN 1 image=sample.png "))
+
+    def test_image_drain_flag_blocks_may_go_solo(self):
+        import queue
+        import threading
+        import time
+        from serve import server
+        eng = object.__new__(server.StrataEngine)
+        eng.muse_engine = True
+        eng.hy4_engine = False
+        eng.inkling_engine = False
+        eng.ling32_engine = False
+        eng.nemochonk_engine = False
+        eng.split_engine = False
+        eng.batch = 2
+        eng.gen = 1
+        eng.ctl = threading.Lock()
+        eng.ctl_epoch = 0
+        eng.slot_cv = threading.Condition()
+        eng.slot_busy = [True, False]
+        eng.slot_claims = {0}
+        eng.slot_releasing = set()
+        eng.slot_held = [[], []]
+        eng.slot_prompt = [[], []]
+        eng.slot_used = [0.0, 0.0]
+        eng.slot_live = [None, None]
+        eng.waiting = 0
+        eng.admitting = 0
+        eng.wait_lens = []
+        eng.arrivals = []
+        eng.lines = queue.Queue()
+        eng.slot_q = [queue.Queue(), queue.Queue()]
+        eng.info = {"images": 1, "slot_cache": 1}
+        eng.alive = lambda: True
+        eng._send = lambda line: None
+        eng._send_for = lambda born, line: None
+        eng._last_done = None
+        eng._ctl_mode = None
+        eng._ctl_result = None
+        eng._yielded = None
+        eng._ctl_erred = False
+        eng.last = {}
+        observed = {}
+        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
+            arrived(7)
+            eng._last_done = "DONE 1 68 1.0 1.0 stop 0 0 0"
+            eng.last = {"finish": "stop", "generated": 1, "prompt_tokens": 68}
+            yield True
+        eng._control = fake_control
+        def release_slot():
+            time.sleep(0.05)
+            with eng.slot_cv:
+                observed["may_go_solo_while_draining"] = eng._may_go_solo(64, 0, None)
+                eng.slot_busy[0] = False
+                eng.slot_claims.discard(0)
+                eng.slot_cv.notify_all()
+        t = threading.Thread(target=release_slot)
+        t.start()
+        toks = list(eng.generate_batched([1, vision.PATCH, 2], 1, {"strata_hy4_images": ["sample.png"]}, threading.Event()))
+        t.join()
+        self.assertEqual([t for t in toks if t is not None], [7])
+        self.assertFalse(observed["may_go_solo_while_draining"])
+        self.assertEqual(getattr(eng, "_image_draining", 0), 0)
+
+    def test_normalize_image_rejects_truncated_iend_converts_rle_bmp_and_checks_no_pillow_limits(self):
+        import builtins
+        import struct
+        from serve import muse_kind
+        # 1. PNG missing its 12-byte IEND chunk must be rejected even with Pillow present.
+        good_png = self._png_bytes(16, 16)
+        self.assertGreater(len(good_png), 12)
+        with self.assertRaises(ValueError):
+            muse_kind.normalize_image(good_png[:-12])
+        # 2. Synthetic 2x1 RLE8 BMP must be converted to PNG (not returned raw).
+        rle_payload = b"\x02\x00\x00\x01"
+        bf_off = 14 + 40 + 4
+        bmp = (
+            struct.pack("<2sIHHI", b"BM", bf_off + len(rle_payload), 0, 0, bf_off)
+            + struct.pack("<IIIHHIIIIII", 40, 2, 1, 1, 8, 1, len(rle_payload), 2835, 2835, 1, 1)
+            + b"\xff\x00\x00\x00"
+            + rle_payload
+        )
+        converted = muse_kind.normalize_image(bmp)
+        self.assertTrue(converted.startswith(b"\x89PNG\r\n\x1a\n"))
+        # 3. With Pillow import disabled, 8193x1 PNG/JPEG/BMP are all rejected.
+        oversized = []
+        for fmt in ("PNG", "JPEG", "BMP"):
+            from PIL import Image
+            buf = io.BytesIO()
+            Image.new("RGB", (8193, 1), "red").save(buf, fmt)
+            oversized.append((fmt, buf.getvalue()))
+        real_import = builtins.__import__
+        def no_pil(name, *args, **kwargs):
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("no pillow")
+            return real_import(name, *args, **kwargs)
+        builtins.__import__ = no_pil
+        try:
+            for fmt, blob in oversized:
+                with self.subTest(fmt=fmt), self.assertRaises(ValueError):
+                    muse_kind.normalize_image(blob)
+            with self.assertRaises(ValueError):
+                muse_kind.normalize_image(good_png[:-12])
+            self.assertEqual(muse_kind.normalize_image(good_png), good_png)
+        finally:
+            builtins.__import__ = real_import

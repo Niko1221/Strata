@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.89 LANGUAGES CXX)
+project(strata VERSION 0.1.93 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -822,6 +822,19 @@ if(STRATA_BUILD_TESTS)
   add_executable(per_device_cache_test tests/prefill/per_device_cache_test.cpp)
   target_link_libraries(per_device_cache_test PRIVATE Threads::Threads)
   add_test(NAME per_device_cache_test COMMAND per_device_cache_test)
+  add_executable(per_device_scratch_test tests/prefill/per_device_scratch_test.cpp)
+  target_include_directories(per_device_scratch_test PRIVATE include)
+  target_link_libraries(per_device_scratch_test PRIVATE Threads::Threads)
+  add_test(NAME per_device_scratch_test COMMAND per_device_scratch_test)
+  add_executable(lm_stage_plan_test tests/prefill/lm_stage_plan_test.cpp)
+  target_include_directories(lm_stage_plan_test PRIVATE include)
+  add_test(NAME lm_stage_plan_test COMMAND lm_stage_plan_test)
+  add_executable(verify_bitplane_state_test tests/core/verify_bitplane_state_test.cpp)
+  target_include_directories(verify_bitplane_state_test PRIVATE include)
+  add_test(NAME verify_bitplane_state_test COMMAND verify_bitplane_state_test)
+  add_executable(p2p_safe_test tests/core/p2p_safe_test.cpp)
+  target_include_directories(p2p_safe_test PRIVATE include)
+  add_test(NAME p2p_safe_test COMMAND p2p_safe_test)
   add_executable(nvfp4_device_dispatch_test tests/prefill/nvfp4_device_dispatch_test.cpp)
   target_include_directories(nvfp4_device_dispatch_test PRIVATE include)
   add_test(NAME nvfp4_device_dispatch_test COMMAND nvfp4_device_dispatch_test)
@@ -1409,4 +1422,25 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
     message(FATAL_ERROR "STRATA_BUILD_NEMOCHONK requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
   endif()
   add_subdirectory(src/nemochonk nemochonk)
+endif()
+
+# ---- strata-glimmer: Meta Muse-Glimmer 1.5 30B GGUF + DFlash-2 + Vision engine (src/glimmer, CUDA + AVX2/AVX-512) ----
+# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
+option(STRATA_BUILD_MUSE_GLIMMER "Deprecated alias for STRATA_BUILD_GLIMMER (strata-glimmer)" OFF)
+if(STRATA_BUILD_MUSE_GLIMMER)
+  message(WARNING "STRATA_BUILD_MUSE_GLIMMER is deprecated and merged into strata-glimmer; enable -DSTRATA_BUILD_GLIMMER=ON instead.")
+endif()
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 native CUDA + AVX2/AVX-512 engine" ${STRATA_BUILD_MUSE_GLIMMER})
+if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_GLIMMER requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/glimmer glimmer)
+endif()
+
+# ---- strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA + HIP + AVX2/AVX-512 engine (src/dsv41) ----
+# OFF by default so existing CI presets stay unchanged; zero ggml / zero llama.cpp / zero MMQ dependencies.
+option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA/HIP + AVX2/AVX-512 engine" OFF)
+if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
+  add_subdirectory(src/dsv41 dsv41)
 endif()

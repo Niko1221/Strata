@@ -1,64 +1,87 @@
-// serve/web/chatstore.js - the saved chats, kept in this browser (IndexedDB, database "strata", store "chats", one record per
-// chat). Ported from PR #1787 by Scotty-Hudson. A chat can be several megabytes and localStorage holds about 5 MB for the whole
-// page, so the chats live here and only small keys (which chat is open, the settings) stay in localStorage. Nothing goes to the
-// server: the server has no endpoint for chats and never sees a title.
-//
-// Where the browser will not keep it (a private window, a blocked or full store) the list lives in memory for the visit, and
-// onProblem(kind) tells the page once: "memory" (no store), "quota" (full), "failed" (a write the browser refused).
+// Chats are private to this browser origin. Keep the existing "strata"/"chats" format. Revision markers are optional on
+// old records. A shared tab may append, rename or delete while this tab is open, so check the marker inside each write.
 "use strict";
 (function (root) {
-  function createChatStore({indexedDB: idb = root.indexedDB, onProblem = () => {}} = {}) {
-    let db = null, told = false;
-    const problem = (kind) => { if (!told) { told = true; onProblem(kind); } };
-
+  function createChatStore({indexedDB: idb, onProblem = () => {}} = {}) {
+    let db = null, opening;
+    const revisions = new Map();
     function open() {
       return new Promise((resolve) => {
-        let r;
-        try { r = idb.open("strata", 1); } catch (e) { resolve(null); return; }       // private mode: memory only
+        let r, blocked = false;
+        // Even accessing the property can throw in a storage-restricted browser.
+        try { r = (idb === undefined ? root.indexedDB : idb).open("strata", 1); }
+        catch { resolve(null); return; }
         r.onupgradeneeded = () => {
           const d = r.result;
           if (!d.objectStoreNames.contains("chats")) d.createObjectStore("chats", {keyPath: "id"});
         };
-        // a database already at version 1 does not run onupgradeneeded, so the store may not be there
-        r.onsuccess = () => resolve(r.result.objectStoreNames.contains("chats") ? r.result : null);
+        r.onsuccess = () => {
+          const d = r.result;
+          if (blocked || !d.objectStoreNames.contains("chats")) { d.close(); resolve(null); return; }
+          d.onversionchange = () => { d.close(); db = null; onProblem("memory"); };
+          resolve(d);
+        };
         r.onerror = () => resolve(null);
-        r.onblocked = () => resolve(null);          // another tab holds an older version of the database
+        r.onblocked = () => { blocked = true; resolve(null); };
       });
     }
-    // true when the store is there; false: memory only (and the page has been told)
-    async function start() {
-      db = await open();
-      if (!db) problem("memory");
-      return !!db;
+    function start() {
+      if (!opening) opening = open().then((d) => {
+        db = d;
+        if (!db) onProblem("memory");
+        return !!db;
+      });
+      return opening;
     }
     function all() {
       return new Promise((resolve) => {
         if (!db) { resolve([]); return; }
-        // the result is on the request, not on the store: reading it at oncomplete gives nothing
-        const req = db.transaction("chats", "readonly").objectStore("chats").getAll();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => resolve([]);
-        req.transaction.onabort = () => resolve([]);        // an aborted read fires abort, not error: do not hang
+        // Never treat a failed read as an empty database ready to import into.
+        const failed = () => { if (db) db.close(); db = null; onProblem("memory"); resolve([]); };
+        try {
+          const req = db.transaction("chats", "readonly").objectStore("chats").getAll();
+          req.onsuccess = () => {
+            const rows = req.result || [];
+            for (const c of rows) revisions.set(c.id, c._rev ?? null);
+            resolve(rows);
+          };
+          req.onerror = req.transaction.onabort = failed;
+        } catch { failed(); }
       });
     }
-    // a request that fails because the storage is full aborts the transaction, so it fires abort rather than error
-    function watch(t) {
-      const warn = () => problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
-      t.onerror = warn; t.onabort = warn;
+    // Read and write in the same serialized transaction. Only advance the local marker at commit, never on a failed
+    // request. A deleted record cannot be recreated from a stale tab. A deliberate Undo in the deleting tab may add it.
+    function write(id, chat) {
+      if (!db) return Promise.resolve(true); // the visible list is memory-only
+      return new Promise((resolve) => {
+        let t, problem, conflict = false;
+        const rev = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+        const fail = (error) => { onProblem(error?.name === "QuotaExceededError" ? "quota" : "failed", id); resolve(false); };
+        try {
+          t = db.transaction("chats", "readwrite");
+          t.onabort = () => fail(problem || t.error);
+          t.oncomplete = () => {
+            if (conflict) { onProblem("conflict", id); resolve(false); return; }
+            if (chat) revisions.set(id, rev); else revisions.delete(id);
+            resolve(true);
+          };
+          const records = t.objectStore("chats");
+          const read = records.get(id);
+          read.onsuccess = () => {
+            const current = read.result;
+            if ((current ? current._rev ?? null : undefined) !== revisions.get(id)) { conflict = true; return; }
+            try {
+              if (chat) records.put({...chat, _rev: rev}); else records.delete(id);
+            } catch (e) { problem = e; t.abort(); }
+          };
+        } catch (e) {
+          if (t) { problem = e; t.abort(); }
+          else fail(e);
+        }
+      });
     }
-    function put(chat) {                                  // one record per chat: not the whole list for one message
-      if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").put(chat);
-      watch(t);
-    }
-    function remove(id) {
-      if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").delete(id);
-      watch(t);
-    }
-    return {start, all, put, remove, get usable() { return !!db; }};
+    return {start, all, put: (chat) => write(chat.id, chat), remove: (id) => write(id, null),
+            get usable() { return !!db; }};
   }
   const api = {createChatStore};
   root.StrataChatStore = api;
