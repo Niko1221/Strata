@@ -22,6 +22,7 @@ struct Buffer {
     // a buffer longer than maxBufferLength: overlapping chunks every `stride` bytes (see Context::wrap)
     std::shared_ptr<std::vector<void*>> chunks;
     size_t stride = 0;
+    void* twin = nullptr;     // id<MTLBuffer> (retained), Private storage: a copy in the card's own memory that the kernels bind instead (Context::to_vram)
     size_t bias = 0;          // bytes from the MTLBuffer's start to ptr (a view onto an allocation the runtime owns)
     // or disjoint regions (Context::wrap_ranges): chunk k holds the bytes from starts[k]; the gaps are not wrapped
     std::shared_ptr<std::vector<size_t>> starts;
@@ -191,6 +192,23 @@ public:
     // offsets from the start of p: what lies between them is never wrapped, so it stays out of the GPU's working set
     Buffer wrap_ranges(void* page_aligned, const std::vector<std::pair<size_t, size_t>>& ranges);
     void free(Buffer& b);
+    // A discrete GPU reads a Shared buffer over PCIe (~55 GB/s here).  to_vram copies a buffer the host has filled and the kernels only read
+    // into Private storage (blit) and makes the kernels bind that copy; the host pointer stays valid (the master, not seen again).  False when
+    // not applicable (unified memory, chunked, no handle, or the allocation failed: the buffer stays as it was).
+    bool to_vram(Buffer& b);
+    bool unified_memory() const;
+    // A buffer that lives only in the card memory (Private; the kernels bind it) while the host keeps its own plain memory `host` of the
+    // same size for it (not mapped for the GPU: no client VA).  The returned Buffer has handle = the Private buffer, ptr = host.
+    // upload() copies host ranges {src pointer, offset in the buffer, length} through a staging buffer into the Private buffer (blit,
+    // committed and not waited for: the queue runs it before any command buffer committed after it).
+    struct Upload { const void* src; size_t off, len; };
+    Buffer wrap_private(void* host, size_t bytes);
+    // A buffer with a card-memory twin (to_vram): the host's copy is not kept current.  twin_read copies the twin's bytes of this (view of a)
+    // buffer to the host's memory (before the host reads it), twin_write copies the host's bytes to the twin (after the host wrote it).
+    // Both wait; no-ops for a buffer without a twin.
+    void twin_read(const Buffer& v);
+    void twin_write(const Buffer& v);
+    bool upload(const Buffer& dst, const std::vector<Upload>& items);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
     // times over; commits and waits.  Returns the GPU time (GPUEndTime - GPUStartTime) in seconds.

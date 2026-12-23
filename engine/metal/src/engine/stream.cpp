@@ -60,14 +60,16 @@ ExpertStream::~ExpertStream() {
     }
     cv_.notify_all();
     cv_urgent_.notify_all();
+    up_cv_.notify_all();
     for (auto& t : io_) t.join();
+    if (up_.joinable()) up_.join();
     if (fd_ >= 0) ::close(fd_);
 }
 
 bool ExpertStream::open_file(const std::string& path, std::string& err) {
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) { err = "metal stream: cannot open " + path; return false; }
-    fcntl(fd_, F_NOCACHE, 1);
+    if (env_int("STRATA_METAL_NOCACHE", nocache_) != 0) fcntl(fd_, F_NOCACHE, 1);
     fcntl(fd_, F_RDAHEAD, 0);
     return true;
 }
@@ -132,7 +134,7 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
             }
         }
         if (ok) {
-            fcntl(cfd, F_NOCACHE, 1);
+            if (env_int("STRATA_METAL_NOCACHE", nocache_) != 0) fcntl(cfd, F_NOCACHE, 1);
             fcntl(cfd, F_RDAHEAD, 0);
             cfd_ = cfd;
             coff_ = off;
@@ -465,6 +467,7 @@ void ExpertStream::io_main(int tid) {
             Slot& x = slots_[(size_t) j.slot];
             if (--x.left == 0) {
                 smap_.as<uint32_t>()[j.layer * NE + j.e] = code_[(size_t) j.slot];
+                if (twin_) { dirty_.push_back(j.slot); if (up_run_) up_cv_.notify_one(); }
                 x.state = 0;
                 --outstanding_;
                 ++reads_;
@@ -593,6 +596,8 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     const bool tiered = dyn && total > floor + (2ull << 30);
     uint64_t want = tiered ? (1ull << 30) : std::max<uint64_t>(8ull << 30, total / 32 + 4 * biggest);
     if (const char* e = std::getenv("STRATA_METAL_ARENA_CHUNK_GB")) want = (uint64_t) (std::atof(e) * (1ull << 30));
+    // a discrete GPU: a chunk gets a Private twin in the card memory, and the driver makes those up to 4 GiB
+    if (!cx.unified_memory() && !std::getenv("STRATA_METAL_ARENA_CHUNK_GB")) want = std::min<uint64_t>(want, 1717986918ull);
     const uint64_t cm = std::max<uint64_t>((biggest + PAGE - 1) / PAGE * PAGE, std::min<uint64_t>(cx.max_buffer_length(), want) / PAGE * PAGE);
     code_.assign((size_t) base, 0);
     host_.assign((size_t) base, nullptr);
@@ -671,7 +676,13 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     for (uint64_t b : csize) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
         void* m = mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (m == MAP_FAILED) { err = "metal stream: cannot map the arena"; return false; }
-        chunks_.push_back(cx.wrap(m, (size_t) b));
+        if (vram_) {
+            mtl::Buffer pc = cx.wrap_private(m, (size_t) b);
+            if (!pc.handle) { err = "metal stream: no Private buffer for an arena chunk"; return false; }
+            chunks_.push_back(pc);
+        } else {
+            chunks_.push_back(cx.wrap(m, (size_t) b));
+        }
         parked_mem_.push_back({m, (size_t) b});
         arena_bytes_ += b;
     }
@@ -1926,6 +1937,59 @@ void ExpertStream::report(FILE* f) const {
                      dr_bytes_ / 1e6 / w, (unsigned long long) refilled_, refill_bytes_ / 1e9, bytes_read_.load() / 1e9,
                      pre_issued_ ? (double) pre_hits_ / (double) pre_issued_ : 0.0, (unsigned long long) pre_issued_,
                      (unsigned long long) pre_hits_, (unsigned long long) late_, (unsigned long long) pre_cancel_);
+}
+
+
+void ExpertStream::upload_slots(mtl::Context& cx, std::vector<int>& d) {
+    std::sort(d.begin(), d.end());
+    d.erase(std::unique(d.begin(), d.end()), d.end());
+    std::vector<std::vector<mtl::Context::Upload>> per(chunks_.size());
+    for (int s : d) {
+        const uint32_t code = code_[(size_t) s];
+        per[code >> 28].push_back({host_[(size_t) s], (size_t) (code & 0x0FFFFFFFu) * PAGE, (size_t) cls_[(size_t) cls_of(s)].pages * PAGE});
+    }
+    for (size_t c = 0; c < chunks_.size(); ++c) cx.upload(chunks_[c], per[c]);
+}
+
+void ExpertStream::up_main() {
+    std::unique_lock<std::mutex> g(mu_);
+    for (;;) {
+        up_cv_.wait(g, [&] { return stop_ || !dirty_.empty(); });
+        if (stop_) return;
+        std::vector<int> d;
+        d.swap(dirty_);
+        up_busy_ = true;
+        g.unlock();
+        upload_slots(*up_cx_, d);
+        g.lock();
+        up_busy_ = false;
+        up_done_cv_.notify_all();
+    }
+}
+
+void ExpertStream::twin_start(mtl::Context& cx) {
+    if (!vram_ || up_run_) return;
+    up_cx_ = &cx;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        up_run_ = true;
+    }
+    up_ = std::thread([this] { up_main(); });
+}
+
+void ExpertStream::twin_flush(mtl::Context& cx) {
+    std::vector<int> d;
+    {
+        std::unique_lock<std::mutex> g(mu_);
+        if (!twin_) return;
+        if (up_run_) {   // the uploader has most of it done already; wait for the rest (its blits are committed when it is idle)
+            up_done_cv_.wait(g, [&] { return dirty_.empty() && !up_busy_; });
+            return;
+        }
+        if (dirty_.empty()) return;
+        d.swap(dirty_);
+    }
+    upload_slots(cx, d);
 }
 
 }  // namespace strata::metal_engine

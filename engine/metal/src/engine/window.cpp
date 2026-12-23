@@ -764,6 +764,8 @@ private:
     int64_t pg_tok_ = 0;
 public:
     bool prompt_gemm_on(int64_t n) const;
+    // STRATA_METAL_PROMPT_GEMM=0/1; the default is on, except on a discrete GPU (below)
+    bool prompt_gemm_enabled() const { return prompt_gemm_env_on(); }
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
@@ -845,6 +847,7 @@ public:
     void stream_report(FILE* f) const {
         if (!st_) return;
         st_->report(f);
+        seg_report(f);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -862,6 +865,15 @@ public:
     bool profile_save_replace_ = false;
     bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
+    void seg_report(FILE* f) const {   // where run_graph_seg's wall time went, over the whole run (STRATA_METAL_SEG_REPORT=1)
+        const auto& t = cx_->seg_timing();
+        if (!t.n_cb) return;
+        int nw = 0;
+        for (int i = 1; i <= MAXT; ++i) nw += win_n_[i];
+        std::fprintf(f, "seg timing: %d windows, %llu cbs, %llu cuts, %llu dispatches | per window: encode %.2f ms, commit %.2f ms, host waits for the GPU %.2f ms, at_cut %.2f ms, final wait %.2f ms, GPU spans %.2f ms\n",
+                     nw, (unsigned long long) t.n_cb, (unsigned long long) t.n_cut, (unsigned long long) t.n_dis, t.encode_ms / std::max(1, nw),
+                     t.commit_ms / std::max(1, nw), t.spin_ms / std::max(1, nw), t.cut_ms / std::max(1, nw), t.wait_ms / std::max(1, nw), t.gpu_ms / std::max(1, nw));
+    }
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
     void at_cut(int s) {
@@ -956,6 +968,7 @@ public:
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+        st_->twin_flush(*cx_);   // (a no-op unless the arena lives in the card memory)
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -1051,6 +1064,33 @@ private:
     void mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR, int n, const int32_t* tokens,
                           int slice, bool full);
     bool coop_k4();
+    // The routed-expert dispatches take their group count from the plan (an indirect dispatch). The RDNA4 driver runs one as a host step
+    // (barrier, copy of the counts, drain; two a layer), which also takes the dispatch off the command ring. On a discrete GPU the
+    // dispatch is direct instead: the most groups the plan can name, and the kernel leaves the surplus groups at once (g >= plan[P_NG]).
+    // STRATA_METAL_MOE_INDIRECT=1 / 0 forces the indirect / direct dispatch.
+    bool moe_direct() const {
+        static const bool on = [&] {
+            const char* e = std::getenv("STRATA_METAL_MOE_INDIRECT");
+            if (e && *e) return *e == '0';
+            return !cx_->unified_memory();
+        }();
+        return on;
+    }
+    template <class A>
+    void moe_groups(mtl::Dispatch& d, uint32_t gx, const A& a, int plan_word) {
+        if (moe_direct()) { d.grid[0] = gx; d.grid[1] = a.n_tok * a.topk; d.grid[2] = 1; }
+        else { d.indirect = &plan_; d.ind_off = plan_word * 4; }
+    }
+    // the prompt GEMM kernels use MetalPerformancePrimitives, which the RDNA4 translator cannot lower: off by default on a discrete GPU
+    bool prompt_gemm_env_on() const {
+        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
+        if (e && *e) return std::string(e) != "0";
+        return cx_->unified_memory();
+    }
+    bool vram_arena_default() const {
+        const char* e = std::getenv("STRATA_METAL_VRAM_ARENA");
+        return !(e && *e == '0') && !prompt_gemm_env_on();
+    }
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
     const float* img_row(int64_t pos) const { return g_embd_rows ? g_embd_rows[pos] : nullptr; }
@@ -1230,6 +1270,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         {   // the compiled shape's layers (Flash-Next 48; q4_lite 40: ExpertStream::open(f, err) assumes 48 and stops at "blk.40. has no routed experts")
             std::vector<std::string> pfx((size_t) G_NL);
             for (int l = 0; l < G_NL; ++l) pfx[(size_t) l] = "blk." + std::to_string(l) + ".";
+            // a discrete GPU: the experts are copied to the card, so the host keeps them in the page cache (with F_NOCACHE every miss is a
+            // synchronous SSD read: 13 ms a window on a RX 9070 XT build with 64 GB of RAM); STRATA_METAL_NOCACHE=1 restores it
+            if (!cx_->unified_memory()) st_->set_nocache(0);
             if (!st_->open(f_, pfx, err)) return false;
         }
     } else {
@@ -1339,8 +1382,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     auto SV = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0,
                   bool kv = false) {
         auto make = [&](size_t b) { return kv && kv_elastic_ ? kv_pool(b) : A(b); };
-        if (!bigs_ok_) { bigs.push_back(mtl::Buffer()); return make(bytes); }
-        if (which == 0) bigs.push_back(make(stride * per * NSET));
+        auto to_card = [&](mtl::Buffer& b) {
+            const char* ev = std::getenv("STRATA_METAL_VRAM_STATE");
+            if (!cx_->unified_memory() && !(ev && *ev == '0') && (&bigs == &gstBig_ || &bigs == &hbBig_)) cx_->to_vram(b);
+        };
+        if (!bigs_ok_) {
+            bigs.push_back(mtl::Buffer());
+            mtl::Buffer b1 = make(bytes);
+            to_card(b1);
+            return b1;
+        }
+        if (which == 0) {
+            bigs.push_back(make(stride * per * NSET));
+            to_card(bigs.back());
+        }
         return view_of(bigs.back(), which * stride, bytes);
     };
     kv_elastic_ = std::getenv("STRATA_METAL_KV_ELASTIC") && std::string(std::getenv("STRATA_METAL_KV_ELASTIC")) == "1";
@@ -1536,6 +1591,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (hc_q8_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
+        {   // a discrete GPU: the dense weights (read by every token) in the card's memory, not over PCIe; STRATA_METAL_VRAM_DENSE=0 keeps host memory
+            const char* e = std::getenv("STRATA_METAL_VRAM_DENSE");
+            if (!cx_->unified_memory() && !(e && *e == '0')) cx_->to_vram(W_);
+        }
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
         if (st_pred_) predL_ = A(4 * (size_t) G_NL * MAXT * 512);
@@ -2536,7 +2595,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
         const bool tq_ = tg_.type >= 144;
-        int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
+        int gl = tq_ || !cx_->unified_memory() ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;   // a discrete GPU: 16 lanes keep the kernel off scratch (so on the ring)
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
         // 24-36 GB/s, mac-kern 513fc615)
         const bool m4 = !m5_layout();
@@ -2544,6 +2603,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0 || td.type == ref::Q6_K)) ? 1 : 2;
         bool gu_user_ov = false, dn_user_ov = false;
+        // a discrete GPU: 16 lanes keep moe_down off scratch (so on the ring)
+        if (!cx_->unified_memory() && !dq2) { dl = 16; dr = 1; }
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
                 const char* e = std::getenv(name);
@@ -2679,8 +2740,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             for (int c = -1; c < 3; ++c)
                 g.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->table()));
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = (use_gu_sg ? P_ICOLD_GU : P_IGU) * 4;
+        if (use_gu_sg) { g.indirect = &plan_; g.ind_off = P_ICOLD_GU * 4; }
+        else moe_groups(g, a.gx_gu, a, P_IGU);
         if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
         if (cut_l_) cut_l_->push_back(l);
         push(ds, g);
@@ -2717,8 +2778,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             for (int c = -1; c < 3; ++c)
                 dd.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->table()));
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = (use_dn_sg ? P_ICOLD_DN : P_IDN) * 4;
+        if (use_dn_sg) { dd.indirect = &plan_; dd.ind_off = P_ICOLD_DN * 4; }
+        else moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         if (use_dn_sg) {
             mtl::Dispatch dh = dd;
@@ -3337,6 +3398,9 @@ bool Window::stream_arena(std::string& err) {
         am.ple_mapped = std::max((double) ss_->ple.table->rows() * 192.0, (double) ss_->ple.table->table_bytes());
     if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
+    // a discrete GPU: the arena lives in the card memory (STRATA_METAL_VRAM_ARENA=0 and STRATA_METAL_PROMPT_GEMM=1 keep it in host memory), so the
+    // planner host footprint cap does not apply: 6 GB by default (4 GB: 19 instead of 28 tok/s; STRATA_METAL_ARENA_GB sets it)
+    if (!std::getenv("STRATA_METAL_ARENA_GB") && !cx_->unified_memory() && vram_arena_default()) am.arena_gb = 6.0;
     const bool addback = !(std::getenv("STRATA_METAL_ARENA_ADDBACK") && std::atoi(std::getenv("STRATA_METAL_ARENA_ADDBACK")) == 0);   // 0: the fill counts its own chunk buffers as pressure (the old behaviour; for measuring)
     am.from_avail = std::getenv("STRATA_METAL_ARENA_FROM_AVAIL") && std::atoi(std::getenv("STRATA_METAL_ARENA_FROM_AVAIL")) != 0;   // the old plan for a Mac under 64 GB (arena_budget.h)
     if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
@@ -3372,12 +3436,12 @@ bool Window::stream_arena(std::string& err) {
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
                                                      "resident of 128)" : "");
     }
-    const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    const bool pg_on = prompt_gemm_env_on();
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
+        if (!pg_on && !cx_->unified_memory() && vram_arena_default()) st_->use_vram_arena();
         if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
             break;
@@ -3395,6 +3459,12 @@ bool Window::stream_arena(std::string& err) {
                              "planned %.1f GB, cap %.1f GB%s\n", pm1.footprint / gb, pm1.rss / gb,
                      footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cap / gb,
                      pm1.footprint > cap ? " - OVER THE CAP" : "");
+    }
+    if (st_->vram_arena()) {   // what the fill read goes to the card now; the first segment is queued behind the upload
+        st_->twin_flush(*cx_);
+        if (!std::getenv("STRATA_METAL_UPLOAD_THREAD") || *std::getenv("STRATA_METAL_UPLOAD_THREAD") != '0') st_->twin_start(*cx_);
+        std::fprintf(stderr, "strata metal stream: the arena (%.2f GB) lives in the card memory (the kernels read it there)\n",
+                     st_->arena_used_bytes() / 1e9);
     }
     g_stream_window = this;
     std::atexit(stream_atexit);
@@ -3920,7 +3990,9 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     const size_t cells = (size_t) std::max<int64_t>(0, std::min<int64_t>(upto, max_cells_));
     auto cp = [&](const mtl::Buffer& live, const mtl::Buffer& stash, size_t n) {
         n = std::min({n, live.bytes, stash.bytes});
-        if (into_slot) std::memcpy(stash.ptr, live.ptr, n); else std::memcpy(live.ptr, stash.ptr, n);
+        // (a buffer with a copy in the card memory is read back before the host reads it and written back after the host wrote it)
+        if (into_slot) { cx_->twin_read(live); std::memcpy(stash.ptr, live.ptr, n); cx_->twin_write(stash); }
+        else { cx_->twin_read(stash); std::memcpy(live.ptr, stash.ptr, n); cx_->twin_write(live); }
     };
     const int hs = into_slot ? hp_ : o.hp;   // the committed history parity of the source
     if (!kv_only) {
@@ -4007,6 +4079,8 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
     size_t sbad = 0;
     for (size_t i = 0; i < gst_.size(); ++i) {
         uint8_t* d8 = c.gdn.data() + i * (gs + hs);
+        cx_->twin_read(gst_[i]);
+        cx_->twin_read(ghist_[hp_][i]);
         std::memcpy(d8, gst_[i].ptr, gs);
         std::memcpy(d8 + gs, ghist_[hp_][i].ptr, hs);
         // Never persist a non-finite word.  The record is restored wholesale - by this session's recovery path and
@@ -4034,7 +4108,7 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 void Window::reset() {
     pend_fold_ = 0;
     last_T_ = 0;
-    auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
+    auto zero = [this](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); cx_->twin_write(b); };
     for (size_t i = 0; i < gst_.size(); ++i) {
         zero(gst_[i], GST_B);
         zero(ghist_[0][i], HIST_B);
@@ -4082,6 +4156,8 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
         for (size_t k = 0; k < hwc; ++k)
             if ((((const uint32_t*) (s8 + gs))[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
         if (here) { bad += here; ++badl; }
+        cx_->twin_write(gst_[i]);
+        cx_->twin_write(ghist_[hp_][i]);
     }
     if (bad)
         std::fprintf(stderr, "strata metal: #879 restore, %zu tokens: cleared %zu non-finite words from the state and "
@@ -4306,6 +4382,15 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             mhead_t_.offset = 0;
             mhead_t_.shape = {(uint64_t) N, (uint64_t) dvocab_.size()};
             mhead_t_.bytes = dvocab_.size() * rb;
+        }
+    }
+    if (!cx_->unified_memory()) {   // a discrete GPU: the drafter reads its weights several times a round; over PCIe that took 23 ms a round, from the card 3 ms (STRATA_METAL_MTP_VRAM=0 keeps host memory)
+        const char* ev = std::getenv("STRATA_METAL_MTP_VRAM");
+        if (!(ev && *ev == '0')) {
+            cx_->to_vram(Wm_);
+            cx_->to_vram(mq8_);
+            cx_->to_vram(mnorm_);
+            if (mhead_.handle) cx_->to_vram(mhead_);
         }
     }
     mtp_on_ = true;
@@ -4639,8 +4724,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = P_IGU * 4;
+        moe_groups(g, a.gx_gu, a, P_IGU);
         push(ds, g);
         nb_ = true;
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
@@ -4648,8 +4732,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         dd.p = P(lib_, dnn, {}, dnn);
         dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = P_IDN * 4;
+        moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         GlueArgs ca{N, 1, N, TOPK};
         mtl::Dispatch cb;
@@ -5072,8 +5155,7 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = P_IGU * 4;
+        moe_groups(g, a.gx_gu, a, P_IGU);
         push(ds, g);
         nb_ = true;
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, n);
@@ -5081,8 +5163,7 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
         dd.p = P(lib_, dnn, {}, dnn);
         dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = P_IDN * 4;
+        moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         GlueArgs ca{N, (uint32_t) n, N, TOPK};
         mtl::Dispatch cb;
@@ -5274,10 +5355,7 @@ struct Window::PromptGemm {
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
 
 bool Window::prompt_gemm_on(int64_t n) const {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
-        return e ? std::string(e) != "0" : true;
-    }();
+    const bool on = prompt_gemm_enabled();
     static const int64_t mn = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         return e ? (int64_t) std::atoll(e) : (int64_t) 64;
@@ -5719,12 +5797,16 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     {
         size_t sbad = 0;
         for (size_t i = 0; i < gst_.size(); ++i) {
+            cx_->twin_read(gst_[i]);
+            cx_->twin_read(ghist_[hp_][i]);
+            const size_t before = sbad;
             uint32_t* st = (uint32_t*) gst_[i].ptr;
             for (size_t k = 0; k < GST_B / 4; ++k)
                 if ((st[k] & 0x7F800000u) == 0x7F800000u) { st[k] = 0u; ++sbad; }
             uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
             for (size_t k = 0; k < HIST_B / 4; ++k)
                 if ((hw[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++sbad; }
+            if (sbad != before) { cx_->twin_write(gst_[i]); cx_->twin_write(ghist_[hp_][i]); }
         }
         if (sbad)
             std::fprintf(stderr, "strata metal: #879 chunk start: cleared %zu non-finite words from the running GDN state\n", sbad);
@@ -6299,10 +6381,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
-        const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;
-        if (!(e && std::string(e) == "0") && n >= mn) {
+        if (g_window->prompt_gemm_enabled() && n >= mn) {
             if (!g_window->prompt_gemm_init(err)) return false;
             const int C = g_window->prompt_chunk_rows();
             std::vector<int32_t> tk32((size_t) C);
