@@ -364,9 +364,10 @@ inline bool launch_flash_prefill_wmma(
     int kv_fmt, const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, hipStream_t stream) {
-    // Caller already verified w.has_wmma (device property cached at init); do not
-    // re-query hipGetDeviceProperties on every layer launch.
-    if (head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
+    // device_has_wmma() is cached per device; keep the direct-call RDNA2 safety contract.
+    if (!q || !cache_k || !cache_v || !out || !d_pos) return false;
+    if (!strata::glimmer::hip_wmma::device_has_wmma() ||
+        head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);

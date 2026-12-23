@@ -26,6 +26,7 @@
 #include "../nc_iq_tables.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
@@ -1805,7 +1806,7 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
 }
 
 // 128x128 BK=32, 4 waves, 4x4 WMMA tiles/wave (16 accumulators), register-prefetched
-// global loads. 20.5 KiB LDS -> 2 WGs/CU. Dispatch only when M%128==0, N%128==0,
+// global loads. 20.0 KiB LDS -> 2 WGs/CU. Dispatch only when M%128==0, N%128==0,
 // K%32==0 (all prefill chunk / tile shapes on gfx1100); tails use 64x64 / smallm.
 template <bool IsBF16>
 __global__ void __launch_bounds__(128, 2) k_hip_wmma_dense_128x128(
@@ -2245,9 +2246,16 @@ inline bool device_has_wmma(int dev = -1) noexcept {
     if (dev < 0) {
         if (hipGetDevice(&dev) != hipSuccess) return false;
     }
+    static std::atomic<int8_t> cache[32] = {};
+    if (dev >= 0 && dev < 32) {
+        const int8_t cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) return cached > 0;
+    }
     hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-    return hip_compat::gcn_has_wmma(prop.gcnArchName);
+    const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                    hip_compat::gcn_has_wmma(prop.gcnArchName);
+    if (dev >= 0 && dev < 32) cache[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
 }
 
 inline bool supports_int8_qtype(int qtype) noexcept {
@@ -2396,6 +2404,7 @@ inline bool gemm_bf16(
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) == 0u;
     if (has_wmma) {
         if (M <= 16) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64));
@@ -2407,7 +2416,7 @@ inline bool gemm_bf16(
             detail::k_hip_wmma_dense_smallm<true, 2><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
         }
-        if ((M & 127) == 0 && (N & 127) == 0 && (K & 31) == 0) {
+        if (aligned16 && ldc >= N && (M & 127) == 0 && (N & 127) == 0 && (K & 31) == 0) {
             const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
             detail::k_hip_wmma_dense_128x128<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
@@ -2434,6 +2443,7 @@ inline bool gemm_f16(
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return false;
     const auto* a16 = reinterpret_cast<const uint16_t*>(A);
     const auto* b16 = reinterpret_cast<const uint16_t*>(B);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) == 0u;
     if (has_wmma) {
         if (M <= 16) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64));
@@ -2445,7 +2455,7 @@ inline bool gemm_f16(
             detail::k_hip_wmma_dense_smallm<false, 2><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
         }
-        if ((M & 127) == 0 && (N & 127) == 0 && (K & 31) == 0) {
+        if (aligned16 && ldc >= N && (M & 127) == 0 && (N & 127) == 0 && (K & 31) == 0) {
             const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
             detail::k_hip_wmma_dense_128x128<false><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
