@@ -12912,6 +12912,26 @@ int main(int argc, char** argv) {
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
     int64_t prefilled = 0;
+    // STRATA_UNIFIED_STARTUP: the fill's per-layer flag, clock and bytes live here - not inside the fill block
+    // below - because the unified startup pass fills the slots later (at the complement's region pass, one
+    // whole-layer read feeding the GPU cache and the RAM arena at once) and prints the "pre-filled" line there.
+    const bool per_layer = xcache.per_layer_admission();
+    const auto fill_t0 = std::chrono::steady_clock::now();
+    uint64_t fill_bytes = 0;
+    // The gate: single GPU (no stages, no split, no remote cache), the unbuffered file tier with whole-layer
+    // regions, not per-layer, not nibble, resident RAM mode on (the complement's region pass is the driver),
+    // a profile to fill, and the kill switch unset (STRATA_UNIFIED_STARTUP=0 restores today's flow).
+    bool unified_startup_ok = true;
+    {
+        const char* const us = std::getenv("STRATA_UNIFIED_STARTUP");
+        unified_startup_ok = !(us != nullptr && us[0] == '0' && us[1] == '\0');
+    }
+    bool remote_any = false;
+    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) remote_any = true;
+    const bool unified_fill = unified_startup_ok && srcp == &src && src.unbuffered() &&
+                              src.layer_regions_supported() && !per_layer && !nib::any_on() &&
+                              o.resident_cpu_experts && !multi_gpu && stages.empty() && !remote_any &&
+                              !profile.empty();
     // STRATA_EXPERT_NIBBLE: each cache's converted slots (RECHECK reads them per request)
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
@@ -12930,7 +12950,7 @@ int main(int argc, char** argv) {
     if (!profile.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
-        const bool per_layer = xcache.per_layer_admission();
+        // (per_layer, fill_t0 and fill_bytes are declared above the block: the unified startup pass shares them)
         const int64_t want = per_layer ? (int64_t) profile.size()
                                        : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
@@ -12952,8 +12972,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
-        const auto fill_t0 = std::chrono::steady_clock::now();
-        uint64_t fill_bytes = 0;
+        // (fill_t0 and fill_bytes are declared above the block: the unified startup pass shares them)
 #if defined(STRATA_HAVE_Q4S)
         const auto& fill_lay = strata::kernels::cpu::expert_layout();
         bool fill_used_queued = false;
@@ -12986,8 +13005,18 @@ int main(int argc, char** argv) {
         // staging-allocation failure or a failed first region read falls back to the rank-order loop
         // below (today's behavior); a failure after the first wave is fatal, by then some slots hold
         // bytes and the rank-order loop's admit+fill is not known to be idempotent over them.
-        bool wave_fill = srcp == &src && src.unbuffered() && src.layer_regions_supported() &&
+        bool wave_fill = !unified_fill && srcp == &src && src.unbuffered() && src.layer_regions_supported() &&
                          !per_layer && !nib::any_on();
+        if (unified_fill) {
+            // Admit in rank order first - the cache's slots are sized positionally (the k-th admitted pair is
+            // the k-th profile pair, as the wave fill's admit requires) - and fill them at the complement's
+            // region pass, one whole-layer read per layer instead of one per-blob read plus the arena's second.
+            for (int64_t i = 0; i < want; ++i) {
+                if (xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second) ==
+                    strata::core::kNotResident)
+                    break;   // cache full: the unified fill stops at the same point
+            }
+        }
         uint8_t* wave_bufs[2][3] = {};
         if (wave_fill) {
             // per-role sizing: each buffer holds its own role's largest region (gate ~98, up ~98, down
@@ -13138,7 +13167,7 @@ int main(int argc, char** argv) {
                 free_wave_bufs();
             }
         }
-        for (int64_t i = 0; i < want && !wave_fill; ++i) {
+        for (int64_t i = 0; i < want && !wave_fill && !unified_fill; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
@@ -13268,11 +13297,16 @@ int main(int argc, char** argv) {
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
                          nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
         }
-        mem_mark("the profile fill");
-        std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
-                             "slot 0 verified\n",
-                     (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
-                     fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        // The unified startup pass fills the slots later (at the complement's region pass) and prints this
+        // line after them - the same line, moved.  The read-back and the nibble check above self-gate: with
+        // the unified pass nothing is filled yet at this point.
+        if (!unified_fill) {
+            mem_mark("the profile fill");
+            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
+                                 "slot 0 verified\n",
+                         (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        }
 #if defined(STRATA_HAVE_Q4S)
         // ONE-ENG (CUDA first; HIP too since FX-AMD-PERF, #10187: strata-q4-lite kept the spilled experts in page-locked RAM on
         // AMD as well, and the main route's AMD start left every miss to the CPU pool on the mapped file, 3-7 tok/s on a 16 GB RX 6800 XT
@@ -16062,8 +16096,50 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+        // STRATA_UNIFIED_STARTUP: the GPU cache's slots fill from this complement build's own whole-layer
+        // region reads - one drive pass feeds both destinations.  The callback confirms each pair after its
+        // layer's H2D syncs, so the safety net below refills exactly what is missing and never fills a slot
+        // twice (fills() counts fill calls, and the two-pass fallback's entry check compares it to resident()).
+        std::vector<uint8_t> unified_filled;
+        strata::core::FileExpertSource::GpuFillFn unified_gpu_fill;
+        if (unified_fill) {
+            unified_filled.assign((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            unified_gpu_fill = [&](int64_t layer, uint8_t* const* bufs, const uint64_t* skips) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int32_t slot = xcache.slot_of(layer, e);
+                    if (slot == strata::core::kNotResident) continue;
+                    // The resident_soft retry re-calls this callback; a layer already synced by the first
+                    // call must not be filled again (fill over a completed slot is not known idempotent).
+                    if (unified_filled[(size_t) layer * (size_t) g.n_expert + (size_t) e]) continue;
+                    strata::core::BlobPart parts[3];
+                    uint64_t a3 = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        const uint64_t per = src.role_stride(layer, r);
+                        parts[r] = { bufs[r] + skips[r] + (uint64_t) e * per, per, a3 };
+                        a3 += per;
+                    }
+                    if (!xcache.fill_slot_queued_parts(slot, parts, 3, err)) {
+                        std::fprintf(stderr, "strata generate: the unified startup GPU fill failed at layer %lld: %s\n",
+                                     (long long) layer, err.c_str());
+                        return false;
+                    }
+                    fill_bytes += a3;
+                    ++prefilled;
+                }
+                if (!xcache.sync_queued(err)) {   // the layer's H2D is done: the region buffers are reusable
+                    std::fprintf(stderr, "strata generate: the unified startup GPU fill's sync failed at layer %lld: %s\n",
+                                 (long long) layer, err.c_str());
+                    return false;
+                }
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (xcache.slot_of(layer, e) != strata::core::kNotResident)
+                        unified_filled[(size_t) layer * (size_t) g.n_expert + (size_t) e] = 1;
+                return true;
+            };
+        }
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                    o.resident_headroom, o.resident_budget, &rank_all);
+                                                    o.resident_headroom, o.resident_budget, &rank_all,
+                                                    unified_fill ? &unified_gpu_fill : nullptr);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
         if (uma_cap_applied && resident_ok && src.resident_bytes() + (16ull << 20) >= uma_cap) {
@@ -16081,7 +16157,8 @@ int main(int argc, char** argv) {
             // the mmap fallback reads, so the answers are unchanged.  Nothing pinned: the old fallback below.
             whole_err = err;
             resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, -1, o.resident_headroom,
-                                                   strata::core::FileExpertSource::kResidentWhatFits, &rank_all);
+                                                   strata::core::FileExpertSource::kResidentWhatFits, &rank_all,
+                                                   unified_fill ? &unified_gpu_fill : nullptr);
             if (resident_ok)
                 std::fprintf(stderr, "strata generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
                                      "GiB of the experts the GPU does not hold, the hottest by the expert profile, are "
@@ -16090,6 +16167,68 @@ int main(int argc, char** argv) {
                              whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
             else
                 err = whole_err + "; " + err;
+        }
+        if (unified_fill) {
+            // The pass is done.  A failure that left some slots filled but not all: the filled ones' bytes are
+            // complete (each was synced), the rest are admitted but empty - and a fill over a half-copied slot
+            // is not known to be idempotent (the wave fill's rule), so exit as its mid-pass failures do.
+            bool some_filled = false;
+            int64_t confirmed = 0;
+            for (uint8_t f : unified_filled) {
+                some_filled |= f != 0;
+                confirmed += f;
+            }
+            if (!resident_ok && some_filled && confirmed < xcache.resident()) {
+                std::fprintf(stderr, "strata generate: the unified startup pass failed after filling %lld of %lld "
+                                     "GPU slots (%s); exiting as the layer-wave fill's mid-pass failures do\n",
+                             (long long) confirmed, (long long) xcache.resident(), err.c_str());
+                return 1;
+            }
+            // Safety net: any admitted pair the region pass did not confirm - its read failed and the batch
+            // path finished the complement without filling it, or the plan failed before any read - fills
+            // per-blob now: the same bytes the rank-order loop would read, the same order.
+            const int64_t want_u = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+            std::string uerr;
+            for (int64_t i = 0; i < want_u; ++i) {
+                const int32_t fl = profile[(size_t) i].first, fe = profile[(size_t) i].second;
+                const size_t fi = (size_t) fl * (size_t) g.n_expert + (size_t) fe;
+                if (unified_filled[fi] != 0) continue;
+                const int32_t slot = xcache.admit(fl, fe);   // idempotent: the slots were admitted at the fill gate
+                if (slot == strata::core::kNotResident) break;
+#if defined(STRATA_HAVE_Q4S)
+                const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fl, fe);
+#else
+                const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fl);
+#endif
+                const uint8_t* b = srcp->blob_stable(fl, fe);
+                if (b == nullptr || !xcache.fill_slot_blocking(slot, b, uerr, eb)) {
+                    std::fprintf(stderr, "strata generate: the unified startup's safety-net fill failed at pair %lld: %s\n",
+                                 (long long) i, uerr.c_str());
+                    return 1;
+                }
+                unified_filled[fi] = 1;
+                fill_bytes += (uint64_t) eb;
+                ++prefilled;
+            }
+            // The moved profile-fill finish: the slot-0 read-back and the "pre-filled" line (the fill block
+            // above skipped them - the slots were filled here, by the region pass and the safety net).
+            if (prefilled > 0 && !nib::layer(profile[0].first).on &&
+                !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
+                                    srcp->blob_stable(profile[0].first, profile[0].second), err,
+#if defined(STRATA_HAVE_Q4S)
+                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first, profile[0].second))) {
+#else
+                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+#endif
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            mem_mark("the profile fill");
+            const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
+            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
+                                 "slot 0 verified\n",
+                         (long long) prefilled, (long long) want_u, fill_s,
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
         }
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
