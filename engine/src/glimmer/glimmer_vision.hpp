@@ -30,6 +30,8 @@ enum class VisionGpuMode : int {
 
 struct VisionTrace {
     int grid = 0;
+    int grid_w = 0;
+    int grid_h = 0;
     int n_patches = 0;
     int n_embd = 0;
     int n_layers = 0;
@@ -105,7 +107,7 @@ struct CudaVisionStateDeleter {
 using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDeleter>;
 
 bool cuda_vision_available() noexcept;
-bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
+bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
                         VisionGpuMode mode, bool capture_trace,
                         CudaVisionStatePtr& state, GpuResult& out, std::string& err,
                         const std::function<bool()>& should_cancel = nullptr);

@@ -890,7 +890,7 @@ __global__ void k_rms_norm_no_weight_f32(float* __restrict__ x, int H, float eps
 __global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
                                              const float* __restrict__ bias,
                                              uint16_t* __restrict__ out,
-                                             int T, int grid, int n_head, int head_dim) {
+                                             int T, int grid_w, int n_head, int head_dim) {
     const int half_d = head_dim >> 1;
     const int qtr_d = half_d >> 1;
     const int H = n_head * head_dim;
@@ -905,8 +905,8 @@ __global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
     const int hd = static_cast<int>(th % static_cast<size_t>(n_head));
     const int t = static_cast<int>(th / static_cast<size_t>(n_head));
 
-    const float pos_w = static_cast<float>((t % grid) + 1);
-    const float pos_h = static_cast<float>((t / grid) + 1);
+    const float pos_w = static_cast<float>((t % grid_w) + 1);
+    const float pos_h = static_cast<float>((t / grid_w) + 1);
     const float freq = powf(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
 
     const size_t src_base = static_cast<size_t>(t) * static_cast<size_t>(H) +
@@ -1055,9 +1055,9 @@ __global__ void k_gelu_bf16(uint16_t* __restrict__ buf, size_t total) {
 __global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
                                             uint16_t* __restrict__ out_bf16,
                                             float* __restrict__ out_f32,
-                                            int grid, int H, int M) {
-    const int nx = grid / M;
-    const int ny = grid / M;
+                                            int grid_w, int grid_h, int H, int M) {
+    const int nx = grid_w / M;
+    const int ny = grid_h / M;
     const int mm = M * M;
     const int merged_dim = mm * H;
     const size_t total = static_cast<size_t>(nx) * static_cast<size_t>(ny) *
@@ -1074,7 +1074,7 @@ __global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
     const int s = dst_col % mm;
     const int dy = s / M;
     const int dx = s % M;
-    const size_t src = (static_cast<size_t>(my * M + dy) * static_cast<size_t>(grid) +
+    const size_t src = (static_cast<size_t>(my * M + dy) * static_cast<size_t>(grid_w) +
                         static_cast<size_t>(mx * M + dx)) * static_cast<size_t>(H) +
                        static_cast<size_t>(c);
     const float val = x[src];
@@ -1368,7 +1368,7 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
 
 } // namespace
 
-bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
+bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
                         VisionGpuMode mode, bool capture_trace,
                         CudaVisionStatePtr& state, GpuResult& out, std::string& err,
                         const std::function<bool()>& should_cancel) {
@@ -1387,7 +1387,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     const bool resident = (mode == VisionGpuMode::Resident);
     if (!patch_plus_pos_f32 || !model.layers || model.n_layers <= 0 ||
         model.n_embd <= 0 || model.n_ff <= 0 || model.n_head <= 0 ||
-        model.merge_size <= 0 || model.proj_dim <= 0 || grid <= 0) {
+        model.merge_size <= 0 || model.proj_dim <= 0 || grid_w <= 0 || grid_h <= 0) {
         err = "glimmer_vision_cuda: invalid model or input geometry";
         return false;
     }
@@ -1401,13 +1401,13 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     }
     const int head_dim = H / n_head;
     const int M = model.merge_size;
-    if ((grid % M) != 0) {
-        err = "glimmer_vision_cuda: grid must be divisible by merge_size";
+    if ((grid_w % M) != 0 || (grid_h % M) != 0) {
+        err = "glimmer_vision_cuda: grid dimensions must be divisible by merge_size";
         return false;
     }
-    const int T = grid * grid;
-    const int nx = grid / M;
-    const int ny = grid / M;
+    const int T = grid_w * grid_h;
+    const int nx = grid_w / M;
+    const int ny = grid_h / M;
     const int n_tok = nx * ny;
     const int merged_dim = M * M * H;
 
@@ -1654,9 +1654,9 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
 
         k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_q.ptr, d_q_b, d_q_bh.ptr, T, grid, n_head, head_dim);
+            d_q.ptr, d_q_b, d_q_bh.ptr, T, grid_w, n_head, head_dim);
         k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_k.ptr, d_k_b, d_k_bh.ptr, T, grid, n_head, head_dim);
+            d_k.ptr, d_k_b, d_k_bh.ptr, T, grid_w, n_head, head_dim);
         k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
@@ -1754,7 +1754,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     if (!d_merged_bf16.alloc(merged_elems, "d_merged_bf16", err)) return false;
     if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
     k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
-        d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid, H, M);
+        d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
     if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
         return false;
     }
@@ -1813,12 +1813,12 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         std::fprintf(stderr,
                      "[glimmer] vision_gpu (resident %s): grid=%dx%d tokens=%d layers=%d total=%.2f ms (persistent=%.1f MiB)\n",
                      resident_did_upload ? "cold-upload" : "cached",
-                     grid, grid, n_tok, L, total_ms,
+                     grid_w, grid_h, n_tok, L, total_ms,
                      static_cast<double>(state->resident_bytes) / (1024.0 * 1024.0));
     } else {
         std::fprintf(stderr,
                      "[glimmer] vision_gpu (stream-2slot): grid=%dx%d tokens=%d layers=%d total=%.2f ms (transient_layer_buf=%.1f MiB, persistent=0.0 MiB)\n",
-                     grid, grid, n_tok, L, total_ms,
+                     grid_w, grid_h, n_tok, L, total_ms,
                      2.0 * static_cast<double>(layer_bytes) / (1024.0 * 1024.0));
     }
     return true;
