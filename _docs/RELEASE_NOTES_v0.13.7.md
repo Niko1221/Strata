@@ -46,4 +46,4 @@ python tools\check --only host-build
 ## Not in this release
 
 - No NSIS installer is built in this release: `makensis` is not installed on this PC. Installers remain unsigned manual builds; overwrite installs use the staged tree at `C:\Strata\Apps\Strata-app-0.13.1-stage97`.
-- Engine rebuild uses the existing CUDA 13.5 Ninja tree (`C:\Strata\Dev\output\muse-opt-build`); see `_docs/2026-12-24_hakua-0137-release_Cursor.md` for exact results.
+- Engine binary was **not rebuilt** in this release. The CUDA 13.5 Ninja build was attempted in `C:\Strata\Dev\output\muse-opt-build` and stopped at `ncx_kernels.cu` with `fatal error C1189: MSVC/cl.exe with traditional preprocessor is used... pass /Zc:preprocessor` (258/529 objects). Engine kernel source is unchanged from the 0.13.6 merge (only the CMake project version changed), so the installed engine component stays `0.13.6-windows-x86_64-cuda-cuda13` and `strata.exe --version` still reports 0.13.6. See `_docs/2026-12-24_hakua-0137-release_Cursor.md` and `_docs/engine-build-0137.log` for details.

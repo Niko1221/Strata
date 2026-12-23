@@ -27,7 +27,9 @@
 | Host `npm run typecheck` + `npm run build` | PASS（`_docs/host-build-0137.log`） |
 | `python tools/check --only host-build` | passed |
 | `cargo build --release --features native-only` | PASS（4m00s、`_docs/tauri-build-0137.log`） |
-| 統合 CUDA 13.5 engine ビルド（`C:\Strata\Dev\output\muse-opt-build`） | 実行ログ: `_docs/engine-build-0137.log` |
+| 統合 CUDA 13.5 engine ビルド（`C:\Strata\Dev\output\muse-opt-build`） | **FAILED**（258/529 objects。`nemochonk/CMakeFiles/ncx_vision.dir/ncx/ncx_kernels.cu.obj` で `fatal error C1189: MSVC/cl.exe with traditional preprocessor is used... pass /Zc:preprocessor`。`_docs/engine-build-0137.log`） |
+
+- エンジンバイナリは未再ビルド。カーネルソースは 0.13.6 マージ時から変更なし（CMake project version のみ 0.13.7）。インストール済みエンジンコンポーネント `%LOCALAPPDATA%\Strata\components\engine\0.13.6-windows-x86_64-cuda-cuda13` と `terminal/engine/strata.exe` はそのまま維持し、`strata.exe --version` は 0.13.6 のまま。
 
 - 生成 `strata-desktop.exe`: 7,747,072 bytes、ProductVersion / FileVersion **0.13.7**、SHA-256 `16351AAB6C92B6F8AC310B902AD9D3ECB68E7585E40099A1CFA1FFE298B2B5B4`、`stage97\strata-desktop.exe` へ上書き済み
 
