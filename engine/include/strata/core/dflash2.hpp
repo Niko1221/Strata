@@ -42,6 +42,7 @@ class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
+    static constexpr int kSpecCtxMaxRows = 16; ///< max rows for speculative context overlap graphs (STRATA_DF2_OVERLAP_CTX=1)
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -448,7 +449,7 @@ private:
     float* vc_all_ = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
-    cudaGraphExec_t ctx_exec_[kRows + 1] = {};
+    cudaGraphExec_t ctx_exec_[kSpecCtxMaxRows + 1] = {};
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
     int32_t* m_ctx_meta_ = nullptr;
