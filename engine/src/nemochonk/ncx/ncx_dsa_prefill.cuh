@@ -591,6 +591,179 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
     (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
 #endif
 }
+
+// Whole-Row 4-Warp D-Split TC MQA Prefill for Q8_0 KV (272 B/row = 8 x 34B blocks: fp16 d + 32 int8).
+// Identical 4-warp bf16 mma.sync core as k_mqa_prefill_tc_w4; dequantizes Q8_0 directly into shared memory.
+template <bool Sparse>
+__global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_q8(
+    const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ k,
+    const uint8_t* __restrict__ v,
+    const int32_t* __restrict__ idx,
+    int top, __nv_bfloat16* __restrict__ o,
+    int pos, int H, int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int STRIDE = 264;
+    constexpr int ROW_BYTES = 272;  // 8 * (2 + 32)
+    __shared__ __align__(16) __nv_bfloat16 sm_k[16][STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 sm_v[16][STRIDE];
+    __shared__ float sm_qk[4][16][16];
+
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+    const int d_base = wid * 64;
+    const int q_base = tok * H;
+    const int kv_len = Sparse ? top : (pos + tok + 1);
+    const int32_t* sp_row = Sparse ? (idx + (size_t)tok * top) : nullptr;
+
+    uint32_t qreg[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int d0 = d_base + ks * 16;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qreg[ks][j] = *reinterpret_cast<const uint32_t*>(
+                q + (size_t)(q_base + r + (j & 1) * 8) * 256 + d0 + 2 * c + (j >> 1) * 8);
+        }
+    }
+
+    // 128 threads = 16 rows x 8 Q8_0 blocks -> 1 block (32 elements) per thread!
+    auto stage_kv_q8 = [&](int offset, __nv_bfloat16 (&dst)[16][STRIDE], const uint8_t* src_base) {
+        const int row = tid >> 3;
+        const int blk = tid & 7;
+        const int i = offset + row;
+        const int p = (i < kv_len) ? (Sparse ? sp_row[i] : i) : -1;
+        __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&dst[row][blk * 32]);
+        if (p < 0) {
+            const __nv_bfloat162 z = __float22bfloat162_rn(make_float2(0.0f, 0.0f));
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) d2[u] = z;
+        } else {
+            const uint8_t* bp = src_base + (size_t)p * ROW_BYTES + blk * 34;
+            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                d2[u] = __float22bfloat162_rn(make_float2((float)qs[2 * u] * d, (float)qs[2 * u + 1] * d));
+            }
+        }
+    };
+
+    float acc[8][4] = {};
+    float m[2] = {-3.402823466e+38f, -3.402823466e+38f};
+    float s[2] = {0.0f, 0.0f};
+
+    for (int tile = 0; tile < kv_len; tile += 16) {
+        stage_kv_q8(tile, sm_k, k);
+        stage_kv_q8(tile, sm_v, v);
+        __syncthreads();
+
+        float zp[2][4] = {};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int d0 = d_base + ks * 16;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t* kp = reinterpret_cast<const uint32_t*>(&sm_k[r + j * 8][d0 + 2 * c]);
+                mqa_mma_bf16(zp[j], qreg[ks], kp[0], kp[4]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            sm_qk[wid][r + 0][j * 8 + 2 * c + 0] = zp[j][0];
+            sm_qk[wid][r + 0][j * 8 + 2 * c + 1] = zp[j][1];
+            sm_qk[wid][r + 8][j * 8 + 2 * c + 0] = zp[j][2];
+            sm_qk[wid][r + 8][j * 8 + 2 * c + 1] = zp[j][3];
+        }
+        __syncthreads();
+
+        uint32_t hi[4], lo[4];
+        float scale[2];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int qh = r + u * 8;
+            float zv[4];
+            float mx = m[u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = (j >> 1) * 8 + 2 * c + (j & 1);
+                const int p = tile + col;
+                const bool ok = Sparse ? (p < top && sp_row[p] >= 0) : (p < kv_len);
+                float val = sm_qk[0][qh][col] + sm_qk[1][qh][col] + sm_qk[2][qh][col] + sm_qk[3][qh][col];
+                val = ok ? (val * 0.0625f) : -3.402823466e+38f;
+                zv[j] = val;
+                mx = fmaxf(mx, val);
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+            scale[u] = (m[u] <= -3.0e38f) ? 0.0f : __expf(m[u] - mx);
+            m[u] = mx;
+            float den = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float x = (zv[j * 2] <= -3.0e38f) ? 0.0f : __expf(zv[j * 2] - mx);
+                float y = (zv[j * 2 + 1] <= -3.0e38f) ? 0.0f : __expf(zv[j * 2 + 1] - mx);
+                den += x + y;
+                hi[j * 2 + u] = mqa_pack_bf16(x, y);
+                lo[j * 2 + u] = mqa_pack_bf16(
+                    x - __bfloat162float(__float2bfloat16_rn(x)),
+                    y - __bfloat162float(__float2bfloat16_rn(y)));
+            }
+            den += __shfl_xor_sync(0xFFFFFFFFu, den, 1);
+            den += __shfl_xor_sync(0xFFFFFFFFu, den, 2);
+            s[u] = fmaf(s[u], scale[u], den);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t v0, v1;
+            const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sm_v[lane & 15][d_base + j * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(v0), "=r"(v1)
+                         : "r"(addr));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] *= scale[i >> 1];
+            mqa_mma_bf16(acc[j], hi, v0, v1);
+            mqa_mma_bf16(acc[j], lo, v0, v1);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int th = q_base + r + (i >> 1) * 8;
+            const size_t d = (size_t)th * 256 + d_base + j * 8 + c * 2 + (i & 1);
+            const float y = (s[i >> 1] > 0.0f) ? (acc[j][i] / s[i >> 1]) : 0.0f;
+            o[d] = __float2bfloat16_rn(y);
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
+#endif
+}
+
+static bool launch_mqa_prefill_whole_row_q8_impl(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
+                                                 const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                                 int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    if (T <= 8 || n_heads != 16 || sm_ver < 80) return false;
+    if (sparse_idx != nullptr) k_mqa_prefill_tc_w4_q8<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+    else k_mqa_prefill_tc_w4_q8<false><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+    return true;
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out;
+    (void)pos_start; (void)T; (void)n_heads; (void)sm_ver; (void)st;
+    return false;
+#endif
+}
+
 #endif  // !STRATA_USE_HIP
 
 // Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
