@@ -15,6 +15,7 @@ a source set by hand (config key "nemochonk_source", environment STRATA_NEMOCHON
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -78,6 +79,11 @@ FILES = {
     **CHIPS_FILES,
     "NemoChonk-Nano-95B-A7B-DMTP5.strata": (1_075_544_064, "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"),
     "NemoChonk-Nano-95B-A7B-Vision.strata": (1_742_110_720, "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
+}
+#: Exact routed-expert Section 4 byte totals of the pinned .strata packs (sum of all 14,336 Section 3 entries; #10948).
+EXPERT_BYTES = {
+    "Ultra": 45_325_910_016,     # 42.213043 GiB -> 42.22 GiB covers 100% of routed experts
+    "Compact": 32_981_778_432,   # 30.716675 GiB -> 30.72 GiB covers 100% of routed experts
 }
 TOKENIZER_FILES = {
     "tekken.json": (33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
@@ -536,7 +542,13 @@ def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, 
     when it runs on the processor), never below 0 and never more than the experts need.  ncx's own default (the free RAM less 20 GiB) is the conservative rule the owner does not want."""
     free = free_ram_gib(total_gib, available_gib)
     keep = ram_reserve_gib(profile, total_gib, user_reserve_gib)
-    return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
+    room = max(0.0, free - keep - float(extra_gib or 0.0))
+    need = max(0.0, float(experts_gib or 0.0))
+    # Round up to the next 0.01 GiB when room covers it so the last few MiB of experts are not left pageable (#10948).
+    need_ceil = math.ceil(need * 100.0 - 1e-9) / 100.0
+    if need_ceil <= room + 1e-9:
+        return round(need_ceil, 2)
+    return round(min(need, room), 2)
 
 
 def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
