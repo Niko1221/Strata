@@ -1923,7 +1923,7 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
     return true;
 }
 
-#if !defined(STRATA_VISION_CUDA)
+#if !defined(STRATA_VISION_CUDA) || defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_METAL) || defined(STRATA_GLIMMER_SYCL)
 namespace vision_detail {
 
 struct CudaVisionState {};
