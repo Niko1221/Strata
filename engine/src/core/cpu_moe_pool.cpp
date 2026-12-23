@@ -307,4 +307,71 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     return std::fabs(next_frac - cur_frac) < 0.025 ? -1.0 : next_frac;
 }
 
+CpuMoeSplitSearch::CpuMoeSplitSearch(int initial, int lower, int upper) noexcept
+    : best_(initial), lower_(lower), upper_(upper) {}
+
+int CpuMoeSplitSearch::candidate() const noexcept {
+    const int trial = std::clamp(best_ + direction_ * step_, lower_, upper_);
+    if (trial != best_) return trial;
+    return std::clamp(best_ - direction_ * step_, lower_, upper_);
+}
+
+int CpuMoeSplitSearch::next() const noexcept {
+    // A B B A: both shares have the same mean position in a slowly changing context.
+    const int block = samples_ / block_size;
+    return cooldown_ == 0 && (block == 1 || block == 2) ? candidate() : best_;
+}
+
+bool CpuMoeSplitSearch::observe(double ms, int64_t cpu_misses, int64_t gpu_misses) noexcept {
+    if (lower_ >= upper_ || best_ < lower_ || best_ > upper_) return false;
+    if (cooldown_ > 0) {
+        --cooldown_;
+        return false;
+    }
+    if (!(ms > 0) || !std::isfinite(ms) || cpu_misses < 0 || gpu_misses < 0 ||
+        (cpu_misses == 0 && gpu_misses == 0)) {
+        pause();
+        return false;
+    }
+    Block& b = blocks_[samples_ / block_size];
+    if (samples_ % block_size == 0) b = {};
+    b.ms += ms;
+    b.misses += double(cpu_misses) + double(gpu_misses);
+    b.gpu += double(gpu_misses);
+    if (++samples_ < 4 * block_size) return false;
+    samples_ = 0;
+
+    const int trial = candidate();
+    const int sign = trial > best_ ? 1 : -1;
+    // A layer rounds its GPU count down. A change to the requested share may move no work at all.
+    const auto comparable = [sign](const Block& a, const Block& b) {
+        return a.misses >= 32 && b.misses >= 32 &&
+               std::abs(a.misses - b.misses) <= 0.10 * std::min(a.misses, b.misses) &&
+               sign * (b.gpu / b.misses - a.gpu / a.misses) >= 0.02;
+    };
+    // Require lower wall time even when B did more work. When it did less, discount the drop in misses.
+    const auto faster = [](const Block& a, const Block& b) {
+        return b.ms < 0.98 * a.ms * std::min(1.0, b.misses / a.misses);
+    };
+    const bool moved = comparable(blocks_[0], blocks_[1]) && comparable(blocks_[3], blocks_[2]);
+    if (moved && faster(blocks_[0], blocks_[1]) && faster(blocks_[3], blocks_[2])) {
+        best_ = trial;
+        direction_ = sign;
+        rejected_ = 0;
+        moved_ = false;
+        cooldown_ = 16;
+        return true;
+    }
+    direction_ = -sign;
+    moved_ |= moved;
+    // Try the other side before resting. Widen across rounding plateaus, narrow near a measured minimum.
+    if (++rejected_ == 2 || best_ == lower_ || best_ == upper_) {
+        step_ = moved_ ? std::max(16, step_ / 2) : std::min(64, step_ * 2);
+        rejected_ = 0;
+        moved_ = false;
+        cooldown_ = 96;
+    }
+    return false;
+}
+
 }  // namespace strata::core

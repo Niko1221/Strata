@@ -3,6 +3,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
+#include <limits>
 
 namespace {
 
@@ -247,6 +249,89 @@ int main() {
         }
         CHECK(!dma_won);
         CHECK(pool.current_pcie_frac() < 1.0);
+    }
+
+    // 12. A B B A with synthetic times. A trial never becomes the incumbent until the final A completes.
+    {
+        CpuMoeSplitSearch s(128, 26, 243);
+        for (int i = 0; i < 32; ++i) {
+            const bool trial = i >= 8 && i < 24;
+            CHECK(s.best() == 128);
+            CHECK(s.next() == (trial ? 160 : 128));
+            const int gpu = s.next() / 8;
+            CHECK(s.observe(trial ? 9.0 : 10.0, 32 - gpu, gpu) == (i == 31));
+        }
+        CHECK(s.best() == 160);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(s.next() == 160);
+            CHECK(!s.observe(10.0, 12, 20));
+        }
+    }
+
+    // 13. Follow a change in the bottleneck in either direction, within the configured hybrid bounds.
+    {
+        CpuMoeSplitSearch s(128, 64, 192);
+        for (int target : {192, 64, 128}) {
+            for (int i = 0; i < 600; ++i) {
+                const int n = s.next();
+                CHECK(n >= 64 && n <= 192);
+                const int gpu = n / 8;
+                s.observe(10.0 + std::abs(n - target) / 16.0, 32 - gpu, gpu);
+            }
+            CHECK(s.best() == target);
+        }
+    }
+
+    // 14. Do not reward noise, monotonic warmup, fewer total misses or a split that did not move work.
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        CpuMoeSplitSearch s(128, 26, 243);
+        for (int i = 0; i < 32; ++i) {
+            const bool trial = s.next() != s.best();
+            double ms = trial ? 8.0 : 10.0;
+            int total = 32, gpu = s.next() / 8;
+            if (scenario == 0) ms = trial ? 9.9 : 10.0;
+            if (scenario == 1) ms = 12.0 - 0.1 * i;
+            if (scenario == 2 && trial) total = 24;
+            if (scenario == 3) gpu = 16;
+            if (scenario == 4) { total = 2; gpu = trial ? 1 : 0; }
+            if (scenario == 5 && trial) { total = 30; ms = 9.5; }  // 5% faster with 6.25% less work
+            CHECK(!s.observe(ms, total - gpu, gpu));
+        }
+        CHECK(s.best() == 128);
+    }
+
+    // 15. An interrupted experiment cannot combine timings from different window shapes.
+    for (int interruption = 0; interruption < 4; ++interruption) {
+        CpuMoeSplitSearch s(128, 26, 243);
+        for (int i = 0; i < 8; ++i) s.observe(10.0, 16, 16);
+        CHECK(s.next() == 160);
+        if (interruption == 0) s.pause();
+        if (interruption == 1) s.observe(std::numeric_limits<double>::quiet_NaN(), 12, 20);
+        if (interruption == 2) s.observe(0.0, 12, 20);
+        if (interruption == 3) s.observe(8.0, 0, 0);
+        CHECK(s.next() == 128);
+        for (int i = 0; i < 24; ++i) CHECK(!s.observe(8.0, 12, 20));
+        CHECK(s.best() == 128);
+    }
+
+    // 16. Two misses per layer round to zero GPU work at both 80/256 and 112/256. Widen the next probe.
+    {
+        CpuMoeSplitSearch s(80, 26, 243);
+        for (int i = 0; i < 192; ++i) {
+            const int gpu = 32 * ((2 * s.next()) >> 8);
+            s.observe(gpu ? 8.0 : 10.0, 64 - gpu, gpu);
+        }
+        CHECK(s.best() == 144);
+    }
+
+    // 17. A user ceiling at the floor leaves no trial to run, even if the routing changes.
+    {
+        CpuMoeSplitSearch s(26, 26, 26);
+        for (int i = 0; i < 32; ++i) {
+            const bool middle = i >= 8 && i < 24;
+            CHECK(s.next() == 26);
+            CHECK(!s.observe(middle ? 8.0 : 10.0, middle ? 30 : 28, middle ? 2 : 4));
+        }
     }
 
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
