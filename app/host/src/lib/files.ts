@@ -25,7 +25,7 @@ export interface DownloadItem {
   percent: number; done_bytes: number; total_bytes: number; speed_bps: number; eta_s: number | null; phase: string | null;
   current: string | null; verify_percent?: number; error: string | null; files: DownloadFile[];
 }
-export interface DownloadList { items: DownloadItem[]; active: number; worker: boolean }
+export interface DownloadList { items: DownloadItem[]; active: number; worker: boolean; available?: boolean }
 
 export const GB = 1e9;
 /** "24.7 GB", "900 MB": the size of a file in the words the Models page uses. */
@@ -52,7 +52,7 @@ export async function refreshDownloads(): Promise<DownloadList> {
   try {
     const next = await api.get<DownloadList>('/api/native/downloads');
     value = next;
-    failed = false;
+    failed = next.available === false;
   } catch { failed = true; }                       // no Control (a source checkout) or not answering: the list stays as it was
   emit();
   return value;

@@ -38,6 +38,7 @@ function hostName(hostHeader) {
 export function createRequestGuard({ port, bind, env = process.env, token = randomBytes(32).toString('hex'), allowV1Auth = () => false } = {}) {
   const packaged = env.STRATA_PACKAGED === '1';
   const loopbackOnly = isLoopbackBind(bind);
+  const allowIframe = env.STRATA_ALLOW_IFRAME === '1';
   const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
   const allowedHosts = new Set(String(env.STRATA_ALLOWED_HOSTS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
   const devOrigins = new Set();
@@ -70,7 +71,12 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     const effectivePort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
     if (u.protocol === 'http:' && isLoopbackName(u.hostname) && effectivePort === port) return 'self';
     const host = req.headers?.host;
-    if (typeof host === 'string' && u.host.toLowerCase() === host.toLowerCase() && (!loopbackOnly || isLoopbackName(u.hostname) || allowedHosts.has(u.hostname.toLowerCase()))) return 'self';
+    const forwardedHost = allowIframe && typeof req.headers?.['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : null;
+    const matchesHost = (typeof host === 'string' && u.host.toLowerCase() === host.toLowerCase())
+      || (typeof forwardedHost === 'string' && forwardedHost !== '' && u.host.toLowerCase() === forwardedHost.toLowerCase());
+    if (matchesHost && (!loopbackOnly || isLoopbackName(u.hostname) || allowedHosts.has(u.hostname.toLowerCase()))) return 'self';
     if (devOrigins.has(`${u.protocol}//${u.host.toLowerCase()}`)) return 'dev';
     return null;
   }
@@ -83,7 +89,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
       kind = originKind(origin, req);
       if (!kind) return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-origin' };
     }
-    if ((site === 'cross-site' || site === 'same-site') && kind !== 'dev') return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-site' };
+    if ((site === 'cross-site' || site === 'same-site') && kind !== 'dev' && (!allowIframe || (origin !== undefined && kind !== 'self'))) return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-site' };
     const changes = !['GET', 'HEAD', 'OPTIONS'].includes(method);
     const browser = origin !== undefined || site !== '';
     if (changes && browser && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
@@ -110,7 +116,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     mayHaveToken(req) {
       const origin = req.headers?.origin;
       const site = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase();
-      if (site === 'cross-site' || site === 'same-site') return false;
+      if (!allowIframe && (site === 'cross-site' || site === 'same-site')) return false;
       return origin === undefined || originKind(origin, req) !== null;
     },
     /** The page with this launch's token in it (and the same-origin framing rule). */
