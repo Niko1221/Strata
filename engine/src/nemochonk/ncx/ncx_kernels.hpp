@@ -135,6 +135,13 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
+void launch_idx_k_cache_append_i8(const __nv_bfloat16* k_idx, int8_t* k_q, float* k_s,
+                                  int pos_start, int T, cudaStream_t st);
+void launch_idx_q_quant_i8(const __nv_bfloat16* q_idx, int8_t* q_q, float* q_s,
+                           int T, int idx_heads, cudaStream_t st);
+bool launch_dsa_indexer_scores_i8(const int8_t* q_q, const float* q_s, const __nv_bfloat16* w_idx,
+                                  const int8_t* k_q, const float* k_s, float* scores,
+                                  int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,

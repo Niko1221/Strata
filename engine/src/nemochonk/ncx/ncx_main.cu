@@ -295,6 +295,8 @@ struct Dsa {
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
+    int8_t *ikc_q = nullptr;
+    float *ikc_s = nullptr;
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -445,6 +447,12 @@ struct Engine {
     bool kv_elastic = false;
     bool pool_elastic = false;
     NcKvType kv_type = parse_kv_type();
+#if !defined(STRATA_USE_HIP)
+    bool idx_i8 = std::getenv("NCX_IDX_I8") && std::atoi(std::getenv("NCX_IDX_I8")) != 0;
+#else
+    bool idx_i8 = false;
+#endif
+    size_t idx_row_bytes() const { return idx_i8 ? ((size_t)IDX_HD + sizeof(float)) : ((size_t)IDX_HD * 2); }
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
@@ -573,7 +581,7 @@ struct Engine {
     template <class F> void row_ptrs(F f) {
         f(d_emb_raw); f(d_streams); f(d_ids); f(d_emb); f(d_normed); f(d_shortcut); f(d_mixer); f(d_ffn_in); f(d_ffn_out); f(d_shared_out); f(d_routed_out); f(d_shared_inter); f(d_dense_inter);
         f(d_gdp_fused); f(d_gdp_q); f(d_gdp_k); f(d_gdp_v); f(d_gdp_qc); f(d_gdp_kc); f(d_gdp_vc); f(d_gdp_gate); f(d_gdp_decay); f(d_gdp_beta); f(d_gdp_o); f(d_gdp_onorm);
-        f(d_dsa_q); f(d_dsa_k); f(d_dsa_v); f(d_dsa_o); f(d_idx_qin); f(d_idx_q); f(d_idx_k); f(d_idx_kn); f(d_idx_w); f(d_idx_topk); f(d_split_o); f(d_split_ml);
+        f(d_dsa_q); f(d_dsa_k); f(d_dsa_v); f(d_dsa_o); f(d_idx_qin); f(d_idx_q); f(d_idx_qq); f(d_idx_qs); f(d_idx_k); f(d_idx_kn); f(d_idx_w); f(d_idx_topk); f(d_split_o); f(d_split_ml);
         f(d_router); f(d_topk_ids); f(d_topk_wts); f(d_latent); f(d_zroute); f(d_znorm);
         f(xs.zp); f(xs.zh); f(xs.h); f(xs.a); f(xs.y); f(xs.aq); f(xs.as); f(d_final_h); f(d_pairs);
     }
@@ -630,6 +638,8 @@ struct Engine {
     size_t gdp_wy_bytes = 0;
     bf16 *d_dsa_q = nullptr, *d_dsa_k = nullptr, *d_dsa_v = nullptr, *d_dsa_o = nullptr, *d_idx_qin = nullptr, *d_idx_q = nullptr,
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
+    int8_t *d_idx_qq = nullptr;
+    float *d_idx_qs = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
@@ -1287,7 +1297,7 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
+        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + idx_row_bytes());
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
@@ -1644,12 +1654,23 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 if (kv_elastic) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
-                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
-                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    if (idx_i8) {
+                        d.ikc_q = (int8_t*)kv_arena.add((size_t)IDX_HD);
+                        d.ikc_s = (float*)kv_arena.add(sizeof(float));
+                        if (!d.kc || !d.vc || !d.ikc_q || !d.ikc_s) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    } else {
+                        d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+                        if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    }
                 } else {
                     d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
                     d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    if (idx_i8) {
+                        d.ikc_q = (int8_t*)kv_alloc_bytes((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                        d.ikc_s = (float*)kv_alloc_bytes((size_t)max_ctx * sizeof(float), sizeof(float), &bytes_state);
+                    } else {
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    }
                 }
             }
         }
@@ -1702,6 +1723,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     pack.release_sec1();
     double t1 = now_s();
     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
+    std::fprintf(stderr, "[ncx] DSA indexer cache: %s (%zu B/tok)\n", idx_i8 ? "INT8 (s8 MMA)" : "BF16", idx_row_bytes());
 
     // ---------------- scratch ----------------
 #if !defined(STRATA_USE_HIP)
@@ -1855,6 +1877,8 @@ void Engine::alloc_row_scratch(size_t T) {
         d_dsa_o = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
         d_idx_qin = dalloc<bf16>(T * H);
         d_idx_q = dalloc<bf16>(T * IDX_HEADS * IDX_HD);
+        d_idx_qq = idx_i8 ? dalloc<int8_t>(T * IDX_HEADS * IDX_HD) : nullptr;
+        d_idx_qs = idx_i8 ? dalloc<float>(T * IDX_HEADS) : nullptr;
         d_idx_k = dalloc<bf16>(T * IDX_HD);
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
@@ -1884,6 +1908,8 @@ void Engine::alloc_row_scratch(size_t T) {
         d_dsa_o = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
         d_idx_qin = dalloc<bf16>(T * H);
         d_idx_q = dalloc<bf16>(T * IDX_HEADS * IDX_HD);
+        d_idx_qq = idx_i8 ? dalloc<int8_t>(T * IDX_HEADS * IDX_HD) : nullptr;
+        d_idx_qs = idx_i8 ? dalloc<float>(T * IDX_HEADS) : nullptr;
         d_idx_k = dalloc<bf16>(T * IDX_HD);
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
@@ -3932,14 +3958,16 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    if (idx_i8) ncx::launch_idx_k_cache_append_i8(d_idx_kn, d.ikc_q, d.ikc_s, p0, T, st);
+    else nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
+        if (idx_i8) ncx::launch_idx_q_quant_i8(d_idx_q, d_idx_qq, d_idx_qs, T, IDX_HEADS, st);
         static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
-        const bool det_topk = topk_fast || (p0 + T <= 8192);
+        const bool det_topk = idx_i8 || topk_fast || (p0 + T <= 8192);
         const int base_tile = idx_tile();
         int dyn_tile = base_tile;
         if (idx_scores_elems > 0 && p0 + T > 0) {
@@ -3951,13 +3979,19 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         const int smv = nc_device_sm_version(0);
         for (int t0 = 0; t0 < T; t0 += dyn_tile) {
             const int tc = std::min(dyn_tile, T - t0);
-            const bool did_fast_idx = det_topk && idx_fast &&
-                ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
-            if (!did_fast_idx) {
-                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
-                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    smv >= 80, det_topk);
+            if (idx_i8) {
+                ncx::launch_dsa_indexer_scores_i8(d_idx_qq + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_qs + (size_t)t0 * IDX_HEADS,
+                                                  d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc_q, d.ikc_s, d_idx_scores,
+                                                  p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+            } else {
+                const bool did_fast_idx = det_topk && idx_fast &&
+                    ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                        d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                if (!did_fast_idx) {
+                    nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                        d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                        smv >= 80, det_topk);
+                }
             }
             if (det_topk) {
                 if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
@@ -4347,8 +4381,12 @@ void Engine::forward(const int* ids, int T) {
             if (L[(size_t)i].mixer == 2) {  // KV rows of the DSA layers (debug: elastic vs plain KV)
                 const Dsa& dd = L[(size_t)i].dsa;
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                const struct { const void* p; size_t rb; const char* n; } kvs[] = {{dd.kc, kv_rb, "k"}, {dd.vc, kv_rb, "v"}, {dd.ikc, (size_t)IDX_HD * 2, "ik"}};
+                const struct { const void* p; size_t rb; const char* n; } kvs[] = {
+                    {dd.kc, kv_rb, "k"}, {dd.vc, kv_rb, "v"},
+                    {idx_i8 ? (const void*)dd.ikc_q : (const void*)dd.ikc, idx_i8 ? (size_t)IDX_HD : (size_t)IDX_HD * 2, "ik"},
+                    {idx_i8 ? (const void*)dd.ikc_s : nullptr, sizeof(float), "iks"}};
                 for (const auto& kv : kvs) {
+                    if (!kv.p) continue;
                     std::vector<uint8_t> hk((size_t)nt * kv.rb);
                     CK(cudaMemcpy(hk.data(), kv.p, hk.size(), cudaMemcpyDeviceToHost));
                     std::snprintf(fn, sizeof fn, "%s/kv_%02d_%s.bin", taps_dir.c_str(), bi, kv.n);

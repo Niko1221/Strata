@@ -1685,6 +1685,22 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
     return dsapp::launch_dsa_indexer_scores_fast_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, sm_ver, st);
 }
 
+void launch_idx_k_cache_append_i8(const __nv_bfloat16* k_idx, int8_t* k_q, float* k_s,
+                                  int pos_start, int T, cudaStream_t st) {
+    dsapp::launch_idx_k_cache_append_i8_impl(k_idx, k_q, k_s, pos_start, T, st);
+}
+
+void launch_idx_q_quant_i8(const __nv_bfloat16* q_idx, int8_t* q_q, float* q_s,
+                           int T, int idx_heads, cudaStream_t st) {
+    dsapp::launch_idx_q_quant_i8_impl(q_idx, q_q, q_s, T, idx_heads, st);
+}
+
+bool launch_dsa_indexer_scores_i8(const int8_t* q_q, const float* q_s, const __nv_bfloat16* w_idx,
+                                  const int8_t* k_q, const float* k_s, float* scores,
+                                  int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
+    return dsapp::launch_dsa_indexer_scores_i8_impl(q_q, q_s, w_idx, k_q, k_s, scores, pos_start, T, idx_heads, idx_dim, sm_ver, st);
+}
+
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
