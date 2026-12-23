@@ -381,6 +381,12 @@ strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_rea
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
+if(_i8_esimd AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next"
+   AND NOT _sycl_with_spir64 AND _sycl_aot_devs MATCHES "^bmg(-g(21|31))?(,bmg(-g(21|31))?)*$")
+  set(_fn_esimd_heads ON)
+  set_property(SOURCE src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS STRATA_FN_QSA_12=1)
+endif()
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.dp.cpp)         # port-only: STRATA_KQP_B70 0-ULP INT8 XMX ESIMD kernels
@@ -903,6 +909,13 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(qsa_prompt_attn_parity ${_src})
   target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 8192 512 2)
+  if(_fn_esimd_heads)
+    target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_FN_QSA_12=1)
+    add_test(NAME fn_esimd_order_dense COMMAND qsa_prompt_attn_parity 743 743 1 --esimd-order)
+    add_test(NAME fn_esimd_order_sparse COMMAND qsa_prompt_attn_parity 8192 257 1 --esimd-order)
+    set_tests_properties(fn_esimd_order_dense fn_esimd_order_sparse PROPERTIES
+      ENVIRONMENT "STRATA_ESIMD_LV=2;STRATA_PROMPT_ATTN_ESIMD=1" SKIP_RETURN_CODE 77)
+  endif()
   if(_tla_attn_enabled)
     target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_SYCL_TLA_ATTN=1)
     add_test(NAME qsa_bmg_default_prefill_parity COMMAND ${CMAKE_COMMAND} -E env
