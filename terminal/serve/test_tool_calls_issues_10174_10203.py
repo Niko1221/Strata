@@ -37,6 +37,7 @@ def ask(script, max_tokens=2000):
     """-> {(api, stream): {"calls": [(name, arguments)], "text": answer text, "reasoning": reasoning text, "finish": finish reason}}"""
     tok = ByteTokenizer()
     svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+    svc.reasoning_close_retry = False               # these cases are the text the model wrote, not a reply that ended inside its thinking
     httpd = serve(svc, port=0)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     msgs = [{"role": "user", "content": "go on"}]

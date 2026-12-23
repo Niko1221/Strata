@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import random
 import sys
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -266,8 +267,10 @@ class OverHttp(unittest.TestCase):
     def test_quotes_and_cuts_are_not(self):
         for name, script, tokens in (
                 ("fence", "Format:\n```xml\n" + RM + "\n```\nand that is all.", 800),
-                ("midsentence", "I could run " + RM + " but no.", 800),
-                ("prose after", "I could run\n" + RM + "\nbut first let me check what build holds.", 800),
+                # A reply that ends inside the thinking is closed and answered in a pass of its own (as basalt does), so
+                # these two give the answer pass its own script: the call quoted in the first pass still stays text.
+                ("midsentence", ["I could run " + RM + " but no.", "So I will not run it."], 800),
+                ("prose after", ["I could run\n" + RM + "\nbut first let me check what build holds.", "Nothing to run."], 800),
                 ("cut", "I could run\n" + RM + "\nthen more thinking " * 40, len("I could run\n" + RM)),
                 ("cut exactly at the call", "Now.\n" + CALL + "\nmore thought " * 40, len("Now.\n" + CALL))):
             with self.subTest(name):
@@ -281,6 +284,67 @@ class OverHttp(unittest.TestCase):
             with self.subTest(name):
                 a = self.ask( "ok</think>\n\n" + body)
                 self.assertEqual(set(a.values()), {want}, a)
+
+
+class EndedWhileThinking(unittest.TestCase):
+    """A turn that ends inside the thinking is closed and answered, as basalt does: once, and never over a held call."""
+
+    def run_reply(self, scripts, tools=None, max_tokens=600):
+        class Rec(MockEngine):
+            def __init__(self, tok, sc):
+                super().__init__(tok, sc, max_context=200000)
+                self.passes = 0
+
+            def generate(self, *a, **k):
+                self.passes += 1
+                yield from super().generate(*a, **k)
+
+        tok = ByteTokenizer()
+        engine = Rec(tok, scripts)
+        svc = Service(engine, tok, None)
+        evs, done = [], None
+        for kind, x in svc.run(tok.encode("hi"), True, tools or [], max_tokens, {}, threading.Event()):
+            if kind == "event":
+                evs.append(x)
+            elif kind == "done":
+                done = x
+        text = "".join(e.text or "" for e in evs if e.kind == "content")
+        reason = "".join(e.text or "" for e in evs if e.kind == "reasoning")
+        calls = [e.call.name for e in evs if e.kind == "tool_call"]
+        return engine.passes, done, text, reason, calls
+
+    def test_the_turn_is_closed_and_answered(self):
+        # the shape a live reply had: the thinking quotes a turn-end marker, the engine ends the turn there
+        passes, done, text, reason, calls = self.run_reply(["Let me look at the chat template's `", "這才是回答。"])
+        self.assertEqual(passes, 2)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(reason, "Let me look at the chat template's `\n")
+        self.assertEqual(text, "這才是回答。")
+
+    def test_the_rescue_happens_once(self):
+        # a reply that ends inside the thinking again is not rescued a second time: it ends, and no pass loops
+        passes, done, text, _, _ = self.run_reply(["thinking only", "thinking again"])
+        self.assertEqual(passes, 2)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(text, "thinking again")
+
+    def test_a_held_call_is_delivered_as_before(self):
+        # a complete call held in the reasoning is the answer: the rescue does not run over it
+        call = "<tool_call>\n<function=bash>\n<parameter=cmd>ls\n</parameter>\n</function>\n</tool_call>"
+        passes, done, text, reason, calls = self.run_reply(
+            ["plan\n" + call], tools=[{"name": "bash", "parameters": {"properties": {"cmd": {"type": "string"}}}}])
+        self.assertEqual(passes, 1)
+        self.assertEqual(calls, ["bash"])
+        self.assertEqual(reason, "plan\n")
+
+    def test_an_ordinary_turn_is_untouched(self):
+        common = "<tool_call>\n<function=write>\n<parameter=path>a.txt\n</parameter>\n</function>\n</tool_call>"
+        passes, done, text, reason, calls = self.run_reply(
+            ["let me look\n</think>\n\n" + common],
+            tools=[{"name": "write", "parameters": {"properties": {"path": {"type": "string"}}}}])
+        self.assertEqual(passes, 1)
+        self.assertEqual(reason, "let me look\n")
+        self.assertEqual(calls, ["write"])
 
 
 if __name__ == "__main__":

@@ -97,6 +97,7 @@ class ThinkEosBanTests(unittest.TestCase):
             return json.loads(r.read().decode())["choices"][0]
 
     def test_off_by_default_preserves_existing_behavior(self):
+        self.svc.reasoning_close_retry = False           # #1053 is on by default now: this case is think_eos_ban alone
         c = self.chat()
         self.assertEqual(len(self.engine.prompts), 1)
         self.assertNotIn("logit_bias", self.engine.samplings[0] or {})
