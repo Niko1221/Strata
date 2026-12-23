@@ -15236,6 +15236,8 @@ int main(int argc, char** argv) {
         const auto* v = std::getenv("STRATA_KV_TAIL_EXPERTS");
         return v && std::strcmp(v,"1")==0 && !std::getenv("STRATA_Q4_ELASTIC_KEEP");
     }();
+#else
+    constexpr bool tail_enabled = false;
 #endif
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
@@ -15470,8 +15472,6 @@ int main(int argc, char** argv) {
         // The map was already revoked at decode exit. Drop reusable data before
         // even an in-capacity prompt, restore or speculative write reaches it.
         if (!idle_tail.moves.empty() && (cells > kvg.cells || (uint64_t)cells > idle_tail.safe_cells)) {
-            std::fprintf(stderr, "KVTAIL invalidated need=%lld safe=%llu\n",
-                         (long long)cells,(unsigned long long)idle_tail.safe_cells);
             idle_tail = {};
         }
 #endif
@@ -15506,15 +15506,11 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-            // On HIP the GGUF path can spend free VRAM just like Q4S. Avoid giving up slots
-            // unnecessarily, especially where Linux keeps grown K/V mapped across requests.
+            // Spend headroom first only for Q4S or the opt-in HIP tail path.
             int64_t need_from_cache = need;
-#if defined(STRATA_USE_HIP)
-            constexpr bool use_free_vram = true;
-#elif defined(STRATA_HAVE_Q4S)
-            const bool use_free_vram = lay.sk;
-#else
-            constexpr bool use_free_vram = false;
+            bool use_free_vram = tail_enabled && native_pack && use_df2;
+#if defined(STRATA_HAVE_Q4S)
+            use_free_vram = use_free_vram || lay.sk;
 #endif
             if (use_free_vram) {
                 size_t free_b = 0, total_b = 0;
@@ -29042,20 +29038,14 @@ int main(int argc, char** argv) {
                     const auto need = std::max<int64_t>(n, kv_hold_on ? conversations.longest_tokens() : 0);
                     if (need >= 0 && reset.prepare(idle_tail, strata::core::qsa_tail_spans(),
                                                  strata::core::vmm_granularity(), (uint64_t)need+256)) {
-                        const auto t0 = Clock::now();
                         {
                             strata::core::TailResetScope scope(&reset);
                             strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
                         }
                         if (cudaStreamSynchronize(main_stream) != cudaSuccess || reset.failed) return false;
-                        if (reset.skipped != reset.expected || idle_epoch != strata::core::qsa_tail_epoch()) {
-                            idle_tail = {};
-                        } else {
-                            std::fprintf(stderr, "KVKEEP reset=%zu bytes=%llu ms=%.3f\n",
-                                idle_tail.moves.size(), (unsigned long long)reset.skipped,
-                                std::chrono::duration<double,std::milli>(Clock::now()-t0).count());
+                        if (reset.skipped == reset.expected && idle_epoch == strata::core::qsa_tail_epoch())
                             return true;
-                        }
+                        idle_tail = {};
                     }
                 }
 #endif
@@ -34074,21 +34064,12 @@ int main(int argc, char** argv) {
                 }
                 if (missing.size() != count) return true;
                 if (!keep_sync() || cudaDeviceSynchronize() != cudaSuccess) return false;
-                const auto t0 = Clock::now();
                 const auto spans = strata::core::qsa_tail_spans();
                 auto plan = strata::core::plan_tail(spans, missing, keep, strata::core::vmm_granularity(),
                                                     std::max<uint64_t>(4096, xcache.slot_guard()));
-                if (plan.moves.empty()) {
-                    std::fprintf(stderr, "KVTAIL skip keep=%lld arrays=%zu missing=%zu\n",(long long)keep,spans.size(),count);
-                    return true;
-                }
-                size_t copied = 0;
+                if (plan.moves.empty()) return true;
                 const auto epoch = strata::core::qsa_tail_epoch();
-                if (strata::core::stale_tail(idle_epoch, epoch) && !idle_tail.moves.empty()) {
-                    std::fprintf(stderr,"KVTAIL invalidated reset=%llu->%llu\n",
-                        (unsigned long long)idle_epoch,(unsigned long long)epoch);
-                    idle_tail = {};
-                }
+                if (strata::core::stale_tail(idle_epoch, epoch)) idle_tail = {};
                 idle_epoch = epoch;
                 auto cached = std::move(idle_tail);
                 idle_tail = {};
@@ -34122,7 +34103,6 @@ int main(int argc, char** argv) {
                         if (!b || cudaMemcpy(dst,b,m.bytes,cudaMemcpyHostToDevice) != cudaSuccess ||
                             cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
                     }
-                    ++copied;
                 }
                 if (cudaStreamSynchronize(nullptr) != cudaSuccess ||
                     !ver.tail_offsets(kvg.lo,count,tail_table.data()+kvg.lo)) return false;
@@ -34134,13 +34114,12 @@ int main(int argc, char** argv) {
                 if (res_put(d_res) != cudaSuccess ||
                     cudaMemcpy(seen.data(),d_res,seen.size()*sizeof(int32_t),cudaMemcpyDeviceToHost) != cudaSuccess ||
                     seen != host_res || !ver.ar_live()) return false;
-                std::fprintf(stderr,"KVTAIL count=%zu copied=%zu arrays=%zu keep=%lld safe=%llu bytes=%llu resident=%zu ar=1 ms=%.3f\n",
-                    count,copied,spans.size(),(long long)keep,(unsigned long long)idle_tail.safe_cells,
-                    (unsigned long long)idle_tail.bytes,seen.size(),
-                    std::chrono::duration<double,std::milli>(Clock::now()-t0).count());
                 return true;
             };
-            if (!tail_open()) { std::fprintf(stderr,"KVTAIL error opening decode loan\n"); return 1; }
+            if (!tail_open()) {
+                std::fprintf(stderr, "strata: could not activate the K/V tail expert slots\n");
+                return 1;
+            }
 #endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
