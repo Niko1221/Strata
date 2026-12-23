@@ -47,6 +47,7 @@ const server=createServer(async(req,res)=>{
   if(path==='/api/native')return send({available:true,jobs:[],instances:erroredOn?[erroredInstance]:[],defaultId:erroredOn?'native-errored':null,capabilities:hakuaOn?{hakuaChatbot:true}:{},catalog:{families:[]}});
   if(path==='/api/app/mode')return send({mode:'window',canQuit:false,appUpdate:'unavailable'});
   if(path==='/api/agent/memory')return send({enabled:true});
+  if(path==='/api/native/downloads')return send({items:[],active:0,worker:false});
   if(path==='/api/workspaces')return send({workspaces:[{id:'synthetic-a',name:'Synthetic A'},{id:'synthetic-b',name:'Synthetic B'}]});
   if(path==='/api/hakua/access'){
     let text='';for await(const part of req)text+=part;

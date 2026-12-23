@@ -1,8 +1,8 @@
 {
-  "_about": "Hakua 0.13.6 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
-  "tag": "v0.13.6",
-  "product_version": "0.13.6",
-  "control_version": "0.13.6",
+  "_about": "Hakua 0.13.6a unsigned Windows x64 test candidate (Playwright GUI regression gate). Upstream and historical records are independent.",
+  "tag": "v0.13.6a",
+  "product_version": "0.13.6a",
+  "control_version": "0.13.6a",
   "engine_version": "0.13.6",
   "planned_families": [
     "ling32"
@@ -16,11 +16,11 @@
   ],
   "additional_assets_qualified": false,
   "installer_names": [
-    "Strata-0.13.6-windows-x64-setup.exe"
+    "Strata-0.13.6a-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.13.6-windows-x64-setup.exe",
-    "Strata-0.13.6-windows-x64-portable.zip",
+    "Strata-0.13.6a-windows-x64-setup.exe",
+    "Strata-0.13.6a-windows-x64-portable.zip",
     "SHA256SUMS"
   ],
   "upstream": {
@@ -573,7 +573,7 @@
       ]
     }
   ],
-  "terminal_version": "0.13.6",
+  "terminal_version": "0.13.6a",
   "engine_source_version": "0.13.6",
   "status": "unreleased",
   "upstream_patch": {
