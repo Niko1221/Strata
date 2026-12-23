@@ -99,8 +99,8 @@ __device__ __forceinline__ float load_kv_elem(
         const uint8_t qb = __ldg(blk + 2 + (loc & 15));
         const int nib = (loc < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
         return static_cast<float>(nib - 8) * sc;
-    } else {
-        // Q4_1 (KV_FMT == 4): per 32-elem block (20 B: fp16 d, fp16 m, 16 B qs)
+    } else if constexpr (KV_FMT == 4) {
+        // Q4_1: per 32-elem block (20 B: fp16 d, fp16 m, 16 B qs)
         const int stride = (n_kv * D / 32) * 20;
         const uint8_t* row = static_cast<const uint8_t*>(cache) + static_cast<size_t>(slot) * stride;
         const int grp = elem_off >> 5;
@@ -111,6 +111,8 @@ __device__ __forceinline__ float load_kv_elem(
         const uint8_t qb = __ldg(blk + 4 + (loc & 15));
         const int nib = (loc < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
         return static_cast<float>(nib) * sc + mn;
+    } else {
+        return 0.0f; // unsupported KV_FMT; callers must dispatch explicitly
     }
 }
 
@@ -412,6 +414,7 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 }
 
 // Wave32 FP16 WMMA Split-KV GQA-16 Decode/Verify Attention (Stage 1, T = 2..16, head_dim=128).
+// Backported from AlligatorDan/Strata-7900XTX (Strata issue #11069); keep attribution on upstream PR.
 // Pairs with existing launch_gqa_split_reduce (natural-log part_m, unnormalized part_l & part_o).
 // Grid: ((T + 3) / 4, n_kv, num_splits), Block: 128 (4 waves = 4 query rows x 16 GQA heads each).
 // Static LDS: 13.6 KiB (identical to prefill FA2). Eliminates per-key Wave32 shuffles and cuts
@@ -612,9 +615,11 @@ inline bool launch_flash_split_wmma(
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, int num_splits, hipStream_t stream,
     int split_stride = 0) {
+    if (!q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 ||
-        T < 2 || num_splits <= 0) {
+        T < 2 || num_splits <= 0 || num_splits > 64 ||
+        (split_stride > 0 && split_stride < num_splits)) {
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
@@ -687,6 +692,10 @@ inline bool launch_flash_prefill_wmma(
             return hipGetLastError() == hipSuccess;
         case 4:
             detail::k_hip_flash_prefill_gqa16_wmma<4><<<grid, 128, 0, stream>>>(
+                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale);
+            return hipGetLastError() == hipSuccess;
+        case 5:
+            detail::k_hip_flash_prefill_gqa16_wmma<5><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale);
             return hipGetLastError() == hipSuccess;
         default:
