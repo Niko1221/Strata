@@ -7107,6 +7107,10 @@ class Service:
             raise ValueError("this server was started without the vision encoder (run setup again and choose "
                              "'vision'), so it cannot read images")
         images = self._fetch_images(images, fetched, cancel)
+        if count_only and isinstance(self.vision, ds_pictures.DsPictures):
+            pictures = [Vision.load(src) if isinstance(src, str) else src for src in images]
+            ids, _ = self.vision.build(ids, pictures, count_only=True)
+            return ids, []
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
         start = self.tok.encode(VISION_START, parse_special=True)[0]
         # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
