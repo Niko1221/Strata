@@ -338,6 +338,15 @@ void q8_round(const float* x, int k, float* out) {
     }
 }
 
+const char* mx_cpu_isa_name() noexcept {
+    const Cpu& c = cpu();
+    if (c.vnni512) return "AVX-512-VNNI";
+    if (c.avx512) return "AVX-512";
+    if (c.vnni256) return "AVX2-VNNI";
+    if (c.avx2) return "AVX2";
+    return "Scalar";
+}
+
 void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float* const* x, int n, float* const* y) {
 #if defined(MX_X86)
     static const bool avx2 = strata::dsv41k::cpu::exl3_cpu_tier() >= 1;

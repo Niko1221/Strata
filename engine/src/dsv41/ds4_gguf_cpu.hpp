@@ -16,6 +16,8 @@ constexpr int kMxCpuMaxN = 8;   // activations a call
 /// y[i][r - r0] = (row r of W) . x[i] for r0 <= r < r1 and i < n (n <= kMxCpuMaxN): W's rows hold k values
 /// (k % 32 == 0) as MXFP4 blocks, rb bytes apart.  (F32 activations: the tests' and the benchmark's old path.)
 void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float* const* x, int n, float* const* y);
+/// Runtime-detected highest safe CPU SIMD ISA name (e.g. "AVX-512-VNNI", "AVX-512", "AVX2-VNNI", "AVX2", "Scalar").
+const char* mx_cpu_isa_name() noexcept;
 
 /// A GGUF's low-bit experts (ds4_iq.cuh's types) on the CPU lane - ggml-cpu's arithmetic through the GLM CPU lane's
 /// native experts (strata::dsv41k::cpu::native_*: its AVX-512 / AVX2 multi-token rows where they are ggml's bit for bit,

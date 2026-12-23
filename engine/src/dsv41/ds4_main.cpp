@@ -2615,7 +2615,11 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
 #if defined(STRATA_METAL)
 #include "sampler_stat.inc"
 #endif
+#if defined(STRATA_METAL)
 int main(int argc, char** argv) {
+#else
+int strata_dsv41_run(int argc, char** argv) {
+#endif
 #if defined(_WIN32)
     auto set_default_env = [](const char* key, const char* val) {
         if (!std::getenv(key)) {
