@@ -297,6 +297,21 @@ void run_case(int64_t T, uint64_t seed) {
 // gdn_tc_scan_8c_kernel<4,3> + gdn_out_norm_kernel + gdn_conv_hist_kernel) across T in {2048, 4096, 8192, 16384}.
 // Track A (STRATA_PF_GDN_DOUBLE_NP=3 / unset) requires bitwise memcmp == 0; Track C (NP=2) requires bitwise hist
 // and bounded FP accuracy with zero NaN/Inf.
+struct EnvGuard {
+    std::string key;
+    bool had = false;
+    std::string prev;
+    explicit EnvGuard(const char* k, const char* val = nullptr) : key(k) {
+        const char* cur = std::getenv(k);
+        if (cur != nullptr) { had = true; prev = cur; }
+        if (val != nullptr) setenv(k, val, 1);
+    }
+    ~EnvGuard() {
+        if (had) setenv(key.c_str(), prev.c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+
 void run_double_stage_parity() {
     if constexpr (C != 8192 || HV != 32 || S != 128) {
         std::printf("\ngdn_double_stage parity: skipped (compiled geometry C=%d HV=%d S=%d != q4_lite 8192/32/128)\n",
@@ -320,14 +335,8 @@ void run_double_stage_parity() {
     if (!std::getenv("STRATA_GDN_TC")) setenv("STRATA_GDN_TC", "1", 1);
     if (!std::getenv("STRATA_GDN_CONVL2")) setenv("STRATA_GDN_CONVL2", "2", 1);
 
-    const char* prev_pipe_e = std::getenv("STRATA_GDN_GSB512_PIPE");
-    const bool had_prev_pipe = prev_pipe_e != nullptr;
-    const std::string prev_pipe_val = had_prev_pipe ? std::string(prev_pipe_e) : std::string();
-    setenv("STRATA_GDN_GSB512_PIPE", "0", 1);
-    auto restore_pipe_env = [&]() {
-        if (had_prev_pipe) setenv("STRATA_GDN_GSB512_PIPE", prev_pipe_val.c_str(), 1);
-        else unsetenv("STRATA_GDN_GSB512_PIPE");
-    };
+    EnvGuard g_pipe("STRATA_GDN_GSB512_PIPE", "0");
+    auto restore_pipe_env = []() {};
 
     const char* ds_np_e = std::getenv("STRATA_PF_GDN_DOUBLE_NP");
     const int ds_np = (ds_np_e && ds_np_e[0]) ? std::atoi(ds_np_e) : 3;
@@ -537,9 +546,7 @@ void run_gsb512_pipe_parity() {
     std::printf("\ngdn_gsb512_pipe parity (sm_120, q4_lite, double_np=%d, 0-ULP bit-exact vs baseline gdn_double_stage)\n",
                 ds_np);
 
-    const char* prev_pipe_e = std::getenv("STRATA_GDN_GSB512_PIPE");
-    const bool had_prev_pipe = prev_pipe_e != nullptr;
-    const std::string prev_pipe_val = had_prev_pipe ? std::string(prev_pipe_e) : std::string();
+    EnvGuard g_pipe("STRATA_GDN_GSB512_PIPE", "0");
 
     constexpr int64_t MAX_T = 16384;
     constexpr int64_t ZV = (int64_t) HV * S;
@@ -674,14 +681,219 @@ void run_gsb512_pipe_parity() {
         if (!ok) ++failures;
     }
 
-    if (had_prev_pipe) setenv("STRATA_GDN_GSB512_PIPE", prev_pipe_val.c_str(), 1);
-    else unsetenv("STRATA_GDN_GSB512_PIPE");
-
     cudaStreamDestroy(stream);
     cudaFree(d_qkv); cudaFree(d_cw); cudaFree(d_hbuf); cudaFree(d_gate); cudaFree(d_beta);
     cudaFree(d_z); cudaFree(d_gamma); cudaFree(d_state_base); cudaFree(d_state_pipe);
     cudaFree(d_hist_base); cudaFree(d_hist_pipe); cudaFree(d_y_base); cudaFree(d_y_pipe);
     cudaFree(d_y16_base); cudaFree(d_y16_pipe);
+}
+
+// Verify STRATA_PF_HC_WRITE_V8=1 (256t x 8-contiguous r16_live + dm16 + xnfp8 + inject) vs baseline (0)
+// on q4_lite (N=2048, HC=4, D=8192, KU=8): R16/rs/xn/sf 0-ULP bit-exact, inj_out rel_norm <= 1e-6 (abs <= 5e-6).
+void run_hc_write_v8_parity() {
+    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+    constexpr int HC = (int) strata::core::kCompiledGeometry.hc;
+    constexpr int D = N * HC;
+    constexpr int KU = (int) strata::core::kCompiledGeometry.n_expert_used;
+    if constexpr (N != 2048 || HC != 4) {
+        std::printf("\nhc_write_v8 parity: skipped (compiled geometry N=%d HC=%d != q4_lite 2048/4)\n", N, HC);
+        return;
+    }
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    const bool has_fp8 = (major > 8) || (major == 8 && minor >= 9);
+    std::printf("\nhc_write_v8 parity (sm_%d%d, N=%d HC=%d KU=%d, 0-ULP R16/rs/xn/sf, inj rel_norm <= 1e-6 abs <= 5e-6 vs baseline r16_tok)\n",
+                major, minor, N, HC, KU);
+
+    EnvGuard g_v8("STRATA_PF_HC_WRITE_V8", "0");
+
+    constexpr int64_t MAX_T = 2048;
+    constexpr int64_t MAX_T_PAD = (MAX_T + 127) & ~127ll;
+    constexpr int64_t KB_PAD = ((D / 32) + 3) & ~3;
+    const size_t r16_n = (size_t) MAX_T * D;
+    const size_t bo_n = (size_t) MAX_T * N;
+    const size_t dm_n = (size_t) MAX_T * KU * N;
+    const size_t inj_n = (size_t) MAX_T * HC;
+    const size_t wnorm_n = (size_t) D;
+    const size_t winj_n = (size_t) HC * D;
+    const size_t fp8_n = (size_t) MAX_T_PAD * D;
+    const size_t sf_n = (size_t) MAX_T_PAD * KB_PAD;
+
+    Rng rng(20261226ULL);
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return (uint16_t) (u >> 16);
+    };
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        return __half_as_ushort(__float2half_rn(f));
+    };
+
+    std::vector<uint16_t> h_r16_0(r16_n), h_dm16(dm_n), h_winj(winj_n);
+    std::vector<float> h_bo(bo_n), h_shared(bo_n), h_sg(MAX_T), h_w((size_t) MAX_T * KU), h_inj(inj_n), h_wnorm(wnorm_n);
+    std::vector<int32_t> h_slot((size_t) MAX_T * KU);
+    for (size_t i = 0; i < r16_n; ++i) h_r16_0[i] = f32_to_f16(0.25f * (rng.uni() - 0.5f));
+    for (size_t i = 0; i < dm_n; ++i) h_dm16[i] = f32_to_f16(0.5f * (rng.uni() - 0.5f));
+    for (size_t i = 0; i < bo_n; ++i) {
+        h_bo[i] = 0.5f * (rng.uni() - 0.5f);
+        h_shared[i] = 0.5f * (rng.uni() - 0.5f);
+    }
+    for (int64_t t = 0; t < MAX_T; ++t) {
+        h_sg[t] = 2.0f * rng.uni() - 1.0f;
+        for (int k = 0; k < KU; ++k) {
+            h_slot[(size_t) t * KU + k] = (int32_t) ((t * KU + k) % (MAX_T * KU));
+            h_w[(size_t) t * KU + k] = 0.1f + 0.2f * rng.uni();
+        }
+    }
+    for (size_t i = 0; i < inj_n; ++i) h_inj[i] = 2.0f * rng.uni() - 1.0f;
+    for (size_t i = 0; i < wnorm_n; ++i) h_wnorm[i] = 0.5f + 1.5f * rng.uni();
+    for (size_t i = 0; i < winj_n; ++i) h_winj[i] = f32_to_bf16(0.05f * (rng.uni() - 0.5f));
+
+    uint16_t *d_r16_b = nullptr, *d_r16_c = nullptr, *d_dm16 = nullptr, *d_winj = nullptr,
+             *d_xn16_b = nullptr, *d_xn16_c = nullptr;
+    float *d_bo = nullptr, *d_shared = nullptr, *d_sg = nullptr, *d_w = nullptr, *d_inj = nullptr,
+          *d_wnorm = nullptr, *d_rs_b = nullptr, *d_rs_c = nullptr, *d_injo_b = nullptr, *d_injo_c = nullptr;
+    int32_t* d_slot = nullptr;
+    uint8_t *d_fp8_b = nullptr, *d_fp8_c = nullptr, *d_sf_b = nullptr, *d_sf_c = nullptr;
+
+    check(cudaMalloc(&d_r16_b, r16_n * sizeof(uint16_t)), "v8 r16b");
+    check(cudaMalloc(&d_r16_c, r16_n * sizeof(uint16_t)), "v8 r16c");
+    check(cudaMalloc(&d_dm16, dm_n * sizeof(uint16_t)), "v8 dm16");
+    check(cudaMalloc(&d_winj, winj_n * sizeof(uint16_t)), "v8 winj");
+    check(cudaMalloc(&d_xn16_b, r16_n * sizeof(uint16_t)), "v8 xn16b");
+    check(cudaMalloc(&d_xn16_c, r16_n * sizeof(uint16_t)), "v8 xn16c");
+    check(cudaMalloc(&d_bo, bo_n * sizeof(float)), "v8 bo");
+    check(cudaMalloc(&d_shared, bo_n * sizeof(float)), "v8 sh");
+    check(cudaMalloc(&d_sg, MAX_T * sizeof(float)), "v8 sg");
+    check(cudaMalloc(&d_w, (size_t) MAX_T * KU * sizeof(float)), "v8 w");
+    check(cudaMalloc(&d_slot, (size_t) MAX_T * KU * sizeof(int32_t)), "v8 slot");
+    check(cudaMalloc(&d_inj, inj_n * sizeof(float)), "v8 inj");
+    check(cudaMalloc(&d_wnorm, wnorm_n * sizeof(float)), "v8 wn");
+    check(cudaMalloc(&d_rs_b, inj_n * sizeof(float)), "v8 rsb");
+    check(cudaMalloc(&d_rs_c, inj_n * sizeof(float)), "v8 rsc");
+    check(cudaMalloc(&d_injo_b, inj_n * sizeof(float)), "v8 iob");
+    check(cudaMalloc(&d_injo_c, inj_n * sizeof(float)), "v8 ioc");
+    check(cudaMalloc(&d_fp8_b, fp8_n), "v8 fp8b");
+    check(cudaMalloc(&d_fp8_c, fp8_n), "v8 fp8c");
+    check(cudaMalloc(&d_sf_b, sf_n), "v8 sfb");
+    check(cudaMalloc(&d_sf_c, sf_n), "v8 sfc");
+
+    check(cudaMemcpy(d_dm16, h_dm16.data(), dm_n * sizeof(uint16_t), cudaMemcpyHostToDevice), "v8 up dm16");
+    check(cudaMemcpy(d_winj, h_winj.data(), winj_n * sizeof(uint16_t), cudaMemcpyHostToDevice), "v8 up winj");
+    check(cudaMemcpy(d_bo, h_bo.data(), bo_n * sizeof(float), cudaMemcpyHostToDevice), "v8 up bo");
+    check(cudaMemcpy(d_shared, h_shared.data(), bo_n * sizeof(float), cudaMemcpyHostToDevice), "v8 up sh");
+    check(cudaMemcpy(d_sg, h_sg.data(), MAX_T * sizeof(float), cudaMemcpyHostToDevice), "v8 up sg");
+    check(cudaMemcpy(d_w, h_w.data(), (size_t) MAX_T * KU * sizeof(float), cudaMemcpyHostToDevice), "v8 up w");
+    check(cudaMemcpy(d_slot, h_slot.data(), (size_t) MAX_T * KU * sizeof(int32_t), cudaMemcpyHostToDevice), "v8 up slot");
+    check(cudaMemcpy(d_inj, h_inj.data(), inj_n * sizeof(float), cudaMemcpyHostToDevice), "v8 up inj");
+    check(cudaMemcpy(d_wnorm, h_wnorm.data(), wnorm_n * sizeof(float), cudaMemcpyHostToDevice), "v8 up wn");
+
+    const int64_t ts[] = {64, 513, 2048};
+    constexpr float eps = 1e-6f;
+    for (int64_t T : ts) {
+        const size_t r_el = (size_t) T * D;
+        const size_t i_el = (size_t) T * HC;
+        const size_t tp = (size_t) ((T + 127) & ~127ll);
+        auto check_mode = [&](const char* label, bool combine, bool xnfp8) {
+            if (xnfp8 && !has_fp8) return;
+            check(cudaMemcpy(d_r16_b, h_r16_0.data(), r_el * sizeof(uint16_t), cudaMemcpyHostToDevice), "v8 cp rb");
+            check(cudaMemcpy(d_r16_c, h_r16_0.data(), r_el * sizeof(uint16_t), cudaMemcpyHostToDevice), "v8 cp rc");
+            check(cudaMemset(d_fp8_b, 0x5a, tp * D), "v8 z fp8b");
+            check(cudaMemset(d_fp8_c, 0x5a, tp * D), "v8 z fp8c");
+            check(cudaMemset(d_sf_b, 0x5a, tp * KB_PAD), "v8 z sfb");
+            check(cudaMemset(d_sf_c, 0x5a, tp * KB_PAD), "v8 z sfc");
+            bool ok_b = false, ok_c = false;
+            setenv("STRATA_PF_HC_WRITE_V8", "0", 1);
+            if (combine && xnfp8)
+                ok_b = strata::prefill::gr_combine_f16_write_norm_rs_r16_inject_xnfp8(
+                    d_r16_b, d_dm16, d_slot, d_w, d_shared, d_sg, d_inj, HC, d_wnorm, d_winj, eps, d_rs_b, d_fp8_b, d_sf_b, d_injo_b, T, nullptr);
+            else if (!combine && xnfp8)
+                ok_b = strata::prefill::gr_write_norm_rs_r16_inject_xnfp8(
+                    d_r16_b, d_bo, d_inj, HC, d_wnorm, d_winj, eps, d_rs_b, d_fp8_b, d_sf_b, d_injo_b, T, nullptr);
+            else if (combine && !xnfp8)
+                ok_b = strata::prefill::gr_combine_f16_write_norm_rs_r16_inject(
+                    d_r16_b, d_dm16, d_slot, d_w, d_shared, d_sg, d_inj, HC, d_wnorm, d_winj, eps, d_rs_b, d_xn16_b, d_injo_b, T, nullptr);
+            else
+                ok_b = strata::prefill::gr_write_norm_rs_r16_inject(
+                    d_r16_b, d_bo, d_inj, HC, d_wnorm, d_winj, eps, d_rs_b, d_xn16_b, d_injo_b, T, nullptr);
+            setenv("STRATA_PF_HC_WRITE_V8", "1", 1);
+            if (combine && xnfp8)
+                ok_c = strata::prefill::gr_combine_f16_write_norm_rs_r16_inject_xnfp8(
+                    d_r16_c, d_dm16, d_slot, d_w, d_shared, d_sg, d_inj, HC, d_wnorm, d_winj, eps, d_rs_c, d_fp8_c, d_sf_c, d_injo_c, T, nullptr);
+            else if (!combine && xnfp8)
+                ok_c = strata::prefill::gr_write_norm_rs_r16_inject_xnfp8(
+                    d_r16_c, d_bo, d_inj, HC, d_wnorm, d_winj, eps, d_rs_c, d_fp8_c, d_sf_c, d_injo_c, T, nullptr);
+            else if (combine && !xnfp8)
+                ok_c = strata::prefill::gr_combine_f16_write_norm_rs_r16_inject(
+                    d_r16_c, d_dm16, d_slot, d_w, d_shared, d_sg, d_inj, HC, d_wnorm, d_winj, eps, d_rs_c, d_xn16_c, d_injo_c, T, nullptr);
+            else
+                ok_c = strata::prefill::gr_write_norm_rs_r16_inject(
+                    d_r16_c, d_bo, d_inj, HC, d_wnorm, d_winj, eps, d_rs_c, d_xn16_c, d_injo_c, T, nullptr);
+            check(cudaDeviceSynchronize(), "v8 sync");
+            if (!ok_b || !ok_c) {
+                std::printf("  T=%4lld %-20s: dispatch failed (ok_b=%d ok_c=%d)\n", (long long) T, label, (int) ok_b, (int) ok_c);
+                ++failures;
+                return;
+            }
+            std::vector<uint16_t> rb(r_el), rc(r_el);
+            std::vector<float> rsb(i_el), rsc(i_el), iob(i_el), ioc(i_el);
+            check(cudaMemcpy(rb.data(), d_r16_b, r_el * sizeof(uint16_t), cudaMemcpyDeviceToHost), "v8 h rb");
+            check(cudaMemcpy(rc.data(), d_r16_c, r_el * sizeof(uint16_t), cudaMemcpyDeviceToHost), "v8 h rc");
+            check(cudaMemcpy(rsb.data(), d_rs_b, i_el * sizeof(float), cudaMemcpyDeviceToHost), "v8 h rsb");
+            check(cudaMemcpy(rsc.data(), d_rs_c, i_el * sizeof(float), cudaMemcpyDeviceToHost), "v8 h rsc");
+            check(cudaMemcpy(iob.data(), d_injo_b, i_el * sizeof(float), cudaMemcpyDeviceToHost), "v8 h iob");
+            check(cudaMemcpy(ioc.data(), d_injo_c, i_el * sizeof(float), cudaMemcpyDeviceToHost), "v8 h ioc");
+
+            const bool r16_eq = (std::memcmp(rb.data(), rc.data(), r_el * sizeof(uint16_t)) == 0);
+            const bool rs_eq = (std::memcmp(rsb.data(), rsc.data(), i_el * sizeof(float)) == 0);
+            Err e_rs, e_inj;
+            float inj_max_ref = 0.0f;
+            for (size_t i = 0; i < i_el; ++i) {
+                e_rs.see(rsc[i], rsb[i]);
+                e_inj.see(ioc[i], iob[i]);
+                const float m = std::fabs(iob[i]);
+                if (m > inj_max_ref) inj_max_ref = m;
+            }
+            const float inj_rel_norm = std::isfinite(e_inj.abs_)
+                ? (e_inj.abs_ / (inj_max_ref + 1e-4f))
+                : std::numeric_limits<float>::infinity();
+            size_t aux_diff = 0;
+            bool sf_eq = true;
+            if (xnfp8) {
+                std::vector<uint8_t> fb(tp * D), fc(tp * D), sb(tp * KB_PAD), sc(tp * KB_PAD);
+                check(cudaMemcpy(fb.data(), d_fp8_b, tp * D, cudaMemcpyDeviceToHost), "v8 h fb");
+                check(cudaMemcpy(fc.data(), d_fp8_c, tp * D, cudaMemcpyDeviceToHost), "v8 h fc");
+                check(cudaMemcpy(sb.data(), d_sf_b, tp * KB_PAD, cudaMemcpyDeviceToHost), "v8 h sb");
+                check(cudaMemcpy(sc.data(), d_sf_c, tp * KB_PAD, cudaMemcpyDeviceToHost), "v8 h sc");
+                for (size_t i = 0; i < tp * D; ++i) aux_diff += (fb[i] != fc[i]);
+                sf_eq = (std::memcmp(sb.data(), sc.data(), tp * KB_PAD) == 0);
+            } else {
+                std::vector<uint16_t> xb(r_el), xc(r_el);
+                check(cudaMemcpy(xb.data(), d_xn16_b, r_el * sizeof(uint16_t), cudaMemcpyDeviceToHost), "v8 h xb");
+                check(cudaMemcpy(xc.data(), d_xn16_c, r_el * sizeof(uint16_t), cudaMemcpyDeviceToHost), "v8 h xc");
+                for (size_t i = 0; i < r_el; ++i) aux_diff += (xb[i] != xc[i]);
+            }
+            const bool ok = r16_eq && rs_eq && sf_eq && aux_diff == 0 &&
+                            e_rs.rel_ <= 1e-6f && inj_rel_norm <= 1e-6f && e_inj.abs_ <= 5e-6f;
+            std::printf("  T=%4lld %-20s: %s (R16=%d rs=%d sf=%d rs_rel=%.2e inj_abs=%.2e inj_rel=%.2e aux_diff=%zu)\n",
+                        (long long) T, label, ok ? "ok" : "FAIL",
+                        (int) r16_eq, (int) rs_eq, (int) sf_eq, e_rs.rel_, e_inj.abs_, inj_rel_norm, aux_diff);
+            if (!ok) ++failures;
+        };
+        check_mode("dm16+inj+xnfp8", true,  true);
+        check_mode("bo+inj+xnfp8",   false, true);
+        check_mode("dm16+inj+xn16",  true,  false);
+        check_mode("bo+inj+xn16",    false, false);
+    }
+
+    cudaFree(d_r16_b); cudaFree(d_r16_c); cudaFree(d_dm16); cudaFree(d_winj);
+    cudaFree(d_xn16_b); cudaFree(d_xn16_c); cudaFree(d_bo); cudaFree(d_shared);
+    cudaFree(d_sg); cudaFree(d_w); cudaFree(d_slot); cudaFree(d_inj); cudaFree(d_wnorm);
+    cudaFree(d_rs_b); cudaFree(d_rs_c); cudaFree(d_injo_b); cudaFree(d_injo_c);
+    cudaFree(d_fp8_b); cudaFree(d_fp8_c); cudaFree(d_sf_b); cudaFree(d_sf_c);
 }
 
 }  // namespace
@@ -725,6 +937,7 @@ int main(int argc, char** argv) {
     run_case(320, 4);
     run_double_stage_parity();
     run_gsb512_pipe_parity();
+    run_hc_write_v8_parity();
     std::printf("\ngdn_chunk: %d failures\n", failures);
     if (selftest && failures == 0) std::printf("gdn_chunk_parity OK\n");
     return failures ? 1 : 0;

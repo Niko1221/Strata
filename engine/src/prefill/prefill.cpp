@@ -1242,6 +1242,19 @@ inline bool pf_dm16() {
     return false;
 #endif
 }
+// STRATA_PF_HC_WRITE_V8 (CUDA opt-in =1, default 0, 0-ULP R16/rs/xn/sf + inj_out rel_err < 1e-6):
+// 8-contiguous-element thread layout (N/8=256t, 0 k-loop, streaming .cs hints) for r16_live + dm16 + xnfp8 + inject hc_write on q4_lite.
+[[maybe_unused]] inline bool pf_hc_write_v8_on() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_HC_WRITE_V8");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 }  // namespace
 bool gr_upmix_fp4(const uint16_t* lo16, const uint16_t* w_up, const void* R_raw, const float* rs, const float* w_norm,
@@ -6689,6 +6702,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (static bool said_r16 = false; !said_r16) {
                     said_r16 = true;
                     std::fprintf(stderr, "strata prefill: STRATA_PF_R16=1 active (zero-VRAM scaled FP16 residual from layer %lld)\n", (long long) l);
+                    if (N == 2048 && pf_hc_write_v8_on()) {
+                        std::fprintf(stderr, "strata prefill: STRATA_PF_HC_WRITE_V8=1 active (256t x 8-contiguous r16_live hc_write)\n");
+                    }
                 }
             }
 #endif
