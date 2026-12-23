@@ -1,12 +1,12 @@
 # Hakua merge goal audit (2026-12-23)
 
-Snapshot after `a40f3c3a5` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
+Snapshot after `85f5c810e` on `zapabob/Strata` `main`. Evidence-based; not a completion claim.
 
 | Requirement | Evidence | Status |
 |-------------|----------|--------|
 | 3-way merge with `Niko1221/Strata` main, keep Hakua-only | `git rev-list --count main..upstream/main` = 0; `upstream/main..main` = 1311 Hakua commits | **Fork ahead; no new upstream commits to ingest** |
-| RustXNG 1.2.0 | `app/host/server/rustxng-runtime.mjs` `RUSTXNG_VERSION = '1.2.0'` + host tests | **Wired in tree** (bundled exe SHA gate) |
-| CPU TTS speechcpp + irodori OGG read-aloud | `app/host/server/speech.mjs`, `irodori-pdd.mjs`, `read-aloud.test.mjs` | **Wired in tree** (stage harness separate) |
+| RustXNG 1.2.0 | `rustxng-runtime.mjs` + `tests/web-search-rustxng.test.mjs` (8-case host suite, 2026-12-24) | **Wired; tests pass on dev host** |
+| CPU TTS speechcpp + irodori OGG read-aloud | `speech.mjs` + `tests/read-aloud.test.mjs` (Ogg/WAVE, v0.13.6a host) | **Wired; tests pass on dev host** |
 | GUI advanced panel official + Hakua extras | `app/host/server/catalog.mjs` Advanced group (`adv.*`) | **Present** (full UX parity vs upstream not re-diffed this session) |
 | Qwen4/DSV41 splitters + ngram | `tools/hakua/dsv41_split_gguf.py`, `tools/ds4_to_qwen4_engram/`, `pack_gguf` `--engram-extra` @ `be185ec9e` | **Pack + splitter in tree; judge bridge separate** |
 | README rewrite | `a40f3c3a5` EN/JA fork table + DSV41 quick start + HTML fix; locale installer names `0.13.6a` | **Partial; full narrative pass still open** |
