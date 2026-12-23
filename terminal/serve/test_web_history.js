@@ -173,7 +173,7 @@ const cases = {
 
 // ---------------------------------------------------------------- the stub IndexedDB
 function makeIdb(hooks = {}, seed = {}) {
-  const data = Object.assign({}, seed), stores = {}, calls = {upgradeneeded: 0, createObjectStore: 0, commit: 0};
+  const data = Object.assign({}, seed), stores = {}, calls = {upgradeneeded: 0, createObjectStore: 0};
   let current = null;
   const request = () => ({result: null, error: null, transaction: current, onsuccess: null, onerror: null});
   const store = {
@@ -204,7 +204,7 @@ function makeIdb(hooks = {}, seed = {}) {
   };
   const transaction = () => {
     let aborted = false;
-    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store, commit() { calls.commit++; },
+    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store,
       abort() { aborted = true; queueMicrotask(() => { t.onabort && t.onabort(); }); }};
     current = t;
     setTimeout(() => {
@@ -246,7 +246,6 @@ Object.assign(cases, {
     await a.store.start();
     await a.store.all();
     await a.store.put(chat("c1", {title: "renamed"}));
-    assert.equal(a.idb.calls.commit, 1, "a write is committed at once, so a closing page does not lose it");
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
     await a.store.remove("c0");
     assert.ok(!("c0" in a.idb.records));

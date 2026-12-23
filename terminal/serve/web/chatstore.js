@@ -72,7 +72,6 @@
             if ((current ? current._rev ?? null : undefined) !== revisions.get(id)) { conflict = true; return; }
             try {
               if (chat) records.put({...chat, _rev: rev}); else records.delete(id);
-              t.commit?.();                             // do not wait: the page may be closing
             } catch (e) { problem = e; t.abort(); }
           };
         } catch (e) {
