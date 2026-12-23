@@ -4830,6 +4830,58 @@ static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_segmented_kv_prefill (NVFP4, Q8_0; bit-exact)\n");
 }
 
+// Zero-copy GPU token_embd gather must reproduce the host dequantizer for every superblock qtype.
+static void test_gather_embed_superblock() {
+    constexpr int V = 64, H = 1024;
+    const std::vector<int32_t> h_ids = {3, 17, 63, 0, -1, V, 40, 5};
+    const int T = static_cast<int>(h_ids.size());
+    SplitMix64 rng(0xE3BEDULL);
+    for (int qt : {10, 12, 14, 18}) {
+        CHECK_TRUE(embed_qtype_gpu_supported(qt, H) && !embed_qtype_gpu_supported(qt, H + 32),
+                   "embed_qtype_gpu_supported wrong for qtype " + std::to_string(qt));
+        const auto raw = make_valid_quant_bytes(qt, H, V, rng);
+        CHECK_TRUE(raw.size() == static_cast<size_t>(V) * (H / 256) * embed_superblock_bytes(qt),
+                   "embed_superblock_bytes mismatch for qtype " + std::to_string(qt));
+        const auto ref = cpu_dequant_mat_all(qt, raw, V, H);
+        DeviceBuf<uint8_t> d_emb(raw.size());
+        d_emb.upload(raw);
+        DeviceBuf<int32_t> d_ids(T);
+        d_ids.upload(h_ids);
+        DeviceBuf<float> d_out(static_cast<size_t>(T) * H);
+        for (bool do_rms : {false, true}) {
+            d_out.poison_nan();
+            launch_gather_embed_any_f32(d_emb.ptr, qt, d_ids.ptr, d_out.ptr, T, H, V, nullptr, do_rms, 1e-5f);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_out.download();
+            for (int t = 0; t < T; ++t) {
+                const int id = (h_ids[t] < 0 || h_ids[t] >= V) ? 0 : h_ids[t];
+                std::vector<float> want(ref.begin() + static_cast<size_t>(id) * H,
+                                        ref.begin() + static_cast<size_t>(id + 1) * H);
+                if (do_rms) { // same arithmetic as GlimmerModel::dequant_embeddings_to_f32
+                    double ss = 0.0;
+                    for (float x : want) ss += static_cast<double>(x) * x;
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + 1e-5f);
+                    for (float& x : want) x *= inv;
+                }
+                const float* g = got.data() + static_cast<size_t>(t) * H;
+                if (qt != 12) { // Q4_K contracts with FMA, so it is only checked to tolerance below
+                    const int diffs = count_diffs_bits(g, want.data(), H);
+                    CHECK_TRUE(diffs == 0, "embed gather qtype " + std::to_string(qt) + " not bit-exact: " +
+                                               std::to_string(diffs) + " diffs");
+                }
+                float peak = 0.0f;
+                for (float x : want) peak = std::max(peak, std::fabs(x));
+                for (int c = 0; c < H; ++c) {
+                    CHECK_TRUE(std::fabs(g[c] - want[c]) <= 1e-5f * peak,
+                               "embed gather mismatch for qtype " + std::to_string(qt));
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4867,6 +4919,7 @@ int main(int argc, char** argv) {
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
+        run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
