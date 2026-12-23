@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -8851,3 +8852,138 @@ for line in sys.stdin:
         eng._pump()
         self.assertEqual(eng.info["pcie_frac"], "0.25", "the successor's snapshot belongs to the successor")
         self.assertIsNone(eng.lines.get(timeout=10), "only EOF reaches the request queue")
+
+
+
+class ContinuousUsage(unittest.TestCase):
+    """stream_options.continuous_usage_stats: vLLM-style cumulative usage reported while the stream runs.
+    On current main every usage-bearing chunk is split by the SSE writer into the data chunk plus a
+    usage-only chunk ("choices": []), so the assertions read the request's usage track: the ordered list
+    of usage dicts across the usage-only chunks. Default behavior (no option) must be unchanged."""
+    THINK = "<think>\n" + "ab" * 60 + "\n</think>\n\n" + "xy" * 40
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.tok = tok
+        cls.engine = MockEngine(tok, cls.THINK, max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def stream(self, **extra):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stream": True, "reasoning_effort": "low", "max_tokens": 300, **extra}
+        req = urllib.request.Request(self.base + "/v1/chat/completions",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            text = r.read().decode()
+        return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+
+    @staticmethod
+    def usage_track(chunks):
+        """The ordered usage dicts: on split streams these ride in their own "choices": [] chunks."""
+        return [c["usage"] for c in chunks if c.get("usage") is not None]
+
+    @staticmethod
+    def data_chunks(chunks):
+        return [c for c in chunks if c.get("choices")]
+
+    def test_default_unchanged(self):
+        # no stream_options: only the final chunk carries usage (unsplit), as before
+        chunks = self.stream()
+        data = self.data_chunks(chunks)
+        self.assertTrue(all("usage" not in c for c in data[:-1]), data[:2])
+        self.assertEqual(data[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertGreater(data[-1]["usage"]["completion_tokens"], 0)
+        self.assertIn("prompt_tokens_details", data[-1]["usage"])
+
+    def test_include_usage_only_is_not_continuous(self):
+        # include_usage only: not continuous, no mid-stream usage, the final usage in its split-out chunk
+        chunks = self.stream(stream_options={"include_usage": True})
+        track = self.usage_track(chunks)
+        self.assertEqual(len(track), 1, "only the final usage")
+        self.assertGreater(track[0]["completion_tokens"], 0)
+
+    def test_continuous_usage_track(self):
+        # both options: the usage track starts at 0, is monotonic, and runs through the thinking
+        chunks = self.stream(stream_options={"include_usage": True, "continuous_usage_stats": True})
+        track = self.usage_track(chunks)
+        self.assertGreaterEqual(len(track), 5, "the thinking should report cumulative usage several times")
+        self.assertEqual(track[0]["completion_tokens"], 0, "the first usage (the role chunk, split out) starts at 0")
+        cts = [u["completion_tokens"] for u in track]
+        self.assertEqual(cts, sorted(cts), "monotonic within one request")
+        for u in track[:-1]:
+            self.assertEqual(u["total_tokens"], u["prompt_tokens"] + u["completion_tokens"])
+            self.assertEqual(u["prompt_tokens"], track[0]["prompt_tokens"])
+        self.assertGreater(cts[-1], 0)
+
+    def test_final_usage_still_authoritative(self):
+        # the final usage (with prompt_tokens_details) overrides the mid-stream snapshot and equals the option-off run
+        off = self.stream()
+        on = self.stream(stream_options={"include_usage": True, "continuous_usage_stats": True})
+        self.assertEqual(self.usage_track(off)[-1], self.usage_track(on)[-1])
+        self.assertIn("prompt_tokens_details", self.usage_track(on)[-1])
+        for u in self.usage_track(on)[:-1]:
+            self.assertNotIn("prompt_tokens_details", u)
+
+    def test_content_identical_with_and_without(self):
+        # the option changes nothing in the response: delta sequence and finish_reason are identical
+        def deltas(chunks):
+            return [c["choices"][0]["delta"] for c in self.data_chunks(chunks)]
+        off = self.stream()
+        on = self.stream(stream_options={"include_usage": True, "continuous_usage_stats": True})
+        self.assertEqual(deltas(off), deltas(on))
+        self.assertEqual(self.data_chunks(off)[-1]["choices"][0]["finish_reason"],
+                         self.data_chunks(on)[-1]["choices"][0]["finish_reason"])
+
+    def test_continuous_usage_monotonic_when_truncated(self):
+        # max_tokens truncates inside the thinking: the usage stays monotonic, the final value matches the truncation accounting
+        chunks = self.stream(max_tokens=10,
+                             stream_options={"include_usage": True, "continuous_usage_stats": True})
+        self.assertEqual(self.data_chunks(chunks)[-1]["choices"][0]["finish_reason"], "length")
+        track = self.usage_track(chunks)
+        cts = [u["completion_tokens"] for u in track]
+        self.assertEqual(cts, sorted(cts))
+        self.assertLessEqual(track[-1]["completion_tokens"], 10)
+
+    def test_two_concurrent_requests_do_not_cross(self):
+        # two concurrent requests hold their own progress dict: each usage track is monotonic and never exceeds its own final value
+        tok = ByteTokenizer()
+        short, long = "</think>\n\n" + "s" * 30, "</think>\n\n" + "L" * 120
+        engine = MockEngine(tok, [short, long], max_context=CTX, delay_s=0.003, cycle=True)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            def one():
+                body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+                        "max_tokens": 300,
+                        "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
+                req = urllib.request.Request(base + "/v1/chat/completions",
+                                             data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    text = r.read().decode()
+                return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+            with ThreadPoolExecutor(2) as pool:
+                a, b = list(pool.map(lambda _: one(), range(2)))
+            for chunks in (a, b):
+                track = self.usage_track(chunks)
+                cts = [u["completion_tokens"] for u in track]
+                self.assertEqual(cts, sorted(cts), "monotonic within each request")
+                self.assertLessEqual(max(cts or [0]), track[-1]["completion_tokens"])
+            self.assertEqual({self.usage_track(a)[-1]["completion_tokens"],
+                              self.usage_track(b)[-1]["completion_tokens"]},
+                             {len(engine.scripts[0]), len(engine.scripts[1])},
+                             "each request got its own script")
+            self.assertFalse(svc.live_reqs, "live_reqs cleared after both finish")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

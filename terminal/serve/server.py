@@ -7371,7 +7371,7 @@ class Service:
         return None
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, progress=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
@@ -7388,7 +7388,8 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             reasoning, content, calls = [], [], []
-            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                  progress=progress):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
                     (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
@@ -7421,9 +7422,12 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, progress=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
-        `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        `force` (forced_call): the opening of the call the reply must make - see prepare().
+        `progress`: a per-request dict for continuous_usage_stats (openai_chunks reads it); only then is it
+        updated, with this run's true token count n, so the mid-stream usage and the final usage come from
+        one counter."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -7508,6 +7512,12 @@ class Service:
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
+
+        def note_live_progress():
+            # continuous_usage_stats: the live count for openai_chunks' mid-stream usage.  The same n the final
+            # usage uses, so wrap-up/close-retry tokens count and the two can never disagree.
+            if progress is not None:
+                progress["round_completion_tokens"] = n
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
@@ -7730,6 +7740,7 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                note_live_progress()
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
@@ -7917,6 +7928,7 @@ class Service:
                                       + ": opening the answer and continuing once", flush=True)
                                 for t in extra:
                                     n += 1
+                                    note_live_progress()
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                     evs = cut(parser.feed(detok.push(t)))
@@ -7967,6 +7979,7 @@ class Service:
                                 try:
                                     for t in extra:
                                         n += 1
+                                        note_live_progress()
                                         raw_ids.append(t)
                                         thinking_n += parser.state in ("reasoning", "rcall")
                                         evs = cut(parser.feed(detok.push(t)))
@@ -8386,7 +8399,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, progress=None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -8402,7 +8415,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True,
+                               progress=progress):
             if kind == "done":
                 done = x
                 continue
@@ -8422,6 +8436,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     reasoning.append(ev.text)
             yield kind, x
         total += done["completion_tokens"]
+        if progress is not None:
+            # continuous_usage_stats: the next round (and the tool-running heartbeats before it) report the
+            # running total, so completion_tokens never restarts at 0 between MCP rounds
+            progress["completed_before_round"] = total
+            progress["round_completion_tokens"] = 0
         run_them = calls and not own_calls and not finalizing and done["finish"] == "stop" and not cancel.is_set()
         if not run_them:
             for c in calls:                              # announced, never run: close them in the client's view
@@ -8481,6 +8500,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            if progress is not None:
+                progress["prompt_tokens"] = len(ids)   # the last round's prompt, as the final usage reports
+                progress["round_completion_tokens"] = 0
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -8509,7 +8531,18 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def continuous_usage_requested(req: dict) -> bool:
+    """vLLM-style continuous usage: stream + stream_options.include_usage + stream_options.continuous_usage_stats
+    all three must hold. Mid-stream chunks carry the request-cumulative true token count (the same source as the final usage),
+    so clients like omp can compute a live tok/s rate during generation; default paths (without the option) are unchanged."""
+    options = req.get("stream_options")
+    return bool(req.get("stream") is True and isinstance(options, dict)
+                and options.get("include_usage") is True
+                and options.get("continuous_usage_stats") is True)
+
+
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  progress=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -8517,6 +8550,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
+
+    def add_live_usage(c):
+        """continuous_usage_stats (only when progress is not None): attach the cumulative usage to a data
+        chunk. The count comes from the progress dict (Service._run's true n), not a text/chunk estimate;
+        the final chunk's authoritative usage is set separately and overrides this mid-stream snapshot.
+        Keep-alives are SSE comments and never reach here."""
+        if progress is None:
+            return c
+        pt = progress["prompt_tokens"]
+        ct = progress["completed_before_round"] + progress["round_completion_tokens"]
+        c["usage"] = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+        return c
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -8532,7 +8577,14 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         if opened:
             return ()
         opened = True
-        return (chunk({"role": "assistant", "content": ""}),)
+        c = chunk({"role": "assistant", "content": ""})
+        if progress is not None:
+            # continuous_usage_stats: the role chunk reports the rounds completed before this stream opened
+            # (0 on the first round, as vLLM's initial chunk does)
+            c["usage"] = {"prompt_tokens": progress["prompt_tokens"],
+                          "completion_tokens": progress["completed_before_round"],
+                          "total_tokens": progress["prompt_tokens"] + progress["completed_before_round"]}
+        return (c,)
 
     lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
 
@@ -8546,7 +8598,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                       declared_only=True, progress=progress):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -8554,36 +8607,36 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             pp = prompt_progress(svc) if want_progress else None
             if pp is not None:
                 yield from first()
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
+            yield None if pp is None else add_live_usage({**chunk({}), "prompt_progress": pp})
         elif kind == "mcp":
             yield from first()
             c = chunk({})
             c["strata_mcp"] = x
-            yield c
+            yield add_live_usage(c)
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
                 yield from first()
-                yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
+                yield add_live_usage(with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content"))
             elif ev.kind == "content" and ev.text:
                 yield from first()
-                yield with_lp(chunk({"content": ev.text}), "content")
+                yield add_live_usage(with_lp(chunk({"content": ev.text}), "content"))
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
+                yield add_live_usage(chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
+                                             "function": {"name": ev.call.name, "arguments": ""}}]}))
             elif ev.kind == "tool_args":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                yield add_live_usage(chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]}))
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
+                yield add_live_usage(chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]}))
                 calls += 1
         else:
             answered_done = True
@@ -10079,9 +10132,12 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            progress = ({"prompt_tokens": len(ids), "completed_before_round": 0, "round_completion_tokens": 0}
+                        if continuous_usage_requested(req) else None)   # one object per request: the run and the
+            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,      # stream share it
+                               {t["name"] for t in extra}, progress=progress) if use_mcp else None
+            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
+                                   progress=progress)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")

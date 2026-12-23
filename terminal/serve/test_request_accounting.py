@@ -3,6 +3,8 @@
     python -m unittest serve.test_request_accounting -v
 """
 import json
+import os
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -102,9 +104,10 @@ class RequestAccounting(unittest.TestCase):
             raw = response.read().decode()
             return response.status, raw
 
-    def chat(self, path="/v1/chat/completions", stream=False, budget=20):
+    def chat(self, path="/v1/chat/completions", stream=False, budget=20, options=None):
         code, raw = self.request(path, {"model": "m", "messages": [{"role": "user", "content": "2+2?"}],
-                                       "max_tokens": 400, "reasoning_budget_tokens": budget, "stream": stream})
+                                       "max_tokens": 400, "reasoning_budget_tokens": budget, "stream": stream,
+                                       **({"stream_options": options} if options else {})})
         self.assertEqual(code, 200, raw)
         if stream:
             return [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
@@ -188,6 +191,23 @@ class RequestAccounting(unittest.TestCase):
         self.assertEqual(final["choices"][0]["finish_reason"], "stop")
         self.assert_original_input(final["usage"])
         self.assert_request_work(final["timings"], final["usage"]["completion_tokens"])
+
+    def test_openai_stream_continuous_usage_survives_budget_wrap_up(self):
+        # continuous_usage_stats across a reasoning-budget wrap-up (a second engine generate): the count
+        # never resets, and the final accounting matches the option-off run exactly (original API prompt,
+        events = self.chat(stream=True, options={"include_usage": True, "continuous_usage_stats": True})
+        # cached_tokens == REUSED, wrap-up tokens counted as output)
+        # split_usage (the include_usage contract): the usage rides in its own "choices": [] chunk
+        track = [c["usage"] for c in events if c.get("usage") is not None]
+        self.assertGreaterEqual(len(track), 5, "the stream should report cumulative usage several times")
+        self.assertEqual(track[0]["completion_tokens"], 0, "the first usage starts at 0")
+        seen = [u["completion_tokens"] for u in track]
+        self.assertEqual(seen, sorted(seen), "the count never resets across the wrap-up second generate")
+        final = next(c for c in reversed(events) if c.get("choices"))
+        self.assertEqual(final["choices"][0]["finish_reason"], "stop")
+        self.assert_original_input(track[-1])
+        self.assert_request_work(final["timings"], track[-1]["completion_tokens"])
+        self.assertGreaterEqual(track[-1]["completion_tokens"], seen[-2] if len(seen) > 1 else 0)
 
     def test_cancelled_continuation_keeps_original_input_and_counts_each_done_once(self):
         self.engine.cancel_continuation = True
