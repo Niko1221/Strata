@@ -2578,7 +2578,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
         const bool tq_ = tg_.type >= 144;
-        int gl = tq_ || !cx_->unified_memory() ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;   // a discrete GPU: 16 lanes keep the kernel off scratch (so on the ring), +6 % decode
+        int gl = tq_ || !cx_->unified_memory() ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;   // a discrete GPU: 16 lanes keep the kernel off scratch (so on the ring)
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
         // 24-36 GB/s, mac-kern 513fc615)
         const bool m4 = !m5_layout();
@@ -2586,6 +2586,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0 || td.type == ref::Q6_K)) ? 1 : 2;
         bool gu_user_ov = false, dn_user_ov = false;
+        // a discrete GPU: 16 lanes keep moe_down off scratch (so on the ring)
+        if (!cx_->unified_memory() && !dq2) { dl = 16; dr = 1; }
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
                 const char* e = std::getenv(name);
