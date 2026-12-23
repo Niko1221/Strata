@@ -5226,8 +5226,19 @@ int main(int argc, char** argv) {
                     strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
 #endif
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
+#elif defined(STRATA_HIP_GFX906)
+                // The gfx906 HIP compat build takes no NVIDIA per-arch table: HIP reports gfx906's compute capability as 9.0, which
+                // classify_nv_arch reads as Hopper (sm_90), and that table is measured on NVIDIA cards (STRATA_SIDE_MIXER=2 alone
+                // cost ~20% decode on a Radeon Pro VII; STRATA_SM90_PERF=0 was the workaround before this guard).  The table's one
+                // switch that measured faster on gfx906 is kept: STRATA_DQ_FAST=1 dequantizes Q6_K / IQ4_XS rows faster for the
+                // prompt (+2.5% prefill), bitwise the same values.  A value the user set is kept.
+                if (std::getenv("STRATA_DQ_FAST") == nullptr) {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_DQ_FAST", "1");
 #else
-                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
+                    setenv("STRATA_DQ_FAST", "1", 0);
+#endif
+                }
 #endif
                 if (!user_device_hits_env) {
                     const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
