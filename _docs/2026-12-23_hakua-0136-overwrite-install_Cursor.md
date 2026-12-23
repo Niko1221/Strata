@@ -23,11 +23,11 @@
 | `control\strata.py --version` | **strata 0.13.6** |
 | `node --check host\server\index.mjs` | exit 0 |
 | `package_engine.py --verify` `0.13.6-...-cuda-cuda13` | ok（manifest `1152b0c6...`） |
-| `strata.exe --version`（コンポーネント内） | **0.13.4**（再ビルド前の既知ギャップ） |
+| `strata.exe --version`（コンポーネント内） | **0.13.6**（`29582706a` 統合ビルド + `package_engine.py` 差し替え後） |
 
 ## 残留リスク
 
-- **エンジン**: フォルダ版は 0.13.6、バイナリは 0.13.4。上流マージ後の CUDA 統合エンジンを `C:\Strata\Dev\Strata\engine` から再ビルドし、`package_engine.py` で差し替えるまで、新 DSV41／NemoChonk エンジン側の変更は GPU 上では未反映の可能性がある。
+- **エンジン**: 2026-12-23 夜に統合 CUDA 0.13.6 を `%LOCALAPPDATA%\\Strata\\components\\engine\\0.13.6-windows-x86_64-cuda-cuda13` へ差し替え済み（manifest `cfbf531d…`）。`terminal/engine/` に開発用コピーあり。
 - **GitHub Release**: `v0.13.6` インストーラーは未公開（`releases/download/...` は 404）。NSIS ではなくステージング先への上書き同期。
 - **Cargo.lock**: ローカルのみ `reqwest` 0.13.5 降格。main にコミットする場合は CI と揃えること。
 - **`native-catalog.ts` 修正**: ローカル作業ツリーと `Strata-hakua-merge` に反映済み。`origin/main` へのプッシュは未実施。

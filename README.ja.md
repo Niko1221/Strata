@@ -1,9 +1,13 @@
 ﻿# Hakua / Strata
 
-![Strata Hakua / はくあ v0.13.5 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+![Strata Hakua / はくあ v0.13.6 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
 > Windows 版の `Strata-0.13.6-windows-x64-setup.exe` は未公開のテスト候補です。
 
+
+### v0.13.6 の主なアップデート（上流 v0.2.40 取り込み＋統合エンジン 0.13.6 再リンク）
+- **上流 Strata v0.2.40 マージ**: Control・GUI・Serve の最新修正とセキュリティ改善を Hakua 専用機能（RustXNG 1.2.0、CPU TTS/OGG 読み上げ、SafeConstellations、Qwen4/DSV41 分割ツール等）と統合。
+- **統合 `strata.exe` の DSV41 リンク復旧**: `deepseek41` が単一バイナリ内の `strata_dsv41_run` として解決（`strata-dsv41.exe` は同梱の互換用）。CUDA 13.5 `sm_86` / `sm_120` ビルドで **0.13.6** を確認済み。
 
 ### v0.13.5 の主なアップデート（Universal Runner オラクル・パリティ達成＋統合エンジン再ビルド）
 - **純ネイティブ Universal GGUF ランナー (C11 multi-ISA + C++20 + CUDA 13.5)**: Dense/MoE Transformer、QSA、Mamba-2、**GDN (Gated DeltaNet) ハイブリッド層**に対応し、GGUF 全27量子化形式（GSQ-RCO 混合 I/K-quant、MXFP4、NVFP4、TQ1_0/TQ2_0）を **llama.cpp 依存ゼロ**で実行。AVX-512 / AVX2+FMA+F16C / スカラの実行時 ISA ディスパッチに加え、`--dump-logits` / `--dump-hidden` オラクルツールを搭載。
@@ -18,11 +22,11 @@
 - モデル画面で **Muse MoE / DeepSeek V4.1** を開き、**MoE-4** または **DeepSeek V4.1 Flash · 1214** を選びます。モデルを読み込む前に、GPU の役割と必要なファイルを確認できます。
 - 対応する Qwen3.8 Dense モデルの PQ2_0 と PTQ1_0、Spin8 と F16-K/Turbo-V は独自 CUDA エンジンで扱います。Windows のネイティブ版で外部の llama-server を起動する必要はありません。
 - [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1) と保存済みスキルを使用できます。[RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) は必要なときにこの PC で起動します。ウェブ検索の実行時には選択した検索先へ問い合わせます。
-- 読み上げは [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) と [Irodori CPU Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0) に対応します。Irodori では音声設定で v5 PDD の GGUF を選びます。以前の 866M MF v4.1 では読み上げが休止します。`strata tts --engine irodori --status` で構成を確認できます。
+- 読み上げは [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) と [Irodori CPU Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0) に対応します。Irodori では音声設定で v5 PDD の GGUF を選びます。以前の 866M MF v4.1 では読み上げが休止します。アプリの読み上げは `ffmpeg` が PATH にあれば **Ogg Opus**（なければ WAVE）。`strata tts --engine irodori --status` で構成を確認できます。
 
 ## Windows と Ubuntu の CUDA 版
 
-[Strata v0.2.38](https://github.com/Niko1221/Strata/releases/tag/v0.2.38) の Qwen4 更新をベースに、Hakua のモデル選択、GPU の割り当て、ローカルチャットを統合しています。アプリ、Terminal、Control、エンジンのリリース番号は共通です。
+[Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) の Qwen4 更新をベースに、Hakua のモデル選択、GPU の割り当て、ローカルチャットを統合しています。アプリ、Terminal、Control、エンジンのリリース番号は共通です。
 
 - 実行ファイルが扱えるモデルは `strata.exe --families` で確認します。Ubuntu では `./strata --families` です。
 - `--family` の後ろに一覧の名前を指定します。NemoChonk では GGUF が `nemochonk`、専用の .strata パックは `ncx` です。Qwen4 Lite には `--geometry` が `q4_lite` と表示されるビルドが必要です。
