@@ -27,7 +27,7 @@ test('the All chats dialog deletes any chat it lists', {skip: !process.env.STRAT
   await page.addInitScript(() => localStorage.setItem('strata.sessions.v1', JSON.stringify(Array.from({length: 25}, (_, i) => ({
     id: `s${i}`, title: `Chat ${i}`, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: new Date(Date.UTC(2026, 11, 25 - i)).toISOString(), messages: [], workspace: '', tokensIn: 0, tokensOut: 0,
   })))));
-  await page.goto(`http://127.0.0.1:${server.address().port}/tests/fixtures/all-chats.html`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/tests/fixtures/all-chats.html`, {timeout: 60000});   // the first load compiles the app
 
   await page.getByRole('button', {name: 'View all chats'}).click();
   const all = page.getByRole('dialog', {name: 'All chats'}), confirm = page.getByRole('dialog', {name: 'Delete this chat?'});
