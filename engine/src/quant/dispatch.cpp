@@ -4,6 +4,7 @@
 #include "registry.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
+#include "strata/quant/isa.hpp"
 
 namespace strata::quant {
 namespace {
@@ -28,6 +29,7 @@ int collect_dots(Type w, Arith a, const DotKernel** out, int cap) {
         generic_dot_table(),
 #ifdef STRATA_QUANT_X86_TIERS
         avx_dot_table(), avx2_dot_table(), avx512_dot_table(),
+        caps().gather_fast ? avx512_gather_dot_table() : DotTable{nullptr, 0},
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_dot_table(),
