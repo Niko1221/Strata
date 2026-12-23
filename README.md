@@ -2,7 +2,7 @@
 
 ![Strata Hakua / はくあ v0.13.6 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> The Windows build `Strata-0.13.6-windows-x64-setup.exe` is an unpublished test candidate.
+> The Windows build `Strata-0.13.6a-windows-x64-setup.exe` is an unpublished test candidate.
 
 **Release:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b) (Control pack + desktop prepare; Host stays 0.13.6a) · [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · merge status: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md)
 
@@ -93,9 +93,6 @@ Fits 11–32 GiB graphics cards across NVIDIA, AMD, Intel Arc, and Apple Silicon
 [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
 
 </details>
-
-<details>
-<summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
 ## Local Windows CUDA build
 
@@ -232,6 +229,13 @@ Multi-shard GGUF sets can be split for tiered placement. Splits resume from `*.g
 | `tools/hakua/dsv41_split_gguf.py` | DeepSeek-V4.1-Flash-1214 | `trunk`, `engram`, `mtp` |
 | `tools/hakua/nemochonk_splitter.py` (**NemoChonkSplitter**) | NemoChonk GGUF | `dense`, `experts`, `shared`, `mtp`, `dflash2` |
 
+**DeepSeek split → desktop prepare (v0.13.6b+):** after ISTA or Hakua shards are on disk, stream roles then point Strata at the folder. Setup packs Engram via `pack_gguf.py` (`--engram`, `--engram-extra`, `--split-count`).
+
+```powershell
+python tools/hakua/dsv41_split_gguf.py --input-dir D:\dsv41-gguf-shards --out-dir D:\dsv41-split --roles trunk,engram,mtp
+strata launch --gguf-dir D:\dsv41-split --family deepseek41 --model IQ2_XXS-1214 --yes --no-tui
+```
+
 ```powershell
 python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --inspect-only --json
 python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --out-dir D:\nc-split --roles dense,experts,mtp --json
@@ -275,6 +279,35 @@ Qwen4-35B-A3B PLE (`ngram/*.gguf`) is shared only across Qwen4 derivatives. It d
 ### Compare greedy decoding
 
 The CUDA candidates for Muse, Q38 and the NemoChonk reference runner can select a single token on the GPU. Set the corresponding environment variable to `1` for the full-score baseline, then remove it to compare. Use `STRATA_MUSE_FULL_LOGITS`, `STRATA_Q38_FULL_LOGITS` or `STRATA_NEMO_FULL_LOGITS`. For Muse, set `STRATA_MUSE_SERIAL_PREFILL=1` to disable overlap between the two cards. Compare token IDs with the same prompts before timing. See [engine coverage](docs/GREEDY_READBACK.md).
+
+<details>
+<summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
+
+| Provider | Notes |
+| --- | --- |
+| **Unsloth / official GGUF** | `nemochonk` family; MoE ~95B / ~7B active, up to 1M context |
+
+Use **NemoChonkSplitter** for tiered `dense` / `experts` / `shared` / `mtp` / `dflash2` roles ([MODELS.md](docs/MODELS.md#nemochonk-nano-95b-a7b)). The `ncx` family name is for prepared `.strata` packs, not raw GGUF.
+
+```powershell
+python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --out-dir D:\nc-split --roles dense,experts,mtp --json
+```
+
+</details>
+
+## Hakua fork vs upstream Strata
+
+This tree is **[zapabob/Strata](https://github.com/zapabob/Strata)** (`main`). It merges **[Niko1221/Strata](https://github.com/Niko1221/Strata)** through **v0.2.40** and keeps Hakua-only paths (Muse MoE tooling, DSV41 split packs, Universal GGUF runner, local RustXNG / Hakua Memory / CPU TTS). When behavior matches upstream, Hakua prefers measured local wins (multi-GPU placement, MoE kernels, split storage).
+
+| Topic | Upstream | Hakua |
+| --- | --- | --- |
+| Desktop / Terminal release | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) installers | **[v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b)** Control; Host installer **0.13.6a** until rebuilt |
+| Extra model families | Catalog in [MODELS.md](docs/MODELS.md) | `muse-glimmer`, `deepseek41`, `universal`, MoE-4 splits, Engram pack scripts |
+| Web search in app | — | RustXNG **1.2.0** on demand |
+| Read-aloud | — | speech.cpp + Irodori PDD; **Ogg Opus** in-app when `ffmpeg` is on PATH |
+| Advanced engine UI | `adv.*` catalog | Same catalog + Hakua GPU role / model placement panels |
+
+Install: [HAKUA_INSTALL.md](docs/HAKUA_INSTALL.md). Merge audit: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md).
 
 ## Previous Windows downloads
 

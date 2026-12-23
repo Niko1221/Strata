@@ -2,7 +2,7 @@
 
 ![Strata Hakua / はくあ v0.13.6 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-> Windows 版の `Strata-0.13.6-windows-x64-setup.exe` は未公開のテスト候補です。
+> Windows 版の `Strata-0.13.6a-windows-x64-setup.exe` は未公開のテスト候補です。
 
 **リリース:** [v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b)（Control / 準備フロー）· [v0.13.6a](https://github.com/zapabob/Strata/releases/tag/v0.13.6a) · マージ状況: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md)
 
@@ -178,6 +178,13 @@ $env:STRATA_MUSE_QSA_INDEX = (Resolve-Path .\muse-index\muse.qsa).Path
 | `tools/hakua/dsv41_split_gguf.py` | DeepSeek-V4.1-Flash-1214 | `dsv41-trunk.gguf` / `dsv41-engram.gguf` / `dsv41-mtp.gguf` |
 | `tools/hakua/nemochonk_splitter.py` (**NemoChonkSplitter**) | NemoChonk GGUF | `nemochonk-dense.gguf` / `experts` / `shared` / `mtp` / `dflash2` |
 
+**DSV4.1 分割 → デスクトップ準備（v0.13.6b 以降）:** シャードをロール別に書き出し、フォルダーを指定して準備します。`pack_gguf.py` が Engram（`--engram`・`--engram-extra`・`--split-count`）を組み立てます。
+
+```powershell
+python tools/hakua/dsv41_split_gguf.py --input-dir D:\dsv41-gguf-shards --out-dir D:\dsv41-split --roles trunk,engram,mtp
+strata launch --gguf-dir D:\dsv41-split --family deepseek41 --model IQ2_XXS-1214 --yes --no-tui
+```
+
 ```powershell
 # 事前にサイズだけ確認
 python tools/hakua/nemochonk_splitter.py --input-dir D:\nc-pack --inspect-only --json
@@ -220,6 +227,20 @@ py -3 tools/evolution/build_muse_to_ds4_q4d4.py `
 #### Qwen4 PLE とその他
 
 Qwen4-35B-A3B の PLE（`ngram/*.gguf`）は Qwen4 派生間のみ共有です。Muse・DSV4.1・NemoChonk・Hy4 へは変換スクリプトを流用できません（ハッシュ・次元・挿入層が異なります）。Qwen4 内の仕様は [QWEN4_35B.md](docs/QWEN4_35B.md)、Engram 実験コードは [`tools/ds4_to_qwen4_engram/`](tools/ds4_to_qwen4_engram/)。
+
+## Hakua フォークと上流 Strata の違い
+
+正本は **[zapabob/Strata](https://github.com/zapabob/Strata)** の `main` です。**[Niko1221/Strata](https://github.com/Niko1221/Strata)** **v0.2.40** までを取り込み、Muse MoE ツール、DSV41 分割パック、Universal GGUF ランナー、RustXNG / Hakua Memory / CPU TTS など Hakua 専用機能を維持します。挙動が同等のときは、実測で有利な Hakua 側（マルチ GPU 配置、MoE カーネル、分割ストレージ）を優先します。
+
+| 項目 | 上流 | Hakua |
+| --- | --- | --- |
+| デスクトップ / Terminal | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) インストーラー | **[v0.13.6b](https://github.com/zapabob/Strata/releases/tag/v0.13.6b)**（Control）。Host インストーラーは **0.13.6a**（再ビルド待ち） |
+| 追加モデル | [MODELS.md](docs/MODELS.md) カタログ | `muse-glimmer`・`deepseek41`・`universal`・MoE-4 分割・Engram pack |
+| アプリ内検索 | — | RustXNG **1.2.0** |
+| 読み上げ | — | speech.cpp + Irodori；`ffmpeg` があれば **Ogg Opus** |
+| 詳細エンジン UI | `adv.*` | 同一カタログ + GPU 役割 / 配置 UI |
+
+導入: [HAKUA_INSTALL.md](docs/HAKUA_INSTALL.md)。マージ状況: [`_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md`](_docs/2026-12-23_hakua-merge-goal-audit_Cursor.md)。
 
 ## 以前の Windows 配布物
 

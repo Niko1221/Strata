@@ -1,5 +1,5 @@
 {
-  "_about": "Hakua 0.13.6a unsigned Windows x64 test candidate (Playwright GUI regression gate). Upstream and historical records are independent.",
+  "_about": "Hakua 0.13.6a unsigned Windows x64 test candidate (Playwright GUI regression gate). Published v0.13.6b is Control-only on top of this Host. Upstream and historical records are independent.",
   "tag": "v0.13.6a",
   "product_version": "0.13.6a",
   "control_version": "0.13.6a",
