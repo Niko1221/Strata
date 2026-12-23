@@ -181,6 +181,24 @@ class ModelDeleteControlTests(unittest.TestCase):
         self.assertTrue(w.is_file())
         self.assertTrue(cfg.is_file())
 
+    def test_default_check_refuses_disk_delete_while_any_model_serves(self):
+        mdir = self.data / "models" / "qwen4"
+        mdir.mkdir(parents=True)
+        w = mdir / "Compact.strata"
+        w.write_bytes(b"a" * 1024)
+        cfg = self._write_cfg("qwen4-compact", ["--native", str(w)])
+        plan = model_delete.plan_delete(cfg, all_configs=[cfg])
+        serving = [{"profile": "a running Strata server", "state": "serving"}]
+        for answer in ({"return_value": serving}, {"side_effect": RuntimeError("no answer")}):
+            with mock.patch("strata_control.updater.serving_now", **answer):
+                with self.assertRaises(model_delete.ModelDeleteError):
+                    model_delete.apply_delete(plan, delete_files=True)
+            self.assertTrue(w.is_file())
+            self.assertTrue(cfg.is_file())
+        with mock.patch("strata_control.updater.serving_now", return_value=[]):
+            model_delete.apply_delete(plan, delete_files=True)
+        self.assertFalse(w.exists())
+
 
 class TuiDeleteModelFilesTests(unittest.TestCase):
     def setUp(self):
