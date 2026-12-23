@@ -686,7 +686,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_R9700_Q4_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
-| `STRATA_RDNA23` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md) |
+| `STRATA_RDNA23` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/README.md) |
 | `STRATA_RDNA23_EXACT` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md) |
 | `STRATA_RDNA23_FORCE_7900_SHARE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_RDNA23_LOOKUP` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -815,7 +815,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (308)
+## Switches that go back to earlier behaviour (310)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -832,6 +832,8 @@ version made it the default.
 | `STRATA_BATCH_GROUPS_NV_SERIAL` | text | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_BATCH_MTP_SERIAL` | on / off | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
 | `STRATA_BMG_GGUF_DEV_I8` | on / off | Intel Arc | - | - |
+| `STRATA_BMG_GGUF_FUSED_GU` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_BMG_GGUF_KQ_PANELS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_BMG_MMVF_SG16` | on / off | Intel Arc | - | - |
 | `STRATA_BW_DEEP_SPEC` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_BW_Q4_DF2` | text | NVIDIA and AMD | v0.2.29 | - |

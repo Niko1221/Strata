@@ -16,7 +16,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const delay = ms => new Promise(r => setTimeout(r, ms));
 async function freePort() { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 
-async function startHost() {
+async function startHost(extraEnv = {}) {
   const home = await mkdtemp(join(tmpdir(), 'strata-host-badhost-'));
   const port = await freePort(), sharePort = await freePort();
   const env = {
@@ -25,6 +25,7 @@ async function startHost() {
     STRATA_SETTINGS_FILE: join(home, 'app-settings.json'), STRATA_COMPONENTS_DIR: join(home, 'components'),
     LOCALAPPDATA: join(home, 'Local'), APPDATA: join(home, 'Roaming'), XDG_DATA_HOME: join(home, 'xdg-data'),
     XDG_STATE_HOME: join(home, 'xdg-state'), XDG_CONFIG_HOME: join(home, 'xdg-config'),
+    ...extraEnv,
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
@@ -140,4 +141,27 @@ test('malformed JSON on inference routes returns 400 without changing route or k
     assert.equal(semantic.status, 400);
     assert.deepEqual(await semantic.json(), { error: 'No user message found' });
   }
+});
+
+test('#10675: inference accepts >12 MiB by default (128 MiB limit) and returns HTTP 413 JSON above configured limit', async t => {
+  const { inferenceBodyLimit, DEFAULT_INFERENCE_BODY_MIB } = await import('../server/util.mjs');
+  assert.equal(DEFAULT_INFERENCE_BODY_MIB, 128);
+  assert.equal(inferenceBodyLimit({}), 128 * 1024 * 1024);
+  assert.equal(inferenceBodyLimit({ STRATA_MAX_BODY_MIB: '256' }), 256 * 1024 * 1024);
+  const h = await startHost({ STRATA_MAX_BODY_MIB: '1' });
+  t.after(h.done);
+  const post = (path, body) => fetch(`http://127.0.0.1:${h.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body,
+  });
+  const atLimit = '{}'.padEnd(1024 * 1024);
+  const accepted = await post('/v1/chat/completions', atLimit);
+  assert.equal(accepted.status, 400);
+  assert.deepEqual(await accepted.json(), { error: 'No user message found' });
+  const message = 'Request body too large (limit: 1 MiB)';
+  const chat = await post('/v1/chat/completions', atLimit + ' ');
+  assert.equal(chat.status, 413);
+  assert.deepEqual(await chat.json(), { error: { type: 'invalid_request_error', message, param: null, code: 'request_too_large' } });
+  const messages = await post('/v1/messages', atLimit + ' ');
+  assert.equal(messages.status, 413);
+  assert.deepEqual(await messages.json(), { type: 'error', error: { type: 'request_too_large', message } });
 });

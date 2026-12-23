@@ -206,7 +206,7 @@ class ServeParityTest(unittest.TestCase):
         server._autocorrect_shape_config(cfg)
         self.assertEqual(cfg.get("arch"), K.ARCH)
         self.assertEqual(http_api.default_model_name(cfg), "muse-glimmer")
-        self.assertEqual(http_api.model_card_sampling(cfg["arch"], thinking=False), {})
+        self.assertEqual(http_api.model_card_sampling(cfg["arch"], thinking=False), {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
 
     def test_write_images_cancels_after_final_load(self):
         import tempfile
@@ -238,6 +238,36 @@ class ServeParityTest(unittest.TestCase):
             self.assertFalse(created[0].exists())
         finally:
             tempfile.mkstemp = orig_mkstemp
+
+    def test_prompt_cache_spread_stripped_for_saved_glimmer_configs(self):
+        """#10827: strata-glimmer rejects --prompt-cache-spread in --serve mode; strip it from saved configs and omit it on launch."""
+        from strata_cli.launch import runner as R, settings as S
+        from strata_control import tune_knobs
+
+        cfg = {
+            "arch": "muse-glimmer",
+            "args": ["--model", "Muse-Glimmer.gguf", "--ctx", "131072", "--prompt-cache-spread"],
+        }
+        got = K.engine_args(cfg)
+        self.assertNotIn("--prompt-cache-spread", got)
+        self.assertEqual(got, ["--model", "Muse-Glimmer.gguf", "--ctx", "131072"])
+
+        glimmer_base = {
+            "exe": "component:strata-glimmer",
+            "arch": "muse-glimmer",
+            "args": ["--model", "Muse-Glimmer-1.5-30B.gguf", "--ctx", "131072"],
+        }
+        derived = R.derive_config(glimmer_base, S.LaunchSettings(family="glimmer"), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertNotIn("--prompt-cache-spread", derived["args"])
+
+        # Non-Glimmer Flash-Next configs still keep the #6469 default.
+        qwen_base = {
+            "exe": "component:strata-engine",
+            "arch": "qwen3.5",
+            "args": ["--native", "qwen.gguf", "--max-context", "32768"],
+        }
+        qwen_derived = R.derive_config(qwen_base, S.LaunchSettings(), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertIn("--prompt-cache-spread", qwen_derived["args"])
 
 
 if __name__ == "__main__":

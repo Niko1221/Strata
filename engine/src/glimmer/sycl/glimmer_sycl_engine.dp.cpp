@@ -2191,6 +2191,9 @@ struct GlimmerEngine::Impl {
                             resid[static_cast<size_t>(cid)] = std::max(0.0f, resid[static_cast<size_t>(cid)] - cand_q[static_cast<size_t>(i * 16 + c)]);
                         }
                     }
+                } else if (from_suffix && dtok >= 0 && dtok < vocab) {
+                    // Deterministic suffix draft has q(dtok)=1, so residual max(0, p - q) zeroes dtok.
+                    resid[static_cast<size_t>(dtok)] = 0.0f;
                 }
                 for (float v : resid) res_sum += v;
                 if (res_sum > 1e-12) {
@@ -2881,7 +2884,8 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
 }
 
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
-                                  std::vector<uint16_t>* out_bf16, std::string& err) {
+                                  std::vector<uint16_t>* out_bf16, std::string& err,
+                                  const std::function<bool()>& should_cancel) {
     out_hash = 0;
     out_tokens = 0;
     if (out_bf16) out_bf16->clear();
@@ -2904,7 +2908,7 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err)) return false;
+    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;
@@ -2923,7 +2927,8 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (const char* ce = validate_explicit_continuation(
             pos0, pos0, impl_->kv_corrupted, impl_->kv_valid_end,
             impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
@@ -2933,7 +2938,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     }
     uint64_t hash = 0;
     std::vector<uint16_t> bf16;
-    if (!prepare_image(image_path, hash, out_tokens, &bf16, err)) return false;
+    if (!prepare_image(image_path, hash, out_tokens, &bf16, err, should_cancel)) return false;
     std::vector<float> emb = unpack_bf16_to_f32(bf16);
     ingest_embeddings(emb.data(), out_tokens, pos0, on_chunk);
     return true;

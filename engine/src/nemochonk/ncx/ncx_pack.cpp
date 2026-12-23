@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <functional>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +154,15 @@ int code_from_name(const std::string& n) {
     if (n == "I16") return C_I16;
     if (n == "U16") return C_U16;
     if (n == "U8") return C_U8;
+    if (n == "IQ1_M") return C_IQ1_M;
+    if (n == "IQ2_XXS") return C_IQ2_XXS;
+    if (n == "IQ2_XS") return C_IQ2_XS;
+    if (n == "IQ2_S") return C_IQ2_S;
+    if (n == "IQ3_XXS") return C_IQ3_XXS;
+    if (n == "IQ3_S") return C_IQ3_S;
+    if (n == "IQ4_XS") return C_IQ4_XS;
+    if (n == "Q4_K") return C_Q4_K;
+    if (n == "Q8_0") return C_Q8_0;
     return 0;
 }
 
@@ -168,6 +179,26 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_BF16: case C_I16: case C_U16: return n * 2;
         case C_F32: case C_I32: return n * 4;
         case C_U8: return n;
+        case C_IQ1_M:   return n / 256 * 56;
+        case C_IQ2_XXS: return n / 256 * 66;
+        case C_IQ2_XS:  return n / 256 * 74;
+        case C_IQ2_S:   return n / 256 * 82;
+        case C_IQ3_XXS: return n / 256 * 98;
+        case C_IQ3_S:   return n / 256 * 110;
+        case C_IQ4_XS:  return n / 256 * 136;
+        case C_Q4_K:    return n / 256 * 144;
+        case C_Q8_0:    return n / 32 * 34;
+#if defined(STRATA_USE_HIP)
+        case C_R4_IQ3S:
+        case C_R4_IQ3XXS:
+        case C_R4_IQ2_32:
+        case C_R4_IQ2_16:
+        case C_R4_IQ1_16: return n / 256 * 144;
+#else
+        case C_R4_IQ3S_32: case C_R4_IQ3XXS_32: case C_R4_IQ2_32:
+        case C_R4_IQ1_32:  case C_R4_IQ2_16:    case C_R4_IQ1_16:
+            return n / 256 * 144;
+#endif
         default: return 0;
     }
 }
@@ -215,7 +246,19 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 }
 #endif
 
+bool Pack::pread_expert(const Expert& x, void* dst) const {
+    if (!is_gguf) return pread_all(dst, x.off, x.bytes);
+    uint8_t* d = (uint8_t*)dst;
+    if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
+    if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
+    if (!pread_all(d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
+    const uint32_t tail = x.w2off + x.w2_raw_bytes;
+    if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
+    return true;
+}
+
 bool Pack::read_sec1(std::string& err, int threads) {
+    if (is_gguf) return true;
     if (sec1buf) return true;
     void* m = anon_alloc(sec_len[1]);
     if (m == nullptr) { err = "cannot allocate Section 1 buffer"; return false; }
@@ -245,6 +288,8 @@ void Pack::release_sec1() {
 
 void Pack::close() {
     release_sec1();
+    synth_bufs.clear();
+    is_gguf = false;
 #if defined(_WIN32)
     if (map) ::UnmapViewOfFile(map);
     map = nullptr;
@@ -288,7 +333,10 @@ bool Pack::open(const std::string& p, std::string& err) {
     map = (const uint8_t*)m;
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
-    if (size < 16384 || std::memcmp(map, "STRATA\0\1", 8) != 0) { err = "not a .strata file"; return false; }
+    if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
+        return open_gguf(err);
+    }
+    if (size < 16384 || std::memcmp(map, "STRATA\0\1", 8) != 0) { err = "not a .strata or .gguf file"; return false; }
     profile = rd16(map + 12);
     const int nsec = rd16(map + 14);
     if (nsec != 6 || rd64(map + 0x10) >= 4096) { err = "unexpected section table (nsec=" + std::to_string(nsec) + ")"; return false; }
@@ -350,6 +398,9 @@ bool Pack::open(const std::string& p, std::string& err) {
             x.off = sec_off[4] + rd64(r + 8);
             x.bytes = rd32(r + 0x10);
             x.w2off = rd32(r + 0x14);
+            x.w2_file_off = x.off + x.w2off;
+            x.w1_raw_bytes = x.w2off;
+            x.w2_raw_bytes = x.bytes - x.w2off;
             x.lid = rd32(r + 0x18);
             uint32_t pb = rd32(r + 0x1C);
             std::memcpy(&x.p_hit, &pb, 4);
@@ -419,6 +470,313 @@ bool Pack::open(const std::string& p, std::string& err) {
             }
         }
     }
+    return true;
+}
+
+static int gguf_type_to_ncx_code(uint32_t gt) {
+    switch (gt) {
+        case 0:  return C_F32;
+        case 8:  return C_Q8_0;
+        case 12: return C_Q4_K;
+        case 16: return C_IQ2_XXS;
+        case 17: return C_IQ2_XS;
+        case 18: return C_IQ3_XXS;
+        case 21: return C_IQ3_S;
+        case 22: return C_IQ2_S;
+        case 23: return C_IQ4_XS;
+        case 29: return C_IQ1_M;
+        case 30: return C_BF16;
+        default: return 0;
+    }
+}
+
+static const char* ncx_code_name(int c) {
+    switch (c) {
+        case C_F32: return "F32";
+        case C_BF16: return "BF16";
+        case C_Q8_0: return "Q8_0";
+        case C_Q4_K: return "Q4_K";
+        case C_IQ1_M: return "IQ1_M";
+        case C_IQ2_XXS: return "IQ2_XXS";
+        case C_IQ2_XS: return "IQ2_XS";
+        case C_IQ2_S: return "IQ2_S";
+        case C_IQ3_XXS: return "IQ3_XXS";
+        case C_IQ3_S: return "IQ3_S";
+        case C_IQ4_XS: return "IQ4_XS";
+        default: return "UNKNOWN";
+    }
+}
+
+bool Pack::open_gguf(std::string& err) {
+    is_gguf = true;
+    uint64_t pos = 0;
+    auto need = [&](uint64_t n) -> bool {
+        if (pos + n > size) { err = "gguf truncated"; return false; }
+        return true;
+    };
+    auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32(map + pos); pos += 4; return true; };
+    auto r64 = [&](uint64_t& out) -> bool { if (!need(8)) return false; out = rd64(map + pos); pos += 8; return true; };
+    auto rstr = [&](std::string& out) -> bool {
+        uint64_t len = 0;
+        if (!r64(len) || !need(len)) return false;
+        out.assign(reinterpret_cast<const char*>(map + pos), (size_t)len);
+        pos += len;
+        return true;
+    };
+    std::function<bool(uint32_t)> skip_val = [&](uint32_t vt) -> bool {
+        switch (vt) {
+            case 0: case 1: case 7: return need(1) && ((pos += 1), true);
+            case 2: case 3: return need(2) && ((pos += 2), true);
+            case 4: case 5: case 6: return need(4) && ((pos += 4), true);
+            case 10: case 11: case 12: return need(8) && ((pos += 8), true);
+            case 8: { uint64_t len = 0; if (!r64(len) || !need(len)) return false; pos += len; return true; }
+            case 9: {
+                uint32_t et = 0; uint64_t cnt = 0;
+                if (!r32(et) || !r64(cnt)) return false;
+                if (et == 0 || et == 1 || et == 7) { if (!need(cnt)) return false; pos += cnt; return true; }
+                if (et == 2 || et == 3) { if (!need(cnt * 2)) return false; pos += cnt * 2; return true; }
+                if (et == 4 || et == 5 || et == 6) { if (!need(cnt * 4)) return false; pos += cnt * 4; return true; }
+                if (et == 10 || et == 11 || et == 12) { if (!need(cnt * 8)) return false; pos += cnt * 8; return true; }
+                for (uint64_t i = 0; i < cnt; ++i) if (!skip_val(et)) return false;
+                return true;
+            }
+            default: err = "gguf unknown kv type " + std::to_string(vt); return false;
+        }
+    };
+
+    pos = 4;  // past "GGUF"
+    uint32_t ver = 0;
+    uint64_t ntens = 0, nkv = 0;
+    if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
+    if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
+
+    uint64_t alignment = 32;
+    int n_blocks = 40;
+    n_experts = 512;
+    std::string arch;
+    for (uint64_t i = 0; i < nkv; ++i) {
+        std::string k;
+        uint32_t vt = 0;
+        if (!rstr(k) || !r32(vt)) return false;
+        if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+        if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
+        if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
+        if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
+        if (!skip_val(vt)) return false;
+    }
+    if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+
+    struct RawT {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t gtype = 0;
+        int code = 0;
+        uint64_t rel_off = 0;
+        uint64_t off = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<RawT> raws((size_t)ntens);
+    std::unordered_map<std::string, int> rmap;
+    rmap.reserve((size_t)ntens * 2);
+    for (uint64_t i = 0; i < ntens; ++i) {
+        RawT& t = raws[(size_t)i];
+        uint32_t nd = 0;
+        if (!rstr(t.name) || !r32(nd)) return false;
+        t.dims.resize(nd);
+        for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
+        if (!r32(t.gtype) || !r64(t.rel_off)) return false;
+        t.code = gguf_type_to_ncx_code(t.gtype);
+        rmap[t.name] = (int)i;
+    }
+    const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
+    for (auto& t : raws) {
+        t.off = data_start + t.rel_off;
+        if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+        uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
+        uint64_t rows = 1;
+        for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
+        t.bytes = matrix_bytes(t.code, rows, cols);
+        if (t.off + t.bytes > size) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+    }
+
+    auto find_raw = [&](const std::string& n) -> const RawT* {
+        auto it = rmap.find(n);
+        return it == rmap.end() ? nullptr : &raws[(size_t)it->second];
+    };
+    auto add_alias = [&](const std::string& dst_name, const RawT* r) {
+        if (!r) return;
+        Tensor t;
+        t.name = dst_name;
+        t.code = r->code;
+        t.fmt = ncx_code_name(r->code);
+        t.off = r->off;
+        t.bytes = r->bytes;
+        t.fwht = false;
+        t.synth_idx = -1;
+        // GGUF dims are [cols, rows, ...]; ncx Tensor::shape is [rows, cols]
+        if (r->dims.size() >= 2) t.shape = {(int64_t)r->dims[1], (int64_t)r->dims[0]};
+        else if (r->dims.size() == 1) t.shape = {(int64_t)r->dims[0]};
+        index[t.name] = (int)tensors.size();
+        tensors.push_back(std::move(t));
+    };
+    auto add_synth = [&](const std::string& dst_name, int code, std::vector<int64_t> shape, std::vector<uint8_t> data) {
+        Tensor t;
+        t.name = dst_name;
+        t.code = code;
+        t.fmt = ncx_code_name(code);
+        t.shape = std::move(shape);
+        t.bytes = data.size();
+        t.fwht = false;
+        t.synth_idx = (int)synth_bufs.size();
+        synth_bufs.push_back(std::move(data));
+        index[t.name] = (int)tensors.size();
+        tensors.push_back(std::move(t));
+    };
+    auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
+        if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
+        std::vector<uint8_t> buf(12);
+        const float* m = reinterpret_cast<const float*>(map + r->off);
+        float d3[3] = {m[0], m[4], m[8]};
+        std::memcpy(buf.data(), d3, 12);
+        add_synth(dst_name, C_F32, {3}, std::move(buf));
+        return true;
+    };
+    // Permute rows [n_hh=3, H=24, D] -> [H=24, n_hh=3, D] without touching block interiors
+    auto add_hh_permuted = [&](const std::string& dst_name, const RawT* r, int H_heads, int n_hh, int D_per) -> bool {
+        if (!r || r->dims.size() < 2) { err = "missing/bad GDP tensor for " + dst_name; return false; }
+        const uint64_t cols = r->dims[0];
+        const uint64_t rows = r->dims[1];
+        if (rows != (uint64_t)(H_heads * n_hh * D_per)) { err = "unexpected GDP rows in " + r->name; return false; }
+        const size_t rb = (size_t)matrix_bytes(r->code, 1, cols);
+        std::vector<uint8_t> buf((size_t)rows * rb);
+        const uint8_t* src = map + r->off;
+        for (int h = 0; h < H_heads; ++h) {
+            for (int hh = 0; hh < n_hh; ++hh) {
+                const size_t src_row0 = (size_t)(hh * H_heads + h) * (size_t)D_per;
+                const size_t dst_row0 = (size_t)(h * n_hh + hh) * (size_t)D_per;
+                std::memcpy(buf.data() + dst_row0 * rb, src + src_row0 * rb, (size_t)D_per * rb);
+            }
+        }
+        add_synth(dst_name, r->code, {(int64_t)rows, (int64_t)cols}, std::move(buf));
+        return true;
+    };
+
+    // Global tensors
+    add_alias("tok_embeddings.weight", find_raw("token_embd.weight"));
+    add_alias("output.weight", find_raw("output.weight"));
+    add_alias("norm.weight", find_raw("output_norm.weight"));
+    add_alias("wide_residual_readout.read_logit", find_raw("hc_head_read.weight"));
+
+    sec_len[4] = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+        const std::string bp = "blk." + std::to_string(b) + ".";
+        const std::string lp = "layers." + std::to_string(b) + ".";
+        layer_ids.push_back(b);
+
+        if (const RawT* an = find_raw(bp + "attn_norm.weight")) {
+            add_alias(lp + "attention_norm.weight", an);
+            add_alias(lp + "attention_connection.reader.read_logit", find_raw(bp + "hc_attn_read.weight"));
+            add_alias(lp + "attention_connection.writer.write_logit", find_raw(bp + "hc_attn_write.weight"));
+            if (!add_hc_mix_diag(lp + "attention_connection.writer.discount.retention_logit", find_raw(bp + "hc_attn_mix.weight"))) return false;
+
+            if (const RawT* sa = find_raw(bp + "ssm_a.weight")) {
+                // GDP block: convert neg_exp_a -> A_log, permute K/V/beta/conv1d from [3, 24, D] -> [24, 3, D]
+                if (sa->code != C_F32 || sa->bytes != 24 * 4) { err = "bad ssm_a in " + bp; return false; }
+                std::vector<uint8_t> alog_buf(24 * 4);
+                const float* saf = reinterpret_cast<const float*>(map + sa->off);
+                float* alf = reinterpret_cast<float*>(alog_buf.data());
+                for (int h = 0; h < 24; ++h) alf[h] = (saf[h] < 0.0f) ? std::log(-saf[h]) : saf[h];
+                add_synth(lp + "attention.decay.A_log", C_F32, {24}, std::move(alog_buf));
+                add_alias(lp + "attention.decay.dt_bias", find_raw(bp + "ssm_dt.bias"));
+                add_alias(lp + "attention.o_norm.weight", find_raw(bp + "ssm_norm.weight"));
+                add_alias(lp + "attention.wo.weight", find_raw(bp + "attn_output.weight"));
+                // Permute conv1d [16896, 4] F32: Q(3072) untouched, K(3*24*128)->(24*3*128), V(3*24*64)->(24*3*64)
+                const RawT* cv = find_raw(bp + "ssm_conv1d.weight");
+                if (!cv || cv->code != C_F32 || cv->bytes != 16896ull * 4 * 4) { err = "bad ssm_conv1d in " + bp; return false; }
+                std::vector<uint8_t> cv_buf(cv->bytes);
+                const uint8_t* cvs = map + cv->off;
+                constexpr size_t cv_rb = 16;  // 4 x float32
+                std::memcpy(cv_buf.data(), cvs, 3072 * cv_rb);
+                for (int h = 0; h < 24; ++h) {
+                    for (int hh = 0; hh < 3; ++hh) {
+                        std::memcpy(cv_buf.data() + (3072 + (h * 3 + hh) * 128) * cv_rb,
+                                    cvs + (3072 + (hh * 24 + h) * 128) * cv_rb, 128 * cv_rb);
+                        std::memcpy(cv_buf.data() + (12288 + (h * 3 + hh) * 64) * cv_rb,
+                                    cvs + (12288 + (hh * 24 + h) * 64) * cv_rb, 64 * cv_rb);
+                    }
+                }
+                add_synth(lp + "attention.w_conv1d.weight", C_F32, {16896, 4}, std::move(cv_buf));
+                add_alias(lp + "attention.wq.weight", find_raw(bp + "attn_q.weight"));
+                if (!add_hh_permuted(lp + "attention.wk.weight", find_raw(bp + "attn_k.weight"), 24, 3, 128)) return false;
+                if (!add_hh_permuted(lp + "attention.wv.weight", find_raw(bp + "attn_v.weight"), 24, 3, 64)) return false;
+                add_alias(lp + "attention.wgate.weight", find_raw(bp + "attn_gate.weight"));
+                add_alias(lp + "attention.wdecay.weight", find_raw(bp + "ssm_alpha.weight"));
+                if (!add_hh_permuted(lp + "attention.wbeta.weight", find_raw(bp + "ssm_beta.weight"), 24, 3, 1)) return false;
+            } else {
+                // DSA block
+                add_alias(lp + "attention.wq.weight", find_raw(bp + "attn_q.weight"));
+                add_alias(lp + "attention.wk.weight", find_raw(bp + "attn_k.weight"));
+                add_alias(lp + "attention.wv.weight", find_raw(bp + "attn_v.weight"));
+                add_alias(lp + "attention.wo.weight", find_raw(bp + "attn_output.weight"));
+                add_alias(lp + "attention.indexer.q_input_norm.weight", find_raw(bp + "indexer.q_norm.weight"));
+                add_alias(lp + "attention.indexer.q_input_norm.bias", find_raw(bp + "indexer.q_norm.bias"));
+                add_alias(lp + "attention.indexer.wq_b.weight", find_raw(bp + "indexer.attn_q_b.weight"));
+                add_alias(lp + "attention.indexer.wk.weight", find_raw(bp + "indexer.attn_k.weight"));
+                add_alias(lp + "attention.indexer.k_norm.weight", find_raw(bp + "indexer.k_norm.weight"));
+                add_alias(lp + "attention.indexer.k_norm.bias", find_raw(bp + "indexer.k_norm.bias"));
+                add_alias(lp + "attention.indexer.weights_proj.weight", find_raw(bp + "indexer.proj.weight"));
+            }
+        }
+
+        if (const RawT* fn = find_raw(bp + "ffn_norm.weight")) {
+            add_alias(lp + "ffn_norm.weight", fn);
+            add_alias(lp + "ffn_connection.reader.read_logit", find_raw(bp + "hc_ffn_read.weight"));
+            add_alias(lp + "ffn_connection.writer.write_logit", find_raw(bp + "hc_ffn_write.weight"));
+            if (!add_hc_mix_diag(lp + "ffn_connection.writer.discount.retention_logit", find_raw(bp + "hc_ffn_mix.weight"))) return false;
+
+            if (const RawT* du = find_raw(bp + "ffn_up.weight")) {
+                add_alias(lp + "ffn.ffn.w1.weight", du);
+                add_alias(lp + "ffn.ffn.w2.weight", find_raw(bp + "ffn_down.weight"));
+            } else if (const RawT* eu = find_raw(bp + "ffn_up_exps.weight")) {
+                const RawT* ed = find_raw(bp + "ffn_down_exps.weight");
+                if (!ed) { err = "missing ffn_down_exps in " + bp; return false; }
+                moe_ids.push_back(b);
+                add_alias(lp + "shortcut_moe_reader.read_logit", find_raw(bp + "hc_moe_read.weight"));
+                add_alias(lp + "shortcut_moe_pre_norm.weight", find_raw(bp + "ffn_pre_exp_norm.weight"));
+                add_alias(lp + "gate.weight", find_raw(bp + "ffn_gate_inp.weight"));
+                add_alias(lp + "router_biases", find_raw(bp + "exp_probs_b.bias"));
+                add_alias(lp + "routed_expert_down_proj.weight", find_raw(bp + "ffn_latent_down.weight"));
+                add_alias(lp + "routed_expert_up_proj.weight", find_raw(bp + "ffn_latent_up.weight"));
+                if (const RawT* rn = find_raw(bp + "ffn_routed_norm.weight"))
+                    add_alias(lp + "routed_expert_norm.weight", rn);
+                add_alias(lp + "shared_experts.w1.weight", find_raw(bp + "ffn_up_shexp.weight"));
+                add_alias(lp + "shared_experts.w2.weight", find_raw(bp + "ffn_down_shexp.weight"));
+
+                const uint32_t w1_raw = (uint32_t)matrix_bytes(eu->code, 4096, 768);
+                const uint32_t w2_raw = (uint32_t)matrix_bytes(ed->code, 768, 4096);
+                const uint32_t w2off  = (w1_raw + 63u) & ~63u;
+                const uint32_t sb_tot = w2off + ((w2_raw + 63u) & ~63u);
+                for (int e = 0; e < n_experts; ++e) {
+                    Expert x;
+                    x.c1 = (uint8_t)eu->code;
+                    x.c2 = (uint8_t)ed->code;
+                    x.flags = 0;
+                    x.off = eu->off + (uint64_t)e * (uint64_t)w1_raw;
+                    x.w2_file_off = ed->off + (uint64_t)e * (uint64_t)w2_raw;
+                    x.w1_raw_bytes = w1_raw;
+                    x.w2_raw_bytes = w2_raw;
+                    x.w2off = w2off;
+                    x.bytes = sb_tot;
+                    x.lid = (uint32_t)b;
+                    x.p_hit = 1.0f / (float)n_experts;
+                    experts.push_back(x);
+                    sec_len[4] += sb_tot;
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts)\n",
+                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0);
     return true;
 }
 

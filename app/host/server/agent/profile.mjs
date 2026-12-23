@@ -244,6 +244,7 @@ export const LING32_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'high', medi
 export const NEMOCHONK_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'high', high: 'high', max: 'max' });
 /** Meta Muse-Glimmer 1.5 has four ATEM reasoning levels: low (8), medium (32), high (256), xhigh (512, default). */
 export const GLIMMER_LOCAL_EFFORTS = Object.freeze({ off: 'low', low: 'low', medium: 'medium', high: 'high', max: 'xhigh' });
+export const DSV41_LOCAL_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium: 'medium', high: 'high', max: 'max' });
 export const isQwen4ModelId = id => /^qwen4-35b-a3b/i.test(String(id ?? ''));
 export const QWEN4_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'high', high: 'high', max: 'xhigh' });
 /** The menu's words to the Harness's level names. */
@@ -382,6 +383,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const isQwen4Model = inst.arch === 'qwen4exp_q4_lite' || isQwen4ModelId(inst.modelId);
     const isNemoModel = inst.arch === 'nemochonk' || /^nemochonk/i.test(String(inst.modelId ?? ''));
     const isGlimmerModel = inst.arch === 'muse-glimmer' || /^(?:muse-glimmer|glimmer-)/i.test(String(inst.modelId ?? ''));
+    const isDsv41Model = /^deepseek/i.test(String(inst.arch ?? '')) || /^deepseek(?:-v4\.1-flash|41)/i.test(String(inst.modelId ?? ''));
     providers[route] = {
       displayName: inst.label ? `Strata (local) ${inst.label}` : 'Strata (local)',
       api: 'openai-completions',
@@ -399,7 +401,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         id: inst.modelId, name: inst.label || inst.modelId, contextWindow: context, maxTokens: localOutputBudget(context),
         input: inst.vision ? ['text', 'image'] : ['text'],
         reasoning: true,
-        reasoningEfforts: isGlimmerModel ? GLIMMER_LOCAL_EFFORTS : isNemoModel ? NEMOCHONK_LOCAL_EFFORTS : isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : isLingModel ? LING32_LOCAL_EFFORTS : isQwen4Model ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS,
+        reasoningEfforts: isDsv41Model ? DSV41_LOCAL_EFFORTS : isGlimmerModel ? GLIMMER_LOCAL_EFFORTS : isNemoModel ? NEMOCHONK_LOCAL_EFFORTS : isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : isLingModel ? LING32_LOCAL_EFFORTS : isQwen4Model ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS,
       }],
     };
     addCompaction(route, inst.modelId, context, localOutputBudget(context));

@@ -2,6 +2,7 @@
 #include "strata/core/peer_experts.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
+#include "strata/core/p2p_safe.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -57,52 +58,7 @@ struct On {
 /// were zeros and the rows it sent back never arrived, so the first prompt's MoE output was garbage and the logits NaN.  Without
 /// peer access enabled the same copies are right (the driver stages them).  So the pair is asked once, with a small copy each way,
 /// whether the direct path really carries data.  true = both ways exact (or nothing could be tested: the old trust is kept).
-/// Returns false when two CUDA GPUs sit behind separate PCIe root ports (PHB / SYS topology) without
-/// NVLink / native P2P atomics. On such boards (e.g. Intel Xeon PHB + ACS, 2x RTX A4000) merely calling
-/// cudaDeviceEnablePeerAccess + cudaMemcpyPeer can fault GPU 1's CUDA context (unspecified launch failure)
-/// or stall at ~98 ms per copy. Skipping P2P upfront avoids poisoning the device and uses fast portable host staging.
-bool p2p_topology_safe(int dev0, int dev1) {
-    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0' && std::atoi(np) == 0) return true;
-#if !defined(STRATA_USE_HIP)
-    int atomic_ok = 0;
-    if (cudaDeviceGetP2PAttribute(&atomic_ok, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess && atomic_ok) {
-        return true;   // NVLink or true hardware P2P switch with native atomics
-    }
-    (void) cudaGetLastError();
-#if defined(__linux__)
-    auto ancestors = [](int d) -> std::vector<std::string> {
-        char bdf[64] = {};
-        if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), d) != cudaSuccess) { (void) cudaGetLastError(); return {}; }
-        for (char* p = bdf; *p; ++p) *p = (char) std::tolower((unsigned char) *p);
-        std::string sys = std::string("/sys/bus/pci/devices/") + bdf;
-        char resolved[PATH_MAX] = {};
-        if (!realpath(sys.c_str(), resolved)) return {};
-        std::vector<std::string> parts;
-        std::string s(resolved);
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t nxt = s.find('/', pos);
-            if (nxt == std::string::npos) nxt = s.size();
-            if (nxt > pos) parts.push_back(s.substr(pos, nxt - pos));
-            pos = nxt + 1;
-        }
-        if (!parts.empty()) parts.pop_back();   // drop the GPU's own BDF
-        return parts;
-    };
-    const auto a0 = ancestors(dev0), a1 = ancestors(dev1);
-    if (!a0.empty() && !a1.empty()) {
-        size_t common_bridges = 0;
-        const size_t n = std::min(a0.size(), a1.size());
-        for (size_t i = 0; i < n && a0[i] == a1[i]; ++i) {
-            // PCI bridge components look like "0000:00:02.0" (contains ':' and '.'), whereas root complex is "pci0000:00"
-            if (a0[i].find(':') != std::string::npos && a0[i].find('.') != std::string::npos) ++common_bridges;
-        }
-        if (common_bridges == 0) return false;   // PHB / NODE / SYS (no shared PCIe switch)
-    }
-#endif
-#endif
-    return true;
-}
+/// Unified PCIe P2P + Linux strict-IOMMU topology gate lives in strata/core/p2p_safe.hpp (`strata::core::p2p_topology_safe`).
 
 bool p2p_copies_data(int device) {
     constexpr size_t kN = 1 << 14;   // floats

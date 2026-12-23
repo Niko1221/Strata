@@ -506,6 +506,8 @@ The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU
 | --- | --- |
 | `STRATA_SYCL_BMG_ROUTED_EXPERTS` | Group routed rows, dequantization and expert projections. Where available, TLA kernels fuse gate/up and SwiGLU or project directly from the packed expert weights. Set to `0` to use the previous expert path and disable the window. |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | With routed experts and the TLA expert build enabled, share compressed weights across adjacent eligible chunks. Set to `0` to process one chunk at a time while keeping eligible grouped projections. Checkpoints can split a window. Set `STRATA_TRACE=1` to log the actual chunk lengths. |
+| `STRATA_BMG_GGUF_FUSED_GU` | With all Qwen4-35B-A3B GGUF experts resident, the grouped INT8 path automatically fuses gate/up, SwiGLU and hidden quantization for IQ4_XS or Q4_K projections when the average reaches 33 routed rows per expert. Set to `0` to run these steps separately. |
+| `STRATA_BMG_GGUF_KQ_PANELS` | With all Qwen4-35B-A3B GGUF experts resident and TLA expert kernels enabled, the oneMKL path automatically reads packed Q2_K or Q3_K gate/up weights with IQ4_XS or Q4_K down for panels of up to 128 rows. Set to `0` to use the original oneMKL path. |
 
 A single unbatched run can select one Battlemage GPU even when other GPUs are visible. The paired walk requires 48 native expert layers, 512 experts with top-10 routing, 2,560 input columns, 640 feed-forward columns, and an 8,192-token chunk plan. It serves a streamed model whose expert cache does not hold all experts. Eligible layers use IQ2_XXS, IQ2_S or IQ1_M gate/up and Q2_0 down. A second chunk needs at least 4,096 rows. Shorter tails run individually.
 

@@ -152,12 +152,15 @@ public:
     // Read one immutable byte snapshot of an image, resolve its content+vision-config hash and token
     // count without touching KV state, and return an owned canonical BF16 embedding snapshot in out_bf16
     // (on both cache hit and cache miss) so ingestion never re-reads disk or diverges from planned identity.
+    // If `should_cancel` returns true while encoding, returns false with err="cancelled" and caches nothing.
     bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
-                       std::vector<uint16_t>* out_bf16, std::string& err);
+                       std::vector<uint16_t>* out_bf16, std::string& err,
+                       const std::function<bool()>& should_cancel = nullptr);
 
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
-                                 const std::function<bool(int done, int total)>& on_chunk = nullptr);
+                                 const std::function<bool(int done, int total)>& on_chunk = nullptr,
+                                 const std::function<bool()>& should_cancel = nullptr);
 
     // Compute the safe reusable prefix length against the currently cached solo KV sequence
     // (including SWA and DFlash-2 ring bounds). Does not modify KV state.

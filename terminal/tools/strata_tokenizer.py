@@ -76,9 +76,9 @@ QWEN35_PATTERN = (
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
-# is another type is still refused with its name).
-DEEPSEEK3_PRES = ("hy_v4",)
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") and DeepSeek-V4.1-Flash-1214 GGUFs ("joyai-llm") split like the
+# deepseek3 sequence; any other unknown pre-tokenizer name is still refused with its name.
+DEEPSEEK3_PRES = ("hy_v4", "joyai-llm")
 
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
@@ -650,12 +650,13 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
+def extract_dir(gguf_path, tok_dir) -> dict:
+    """Write the tokenizer directly into `tok_dir` (e.g. `<pack>/tokenizer` or any explicit serve tokenizer path)."""
+    out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    is_o200k = kind == "o200k"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -664,10 +665,11 @@ def extract(gguf_path, out_dir) -> dict:
         "special_ids": tk.special_ids,
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed for the declared `pre` type.
+        "pre_pattern": O200K_PATTERN if is_o200k else (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN),
+        "pre_pattern_source": ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+                               else "deepseek3 sequence pre_tokenizer" if kind == "deepseek3"
+                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -681,6 +683,11 @@ def extract(gguf_path, out_dir) -> dict:
     if tpl:
         (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
     return cfg
+
+
+def extract(gguf_path, out_dir) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+    return extract_dir(gguf_path, pathlib.Path(out_dir) / "tokenizer")
 
 
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:

@@ -26,6 +26,7 @@ enum class Rdna23Card : uint8_t {
     Rx6700Xt = 2,   // the RDNA2 path: the RX 6700 XT (gfx1031), RX 6800 XT and RX 6900 XT (gfx1030) take it alike
     Rx6700 = 3,
     Rx6750Xt = 4,
+    Rx7900Gre = 5,  // #10593: Navi 31 XL (gfx1100, 80 CUs / mp=40, 16 GB, PCI 0x744C)
 };
 
 struct Rdna23Props {
@@ -90,6 +91,14 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Xt;
     }
 
+    // #10593: Navi 31 XL RX 7900 GRE (gfx1100, 80 CUs / mp=40 on ROCm, 16 GB, PCI 0x744C).
+    if (arch_eq(p.gcnArchName, "gfx1100") &&
+        (p.multiProcessorCount == 40 || p.multiProcessorCount == 80) &&
+        p.totalGlobalMem >= (14ull << 30) && p.totalGlobalMem <= (18ull << 30)) {
+        const bool name_ok = p.name != nullptr && std::strstr(p.name, "7900 GRE") != nullptr;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Gre;
+    }
+
     if (arch_eq(p.gcnArchName, "gfx1031") &&
         (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) &&
         p.totalGlobalMem >= (10ull << 30) && p.totalGlobalMem <= (14ull << 30)) {
@@ -136,11 +145,17 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
 inline const char* rdna23_card_name(Rdna23Card c) noexcept {
     switch (c) {
         case Rdna23Card::Rx7900Xt: return "AMD Radeon RX 7900 XT (gfx1100)";
+        case Rdna23Card::Rx7900Gre: return "AMD Radeon RX 7900 GRE (gfx1100)";
         case Rdna23Card::Rx6700Xt: return "AMD Radeon RX 6700 XT (gfx1031)";
         case Rdna23Card::Rx6700: return "AMD Radeon RX 6700 (gfx1031)";
         case Rdna23Card::Rx6750Xt: return "AMD Radeon RX 6750 XT (gfx1031)";
         default: return "unsupported";
     }
+}
+
+// Navi 31 (gfx1100): RX 7900 XT and RX 7900 GRE share the RDNA3 path.
+inline bool rdna23_is_navi31(Rdna23Card c) noexcept {
+    return c == Rdna23Card::Rx7900Xt || c == Rdna23Card::Rx7900Gre;
 }
 
 // Navi 22 (gfx1031): the RX 6700 XT, the RX 6750 XT and the RX 6700 are one die (40, 40 and 36 CUs enabled) and take the same paths.
@@ -216,7 +231,7 @@ inline Rdna23Card rdna23_device_card(int dev) noexcept {
         std::fprintf(stderr,
                      "strata rdna23: STRATA_RDNA23=1 refused on device %d "
                      "(name='%s' arch='%s' warp=%d mp=%d vram=%.2f GiB int=%d pci=0x%04x); "
-                     "only RX 7900 XT (gfx1100), RX 6700 XT, RX 6750 XT, RX 6700 (gfx1031), RX 6800 XT and RX 6900 XT (gfx1030) are supported\n",
+                     "only RX 7900 XT, RX 7900 GRE (gfx1100), RX 6700 XT, RX 6750 XT, RX 6700 (gfx1031), RX 6800 XT and RX 6900 XT (gfx1030) are supported\n",
                      dev, p.name, p.gcnArchName, p.warpSize, p.multiProcessorCount,
                      (double) p.totalGlobalMem / (double) (1ull << 30), p.integrated, (unsigned) rp.pci_device_id);
     }
@@ -242,7 +257,7 @@ inline bool rdna23_active_for(int dev) noexcept {
 }
 
 inline bool rdna23_active() noexcept { return rdna23_active_card() != Rdna23Card::None; }
-inline bool rdna23_rx7900xt() noexcept { return rdna23_active_card() == Rdna23Card::Rx7900Xt; }
+inline bool rdna23_rx7900xt() noexcept { return rdna23_is_navi31(rdna23_active_card()); }
 inline bool rdna23_rx6700xt() noexcept { return rdna23_is_navi22(rdna23_active_card()); }
 
 inline void rdna23_warn_non_amd(int) noexcept {}

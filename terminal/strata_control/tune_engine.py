@@ -395,9 +395,11 @@ class EngineHarness:
 
     def __init__(self, engine: Path, args: dict[str, str], *, workload: dict[str, Any] | None = None,
                  cwd: Path | None = None, env: dict[str, str] | None = None,
+                 base_args: Sequence[str] = (),
                  boot_timeout_s: float = 600.0, request_timeout_s: float = 600.0) -> None:
         self.engine = Path(engine)
         self.args = dict(args)
+        self.base_args = [str(a) for a in base_args]
         self.workload = {**DEFAULT_WORKLOAD, **(workload or {})}
         self.cwd = Path(cwd) if cwd else Path.cwd()
         if env is None:
@@ -415,6 +417,19 @@ class EngineHarness:
     def _argv(self) -> list[str]:
         from strata_control.tuning import engine_command, flag_argv
         argv = [*engine_command(self.engine), "--serve"]
+        # #10608: carry the run configuration's resolved model flags into protocol mode, dropping any flag the candidate overrides.
+        overrides = set(self.args)
+        i = 0
+        while i < len(self.base_args):
+            tok = self.base_args[i]
+            if tok == "--serve":
+                i += 1
+                continue
+            if tok in overrides:
+                i += 2 if i + 1 < len(self.base_args) and not self.base_args[i + 1].startswith("--") else 1
+                continue
+            argv.append(tok)
+            i += 1
         for flag, value in self.args.items():
             argv.extend(flag_argv(flag, value))
         return argv
@@ -600,7 +615,8 @@ class EngineHarness:
 
 
 def make_measure(engine: Path, workload: dict[str, Any] | None = None,
-                 cwd: Path | None = None) -> "callable":
+                 cwd: Path | None = None, *, base_args: Sequence[str] = (),
+                 env: dict[str, str] | None = None) -> "callable":
     """Build the `measure` callable the tuning job expects.
 
     The returned function boots the engine with the candidate's args, measures once, and returns the
@@ -608,7 +624,7 @@ def make_measure(engine: Path, workload: dict[str, Any] | None = None,
     """
     def measure(candidate) -> dict[str, float]:
         harness = EngineHarness(engine, candidate.args if hasattr(candidate, "args") else candidate,
-                                workload=workload, cwd=cwd)
+                                workload=workload, cwd=cwd, env=env, base_args=base_args)
         try:
             harness.start()
             return harness.measure().to_metrics()

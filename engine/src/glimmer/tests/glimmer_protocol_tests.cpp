@@ -342,7 +342,7 @@ static void test_ids_and_helpers() {
                    "N6: 64-bit end arithmetic handles >INT32_MAX without signed overflow");
         bool threw_overflow = false;
         try {
-            (void)build_multimodal_plan({1, kGlimmerPatchId, 2}, {0x1234ULL}, {16},
+            (void)build_multimodal_plan({1, kPatchTokenId, 2}, {0x1234ULL}, {16},
                                         MockGlimmerEngine::kVocab, std::numeric_limits<int>::max() - 1);
         } catch (const std::overflow_error&) {
             threw_overflow = true;
@@ -402,9 +402,9 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p1 = make_tokens(120, 10);
-        p1.push_back(kGlimmerImgStartId);
-        p1.push_back(kGlimmerPatchId);
-        p1.push_back(kGlimmerImgEndId);
+        p1.push_back(kImageStartTokenId);
+        p1.push_back(kPatchTokenId);
+        p1.push_back(kImageEndTokenId);
         auto tail1 = make_tokens(80, 1000);
         p1.insert(p1.end(), tail1.begin(), tail1.end());
 
@@ -439,9 +439,9 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p = make_tokens(100, 10);
-        p.push_back(kGlimmerImgStartId);
-        p.push_back(kGlimmerPatchId);
-        p.push_back(kGlimmerImgEndId);
+        p.push_back(kImageStartTokenId);
+        p.push_back(kPatchTokenId);
+        p.push_back(kImageEndTokenId);
         auto tail = make_tokens(50, 1000);
         p.insert(p.end(), tail.begin(), tail.end());
 
@@ -463,9 +463,9 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p1 = make_tokens(100, 10);
-        p1.push_back(kGlimmerImgStartId);
-        p1.push_back(kGlimmerPatchId);
-        p1.push_back(kGlimmerImgEndId);
+        p1.push_back(kImageStartTokenId);
+        p1.push_back(kPatchTokenId);
+        p1.push_back(kImageEndTokenId);
         auto mid = make_tokens(60, 500);
         p1.insert(p1.end(), mid.begin(), mid.end());
         auto r1 = eng.run_turn(p1, {imgA}, {144}, true, {800, 801});
@@ -473,9 +473,9 @@ static void test_matrix_15_cases() {
         auto p2 = p1;
         p2.push_back(800);
         p2.push_back(801);
-        p2.push_back(kGlimmerImgStartId);
-        p2.push_back(kGlimmerPatchId);
-        p2.push_back(kGlimmerImgEndId);
+        p2.push_back(kImageStartTokenId);
+        p2.push_back(kPatchTokenId);
+        p2.push_back(kImageEndTokenId);
         auto tail2 = make_tokens(30, 900);
         p2.insert(p2.end(), tail2.begin(), tail2.end());
         auto r2 = eng.run_turn(p2, {imgA, imgB}, {144, 196}, true);
@@ -491,9 +491,9 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p1 = make_tokens(80, 10);
-        p1.push_back(kGlimmerImgStartId);
-        p1.push_back(kGlimmerPatchId);
-        p1.push_back(kGlimmerImgEndId);
+        p1.push_back(kImageStartTokenId);
+        p1.push_back(kPatchTokenId);
+        p1.push_back(kImageEndTokenId);
         auto tail = make_tokens(40, 500);
         p1.insert(p1.end(), tail.begin(), tail.end());
         eng.run_turn(p1, {imgA}, {144}, true);
@@ -510,10 +510,10 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p = make_tokens(50, 10);
-        p.push_back(kGlimmerImgStartId); p.push_back(kGlimmerPatchId); p.push_back(kGlimmerImgEndId);
+        p.push_back(kImageStartTokenId); p.push_back(kPatchTokenId); p.push_back(kImageEndTokenId);
         auto mid = make_tokens(20, 300);
         p.insert(p.end(), mid.begin(), mid.end());
-        p.push_back(kGlimmerImgStartId); p.push_back(kGlimmerPatchId); p.push_back(kGlimmerImgEndId);
+        p.push_back(kImageStartTokenId); p.push_back(kPatchTokenId); p.push_back(kImageEndTokenId);
         auto tail = make_tokens(20, 600);
         p.insert(p.end(), tail.begin(), tail.end());
 
@@ -530,7 +530,7 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p1 = make_tokens(100, 10);
-        p1.push_back(kGlimmerImgStartId); p1.push_back(kGlimmerPatchId); p1.push_back(kGlimmerImgEndId);
+        p1.push_back(kImageStartTokenId); p1.push_back(kPatchTokenId); p1.push_back(kImageEndTokenId);
         auto tail = make_tokens(40, 500);
         p1.insert(p1.end(), tail.begin(), tail.end());
         eng.run_turn(p1, {imgA}, {144}, true);
@@ -548,13 +548,13 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto convA = make_tokens(90, 100);
-        convA.push_back(kGlimmerImgStartId); convA.push_back(kGlimmerPatchId); convA.push_back(kGlimmerImgEndId);
+        convA.push_back(kImageStartTokenId); convA.push_back(kPatchTokenId); convA.push_back(kImageEndTokenId);
         auto tA = make_tokens(30, 500);
         convA.insert(convA.end(), tA.begin(), tA.end());
         eng.run_turn(convA, {imgA}, {144}, true);
 
         auto convB = make_tokens(70, 8000);
-        convB.push_back(kGlimmerImgStartId); convB.push_back(kGlimmerPatchId); convB.push_back(kGlimmerImgEndId);
+        convB.push_back(kImageStartTokenId); convB.push_back(kPatchTokenId); convB.push_back(kImageEndTokenId);
         auto tB = make_tokens(25, 9000);
         convB.insert(convB.end(), tB.begin(), tB.end());
         auto rB = eng.run_turn(convB, {imgB}, {144}, true);
@@ -567,7 +567,7 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p1 = make_tokens(80, 10);
-        p1.push_back(kGlimmerImgStartId); p1.push_back(kGlimmerPatchId); p1.push_back(kGlimmerImgEndId);
+        p1.push_back(kImageStartTokenId); p1.push_back(kPatchTokenId); p1.push_back(kImageEndTokenId);
         auto tail = make_tokens(40, 500);
         p1.insert(p1.end(), tail.begin(), tail.end());
         eng.run_turn(p1, {imgA}, {144}, true);
@@ -604,7 +604,7 @@ static void test_matrix_15_cases() {
         MockGlimmerEngine eng_df;
         eng_df.use_dflash = true;
         auto p_long = make_tokens(200, 10);
-        p_long.push_back(kGlimmerImgStartId); p_long.push_back(kGlimmerPatchId); p_long.push_back(kGlimmerImgEndId);
+        p_long.push_back(kImageStartTokenId); p_long.push_back(kPatchTokenId); p_long.push_back(kImageEndTokenId);
         auto body = make_tokens(4000, 1000);
         p_long.insert(p_long.end(), body.begin(), body.end());
         auto r1 = eng_df.run_turn(p_long, {imgA}, {144}, true, {900, 901});
@@ -624,7 +624,7 @@ static void test_matrix_15_cases() {
 
         // Case 11: Deep rewind past target SWA ring floor -> rejected safely (reused == 0)
         auto p_deep_rewind = make_tokens(200, 10);
-        p_deep_rewind.push_back(kGlimmerImgStartId); p_deep_rewind.push_back(kGlimmerPatchId); p_deep_rewind.push_back(kGlimmerImgEndId);
+        p_deep_rewind.push_back(kImageStartTokenId); p_deep_rewind.push_back(kPatchTokenId); p_deep_rewind.push_back(kImageEndTokenId);
         auto body_short = make_tokens(2500, 1000); // matches ~2846 -> earliest_target = 2847-2048=799 < target_swa_oldest (~1315)
         body_short.push_back(88888);
         p_deep_rewind.insert(p_deep_rewind.end(), body_short.begin(), body_short.end());
@@ -640,7 +640,7 @@ static void test_matrix_15_cases() {
         eng_no_df.run_turn(p_long, {imgA}, {144}, true, {900, 901});
         // Diverge 400 tokens before end: target SWA slack (1024) allows it, DFlash-2 slack (32) rejects it
         auto p_mid_rewind = make_tokens(200, 10);
-        p_mid_rewind.push_back(kGlimmerImgStartId); p_mid_rewind.push_back(kGlimmerPatchId); p_mid_rewind.push_back(kGlimmerImgEndId);
+        p_mid_rewind.push_back(kImageStartTokenId); p_mid_rewind.push_back(kPatchTokenId); p_mid_rewind.push_back(kImageEndTokenId);
         auto body_3600 = make_tokens(3600, 1000);
         body_3600.push_back(77777);
         p_mid_rewind.insert(p_mid_rewind.end(), body_3600.begin(), body_3600.end());
@@ -658,7 +658,7 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto p = make_tokens(100, 10);
-        p.push_back(kGlimmerImgStartId); p.push_back(kGlimmerPatchId); p.push_back(kGlimmerImgEndId);
+        p.push_back(kImageStartTokenId); p.push_back(kPatchTokenId); p.push_back(kImageEndTokenId);
         auto tail = make_tokens(40, 500);
         p.insert(p.end(), tail.begin(), tail.end());
         eng.run_turn(p, {imgA}, {144}, true);
@@ -673,7 +673,7 @@ static void test_matrix_15_cases() {
     {
         MockGlimmerEngine eng;
         auto prompt = make_tokens(200, 10);
-        prompt.push_back(kGlimmerImgStartId); prompt.push_back(kGlimmerPatchId); prompt.push_back(kGlimmerImgEndId);
+        prompt.push_back(kImageStartTokenId); prompt.push_back(kPatchTokenId); prompt.push_back(kImageEndTokenId);
         auto init_tail = make_tokens(100, 500);
         prompt.insert(prompt.end(), init_tail.begin(), init_tail.end());
         auto r0 = eng.run_turn(prompt, {imgA}, {144}, true, {600, 601});
