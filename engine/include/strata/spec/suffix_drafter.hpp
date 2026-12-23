@@ -30,6 +30,8 @@
 
 namespace strata::spec {
 
+class SeriesCounterEngine;
+
 // the numeric progression drafter on a token history (digit0 .. digit0 + 9 are the digit tokens): up to max_k continuation tokens, how many is returned
 int numeric_progression_draft(const std::vector<int32_t>& hist, int digit0, int max_k, int32_t* out);
 
@@ -120,6 +122,15 @@ public:
     /// Opt-in DraftCopy JSON-v2 schema/nested-object/constant-value mode (STRATA_DRAFT_COPY_JSON_V2=1, default off).
     void set_draft_copy_json_v2(bool on);
     bool draft_copy_json_v2_enabled() const { return draft_copy_json_v2_; }
+    /// Opt-in self-generated repeating-series / advancing-counter proposer (STRATA_SPEC_SERIES_COUNTER=1; unset/0 = off).
+    /// Pure host C++17 (0 B VRAM), greedy token-exact; works with pure token sequences or optional ShadowCodec.
+    static void set_series_counter_default(bool on);
+    static bool series_counter_default();
+    void set_series_counter(bool on);
+    bool series_counter_enabled() const { return series_counter_; }
+    /// Optional explicit single-digit token IDs ('0'..'9') for non-contiguous digit tables when ShadowCodec is absent.
+    void set_series_digit_tokens(const int32_t ids[10]);
+    int series_counter_cooldown() const;
     /// Opt-in Table A/B prompt vs generated suffix separation + miss-cooldown hysteresis (STRATA_SFX_RAW_GUARD=1, default off).
     static void set_raw_guard_default(bool on);
     static bool raw_guard_default();
@@ -146,7 +157,7 @@ public:
 
     /// Opt-in extensions (see the top of the file); 0 / -1 = off.
     void set_consensus(int single_min) { cons_single_ = single_min; }
-    void set_numeric(int digit0) { digit0_ = digit0; }
+    void set_numeric(int digit0);
     /// set_consensus / set_numeric from STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 when they are set (the GGUF engine's drafters)
     void configure_from_env();
 
@@ -178,7 +189,7 @@ public:
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
     /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow,
-    /// 6 = draft_copy_schema, 7 = draft_copy_source
+    /// 6 = draft_copy_schema, 7 = draft_copy_source, 8 = series_counter
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
@@ -218,6 +229,7 @@ private:
     bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
     bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
     bool draft_copy_json_v2_ = false; // opt-in STRATA_DRAFT_COPY_JSON_V2=1 nested/constant-value upgrades
+    bool series_counter_ = false;     // opt-in STRATA_SPEC_SERIES_COUNTER=1 repeating-series / advancing-counter proposer
     bool raw_guard_ = false;          // opt-in STRATA_SFX_RAW_GUARD=1 Table A/B + miss_cooldown hysteresis
     bool long8_ = false;              // opt-in STRATA_SPEC_MID_SPLICE=1 8-gram long-order index
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
@@ -244,6 +256,7 @@ private:
     std::unique_ptr<SamEngine> sam_;
     std::unique_ptr<RawGuardState> raw_guard_state_;
     std::unique_ptr<Long8State> long8_state_;
+    std::unique_ptr<SeriesCounterEngine> series_counter_engine_;
 };
 
 }  // namespace strata::spec

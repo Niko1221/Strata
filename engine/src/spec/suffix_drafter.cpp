@@ -1856,6 +1856,7 @@ int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
 int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
 int g_sfx_draft_copy_default = 0;   // opt-in STRATA_DRAFT_COPY=1 (always default-off)
+int g_sfx_series_counter_default = 0; // opt-in STRATA_SPEC_SERIES_COUNTER=1 (always default-off)
 int g_sfx_raw_guard_default = 0;    // opt-in STRATA_SFX_RAW_GUARD=1 (always default-off)
 int g_sfx_long8_default = 0;        // opt-in STRATA_SPEC_MID_SPLICE=1 8-gram index (always default-off)
 }
@@ -1941,6 +1942,39 @@ void SuffixDrafter::set_draft_copy_json_v2(bool on) {
     if (shadow_ && shadow_->draft_copy) shadow_->draft_copy->set_json_v2(on);
 }
 
+void SuffixDrafter::set_series_counter_default(bool on) { g_sfx_series_counter_default = on ? 1 : 0; }
+
+bool SuffixDrafter::series_counter_default() {
+    return parse_series_counter_override(std::getenv("STRATA_SPEC_SERIES_COUNTER"),
+                                         g_sfx_series_counter_default != 0);
+}
+
+void SuffixDrafter::set_series_counter(bool on) {
+    if (series_counter_ == on) return;
+    series_counter_ = on;
+    if (series_counter_) {
+        if (!series_counter_engine_) series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+        series_counter_engine_->reset_session();
+        if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+    } else if (series_counter_engine_) {
+        series_counter_engine_->reset_session();
+    }
+}
+
+void SuffixDrafter::set_series_digit_tokens(const int32_t ids[10]) {
+    if (!series_counter_engine_) series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+    series_counter_engine_->set_digit_tokens(ids);
+}
+
+int SuffixDrafter::series_counter_cooldown() const {
+    return (series_counter_ && series_counter_engine_) ? series_counter_engine_->cooldown() : 0;
+}
+
+void SuffixDrafter::set_numeric(int digit0) {
+    digit0_ = digit0;
+    if (series_counter_engine_) series_counter_engine_->set_explicit_digit0(digit0);
+}
+
 void SuffixDrafter::set_raw_guard_default(bool on) { g_sfx_raw_guard_default = on ? 1 : 0; }
 
 bool SuffixDrafter::raw_guard_default() {
@@ -1993,6 +2027,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
     draft_copy_json_v2_ = draft_copy_json_v2_env(false);
+    series_counter_ = series_counter_default();
     raw_guard_ = raw_guard_default();
     long8_ = long8_default();
     ways_ = v2_ ? WAYS : 4;
@@ -2011,10 +2046,11 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
-    if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
+    if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') set_numeric(std::atoi(d));
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
     set_draft_copy_json_v2(draft_copy_json_v2_env(false));
+    set_series_counter(series_counter_default());
     set_raw_guard(raw_guard_default());
     set_long8_index(long8_default());
 }
@@ -2028,6 +2064,7 @@ void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
     shadow_->auto_digit0 = -1;
     shadow_->auto_digit0_checked = false;
     shadow_->codec = codec;
+    if (series_counter_engine_) series_counter_engine_->on_codec_changed();
 }
 
 void SuffixDrafter::set_prompt_len(size_t prompt_len) {
@@ -2038,6 +2075,7 @@ void SuffixDrafter::set_prompt_len(size_t prompt_len) {
     shadow_->cue_scanned = prompt_len;
     if (raw_guard_state_) raw_guard_state_->reset(prompt_len);
     if (long8_state_) long8_state_->reset(prompt_len);
+    if (series_counter_engine_) series_counter_engine_->reset_session();
 }
 
 void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
@@ -2081,6 +2119,10 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
             last_hit_cur_ = confirmed_cur_;
         }
     }
+    if (src == kSourceSeriesCounter && series_counter_ && series_counter_engine_) {
+        series_counter_engine_->observe(proposed, accepted);
+        return;
+    }
     if (!shadow_) return;
     if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
     else if (src == 4) shadow_->diff_silence.observe(proposed, accepted, v3_);
@@ -2123,6 +2165,7 @@ void SuffixDrafter::reset() {
     if (shadow_) shadow_->reset_session();
     if (raw_guard_state_) raw_guard_state_->reset(0);
     if (long8_state_) long8_state_->reset(0);
+    if (series_counter_engine_) series_counter_engine_->reset_session();
 }
 
 uint64_t SuffixDrafter::key3_at(size_t end) const {
@@ -2546,21 +2589,67 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         ? propose_consensus(max_k, out)
         : (raw_guard_ ? propose_raw_guarded(committed_len, max_k, out, /*allow_cursor=*/tick_silence)
                       : propose_plain(max_k, out, committed_len));
+    int cur_k = nl;
     if (nn > 0 && nn >= nl) {
         std::copy(nb, nb + nn, out);
         last_match_ = max_match_;
         last_source_ = 2;
-        return nn;
+        cur_k = nn;
+    } else if (nl > 0) {
+        last_source_ = 1;
     }
-    if (nl > 0) last_source_ = 1;
+
+    // Opt-in STRATA_SPEC_SERIES_COUNTER=1: self-generated repeating-series / advancing-counter proposer.
+    // Works with pure token sequences or optional ShadowCodec (zero prompt rows required).
+    int sc_k = 0, sc_src = 0, sc_match = 0;
+    int32_t sc_stack[64];
+    std::vector<int32_t> sc_dyn;
+    int32_t* sc_buf = sc_stack;
+    if (series_counter_ && max_k > 0) {
+        if (!series_counter_engine_) {
+            series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+            if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+        }
+        if (max_k > 64) {
+            sc_dyn.resize((size_t) max_k);
+            sc_buf = sc_dyn.data();
+        }
+        const ShadowCodec* sc_codec = (shadow_ && (shadow_->codec.piece != nullptr ||
+                                                   shadow_->codec.decode != nullptr ||
+                                                   shadow_->codec.encode != nullptr))
+            ? &shadow_->codec : nullptr;
+        const bool prompt_verbatim_raw = (last_source_ == 1 && prompt_len_ > 0 &&
+                                          last_hit_end_ < prompt_len_ && last_match_ >= 12 && nl >= max_k);
+        if (!prompt_verbatim_raw) {
+            const bool sc_tail = (!tick_silence && hist_.size() > committed_len);
+            sc_k = sc_tail
+                ? series_counter_engine_->propose_on_tail(
+                      hist_, prompt_len_, committed_len, sc_codec, max_k, sc_buf, sc_src, sc_match)
+                : series_counter_engine_->propose(
+                      hist_, prompt_len_, committed_len, sc_codec, max_k, sc_buf, sc_src, sc_match);
+            if (sc_k > 0 && sc_src == kSourceSeriesCounter) {
+                const bool beat_cur = (cur_k == 0) ||
+                    (last_source_ == 2 && sc_k >= cur_k) ||
+                    (last_source_ == 1 && (prompt_len_ == 0 || last_hit_end_ >= prompt_len_ ||
+                                           last_match_ < 12 || sc_k > cur_k));
+                if (beat_cur) {
+                    std::copy(sc_buf, sc_buf + sc_k, out);
+                    last_match_ = sc_match;
+                    last_source_ = sc_src;
+                    cur_k = sc_k;
+                }
+            }
+        }
+    }
+    if (last_source_ == 2) return cur_k;
 
     // Fast path: confident full-length raw hit or no shadow codec bound / still inside prompt.
     // Under opt-in JSON-v2, do not let a long reply-boilerplate match skip DraftCopy (which knows the current record's values).
     const bool reply_raw_hit = draft_copy_ && draft_copy_json_v2_ && shadow_ &&
                                shadow_->prompt_len > 0 && last_hit_end_ >= shadow_->prompt_len;
-    if (max_k <= 0 || (nl >= max_k && last_match_ >= 12 && !reply_raw_hit)) return nl;
+    if (max_k <= 0 || (last_source_ == 1 && nl >= max_k && last_match_ >= 12 && !reply_raw_hit)) return cur_k;
     if (!shadow_ || shadow_->codec.encode == nullptr || shadow_->prompt_len == 0 || hist_.size() <= shadow_->prompt_len) {
-        return nl;
+        return cur_k;
     }
 
     // Peek at most the last 16 prompt tokens once for JSON completion framing (e.g. prompt ending with '"content": "').
@@ -2601,9 +2690,8 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     const bool want_line = v3_;
     const bool want_dc = (dc_committed || dc_tail) && shadow_->draft_copy &&
                          shadow_->draft_copy->json_armed();
-    if (!want_json && !want_diff && !want_line && !want_dc) return nl;
+    if (!want_json && !want_diff && !want_line && !want_dc) return cur_k;
 
-    int cur_k = nl;
     if (want_json || want_diff || want_line) {
         const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
         const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
@@ -2666,7 +2754,8 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         }
 
         // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+        if (best_src != 0 && best_sam != nullptr && last_source_ != kSourceSeriesCounter &&
+            (nl == 0 || best_m.len > last_match_)) {
             const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
             if (sk > 0) {
                 last_match_ = best_m.len;
@@ -2695,7 +2784,8 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
              (last_match_ < 12 || dc_k > cur_k ||
               (draft_copy_json_v2_ && dc_src == kSourceDraftCopySource &&
                last_hit_end_ >= shadow_->prompt_len))) ||
-            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));
+            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k) ||
+            (last_source_ == kSourceSeriesCounter && dc_src == kSourceDraftCopySource && dc_k >= cur_k));
         if (take_dc) {
             std::copy(dc_buf, dc_buf + dc_k, out);
             last_match_ = dc_match;
@@ -2781,6 +2871,46 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
             }
             last_match_ = max_match_;
             last_source_ = 2;
+            return true;
+        }
+    }
+
+    // 2b) Opt-in STRATA_SPEC_SERIES_COUNTER=1 in SAM mode (greedy token-exact repeating series / advancing counter).
+    if (series_counter_) {
+        if (!series_counter_engine_) {
+            series_counter_engine_ = std::make_unique<SeriesCounterEngine>();
+            if (digit0_ >= 0) series_counter_engine_->set_explicit_digit0(digit0_);
+        }
+        const ShadowCodec* sc_codec = (shadow_ && (shadow_->codec.piece != nullptr ||
+                                                   shadow_->codec.decode != nullptr ||
+                                                   shadow_->codec.encode != nullptr))
+            ? &shadow_->codec : nullptr;
+        const size_t n0 = hist_.size();
+        if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
+        int32_t sc_buf[SamBranch::kMaxCont];
+        int sc_src = 0, sc_match = 0;
+        const int sc_k = (n_extra > 0 && extra != nullptr)
+            ? series_counter_engine_->propose_on_tail(hist_, prompt_len_, n0, sc_codec, k_cap, sc_buf, sc_src, sc_match)
+            : series_counter_engine_->propose(hist_, prompt_len_, n0, sc_codec, k_cap, sc_buf, sc_src, sc_match);
+        if (n_extra > 0 && extra != nullptr) hist_.resize(n0);
+        if (sc_k > 0 && sc_src == kSourceSeriesCounter) {
+            out = {};
+            out.match_len = sc_match;
+            out.occ_count = 1;
+            out.most_recent_end_pos = hist_.empty() ? 0u : (uint32_t) (hist_.size() - 1);
+            out.hist_len = (uint32_t) (hist_.size() + (size_t) std::max(0, n_extra));
+            out.source = sc_src;
+            out.n_branches = 1;
+            SamBranch& b0 = out.branches[0];
+            b0.next_tok = sc_buf[0];
+            b0.count = 1;
+            b0.cont_len = sc_k;
+            for (int i = 0; i < sc_k; ++i) {
+                b0.cont_toks[i] = sc_buf[i];
+                b0.step_prob[i] = (i == 0) ? 0.92f : 0.94f;
+            }
+            last_match_ = sc_match;
+            last_source_ = sc_src;
             return true;
         }
     }

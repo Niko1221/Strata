@@ -234,6 +234,7 @@ inline const char* spec_trace_src_name(int src) {
         case 5: return "line_sh";
         case 6: return "dc_schema";
         case 7: return "dc_src";
+        case 8: return "series_cnt";
         default: return "none";
     }
 }
@@ -315,6 +316,11 @@ inline bool spec_mid_splice_from_env() {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
+inline bool spec_series_counter_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SERIES_COUNTER");
+    return strata::spec::parse_series_counter_flag(v);
+}
+
 // Opt-in STRATA_SPEC_MID_SPLICE=1: mid-chain neural-confirmed suffix splice (Inkling2) +
 // 8-gram post-DFlash2 tail extension (NemoChonk). Strictly greedy token-exact (draft selection only).
 struct MidSpliceResult {
@@ -358,6 +364,7 @@ struct MidSpliceResult {
         if (sp_k < 2 || sp_buf[0] != drafts[(size_t) d]) continue;
         const bool dc_ok = (sp_src == strata::spec::kSourceDraftCopySchema ||
                             sp_src == strata::spec::kSourceDraftCopySource ||
+                            sp_src == strata::spec::kSourceSeriesCounter ||
                             sp_src == 2);
         if (sp_src == 1) {
             if (raw_max_t > 0) sp_k = std::min(sp_k, std::max(0, raw_max_t - 1 - d));
@@ -2095,6 +2102,10 @@ LookupMask lookup_size_mask(const Options& o) {
                 if (t <= o.spec && t < 128) m.set(t);
             const int raw_max_t = sfx_raw_max_t_from_env();
             if (raw_max_t > 0 && raw_max_t <= o.spec && raw_max_t < 128) m.set(raw_max_t);
+        }
+        if (spec_series_counter_from_env()) {
+            for (int t : {12, 16, 24, 32, 48, 64})
+                if (t <= o.spec && t < 128) m.set(t);
         }
     } else {
         size_t at = 0;
@@ -11491,6 +11502,10 @@ int main(int argc, char** argv) {
                                 if (o.mtp_max_t == 0) o.mtp_max_t = (df2_base_cap > 0) ? std::min(o.spec, df2_base_cap) : o.spec;
                             }
                             if (o.suffix_draft > 0 && o.lookup_max_t < bw_max_t) o.lookup_max_t = bw_max_t;
+                            if (spec_series_counter_from_env() && o.suffix_draft > 0) {
+                                const int sc_max_t = std::min<int>(o.spec, std::min<int>((int) strata::kernels::kVerifyLongT, strata::spec::DraftPolicy::kMaxT));
+                                if (o.lookup_max_t < sc_max_t) o.lookup_max_t = sc_max_t;
+                            }
                             if (o.spec < bw_max_t) o.spec = bw_max_t;
                             strata::spec::SuffixDrafter::set_v3_default(true);
                             std::fprintf(stderr, "strata generate: --draft dflash2: Blackwell adaptive deep speculation active (S_mtp=%d, LOOK T<=%d, DFlash2+LOOK%s)\n",
@@ -11502,7 +11517,11 @@ int main(int argc, char** argv) {
                             : (strata::core::kqp_metal_enabled() && o.spec > 8 ? (int) strata::kernels::kVerifyLongT
                                : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
 #else
-                            : (o.bw_deep_spec ? std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT)
+                            : (o.bw_deep_spec
+                                   ? (spec_series_counter_from_env() && o.suffix_draft > 0
+                                          ? std::max(std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT),
+                                                     std::min<int>(o.lookup_max_t, std::min<int>((int) strata::kernels::kVerifyLongT, strata::spec::DraftPolicy::kMaxT)))
+                                          : std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT))
                                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
                                   : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) || strata::core::kqp_amd_active()) ? 8
                                      : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes))));
@@ -14847,7 +14866,7 @@ int main(int argc, char** argv) {
     strata::spec::PackBpeCodec cli_bpe_codec;
     if (!o.serve && o.spec >= 2 && (o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
         const char* se = ::strata::program::RuntimeConfig::value("STRATA_SUFFIX_SHADOW");
-        if (se != nullptr ? se[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default())) {
+        if (se != nullptr ? se[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default() || strata::spec::SuffixDrafter::series_counter_default())) {
             std::string bpe_err;
             if (cli_bpe_codec.load(o.pack, bpe_err)) (void) cli_bpe_codec.preload_merges();
         }
@@ -22319,7 +22338,7 @@ int main(int argc, char** argv) {
         static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
             static const bool shadow_on = [] {
                 const char* e = ::strata::program::RuntimeConfig::value("STRATA_SUFFIX_SHADOW");
-                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default());
+                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default() || strata::spec::SuffixDrafter::series_counter_default());
             }();
             if (!shadow_on || pack_dir.empty()) return {};
             static strata::spec::PackBpeCodec codec;
@@ -22336,6 +22355,9 @@ int main(int argc, char** argv) {
         if (shadow_codec.encode != nullptr) sfx.set_shadow_codec(shadow_codec);
         if (sfx.draft_copy_enabled())
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
+                         shadow_codec.encode != nullptr ? "on" : "off");
+        if (sfx.series_counter_enabled())
+            std::fprintf(stderr, "strata spec: STRATA_SPEC_SERIES_COUNTER=1 active (repeating-series/counter proposer, shadow_codec=%s)\n",
                          shadow_codec.encode != nullptr ? "on" : "off");
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
@@ -24247,7 +24269,7 @@ int main(int argc, char** argv) {
                         batch_sfx_policy.set_context(q.p);
                         const int t_df2 = 1+(q.draft_ready?df2_snapped:std::min(df2_max,(int)strata::core::Dflash2Drafter::kDrafts));
                         const auto offer=DraftControl::offer(batch_sfx_policy,
-                            {sfx_tok,sfx_n,sfx_m,sfx_src,batch_sfx[(size_t)b].draft_copy_enabled()},
+                            {sfx_tok,sfx_n,sfx_m,sfx_src,batch_sfx[(size_t)b].draft_copy_enabled() || batch_sfx[(size_t)b].series_counter_enabled()},
                             {t_df2,q.draft_ready?DraftReady::ready:DraftReady::deferred,q.draft_ready?&q.draft[0]:nullptr,may_skip},
                             snap_slot_extra(sfx_n,max_sfx));
                         if (offer.pick.lookup) {
@@ -33081,7 +33103,7 @@ int main(int argc, char** argv) {
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     const int sfx_src = sfx.last_source();
-                    const auto pk=DraftControl::offer(policy,{pl_sbuf.data(),k,match,sfx_src,sfx.draft_copy_enabled()},
+                    const auto pk=DraftControl::offer(policy,{pl_sbuf.data(),k,match,sfx_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                                                       {w.T,DraftReady::ready,chain0},S-1).pick;
                     if (!pk.lookup) return;
                     w.T = pk.t;
@@ -33902,6 +33924,7 @@ int main(int argc, char** argv) {
                         }
                         pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
                                      lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == strata::spec::kSourceSeriesCounter ||
                                      lsrc_pre == 2);
                         pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= srv_sfx_tail_min_match);
                         skip_gpu_b2 = !srv_dc_chain_b2 && (lk_pre >= 4) && (pre_dc_ok || lm_pre >= srv_sfx_tail_min_match);
@@ -34033,6 +34056,7 @@ int main(int argc, char** argv) {
                                     }
                                     const bool mid_dc_ok = (lmsrc == strata::spec::kSourceDraftCopySchema ||
                                                             lmsrc == strata::spec::kSourceDraftCopySource ||
+                                                            lmsrc == strata::spec::kSourceSeriesCounter ||
                                                             lmsrc == 2);
                                     if (lmk > 0 && ((mid_dc_ok && lmk >= 2) || lmm >= srv_sfx_tail_min_match)) {
                                         for (int i = 0; i < lmk; ++i) {
@@ -34101,6 +34125,7 @@ int main(int argc, char** argv) {
                             }
                             const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
                                                 lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == strata::spec::kSourceSeriesCounter ||
                                                 lsrc == 2);
                             bool mid_tail_ok = false;
                             if (srv_mid_splice_on && lk > 0 && lm >= 5) {
@@ -34881,7 +34906,7 @@ int main(int argc, char** argv) {
                             ? (cap_raw_sfx ? std::min(S_look - 1, std::max(0, srv_sfx_raw_max_t - 1)) : (S_look - 1))
                             : 0;
                         const auto candidate=DraftControl::offer(probabilistic?source_policy:policy,
-                            {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
+                            {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                             {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:req_draft_on?DraftReady::ready:DraftReady::none,
                              drafts.data()},k_offer,pad_offer);
                         if (candidate.eligible) {
@@ -35703,7 +35728,14 @@ int main(int argc, char** argv) {
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
                 if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
-                else if (sfx_on && !first_window) sfx.tick_raw_guard_round();
+                else if (sfx_on && !first_window) {
+                    if (sfx.series_counter_enabled() && srv_bw_prov.tail_src == strata::spec::kSourceSeriesCounter) {
+                        const int sc_off = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.b1 : (srv_bw_prov.b1 + srv_bw_prov.b2 + srv_bw_prov.b3);
+                        const int sc_prop = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.pre_dc : srv_bw_prov.tail;
+                        if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                    }
+                    sfx.tick_raw_guard_round();
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (sam_fast_skip_round) {
                         tr_sam_skip_acc += a;
@@ -38367,6 +38399,9 @@ int main(int argc, char** argv) {
         if (sfx.draft_copy_enabled())
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
                          cli_bpe_codec.ready() ? "on" : "off");
+        if (sfx.series_counter_enabled())
+            std::fprintf(stderr, "strata spec: STRATA_SPEC_SERIES_COUNTER=1 active (repeating-series/counter proposer, shadow_codec=%s)\n",
+                         cli_bpe_codec.ready() ? "on" : "off");
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -38638,6 +38673,7 @@ int main(int argc, char** argv) {
                         }
                         pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
                                      lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == strata::spec::kSourceSeriesCounter ||
                                      lsrc_pre == 2);
                         pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= cli_sfx_tail_min_match);
                         skip_gpu_b2 = !cli_dc_chain_b2 && (lk_pre >= 4) && (pre_dc_ok || lm_pre >= cli_sfx_tail_min_match);
@@ -38755,6 +38791,7 @@ int main(int argc, char** argv) {
                                         }
                                         const bool mid_dc_ok = (lmsrc == strata::spec::kSourceDraftCopySchema ||
                                                                 lmsrc == strata::spec::kSourceDraftCopySource ||
+                                                                lmsrc == strata::spec::kSourceSeriesCounter ||
                                                                 lmsrc == 2);
                                         if (lmk > 0 && ((mid_dc_ok && lmk >= 2) || lmm >= cli_sfx_tail_min_match)) {
                                             for (int i = 0; i < lmk; ++i) {
@@ -38832,6 +38869,7 @@ int main(int argc, char** argv) {
                             }
                             const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
                                                 lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == strata::spec::kSourceSeriesCounter ||
                                                 lsrc == 2);
                             bool mid_tail_ok = false;
                             if (cli_mid_splice_on && lk > 0 && lm >= 5) {
@@ -39035,7 +39073,7 @@ int main(int argc, char** argv) {
                 const int k_offer = (cli_sfx_raw_max_t > 0 && sfx_cached_src == 1)
                     ? std::min(k, std::max(0, cli_sfx_raw_max_t - 1)) : k;
                 const auto pick=DraftControl::offer(probabilistic?source_policy:policy,
-                    {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
+                    {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                     {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:draft_on?DraftReady::ready:DraftReady::none,
                      drafts.data()},k_offer).pick;
                 if (pick.lookup) {T=pick.t;from_sfx=true;}
@@ -39270,7 +39308,14 @@ int main(int argc, char** argv) {
             const SpecWinProv cli_win_prov_snap = cli_bw_prov;
             const int cli_win_sfx_src_snap = sfx_cached_src;
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
-            else if (sfx_on && !first_window) { sfx.tick_raw_guard_round(); }
+            else if (sfx_on && !first_window) {
+                if (sfx.series_counter_enabled() && cli_win_prov_snap.tail_src == strata::spec::kSourceSeriesCounter) {
+                    const int sc_off = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.b1 : (cli_win_prov_snap.b1 + cli_win_prov_snap.b2 + cli_win_prov_snap.b3);
+                    const int sc_prop = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.pre_dc : cli_win_prov_snap.tail;
+                    if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                }
+                sfx.tick_raw_guard_round();
+            }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
