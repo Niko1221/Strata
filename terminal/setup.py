@@ -10348,8 +10348,10 @@ def write_run_script(model, cfg_path, port, open_browser=True):
     home().mkdir(parents=True, exist_ok=True)           # #7012: the Terminal's install folder may not exist yet
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
-        script.write_bytes(("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
-                            " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n").encode("utf-8"))
+        body = ("title Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
+                " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n")
+        # #7230: cmd.exe reads the file in the console's code page, so UTF-8 paths need chcp first (it does not accept a BOM)
+        script.write_bytes(("@echo off\r\n" + ("" if body.isascii() else "chcp 65001 >nul\r\n") + body).encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
     else:
         script = home() / f"run-{model.lower()}.sh"
