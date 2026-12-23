@@ -10025,7 +10025,19 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 808,
+     "line": 914,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
+     "line": 950,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 222,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -97194,6 +97206,36 @@
    "status": "research",
    "owner": "",
    "note": "SYCL Qwen4 BMG fused MoE down-projection A/B knob (#9210)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_PROMPT_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/qwen4_bmg.hpp",
+     "line": 56,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:50"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to restore the previous Qwen4 GGUF prompt paths for the hyper-connection mix, Q4_K expert down projection and DFlash 2 context projections on Battlemage.",
    "retire_after": "",
    "retired_in": ""
   },
