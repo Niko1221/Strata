@@ -1,11 +1,11 @@
 /**
  * DeepSeek-V4.1-Flash-1214 (`strata-dsv41`, shape `dsv41`, arch `deepseek41`):
- * - 5 ISTA-DASLab GSQ-RCO direct GGUF builds: GSQ-RCO-1.25 (80.7 GiB), GSQ-RCO-1.5 (96.7 GiB),
- *   GSQ-RCO-1.75 (112.7 GiB), GSQ-RCO-2.0 (129.3 GiB), GSQ-RCO-2.25 (144.8 GiB) — zero pack step.
- * - Engram table auto-selection: IQ4_NL GGUF default (103.00 GiB / 110,595,290,400 B), Q8_0 GGUF,
+ * - 3 ISTA-DASLab GSQ-RCO 5-shard split GGUF builds: GSQ-RCO-IQ1_S (1.50 bpw, 96.71 GiB, default),
+ *   GSQ-RCO-IQ1_M (1.75 bpw, 112.73 GiB), GSQ-RCO-IQ2_XXS (2.00 bpw, 129.27 GiB) — zero pack step.
+ * - Engram table auto-selection: IQ4_NL GGUF default (103.00 GiB / 110,595,290,720 B), Q8_0 GGUF,
  *   or official 1214 MXFP8 safetensors (model-00047/00048, 189.12 GiB) via `--engram`.
- * - DSpark-3 MoE drafter (`dspark.gguf`, 7.92 GiB) ON by default with adaptive backoff + zero-VRAM Suffix Lookahead.
- * - Vision (`mmproj-Q8_0.gguf` / `mmproj-BF16.gguf`): CPU (0 VRAM) default on < 22 GB discrete cards,
+ * - DSpark-3 MoE drafter (`dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`, 7.92 GiB) ON by default with adaptive backoff + zero-VRAM Suffix Lookahead.
+ * - Vision (`mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` / `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf`): CPU (0 VRAM) default on < 22 GB discrete cards,
  *   GPU default on >= 24 GB / UMA, explicit `--vision-mode cpu|gpu` override.
  * - Official 1214 sampling: temperature=1.0, top_p=1.0, thinking ON, parallel DSML tool calls, 12 GB+ GPU eligibility.
  */
@@ -20,12 +20,11 @@ export const DSV41_GSQ_REVISION = 'main';
 export const DSV41_OFFICIAL_REPO = 'deepseek-ai/DeepSeek-V4.1-Flash-1214';
 
 export const DSV41_GSQ_BUILDS = Object.freeze([
-  'GSQ-RCO-1.25',
-  'GSQ-RCO-1.5',
-  'GSQ-RCO-1.75',
-  'GSQ-RCO-2.0',
-  'GSQ-RCO-2.25',
+  'GSQ-RCO-IQ1_S',
+  'GSQ-RCO-IQ1_M',
+  'GSQ-RCO-IQ2_XXS',
 ]);
+export const DSV41_DEFAULT_BUILD = 'GSQ-RCO-IQ1_S';
 export const DSV41_MODELS = DSV41_GSQ_BUILDS;
 
 export const DSV41_ENGRAM_KEY = 'dsv41_engram';
@@ -34,27 +33,47 @@ export const DSV41_VISION_KEY = 'dsv41_mmproj';
 export const DSV41_VISION_DEVICE_KEY = 'dsv41_vision_device';
 
 export const DSV41_ENGRAM_IQ4_FILE = 'DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf';
-export const DSV41_ENGRAM_IQ4_BYTES = 110_595_290_400;
+export const DSV41_ENGRAM_IQ4_BYTES = 110_595_290_720;
 export const DSV41_ENGRAM_IQ4_GIB = 103.0;
 export const DSV41_ENGRAM_MXFP8_GIB = 189.12;
-export const DSV41_DSPARK_FILE = 'dspark.gguf';
-export const DSV41_VISION_FILE = 'mmproj-Q8_0.gguf';
-export const DSV41_VISION_BF16_FILE = 'mmproj-BF16.gguf';
+export const DSV41_DSPARK_FILE = 'dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf';
+export const DSV41_VISION_FILE = 'mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf';
+export const DSV41_VISION_BF16_FILE = 'mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf';
+
+export const DSV41_BUILD_SHARDS = Object.freeze({
+  'GSQ-RCO-IQ1_S': Object.freeze([
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00002-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00003-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00004-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00005-of-00005.gguf',
+  ]),
+  'GSQ-RCO-IQ1_M': Object.freeze([
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00002-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00004-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00005-of-00005.gguf',
+  ]),
+  'GSQ-RCO-IQ2_XXS': Object.freeze([
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00005.gguf',
+    'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00005.gguf',
+  ]),
+});
 
 export const DSV41_BUILD_FILES = Object.freeze({
-  'GSQ-RCO-1.25': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.25.gguf',
-  'GSQ-RCO-1.5': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.5.gguf',
-  'GSQ-RCO-1.75': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-1.75.gguf',
-  'GSQ-RCO-2.0': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-2.0.gguf',
-  'GSQ-RCO-2.25': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-2.25.gguf',
+  'GSQ-RCO-IQ1_S': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf',
+  'GSQ-RCO-IQ1_M': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf',
+  'GSQ-RCO-IQ2_XXS': 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf',
 });
 
 export const DSV41_BUILD_SIZES_GIB = Object.freeze({
-  'GSQ-RCO-1.25': 80.7,
-  'GSQ-RCO-1.5': 96.7,
-  'GSQ-RCO-1.75': 112.7,
-  'GSQ-RCO-2.0': 129.3,
-  'GSQ-RCO-2.25': 144.8,
+  'GSQ-RCO-IQ1_S': 96.71,
+  'GSQ-RCO-IQ1_M': 112.73,
+  'GSQ-RCO-IQ2_XXS': 129.27,
 });
 
 export const DSV41_VISION_GIB = 0.48;

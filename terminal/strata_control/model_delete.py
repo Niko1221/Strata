@@ -105,6 +105,29 @@ def _dir_bytes(folder: Path) -> int:
     return total
 
 
+def _dsv41_companions(cfg: dict) -> list[Path]:
+    """Optional DeepSeek-V4.1-Flash-1214 companion files (Engram GGUF, DSpark-3 GGUF, Vision mmproj GGUF)."""
+    args = [str(a) for a in (cfg.get("args") or [])]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for key, flag in (
+        ("dsv41_engram", "--engram"),
+        ("dsv41_dspark", "--dspark-gguf"),
+        ("dsv41_mmproj", "--mmproj"),
+    ):
+        for raw in (cfg.get(key), discovery._flag_value(args, flag)):
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            p = Path(raw)
+            if p.suffix.lower() != ".gguf":
+                continue
+            k = _norm(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+    return out
+
+
 def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
     """Normalized paths of every weight, pack, and vision file referenced by `cfg`."""
     refs: set[str] = set()
@@ -118,6 +141,8 @@ def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
         refs.add(_norm(fp.mmproj))
     if fp.mtp is not None:
         refs.add(_norm(fp.mtp))
+    for comp in _dsv41_companions(cfg):
+        refs.add(_norm(comp))
     return refs
 
 
@@ -240,6 +265,10 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
 
     if fp.mmproj is not None and fp.mmproj.is_file():
         _consider_file(fp.mmproj)
+
+    for comp in _dsv41_companions(cfg):
+        if comp.is_file():
+            _consider_file(comp)
 
     disk_bytes = 0
     for f in disk_files:

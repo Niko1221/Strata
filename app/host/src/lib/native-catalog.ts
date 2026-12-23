@@ -47,7 +47,7 @@ export const LING_FAMILY='ling-3.2-air';
 export const NEMOCHONK_FAMILY='nemochonk';
 /** Meta Muse-Glimmer 1.5 30B (setup.py GLIMMER_FAMILIES, its own shape engine strata-glimmer): GSQ-RCO IQ2_XS..IQ3_S + Unsloth + Meta GGUFs. */
 export const GLIMMER_FAMILY=GLIMMER_FAMILY_ID;
-/** DeepSeek-V4.1-Flash-1214 (setup.py DSV41_FAMILIES, its own shape engine strata-dsv41): GSQ-RCO 1.25–2.25 bpw direct GGUF + Engram + DSpark-3 + Vision. */
+/** DeepSeek-V4.1-Flash-1214 (setup.py DSV41_FAMILIES, its own shape engine strata-dsv41): GSQ-RCO IQ1_S / IQ1_M / IQ2_XXS (1.50–2.00 bpw) 5-shard GGUF + Engram + DSpark-3 + Vision. */
 export const DSV41_FAMILY=DSV41_FAMILY_ID;
 /** The conversation sizes NemoChonk-Nano-95B-A7B offers (nemochonk_family.CONTEXTS, server/nemochonk.mjs): 4K up to 1M; the DSA K/V cache costs 5 KB a token and grows with the conversation. */
 export const NEMOCHONK_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);

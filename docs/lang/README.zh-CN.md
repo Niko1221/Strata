@@ -32,7 +32,7 @@
 
 | 提供方 | 可选项 |
 | --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
 
 内置扩展文件：**DSpark-3 MoE 草稿器**（7.92 GiB，默认自适应开启）、**Engram 表**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF 或官方 1214 MXFP8 safetensors 189.1 GiB）和 **Vision 视觉模块**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
 
@@ -176,7 +176,7 @@ SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 
 
 安装应用，选择模型，就可以开始聊天。每个系统只有一个安装程序。首次启动时，应用会下载适合你显卡的引擎。[安装程序帮助](../INSTALL.md#the-app)。
 
-<sub>文件: `Strata-0.2.39-windows-x64-setup.exe` · `Strata-0.2.39-linux-x86_64.AppImage` · `Strata-0.2.39-macos-arm64.dmg`</sub>
+<sub>文件: `Strata-0.2.40-windows-x64-setup.exe` · `Strata-0.2.40-linux-x86_64.AppImage` · `Strata-0.2.40-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Strata 桌面应用，聊天和实时代码预览并排显示">

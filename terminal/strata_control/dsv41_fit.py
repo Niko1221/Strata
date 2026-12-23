@@ -73,15 +73,11 @@ def recommend(
     """Pick the default recommended GSQ-RCO quant for a PC's VRAM + RAM."""
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
     total_mem = float(ram_gb) if is_uma else (total_vram + float(ram_gb))
-    if total_mem >= 210.0:
-        return "GSQ-RCO-2.25"
     if total_mem >= 165.0:
-        return "GSQ-RCO-2.0"
+        return "GSQ-RCO-IQ2_XXS"
     if total_mem >= 135.0:
-        return "GSQ-RCO-1.75"
-    if total_mem >= 110.0:
-        return "GSQ-RCO-1.5"
-    return "GSQ-RCO-1.25"
+        return "GSQ-RCO-IQ1_M"
+    return "GSQ-RCO-IQ1_S"
 
 
 def plan(

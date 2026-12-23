@@ -1001,7 +1001,7 @@ class Strata:
         if model not in known:
             return None
         from strata_control import dsv41_family, dsv41_fit
-        dl_bytes = sum((dsv41_family.size_of(n) or 0) for n in dsv41_family.files_of(model, vision=True, dspark=True, engram=None))
+        dl_bytes = sum((dsv41_family.size_of(n) or 0) for n in dsv41_family.files_of(model, vision=True, dspark=True, engram="iq4_nl"))
         foot = dsv41_fit.memory_gb(model)
         return {"about": known[model]["about"], "download_gb": round(dl_bytes / 1e9, 1), "ram_gb": known[model]["ram_gb"],
                 "arena_gb": foot, "vision": True, "engine": None, "families": (family,), "context_fit": None,
@@ -2867,10 +2867,10 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
             for name in glimmer_family.files_of(model, vision=bool(vision), dflash=False):
                 out.append({"path": str(folder / name), "bytes": glimmer_family.size_of(name), "role": "vision" if name == glimmer_family.MMPROJ_FILE else "model"})
             return out
-        if family in (getattr(S, "DSV41_FAMILIES", None) or {}):        # DeepSeek-V4.1-Flash-1214: target GGUF + optional mmproj (Engram/DSpark-3 auto-selected)
+        if family in (getattr(S, "DSV41_FAMILIES", None) or {}):        # DeepSeek-V4.1-Flash-1214: all 5 model shards + Engram IQ4_NL + DSpark-3 + optional mmproj
             from strata_control import dsv41_family
             folder = Path(models_dir) / dsv41_family.FAMILY
-            for name in dsv41_family.files_of(model, vision=bool(vision), dspark=False, engram=None):
+            for name in dsv41_family.files_of(model, vision=bool(vision), dspark=True, engram="iq4_nl"):
                 out.append({"path": str(folder / name), "bytes": dsv41_family.size_of(name), "role": "vision" if name == dsv41_family.MMPROJ_FILE else "model"})
             return out
         if family in (getattr(S, "LING32_FAMILIES", None) or {}):       # Ling-3.2-Air: the one file in one folder (the Vision shard only when wanted)
