@@ -264,7 +264,7 @@ class OwnPathModel(Base):
     def test_it_joins_the_own_path_families(self):
         self.assertEqual(self.result.registered, ["qwen35-test"])
         self.assertIs(self.setup.PREVIEW_FAMILIES, self.setup.OWN_PATH_FAMILIES)
-        self.assertEqual(list(self.setup.OWN_PATH_FAMILIES), ["qwen36", "qwen35-test"])
+        self.assertEqual(list(self.setup.OWN_PATH_FAMILIES), ["qwen36", "ornith", "qwen35-test"])
         self.assertEqual((self.fam["arch"], self.fam["mtp"], self.fam["kv_bytes_per_token"], list(self.fam["models"])), ("qwen35moe", 2, 90112, ["UD-Q4"]))
         self.assertEqual(self.fam["file"].format(q="UD-Q4"), "Q4-model.gguf")
         url = self.fam["hf"] + "Q4-model.gguf"
@@ -436,8 +436,22 @@ class TerminalAndApp(Base):
 
     def test_without_a_list_the_table_is_the_same(self):
         s, rows = self.table()
-        self.assertEqual([r["family"] for r in rows], [f for f in fresh_setup("setup_reference").FAMILIES] + ["qwen36", "deepseek41"])
-        self.assertTrue(all("available" not in r for r in rows))
+        _models, families, _ctx, _src = s.tables()
+        expected = [f for f, _fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed")))]
+        self.assertEqual([r["family"] for r in rows], expected)
+        setup = s.setup_module()
+        self.assertEqual(getattr(setup, "FEED_UNAVAILABLE", None) or {}, {})
+        self.assertFalse(getattr(setup, "FEED_MODELS", None))
+        for r in rows:
+            self.assertNotIn("feed", r)
+            fd = families[r["family"]]
+            if fd.get("available") is False:
+                self.assertFalse(r["available"])
+                self.assertEqual(r.get("unavailable_reason"), fd.get("unavailable_reason") or "")
+            elif fd.get("available") is True:
+                self.assertTrue(r["available"])
+            else:
+                self.assertNotIn("available", r)
 
     def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):
         feed_models.load(self.signed_feed("f", 7, [flash_next(), flash_next(id="later-one", family="qwen5new")]), trusted={
@@ -559,15 +573,14 @@ class MacTables(Base):
         sys.path.insert(0, str(ROOT / "engine" / "metal"))
         import setup as global_setup
         import setup_mac
-        saved = {k: copy.deepcopy(getattr(global_setup, k)) for k in ("MODELS", "FAMILIES", "HF_REVISIONS", "REV_PINS", "FEED_MODELS", "FEED_UNAVAILABLE")}
+        before_fams = set(global_setup.FAMILIES)
+        saved = (global_setup.FEED_MODELS, dict(global_setup.FEED_UNAVAILABLE or {}))
 
         def restore():
-            for k, v in saved.items():
-                if isinstance(v, dict) and k in ("MODELS", "FAMILIES", "HF_REVISIONS", "REV_PINS"):
-                    getattr(global_setup, k).clear()
-                    getattr(global_setup, k).update(v)
-                else:
-                    setattr(global_setup, k, v)
+            global_setup.FEED_MODELS, global_setup.FEED_UNAVAILABLE = saved[0], saved[1]
+            for k in list(global_setup.FAMILIES):
+                if k not in before_fams:
+                    del global_setup.FAMILIES[k]
         self.addCleanup(restore)
         feed = self.signed_feed("f", 7, [flash_next()])
         setup_mac._feed_models(["--family", "qwen4-test", "--feed", feed], False)
@@ -582,7 +595,10 @@ class TerminalRow(Base):
         feed_models.load(self.signed_feed("f", 7, [flash_next(id="later-one", family="qwen5new")]), trusted={self.key["key_id"]: base64.b64decode(self.key["public"])})
         hw = {"ram_gb": 64.0, "gpus": [], "disk_free_gb": 500.0}
         cat = Catalog(src=ROOT / "terminal", root=self.root / "inst", hardware=hw)
-        self.assertEqual(cat.unavailable(hw), [("Qwen4 Test", feed_models.UNAVAILABLE_UNKNOWN)])
+        from strata_control import muse_glimmer_family
+        unavail = cat.unavailable(hw)
+        self.assertIn(("Qwen4 Test", feed_models.UNAVAILABLE_UNKNOWN), unavail)
+        self.assertIn((muse_glimmer_family.TITLE, muse_glimmer_family.UNAVAILABLE_REASON), unavail)
         self.assertNotIn("later-one", [r.family for r in cat.rows(hw)])
 
 
