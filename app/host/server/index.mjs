@@ -87,7 +87,7 @@ import { previewSkillMarkdown } from './skill-import.mjs';
 import { createChatWebSearch, referenceHistory } from './chat-web-search.mjs';
 import { createRustxngRuntime } from './rustxng-runtime.mjs';
 import { createRustxngSearch } from './web-search-rustxng.mjs';
-import {createSpeech, readAloudSettings} from './speech.mjs';
+import {createSpeech, encodeReadAloudAudio, readAloudSettings} from './speech.mjs';
 import { transitionRefusal } from './serve-lifecycle.mjs';
 import { compactPlain } from './plain-compaction.mjs';
 import { btwRequest } from './chat-btw.mjs';
@@ -2206,9 +2206,10 @@ async function api(req, res, path, method, url) {
     const abort = new AbortController();
     res.once('close', () => abort.abort());
     try {
-      const wav = await speech.synthesize(await readBody(req),abort.signal);
-      res.writeHead(200,{'Content-Type':'audio/wav','Cache-Control':'no-store','Content-Length':wav.length});
-      return res.end(wav);
+      const wav = await speech.synthesize(await readBody(req), abort.signal);
+      const {bytes, contentType} = await encodeReadAloudAudio(wav, abort.signal);
+      res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store', 'Content-Length': bytes.length});
+      return res.end(bytes);
     } catch (err) { if (!res.destroyed) return error(res,400,err.message); return; }
   }
   if (path === '/api/local-models/browse' && method === 'GET') {

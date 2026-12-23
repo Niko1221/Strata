@@ -18,7 +18,7 @@
 - Open **Muse MoE / DeepSeek V4.1** in Models. Choose **MoE-4** or **DeepSeek V4.1 Flash · 1214**. The app shows which GPUs will run the model and checks the DeepSeek pack before loading.
 - Supported Qwen3.8 Dense models use the native CUDA engine for PQ2_0 and PTQ1_0 weights and for Spin8 or F16-K/Turbo-V caches. The native Windows build runs without an external llama-server.
 - Keep using saved skills and [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1). [RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) starts locally on demand. Web searches send queries to the selected search providers.
-- Speech supports [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) and [Irodori CPU for Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0). Select a v5 PDD GGUF in the voice settings. The older 866M MF v4.1 model pauses read-aloud. To inspect the configuration, run `strata tts --engine irodori --status`.
+- Speech supports [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) and [Irodori CPU for Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0). Select a v5 PDD GGUF in the voice settings. The older 866M MF v4.1 model pauses read-aloud. In-app read-aloud serves **Ogg Opus** when `ffmpeg` is on PATH (else WAVE); set `STRATA_TTS_WAV=1` to keep WAVE. CLI: `strata tts --engine irodori --status`.
 
 ## Windows and Ubuntu with CUDA
 

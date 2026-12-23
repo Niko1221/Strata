@@ -166,3 +166,42 @@ export function createSpeech() {
   }
   return {synthesize,stop:() => running?.abort()};
 }
+
+function ffmpegBinary() {
+  const from = process.env.STRATA_FFMPEG;
+  if (typeof from === 'string' && from && existsSync(from)) return from;
+  return 'ffmpeg';
+}
+
+/** In-app read-aloud: Ogg Opus when ffmpeg is available; otherwise the synthesized WAVE. */
+export async function encodeReadAloudAudio(wav, signal) {
+  if (!(wav instanceof Buffer) || wav.length < 44) throw new Error('Invalid WAVE audio.');
+  signal?.throwIfAborted?.();
+  if (process.env.STRATA_TTS_WAV === '1') return {bytes: wav, contentType: 'audio/wav'};
+  const bin = ffmpegBinary();
+  return new Promise(resolve => {
+    const child = spawn(bin,
+      ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 'ogg', '-c:a', 'libopus', '-b:a', '48k', 'pipe:1'],
+      {windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});
+    const chunks = [];
+    const finish = (out) => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(out);
+    };
+    const onAbort = () => {
+      try { child.kill(); } catch { /* already exited */ }
+      finish({bytes: wav, contentType: 'audio/wav'});
+    };
+    signal?.addEventListener?.('abort', onAbort, {once: true});
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.on('error', () => finish({bytes: wav, contentType: 'audio/wav'}));
+    child.on('close', code => {
+      if (code === 0) {
+        const ogg = Buffer.concat(chunks);
+        if (ogg.length > 4 && ogg.toString('ascii', 0, 4) === 'OggS') return finish({bytes: ogg, contentType: 'audio/ogg'});
+      }
+      finish({bytes: wav, contentType: 'audio/wav'});
+    });
+    child.stdin.end(wav);
+  });
+}

@@ -5,7 +5,7 @@ import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {build} from 'esbuild';
-import {readAloudSettings,speechInput,SPEECH_SHA256,SPEECH_SOURCE_SHA256,verifySpeechBundle} from '../server/speech.mjs';
+import {encodeReadAloudAudio,readAloudSettings,speechInput,SPEECH_SHA256,SPEECH_SOURCE_SHA256,verifySpeechBundle} from '../server/speech.mjs';
 
 test('speech runtime uses the signed source revision and rejects an unpinned directory', async t => {
   const source = JSON.parse(readFileSync(new URL('../../desktop/scripts/speech-source.json', import.meta.url)));
@@ -65,6 +65,23 @@ test('read-aloud pauses for unavailable files and ignores legacy path errors in 
   assert.equal(missingSpeechFile('ENOENT: no such file or directory'),true);
   assert.equal(missingSpeechFile('Choose an existing local model or voice file in Speech settings.'),true);
   assert.equal(missingSpeechFile('Speech synthesis failed.'),false);
+});
+
+test('encodeReadAloudAudio prefers Ogg or falls back to WAVE', async () => {
+  const wav = Buffer.alloc(44);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36, 4);
+  wav.write('WAVE', 8);
+  const prev = process.env.STRATA_FFMPEG;
+  process.env.STRATA_FFMPEG = join(tmpdir(), 'strata-missing-ffmpeg.exe');
+  try {
+    const {bytes, contentType} = await encodeReadAloudAudio(wav, AbortSignal.timeout(10_000));
+    assert.equal(contentType, 'audio/wav');
+    assert.deepEqual(bytes, wav);
+  } finally {
+    if (prev === undefined) delete process.env.STRATA_FFMPEG;
+    else process.env.STRATA_FFMPEG = prev;
+  }
 });
 
 test('read-aloud skips hidden thinking, links and fenced code, and keeps surrogate pairs intact',async()=>{
