@@ -1,22 +1,16 @@
-## Hakua 0.13.1 Windows (unpublished integration candidate)
+## Hakua 0.13.6 Windows (integration candidate)
 
-Current upstream documentation reference (app and Terminal 0.2.40, Control 0.1.92, engines 0.1.92).
-These are upstream versions, not Hakua build or installer versions.
+Upstream reference in docs: Niko1221/Strata **v0.2.40** (app/Terminal 0.2.40, Control 0.1.92, engine 0.1.92). Hakua product, Control and CUDA engine versions come from `VERSION` (currently **0.13.6**).
 
-The app, Terminal, Control and native engines use the release number in `VERSION`.
-The Metal CLI keeps the backend suffix `-metal`. The candidate uses the
-unsigned Windows download path. Its installer and portable ZIP have not
-been qualified for publication. The signed updater uses a separate check.
+This line merges upstream v0.2.40 with Hakua-only engine and app features: unified `strata.exe` families (Muse-Glimmer, DSV41, Qwen4, …), Hakua runtime defaults (Pseudo-P2P/SI, batch relay, native QSA indexer), DSV41 tree under `engine/src/dsv41`, RustXNG **1.2.0**, CPU TTS via **speech.cpp 0.20.0** and **Irodori CPU Windows 0.2.0** (WAV to the browser), and eight-language README splitters (`tools/hakua/dsv41_split_gguf.py`, `qwen4_split_fast.py`, n-gram map tools).
 
-The [tag workflow](../.github/workflows/hakua-tag.yml) supports a read-only
-preflight on the main branch. The optional `audit_draft` input checks the
-draft against the full commit ID before creating a tag. Leave this input
-off when checking a candidate without frozen assets. Publication requires
-a newly created version tag, a qualified manifest and a matching verified
-draft. A manual dispatch cannot publish the release.
+Git history on `main` includes the three-way merge (`66d1d7df9`), post-merge GUI fixes, and engine unify commit `9b2c6a251`. Installer and portable assets are **unsigned** until `docs/data/release.json` marks them qualified.
 
-See the [Windows release log](../_docs/2026-12-22_hakua-0131-release_Codex.md)
-for commands, results and remaining work.
+Publication: tag **v0.13.6**, `verify-release.mjs`, frozen `release.json` draft, then [hakua-tag workflow](../.github/workflows/hakua-tag.yml). See also `_docs/2026-12-23_dsv41-unified-tree-merge_Cursor.md` and `_docs/2026-12-23_native-qsa-indexer-all-engines_Cursor.md`.
+
+## Hakua 0.13.1 Windows (historical)
+
+See the [Windows release log](../_docs/2026-12-22_hakua-0131-release_Codex.md).
 
 ## 0.12.1 Windows
 
