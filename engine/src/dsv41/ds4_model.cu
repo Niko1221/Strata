@@ -72,6 +72,7 @@ extern "C" void ds4_busy_end();
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -1129,6 +1130,112 @@ struct Group {
 };
 
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
+
+// --decode-graphs: a window's launches recorded with stream capture and submitted as CUDA graphs.  A decode step is some 1500
+// short kernels in a row, and the device starts a kernel sooner after its predecessor inside a graph than from a stream.  Each
+// segment (a few layers) is recorded anew every window - positions, ring wraps and swapped buffers change its arguments - and
+// patched into an executable made for the same sequence of node types; a sequence not seen yet makes its own.
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+class WindowGraphs {
+public:
+    static constexpr bool kAvailable = true;
+    ~WindowGraphs() {   // (a layer failed while recording, or the model goes)
+        abandon();
+        for (auto& [key, v] : made)
+            for (Made& m : v) cudaGraphExecDestroy(m.exec);
+    }
+    // recording starts before these layers: short segments first, the GPU has nothing to run until the first is submitted
+    static bool cut(int il) { return il == 0 || il == 1 || il == 4 || il == 10 || il == 20; }
+    // the first window of a size runs without graphs: what the kernels allocate on first use must not be recorded
+    bool warm(int T) {
+        if (!broken && seen.insert(T).second) return false;
+        return !broken;
+    }
+    bool begin(cudaStream_t s, std::string& err) {
+        st = s;
+        if (!ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed), "begin", err)) return false;
+        recording = true;
+        return true;
+    }
+    bool submit(int T, int seg, std::string& err) {
+        cudaGraph_t g = nullptr;
+        recording = false;
+        const bool done = ok(cudaStreamEndCapture(st, &g), "capture", err) && launch(g, made[{T, seg}], err);
+        if (g != nullptr) cudaGraphDestroy(g);
+        return done;
+    }
+    void abandon() {
+        if (!recording) return;
+        cudaGraph_t g = nullptr;
+        recording = false;
+        broken = true;
+        if (cudaStreamEndCapture(st, &g) == cudaSuccess && g != nullptr) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
+    }
+
+private:
+    struct Made {
+        std::vector<cudaGraphNodeType> types;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t used = 0;
+    };
+    static constexpr size_t kKeep = 12;   // executables a (window size, segment) keeps, the least recently used replaced
+    std::map<std::pair<int, int>, std::vector<Made>> made;
+    std::set<int> seen;
+    cudaStream_t st = nullptr;
+    uint64_t tick = 0;
+    bool recording = false, broken = false;
+
+    bool ok(cudaError_t e, const char* what, std::string& err) {
+        if (e == cudaSuccess) return true;
+        err = std::string("--decode-graphs: ") + what + ": " + cudaGetErrorString(e) + " (off from here on)";
+        broken = true;
+        return false;
+    }
+    bool launch(cudaGraph_t g, std::vector<Made>& v, std::string& err) {
+        size_t n = 0;
+        if (!ok(cudaGraphGetNodes(g, nullptr, &n), "nodes", err)) return false;
+        if (n == 0) return true;
+        std::vector<cudaGraphNode_t> nodes(n);
+        std::vector<cudaGraphNodeType> types(n);
+        if (!ok(cudaGraphGetNodes(g, nodes.data(), &n), "nodes", err)) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (!ok(cudaGraphNodeGetType(nodes[i], &types[i]), "node type", err)) return false;
+        auto it = std::find_if(v.begin(), v.end(), [&](const Made& m) { return m.types == types; });
+        if (it != v.end()) {
+            cudaGraphExecUpdateResultInfo info;
+            if (cudaGraphExecUpdate(it->exec, g, &info) != cudaSuccess) {   // (a copy between other kinds of memory: made again)
+                (void) cudaGetLastError();
+                cudaGraphExecDestroy(it->exec);   // (its last launch has ended: a window starts after the one before it)
+                v.erase(it);
+                it = v.end();
+            }
+        }
+        if (it == v.end()) {
+            if (v.size() >= kKeep) {
+                const auto old = std::min_element(v.begin(), v.end(), [](const Made& a, const Made& b) { return a.used < b.used; });
+                cudaGraphExecDestroy(old->exec);
+                v.erase(old);
+            }
+            Made m;
+            if (!ok(cudaGraphInstantiate(&m.exec, g, 0), "instantiate", err)) return false;
+            m.types = std::move(types);
+            it = v.insert(v.end(), std::move(m));
+        }
+        it->used = ++tick;
+        return ok(cudaGraphLaunch(it->exec, st), "launch", err);
+    }
+};
+#else
+struct WindowGraphs {
+    static constexpr bool kAvailable = false;
+    static bool cut(int) { return false; }
+    bool warm(int) { return false; }
+    bool begin(cudaStream_t, std::string&) { return false; }
+    bool submit(int, int, std::string&) { return false; }
+    void abandon() {}
+};
+#endif
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
@@ -13916,15 +14023,15 @@ struct Model::Impl {
     }
 
     // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
-    // h_taps)
-    bool tap(Dev& d, int il, int T, std::string& err) {
+    // h_taps; wait: false when the stream has waited for that already, a recording cannot wait for work outside it)
+    bool tap(Dev& d, int il, int T, std::string& err, bool wait = true) {
         const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
         if (g.n_mtp == 0 || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
         cudaSetDevice(d.id);
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
-        CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
+        if (wait) CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
                              cudaMemcpyDeviceToHost, d.st));
         return true;
@@ -14012,6 +14119,14 @@ struct Model::Impl {
         for (size_t i = 0; i < n; ++i) { const float v = hp[i]; if (!(v == v)) ++nf; else if (std::fabs(v) > mx) mx = std::fabs(v); }
         std::fprintf(stderr, "DBG hmax %s T=%d max=%.4g nonfinite=%zu h0=%g\n", tag, T, mx, nf, hp[0]);
     }
+    // --decode-graphs: whether this window goes by graphs (not where a layer's experts are streamed or staged, nor under the
+    // profiler's and the dumps' own stream work)
+    WindowGraphs win_graphs;
+    bool graph_window(int T) {
+        return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
+               !prof_on && dump_h == nullptr && dump_l == nullptr && dump_s == nullptr &&
+               std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
+    }
     bool forward_serial(int64_t p0, int T, std::string& err) {
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
@@ -14033,8 +14148,19 @@ struct Model::Impl {
         }
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
+        const bool graphs = graph_window(T);
+        struct Abandon {   // (an error below: the capture ends with it)
+            WindowGraphs& w;
+            ~Abandon() { w.abandon(); }
+        } abandon{win_graphs};
+        if (graphs && ev_seed != nullptr) CK(cudaStreamWaitEvent(devs[(size_t) cur].st, ev_seed, 0));   // (the taps' wait)
+        int seg = 0;
         for (int il = 0; il < g.nl; ++il) {
             Layer& l = L[(size_t) il];
+            if (graphs && WindowGraphs::cut(il)) {
+                if (il > 0 && !win_graphs.submit(T, seg++, err)) return false;
+                if (!win_graphs.begin(devs[(size_t) cur].st, err)) return false;
+            }
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
@@ -14055,7 +14181,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
-            if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
+            if (!tap(devs[(size_t) l.dev], il, T, err, !graphs)) return false;
             if (il == 0 && ds4_dbg("DS4_DBG_EMB")) dbg_h("after tap", devs[(size_t) l.dev], T);
             if (!layer(l, 0, p0, T, wplan, err)) return false;
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
@@ -14074,7 +14200,7 @@ struct Model::Impl {
             err = "the head is not on the last layer's GPU";
             return false;
         }
-        return head_rows_dev(head_dev, T, err);
+        return head_rows_dev(head_dev, T, err) && (!graphs || win_graphs.submit(T, seg, err));
     }
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
