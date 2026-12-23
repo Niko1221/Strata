@@ -33,7 +33,7 @@
 #include <vector>
 
 #ifndef STRATA_VERSION
-#define STRATA_VERSION "0.13.4"
+#define STRATA_VERSION "0.13.6"
 #endif
 
 namespace strata::universal {

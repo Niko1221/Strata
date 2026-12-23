@@ -3,7 +3,15 @@ import './sandbox-start.mjs';    // first: a start with a relocated profile (a s
 import { localBackendChoice, isLocalBackend } from './local-backends.mjs';
 import { localShapeInstall, shapeEngineFamily } from './local-shape.mjs';
 import { loadRefusal } from './load-refusal.mjs';
-import { applySafeConstellationVector, runSafeConstellations, safeConstellationsStatus } from './safe-constellations.mjs';
+import {
+  applySafeConstellationVector,
+  runGgufAblation,
+  runGgufPipeline,
+  importMemoryBank,
+  runSafeConstellations,
+  safeConstellationsStatus,
+  setSafeConstellationsHome,
+} from './safe-constellations.mjs';
 import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
@@ -77,7 +85,7 @@ import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { requireModelKvCompatible } from './kv-settings.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { BodyTooLargeError, EventHub, InvalidJsonError, badRequest, error, inferenceBodyLimit, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
+import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveContext, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
@@ -87,7 +95,7 @@ import { previewSkillMarkdown } from './skill-import.mjs';
 import { createChatWebSearch, referenceHistory } from './chat-web-search.mjs';
 import { createRustxngRuntime } from './rustxng-runtime.mjs';
 import { createRustxngSearch } from './web-search-rustxng.mjs';
-import {createSpeech, encodeReadAloudAudio, readAloudSettings} from './speech.mjs';
+import {createSpeech, readAloudSettings} from './speech.mjs';
 import { transitionRefusal } from './serve-lifecycle.mjs';
 import { compactPlain } from './plain-compaction.mjs';
 import { btwRequest } from './chat-btw.mjs';
@@ -103,7 +111,6 @@ import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
 import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { isGlimmerInstance, glimmerEffortWord } from './glimmer.mjs';
-import { isDsv41Instance, dsv41EffortWord } from './dsv41.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { withLocalChatDocuments } from './local-chat-documents.mjs';
 import { handleMemoryRoute, getSoulDirective, getRecallContext } from './memory.mjs';
@@ -332,7 +339,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
       citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
       source: 'tool',
     });
-    return memoryToolResult(out);
+    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
   }
   if (name === 'memory_recall') {
     const hits = cognitiveMemoryStore.recall({
@@ -1696,7 +1703,11 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/loop-adapter'&&method==='GET')return json(res,200,loopAdapterStatus(store.DATA_DIR));
   if(path==='/api/native/loop-adapter/download'&&method==='POST')return json(res,200,await downloadLoopAdapter(store.DATA_DIR));
   if(path==='/api/native/safe-constellations'&&method==='GET')return json(res,200,safeConstellationsStatus(store.DATA_DIR,native.state()));
-  if(path==='/api/native/safe-constellations/run'&&method==='POST')return json(res,200,runSafeConstellations(store.DATA_DIR,await readBody(req)));
+  if(path==='/api/native/safe-constellations/home'&&method==='POST')return json(res,200,{...setSafeConstellationsHome(store.DATA_DIR,await readBody(req)),status:safeConstellationsStatus(store.DATA_DIR,native.state())});
+  if(path==='/api/native/safe-constellations/banks/import'&&method==='POST')return json(res,200,{...importMemoryBank(store.DATA_DIR,await readBody(req)),status:safeConstellationsStatus(store.DATA_DIR,native.state())});
+  if(path==='/api/native/safe-constellations/run'&&method==='POST'){const eng=control?await control.engine().catch(()=>null):null;return json(res,200,runSafeConstellations(store.DATA_DIR,await readBody(req),eng));}
+  if(path==='/api/native/safe-constellations/pipeline'&&method==='POST')return json(res,200,runGgufPipeline(store.DATA_DIR,await readBody(req)));
+  if(path==='/api/native/safe-constellations/ablation'&&method==='POST')return json(res,200,runGgufAblation(store.DATA_DIR,await readBody(req)));
   if(path==='/api/native/safe-constellations/apply'&&method==='POST'){const applied=applySafeConstellationVector(native.state(),await readBody(req));await native.refresh(true);return json(res,200,{...applied,status:safeConstellationsStatus(store.DATA_DIR,native.state())});}
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
   if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
@@ -2206,10 +2217,9 @@ async function api(req, res, path, method, url) {
     const abort = new AbortController();
     res.once('close', () => abort.abort());
     try {
-      const wav = await speech.synthesize(await readBody(req), abort.signal);
-      const {bytes, contentType} = await encodeReadAloudAudio(wav, abort.signal);
-      res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store', 'Content-Length': bytes.length});
-      return res.end(bytes);
+      const wav = await speech.synthesize(await readBody(req),abort.signal);
+      res.writeHead(200,{'Content-Type':'audio/wav','Cache-Control':'no-store','Content-Length':wav.length});
+      return res.end(wav);
     } catch (err) { if (!res.destroyed) return error(res,400,err.message); return; }
   }
   if (path === '/api/local-models/browse' && method === 'GET') {
@@ -3296,12 +3306,9 @@ async function api(req, res, path, method, url) {
             const q4Local = isQwen4Instance(instance);   // Qwen4-35B-A3B: four levels (off, low, high, xhigh), sent as they are
             const nemoLocal = isNemochonkInstance(instance);   // NemoChonk-Nano-95B-A7B: low, high (default), max; Off sends none
             const glimmerLocal = isGlimmerInstance(instance);   // Meta Muse-Glimmer 1.5: low, medium, high, xhigh (default)
-            const dsv41Local = isDsv41Instance(instance);       // DeepSeek-V4.1-Flash-1214: none, low, medium, high (default), max
             const thinkKey = String(body.thinking ?? (glimmerLocal ? 'xhigh' : lingLocal ? 'off' : 'high')).toLowerCase();
             const effortWord = q4Local
               ? qwen4EffortWord(thinkKey)
-              : dsv41Local
-              ? dsv41EffortWord(thinkKey)
               : nemoLocal
               ? nemochonkEffortWord(thinkKey)
               : glimmerLocal
@@ -3447,24 +3454,19 @@ async function openai(req, res, path, method, via) {
   try {
     return await routeInference(req, res, path, method, via);
   } catch (err) {
-    const tooLarge = err instanceof BodyTooLargeError;
-    if (!tooLarge && !(err instanceof InvalidJsonError)) throw err;
+    if (!(err instanceof InvalidJsonError)) throw err;
     if (res.headersSent) return res.end();
-    const status = tooLarge ? 413 : 400;
-    const limitMib = tooLarge ? Math.round((err.limit / (1024 * 1024)) * 10) / 10 : 0;
-    const message = tooLarge ? `Request body too large (limit: ${limitMib} MiB)` : 'Invalid JSON in request body';
-    if (path === '/v1/messages') {
-      return json(res, status, { type: 'error', error: { type: tooLarge ? 'request_too_large' : 'invalid_request_error', message } });
-    }
-    return json(res, status, { error: { type: 'invalid_request_error', message, param: null, code: tooLarge ? 'request_too_large' : 'invalid_json' } });
+    const message = 'Invalid JSON in request body';
+    const detail = { type: 'invalid_request_error', message };
+    if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail });
+    return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } });
   }
 }
 
 async function routeInference(req, res, path, method, via) {
-  const maxBody = inferenceBodyLimit();
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.state().instances)});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,12*1024*1024),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 
