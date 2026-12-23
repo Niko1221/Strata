@@ -97,9 +97,9 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   assert.ok(!/Download and prepare|Apply settings and load|Apply & load/.test(models), 'none of its words are left');
   // The press is the yes: the plan is read (Control checks the free disk), a short disk is said inline and nothing starts, otherwise the install starts at once.
   const load = models.slice(models.indexOf('async function load()'), models.indexOf('/* Unload / Use in chat'));
-  assert.match(load, /api\.post<Record<string, any>>\('\/api\/native\/plan', downloadValues\)/);
+  assert.match(load, /api\.post<Record<string, any>>\('\/api\/native\/plan', prepareValues\)/);
   assert.match(load, /if \(planned\?\.plan\?\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
-  assert.match(load, /kind: 'install', args: downloadValues/, 'otherwise it starts at once');
+  assert.match(load, /kind: 'install', args: prepareValues/, 'otherwise it starts at once');
   assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ErrorNotice message=\{plan\.plan\.disk_short\}\/> : null\)\}/, 'the disk message is in the page');
   // 0.2.33 (QA 0232): a Qwen4 build's drafterGb is the DFlash2 drafter's, so its hint shows only when DFlash2 is the choice (it read "Choosing MTP downloads its drafter: about 0.79 GB")
   assert.match(models, /\{tr\(\(!isQ4Selected \|\| \(q4Dflash2Ready && lingMtp === 'dflash2'\)\) && active && drafterGb \?/);

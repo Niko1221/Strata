@@ -53,8 +53,8 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                                                                      block_q8_1* sh_hq_,
                                                                      int sh_ntok) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // REVIEW-NV S4: wait before trigger
     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
 
     constexpr int NT = 512;
@@ -269,8 +269,8 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                                                                      float* sh_out_,
                                                                      int sh_ntok) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // REVIEW-NV S4: wait before trigger
     const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
     const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
     const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
@@ -424,6 +424,10 @@ inline bool moe_sh9_type_ok(int ty) {
         || ty == 14
 #endif
         || ty == 8;
+}
+
+inline bool moe_sh9_kqp_type_ok(int ty) {
+    return moe_sh9_type_ok(ty) || ty == 10 || ty == 11 || ty == 42;
 }
 
 inline bool moe_sh9_iq_type_ok(int ty) {

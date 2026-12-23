@@ -67,6 +67,15 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats);
 /// The same from the file (`path`; absent = no ZFS = 0).  Linux only; elsewhere 0.
 uint64_t zfs_arc_reclaimable_bytes(const std::string& path = "/proc/spl/kstat/zfs/arcstats");
 
+/// The RAM in CMA pages, in pages, from a /proc/zoneinfo text: the sum of every zone's `cma` line.  Only movable allocations may
+/// use those pages (free, or holding page cache: MemAvailable counts both), so a long-term pin (cudaHostAlloc, cudaHostRegister)
+/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0 (strata/core/gfx12_chunk.hpp
+/// prefill_pinnable_mib).  0 when no zone has the line (a kernel without CMA) or one is malformed.
+uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo);
+/// The same in bytes from the files: the zones' pages times the page size, or meminfo's CmaTotal when that is larger (absent
+/// files = 0: not Linux).
+uint64_t cma_total_bytes(const std::string& zoneinfo_path = "/proc/zoneinfo", const std::string& meminfo_path = "/proc/meminfo");
+
 /// One group's reclaimable file cache from its memory.stat text (v2 names, or v1's total_* names), each less the dirty
 /// and writeback pages and never more than `current`:
 ///   inactive  inactive_file (the rule outside containers, and the earlier rule everywhere);
@@ -156,6 +165,11 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
 /// bytes plus the floor) and `evictable` what every parked conversation that may go holds in all.  When the reading is known
 /// and short by more than `evictable`, nothing is evicted: even an empty cache would refuse the park, and the loop above
 /// used to empty it first (each eviction showed progress, so the no-progress stop never came).  required 0: no such check.
+/// #9664: `settling` is what conversations already evicted still hold until `settle()` gives it back (the SSD writer's
+/// images).  settle() waits for the next part of it to come back and returns true, or false once none is left to wait for.
+/// A shortfall beyond `evictable` but within `evictable + settling` settles first, checking after each part: it stops as soon
+/// as the park fits, so it waits no longer than it must and evicts nothing it need not.  What is still short after that goes
+/// to the rules above: within `evictable` the eviction loop runs, beyond it the park is refused.
 struct EvictForRam {
     bool fits = false;
     size_t evicted = 0;
@@ -163,14 +177,20 @@ struct EvictForRam {
     bool cannot_help = false;   // #2253: short by more than all that may leave; nothing evicted
     uint64_t short_by = 0;      // (with cannot_help) the bytes the reading was short by
 };
-template <class Admit, class Available, class Evict>
+template <class Admit, class Available, class Evict, class Settle = bool (*)()>
 EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t max_evictions, uint64_t required = 0,
-                          uint64_t evictable = UINT64_MAX) {
+                          uint64_t evictable = UINT64_MAX, uint64_t settling = 0, Settle settle = nullptr) {
     EvictForRam r;
     r.fits = admit();
     if (!r.fits && required > 0) {
-        const std::optional<uint64_t> have = available();
-        if (have && *have < required && required - *have > evictable) {
+        std::optional<uint64_t> have = available();
+        if (have && *have < required && required - *have > evictable && required - *have - evictable <= settling) {
+            while (!r.fits && settle()) {
+                r.fits = admit();
+                have = available();
+            }
+        }
+        if (!r.fits && have && *have < required && required - *have > evictable) {
             r.cannot_help = true;
             r.short_by = required - *have;
             return r;

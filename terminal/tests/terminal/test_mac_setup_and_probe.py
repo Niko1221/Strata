@@ -18,17 +18,15 @@ from strata_control import drafting
 
 
 class RetiredNamesOnAMac(unittest.TestCase):
-    def test_the_same_sentence_and_exit_before_the_mac_hand_over(self):
+    def test_deepseek41_hands_over_to_mac_setup_in_0239(self):
         import setup
-        for argv in (("--family", "deepseek41"), ("--model", "IST-DAS-2.25bpw"), ("--model=ISTA-DAS-Coder",)):
-            out = io.StringIO()
+        for argv in (("--family", "deepseek41"), ("--model", "GSQ-RCO-1.25")):
             with mock.patch.object(sys, "argv", ["setup.py", *argv, "--yes"]), mock.patch.object(setup.sys, "platform", "darwin"), \
                     mock.patch.object(setup, "CONTROL", False), \
-                    mock.patch.object(setup, "mac_setup", side_effect=AssertionError("the Mac setup must not be reached")), \
-                    contextlib.redirect_stdout(out):
+                    mock.patch.object(setup, "mac_setup", return_value=0) as mac:
                 code = setup.main()
-            self.assertEqual(code, 2, argv)
-            self.assertIn("Strata no longer offers DeepSeek models. Run `strata launch` to choose one of the Qwen models.", out.getvalue())
+            self.assertEqual(code, 0, argv)
+            mac.assert_called_once_with([*argv, "--yes"])
 
     def test_a_qwen_run_still_goes_to_the_mac_setup(self):
         import setup

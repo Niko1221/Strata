@@ -6,9 +6,38 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace strata::core {
+
+/// Whether HIP virtual memory (hipMemMap / hipMemUnmap) is enabled for a device and host OS.
+/// Explicit STRATA_HIP_VMM=0 disables it everywhere; STRATA_HIP_VMM=1 opts in everywhere.
+/// When unset/empty: disabled by default on Windows HIP (WDDM silent corruption on gfx1201) and
+/// on Linux gfx103x (RX 6000 / RDNA2, ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884).
+inline bool hip_vmm_enabled(const char* gcn_arch, bool linux_host, bool win_host, const char* env) noexcept {
+    if (env != nullptr && env[0] != '\0') {
+        if (env[0] == '0') return false;
+        if (env[0] == '1') return true;
+    }
+    if (win_host) return false;
+    if (linux_host && gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0) return false;
+    return true;
+}
+
+inline bool hip_vmm_enabled_for_arch(const char* gcn_arch, bool linux_host, const char* env) noexcept {
+    return hip_vmm_enabled(gcn_arch, linux_host, false, env);
+}
+
+/// #7884 / #10938: on Linux HIP (ROCm 7.x), unmapping grown elastic K/V chunks and remapping them back into
+/// the expert cache (`hipMemUnmap` -> `hipMemMap` into `xcache`) triggers AMDGPU UTCL2 page faults on the next
+/// SDMA or shader write.  Match `q4lite`'s `STRATA_Q4_ELASTIC_KEEP` rule: keep grown K/V chunks mapped by default
+/// on Linux HIP (bounded by the longest context served), with `STRATA_Q4_ELASTIC_KEEP=0` restoring hand-back.
+inline bool hip_kv_trim_keep_mapped(bool is_hip, bool is_windows, const char* keep_env) noexcept {
+    if (!is_hip || is_windows) return false;
+    if (keep_env != nullptr && keep_env[0] == '0') return false;
+    return true;
+}
 
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;

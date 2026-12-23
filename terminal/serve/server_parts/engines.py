@@ -213,7 +213,7 @@ def commit_failure_hint(text: str) -> str:
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
-    subsets), else the same advice in words for an older engine.  "" for any other failure: the log says why."""
+    subsets), else the same advice in words for an older engine. Also surfaces known startup diagnostics."""
     if not log:
         return ""
     try:
@@ -223,7 +223,9 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        # #9837: the full usage text pushes this diagnostic out of the startup log tail.
+        unknown = re.search(r"^unknown argument: [ \t]*\S[^\r\n]*", text, re.MULTILINE)
+        return ". " + unknown[0].rstrip() if unknown else commit_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
@@ -370,6 +372,8 @@ def experts_loading_words(args: list, size: str) -> str:
     copies the hottest N GiB into RAM (--resident-budget-gib), the resident low-RAM mode the ones the GPU does not hold
     (--resident-experts), plain --mmap-experts reads them from the model files through the OS file cache (nothing is
     loaded into RAM up front); otherwise all of them go into RAM."""
+    if "--ssd-experts" in args:
+        return f"reading the experts directly from SSD ({size}, --ssd-experts) to fill the GPU cache."
     if "--resident-budget-gib" in args:
         try:
             n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"
@@ -402,6 +406,7 @@ def conversation_slots(engine) -> int | None:
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
+    clean_parked = {k: v for k, v in parked.items() if not k.startswith("_")}
     mib = info.get("conversation_cache_mib")
     if not (isinstance(mib, int) and mib > 0):
         # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
@@ -411,9 +416,19 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
             slot_mib = 0
         if slot_mib > 0:
             mib = slot_mib
+    if not (isinstance(mib, int) and mib > 0):
+        # #10571: strata-nemochonk logs its budget & slots on stderr even before/without INFO fields.
+        log_mib = parked.get("_log_budget_mib")
+        if isinstance(log_mib, int) and log_mib > 0:
+            mib = log_mib
+    slots = info.get("conversation_cache_slots")
+    if not isinstance(slots, int):
+        log_slots = parked.get("_log_slots")
+        if isinstance(log_slots, int):
+            slots = log_slots
     last = hist[-1] if hist else None
-    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(clean_parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
+            "slots": slots, **clean_parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,
@@ -732,15 +747,19 @@ def card_roles_lines(cfg: dict) -> list[str]:
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
-    in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
+    (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
+    from the checkout root, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
     p = Path(exe)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
+        # strata-sycl.sh runs STRATA_SYCL_BIN from the checkout root (parents[3]); engine/ (parents[2]) is the older base
+        parents = p.resolve().parents
+        for idx in (3, 2):
+            if idx < len(parents):
+                b = parents[idx] / rel
+                if b.is_file():
+                    return str(b)
     return exe
 
 
@@ -790,7 +809,10 @@ def layer_split_value(cfg: dict) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
+    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+    NemoChonk (ncx) never uses --layer-split (#10329)."""
+    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer"):
+        return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
@@ -821,7 +843,28 @@ def parallel_flag_conflicts(cfg: dict) -> bool:
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
 
 
-def parallel_args(cfg: dict, args: list[str]) -> list[str]:
+def mac_parallel_cap(cfg: dict, args: list[str], *, components=None, ram_gb: float | None = None, platform_name: str | None = None) -> int | None:
+    """The batch slots this Mac's memory holds for a Qwen4 start on Metal, whatever the engine's switches or the package's window (the W=64 engine with the switch off already holds 43 GB at 8 slots at 128K): the RAM rule of
+    qwen4_fit.mac_slots_max (1 to 64, the Control's own price of a slot at this start's context and K/V format).  None when it is not a Qwen4 start on a Mac or the memory / the model's size is not known."""
+    try:
+        from strata_control import qwen4_family
+        if not qwen4_family.mac_qwen4_start(cfg, platform_name=platform_name):
+            return None
+        return qwen4_family.mac_slots_max(cfg, args, ram_gb=ram_gb)
+    except Exception:                                        # noqa: BLE001 - a rule that fails changes nothing
+        return None
+
+
+def kqp_metal_switch_on(cfg: dict, *, components=None, platform_name: str | None = None) -> bool:
+    """STRATA_KQP_METAL is on for this start (the Control's default for an engine with a wide window, or the person's own 1): the cap may then go past 8."""
+    try:
+        from strata_control import qwen4_family
+        return qwen4_family.kqp_metal_state(cfg, env={**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}, components=components, platform_name=platform_name) in ("default", "person")
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float | None = None, platform_name: str | None = None) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
@@ -831,8 +874,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
-    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
-        # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
+    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text", "muse-glimmer"):
+        # Inkling-2-Mini and Muse-Glimmer support native 1..64 continuous batching (`--parallel 1..64`).
         if "--parallel" in args or "--batch" in args or "--slots" in args:
             return []
         n = cfg.get("parallel")
@@ -852,11 +895,52 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    batch, _slots, line = parallel_plan(cfg, args, n, components=components, ram_gb=ram_gb, platform_name=platform_name)
+    if line:
+        print(line, flush=True)
+    if batch <= 1:
+        return []                                            # one request at a time: no slots (a Mac whose memory holds one)
+    return ["--batch", str(batch)]
+
+
+def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb: float | None = None,
+                  platform_name: str | None = None) -> tuple[int, int, str]:
+    """(--batch value, the requests the engine runs together, the one line that says it is fewer than asked or "") for "parallel" n of a start (n >= 2) on the generic --batch path.
+    One rule for the server's own line (parallel_args) and the Terminal's launch notice (strata_cli/launch/settings.py qwen4_parallel_notices), so the number a person reads is the
+    number of slot sessions the engine makes: the Control's KQP default (its VRAM cap: 32 / 64), the person's STRATA_KQP_PARALLEL (64), a wide-window package (16), else PARALLEL_MAX (8);
+    with --batch-mtp, STRATA_BATCH_MTP or a layer split the engine runs n (waves / groups) and nothing is said."""
+    from serve import kqp_default
+    have = kqp_default.effective_env(cfg)
+    kqp_par = str(have.get("STRATA_KQP_PARALLEL", "0") or "0").strip() not in ("", "0")          # the person's (the environment or the run config's env)
+    eff_max = 64 if kqp_par else PARALLEL_MAX                 # a Mac's own window: 8 rows without the switch (QA-MAC: the W=64 engine with the switch off stays at 8)
+    mac_cap = mac_parallel_cap(cfg, args, components=components, ram_gb=ram_gb, platform_name=platform_name)
+    if mac_cap is not None:                                  # a Qwen4 start on a Mac: the RAM rule always wins, whatever the engine's switches or the package's window (a slot costs several GB at a long context: 8 of them do not fit a 36 GB Mac); coordinator 2026-12-17
+        waved = "--batch-mtp" in args or os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0")      # per-chat MTP waves more requests through the window: the old line says nothing then either
+        waved = waved or kqp_metal_switch_on(cfg, components=components, platform_name=platform_name)   # the switch is on: the wide window runs up to 64 (the RAM cap is the limit)
+        limit = mac_cap if waved else min(mac_cap, eff_max)                                         # the engine's own window runs eff_max rows at most (the cap alone never lifts it)
+        line = ""
+        if n > limit:                                        # (it only lowers the count; ONE line, naming the lower of the two)
+            if mac_cap < eff_max or waved:
+                line = (f'[strata] "parallel": {n} - this Mac\'s memory holds about {mac_cap} requests together with this model (70 % of it); it will use '
+                        f"{limit}")
+            else:
+                line = (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                        f"{eff_max}")
+            n = limit
+        return n, n, line                                    # (n <= 1: parallel_args passes no --batch)
+    default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
+    if default_cap:
+        return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
+    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t in 8..16) runs up to min(verify_max_t, 16) requests together without KQP, not 8
+    wide_max = (max(PARALLEL_MAX, min(wide, 16))
+                if isinstance(wide, int) and not isinstance(wide, bool) and wide >= PARALLEL_MAX
+                else PARALLEL_MAX)
+    eff_max = 64 if kqp_par else wide_max
+    if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
-        print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
-    return ["--batch", str(n)]
+        return n, eff_max, (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                            f"{eff_max}")
+    return n, n, ""
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
@@ -901,25 +985,40 @@ def profile_shape(path: str) -> tuple[int, int] | None:
 
 
 def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
-    """#477 (opt-in): "expert_profile_save": "<path>" in the config has the engine (0.1.36+) save what its adaptive
-    tier learned there - on QUIT and every "expert_profile_save_every" minutes (10 by default, 0 = at QUIT only) -
-    and the next start begins from it instead of the config's --expert-profile, when it is a profile of the same
-    model (its header's layers and experts match); otherwise from the config's own, as before.  A relative path is
-    the engine's (the config's "cwd").  Without the key, the arguments are the config's, unchanged."""
-    save = cfg.get("expert_profile_save")
-    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
-        return args
-    args = args + ["--expert-profile-save", save]
-    every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
-        args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
+    """#477 (opt-in): the save flag or config key lets the next start reuse a compatible learned STRP profile.
+    Look relative to the engine's working directory, and keep the original profile when either shape is unknown."""
+    def last_value_index(flag: str) -> int | None:
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag:
+                value = args[i + 1] if i + 1 < len(args) else None
+                if isinstance(value, str) and value.strip() and not value.startswith("--"):
+                    return i + 1
+                return None
+        return None
+
+    if "--expert-profile-save" in args:
+        save_at = last_value_index("--expert-profile-save")
+        if save_at is None:
+            return args
+        save = args[save_at]
+    else:
+        save = cfg.get("expert_profile_save")
+        if not isinstance(save, str) or not save.strip():
+            return args
+        args = [*args, "--expert-profile-save", save]
+        every = cfg.get("expert_profile_save_every")
+        if ("--expert-profile-save-every" not in args and isinstance(every, (int, float))
+                and not isinstance(every, bool) and every >= 0):
+            args += ["--expert-profile-save-every", str(every)]
+
+    profile_at = last_value_index("--expert-profile")
+    if profile_at is not None:
         here = cfg.get("cwd") or "."
-        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
-        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        learned = profile_shape(os.path.join(here, save))
+        base = profile_shape(os.path.join(here, args[profile_at]))
         if learned is not None and learned == base:
-            args[i] = save
+            args = list(args)
+            args[profile_at] = save
     return args
 
 

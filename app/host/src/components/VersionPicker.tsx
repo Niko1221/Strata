@@ -34,6 +34,7 @@ function plainVersionHint(v: CatalogVersion): string {
   const m = v.model.toUpperCase();
   if (v.sourceFamily === 'inkling-2-mini' && /^UD-/i.test(m)) return 'Unsloth GGUF · High accuracy';
   if (v.sourceFamily === 'inkling-2-mini' && /^GSQ-RCO-/i.test(m)) return 'GSQ-RCO GGUF · Balanced speed & quality';
+  if (v.sourceFamily === 'nemochonk') return /^ULTRA\b/.test(m) ? 'Highest quality pack' : 'Smaller memory footprint';        // NemoChonk-Nano-95B-A7B: Ultra (47.22 GiB) and Compact (35.53 GiB)
   if (/^SQ-128\b/.test(m)) return 'Closest to full model';
   if (/^SQ-96\b/.test(m)) return 'Balanced quality & memory';
   if (/^SQ-64\b/.test(m)) return 'Smaller memory footprint';
@@ -93,7 +94,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const lingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'ling-3.2-air')        // Ling-3.2-Air: the one build, always at the top
     ? versions.filter(v => !apart.has(v.id))
     : null;
-  const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra, all at the top
+  const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b' || v.sourceFamily === 'nemochonk')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra; NemoChonk-Nano-95B-A7B: Ultra then Compact (the catalog's order); all at the top
     ? versions.filter(v => !apart.has(v.id))
     : null;
   const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
@@ -133,7 +134,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     return <button key={v.id} role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
       <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
       <span className="version-row__body">
-        <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom ? <span className="version-row__tags">{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? <span className="version-tag">{tr("No longer offered")}</span> : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
+        <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom ? <span className="version-row__tags">{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>) : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
         {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
         {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
         {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}

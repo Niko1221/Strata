@@ -914,8 +914,29 @@ def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = N
     return values, origins
 
 
+def _move_saved_q4lite(path: Path, cfg: dict, notes) -> dict:
+    """0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine BEFORE anything plans its start
+    (serve.qwen4_kind.move_before_start: the same one-time move as `strata update`, a Load, `strata models move-to-main`, the launch's and
+    server.main's; nothing downloaded; the earlier file kept as .bak).  Every CLI entry point plans through _launch_plan (`strata serve`, `strata
+    runtime start --profile`, profile validate, doctor, bench), and the plan's engine_args refuses an unmoved config: without the move here, such a
+    config could not be started at all from the CLI (X2, Strix: "the one-time move ... did not work", no move run).  The move's lines go to `notes`
+    and, as they happen, to stderr: the conversion takes about two minutes, and `strata serve` in text mode said nothing meanwhile (X3 Strix
+    recheck).  stdout stays the machine output for --output json / jsonl.  A move that does not happen is the SystemExit of move_before_start."""
+    from serve import qwen4_kind
+    if not qwen4_kind.needs_move_before_start(cfg):
+        return cfg
+
+    def say(text: str) -> None:
+        print(text, file=notes)
+        print(text, file=sys.stderr, flush=True)
+    return qwen4_kind.move_before_start(path, cfg, say=say)
+
+
 def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
     path, saved, revision, cfg = _source(ref)
+    moved_notes = io.StringIO()
+    if _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
+        path, saved, revision, cfg = _source(ref)                # the moved config, as written (its own validation again)
     values, origins = _effective(cfg, saved, cli)
     host = values["host"]
     from serve.server import api_key_of, explicit_no_key, key_list
@@ -957,7 +978,7 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
             "effective": values, "origin": origins, "server_argv": server_args,
             "ready_file": ready_path,
             "engine_exe": cfg["exe"], "engine_argv": _redact_argv(engine_argv),
-            "notes": [line for line in notes.getvalue().splitlines() if line]}
+            "notes": [line for line in (moved_notes.getvalue() + notes.getvalue()).splitlines() if line]}
     return plan, server_args
 
 
@@ -1963,7 +1984,18 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
             expect=a.api_expect, port=a.api_port, boot_timeout_s=a.boot_timeout,
             request_timeout_s=a.request_timeout)
     else:
-        measure = tune_engine.make_measure(engine, workload=workload)
+        base_args: list[str] = []
+        base_cwd: Path | None = None
+        base_env: dict[str, str] | None = None
+        if a.config:
+            # #10608: resolve the run config's model flags and environment so protocol mode boots the configured model.
+            from serve import server as _serve
+            cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
+            base_args = _serve.engine_args(cfg, str(engine), announce=False)
+            base_cwd = Path(cfg["cwd"]) if cfg.get("cwd") else None
+            base_env = _serve.child_env(cfg)
+        measure = tune_engine.make_measure(engine, workload=workload, cwd=base_cwd,
+                                           base_args=base_args, env=base_env)
 
     if a.output != "json":
         searched = ", ".join(d["id"] for d in plan.dimensions) or "(nothing)"
@@ -2000,7 +2032,7 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     else:
         print(f"  trials    {ran} of {plan.max_trials}")
     for f in rep.get("failures") or []:
-        print(f"  failed    #{f['index']} {f['status']}: {f['reason'][:90]}")
+        print(f"  failed    #{f['index']} {f['status']}: {f['reason']}")
     if rep.get("drift") and rep.get("drift_material"):
         d = rep["drift"]
         print(f"  drift     baseline {d['first']:.1f} -> {d['last']:.1f} "

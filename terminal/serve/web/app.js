@@ -17,6 +17,14 @@ const store = {
   set(k, v) { try { localStorage.setItem("strata." + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
 };
 
+// #10010: the "Experts in VRAM" bar is the share of the model's experts held in VRAM (expert_slots / experts), as `strata monitor`
+// draws it; only an engine that does not report its expert count falls back to the cache's share of the card's memory.
+function expertsInVramPct(eng, hw) {
+  if (eng.expert_slots > 0 && eng.experts > 0) return Math.min(100, (100 * eng.expert_slots) / eng.experts);
+  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
+  return hw.gpu_mem_total ? Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total) : 0;
+}
+
 // ------------------------------------------------------------------ toasts
 function toast(kind, title, text = "", ms = 3500, action = null) {
   const names = {info: "info", success: "check", warn: "warning", error: "error"};
@@ -91,7 +99,16 @@ for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
-let apiKey = store.get("apikey", "");
+function normalizeApiKey(raw) {
+  // #10703: strip copy-paste whitespace/newlines, surrounding quotes, and an accidental leading "Bearer " prefix.
+  return String(raw || "")
+    .replace(/[\r\n\t]+/g, "")
+    .trim()
+    .replace(/^bearer\s+/i, "")
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+let apiKey = normalizeApiKey(store.get("apikey", ""));
 function headers(json = false) {
   const h = {};
   if (apiKey) h.Authorization = "Bearer " + apiKey;
@@ -100,11 +117,14 @@ function headers(json = false) {
 }
 $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
-  apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
+  apiKey = normalizeApiKey($("api-key").value);        // usable even when browser storage is blocked or full
+  if ($("api-key").value !== apiKey) $("api-key").value = apiKey;
+  if (typeof keyWarned !== "undefined") keyWarned = false;
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
     else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (typeof tab !== "undefined" && tab === "about" && typeof loadConfig === "function") loadConfig();
   }
 }
 $("api-key").oninput = () => saveApiKey();
@@ -580,7 +600,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;
-  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${ctxfmt(c.ctx)}` : "–";
+  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${kfmt(c.ctx)}` : "–";
   for (const k of ["cached", "read", "answer", "free"]) {
     $(`ctx-leg-${k}`).textContent = c.ctx || k !== "free" ? kfmt(c[k]) : "–";
     $(`ctx-row-${k}`).classList.toggle("is-now", c.now === k);
@@ -748,7 +768,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   renderContext(live, eng, last, on);
   const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
   $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
-  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
+  $("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
   $("ram-bar").style.width = `${ramPct}%`;

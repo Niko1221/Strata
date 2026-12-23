@@ -25,6 +25,11 @@ bool uma_memory(uint64_t& available, uint64_t& pooled);
 /// What the model may still take: available + pooled - headroom, at most `total_b` (0 = no cap).
 size_t uma_free_bytes(size_t total_b);
 
+/// Opt-in, single-device Windows UMA cache mapped from multiple physical Level Zero allocations.
+bool sycl_fixed_expert_cache_enabled();
+/// The expert allocator's limit. With the fixed arena, use Windows budgeting and physical RAM headroom.
+size_t expert_cache_available_bytes();
+
 /// STRATA_UMA's value: 1 plans the GPU as an integrated one, 0 as a card, -1 (unset or empty) leaves it to the device.
 inline int uma_override(const char* v) { return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }
 

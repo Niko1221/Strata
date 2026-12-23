@@ -1,6 +1,6 @@
 # Install Strata
 
-This page is for anyone installing or updating Strata (version 0.2.33). Use the **desktop app** for a graphical
+This page is for anyone installing or updating Strata (version 0.2.39). Use the **desktop app** for a graphical
 interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
 install does not need a source checkout or a startup `.bat` file.
 
@@ -37,10 +37,10 @@ hardware drivers. Models and updates need an internet connection to download.
 
 1. Open the [latest release](https://github.com/Niko1221/Strata/releases/latest).
 2. Download the one installer for your system. There is one per system, not one per graphics card:
-   - **Windows:** run `Strata-0.2.33-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
-   - **Linux:** make `Strata-0.2.33-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
+   - **Windows:** run `Strata-0.2.39-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
+   - **Linux:** make `Strata-0.2.39-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
      downloaded file with `--appimage-extract-and-run`. [Linux help](TROUBLESHOOTING.md).
-   - **Mac:** open `Strata-0.2.33-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
+   - **Mac:** open `Strata-0.2.39-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
 3. On Windows and Linux the installer has no engine inside. On first start the app shows the engine for your
    graphics card with its size and one **Download** button, with progress and resume. If you already downloaded the
    engine file, choose **I already have the file** and it installs without internet. The Mac file keeps its small
@@ -141,6 +141,12 @@ The desktop app normally proposes `Documents/Strata/Models` for a new library. T
 folders from earlier installs. Use the path shown by the app or `strata models list`, not an assumed folder name.
 `--data-dir` changes where new downloads go; it does not move existing models unless you add `--move-data`.
 See [model discovery](TERMINAL_LAUNCH.md#models-you-already-have).
+
+## Older CPUs
+
+Prebuilt x86-64 Strata engines require **AVX2, FMA, and F16C** for CPU expert kernels (Intel Haswell / 4th-gen Core 2013 or newer, AMD Excavator / Zen 2017 or newer). Older x86-64 processors (such as Intel Ivy Bridge / Xeon E5 v2, Sandy Bridge, or Nehalem) will exit at engine startup with an ISA error.
+
+Running on older CPUs is **experimental and substantially slower**. If you want to test on a pre-AVX2 CPU, build from a [source checkout](SOURCE_INSTALL.md) and pass `STRATA_ISA_FLOOR` (for example `STRATA_ISA_FLOOR=avx` or `STRATA_ISA_FLOOR=sse41`) so CMake compiles the CPU kernels for your processor's instruction set.
 
 ## More options
 

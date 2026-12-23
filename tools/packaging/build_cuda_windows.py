@@ -35,11 +35,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeLists.txt is here since the 0.2.16 layout (the repository root has none)
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
-# SHAPE=q4_lite also builds strata-q4-lite (engine/src/q4lite, the .strata host); its own arch lists (Q4-CORE's, tested): CUDA 13 75..120, CUDA 12.9 60..89 and 120 (an RTX 50 card on a 570-579 driver gets machine code, not a JIT of the compute_89 PTX)
-Q4LITE_ARCHS = {"cuda13": "75;86;89;120", "cuda12": "60;61;70;75;80;86;89;120"}
-# cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
-# sm_120a image to the sm_120 one; with neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76
-Q4LITE_EXTRA = {"cuda13": ["-DQ4LITE_BW_Q4=ON"], "cuda12": []}
+sys.path.insert(0, str(PACKAGING))
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -69,6 +66,19 @@ def parse_archs(text: str) -> tuple[int, ...]:
     if not archs:
         fail("ARCHS=%r is not a list of numbers like 75;86;89;120" % text)
     return archs
+
+
+def window_rows(extra: list[str]) -> int | None:
+    """The verify / batch window rows a configure line names (-DSTRATA_WINDOW_MAX_T=128 -> 128); None for the default
+    (unset or auto).  BUILD.json records it as "verify_max_t": the Control turns batched KQP on only for a package that says so."""
+    rows = None
+    for x in extra:
+        m = re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=(\d+)", x)
+        if m:
+            rows = int(m.group(1))
+        elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
+            rows = None
+    return rows
 
 
 def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list[str],
@@ -199,23 +209,8 @@ def main(argv: list[str]) -> int:
         if (named[0].strip() if named else "") != shape:
             fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
         print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
-    q4lite_exe = None
-    # One engine (owner decision 2026-12-14, release 0.2.32): a CUDA package carries `strata` ALONE; strata-q4-lite is built for AMD only and package_engine.py refuses it here (Q4LITE_PACKAGE_BACKENDS).
-    # Q4LITE_IN_CUDA_PACKAGE=1 is a lab switch for a build that is never packaged.
-    if shape == "q4_lite" and os.environ.get("Q4LITE_IN_CUDA_PACKAGE") == "1" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
-        # the shape's package carries TWO programs: `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata files,
-        # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
-        qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
-        run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
-             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()] + Q4LITE_EXTRA[variant], env)
-        run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
-        q4lite_exe = qb / "strata-q4-lite.exe"
-        if not q4lite_exe.is_file():
-            fail("the build made no strata-q4-lite.exe")
-        said = subprocess.run([str(q4lite_exe), "--version"], capture_output=True, text=True, env=env, errors="replace").stdout.strip()
-        if said != "strata-q4-lite " + version:
-            fail("strata-q4-lite.exe --version says %r, not %r" % (said, "strata-q4-lite " + version))
-        print("strata-q4-lite.exe: %s" % said, flush=True)
+    # One engine (owner decision 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): a CUDA package carries `strata` ALONE; no script builds strata-q4-lite any more
+    # and package_engine.py refuses it in every package (Q4LITE_PACKAGE_BACKENDS is empty).
     sym_base = ("strata-" + shape.replace("_", "-")) if shape else "strata-engine"     # the same names as build_cuda_linux.sh
     symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("%s-%s-windows-x86_64-cuda-%s" % (sym_base, version, variant))
     if keep_symbols():
@@ -230,11 +225,13 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
-        if q4lite_exe is not None:
-            shutil.copy2(q4lite_exe, stage / "strata-q4-lite.exe")
-        (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
-                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
-                                                      "portable": True}, indent=1), encoding="utf-8")
+        build_info = {"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
+                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0], "portable": True}
+        if window_rows(extra) is not None:              # a wide-window build (release 0.2.34 X4: q4_lite W=128): the Control's KQP default needs it
+            build_info["verify_max_t"] = window_rows(extra)
+        if kqp_fix.level("cuda", REPO) is not None:    # the source carries the KQP fixes (kqp_fix.py): the Control's KQP default needs the mark too
+            build_info[kqp_fix.KEY] = kqp_fix.level("cuda", REPO)
+        (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1), encoding="utf-8")
         venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
         if keep_symbols():
             venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"
@@ -252,8 +249,6 @@ def main(argv: list[str]) -> int:
             cmd += ["--shape", shape]
             if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
                 cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
-        if q4lite_exe is not None:
-            cmd += ["--include", "strata-q4-lite.exe"]
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

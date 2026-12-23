@@ -33,41 +33,74 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Set-associative row cache: 8 ways per set, true LRU replacement inside a set. Bounded by construction.
+/// Each set stores its 8-way recency order packed in 8 x 4-bit nibbles (nibble 0 = MRU, nibble 7 = LRU,
+/// initialized to 0x76543210 so empty ways remain in the high nibbles until the set fills).
 struct RowCache {
     uint64_t sets = 0;
+    uint64_t sets_mask = 0;         // sets - 1 when sets is a power of two, else 0
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    std::vector<uint32_t> lru;      // per-set packed 8-way LRU order (nibble 0 = MRU, nibble 7 = LRU)
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
         sets = rows / WAYS;
+        sets_mask = (sets > 0 && (sets & (sets - 1)) == 0) ? (sets - 1) : 0;
         rb = row_bytes;
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
+        lru.assign(sets, 0x76543210u);
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
-    const uint8_t* find(uint32_t row) const {
+    uint64_t set_of(uint32_t row) const {
+        const uint64_t h = mix(row);
+        return sets_mask ? (h & sets_mask) : (h % sets);
+    }
+    void touch(uint64_t s, uint32_t way) {
+        const uint32_t order = lru[s];
+        if ((order & 0xFu) == way) return;
+        for (uint32_t pos = 1; pos < WAYS; ++pos) {
+            if (((order >> (pos * 4)) & 0xFu) == way) {
+                const uint32_t low_mask = (1u << (pos * 4)) - 1u;
+                const uint32_t hi_mask = pos == 7 ? 0u : (~0u << ((pos + 1) * 4));
+                lru[s] = (order & hi_mask) | ((order & low_mask) << 4) | way;
+                return;
+            }
+        }
+    }
+    const uint8_t* find(uint32_t row) {
         if (sets == 0) return nullptr;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        const uint64_t s = set_of(row);
+        const uint32_t* sk = &keys[s * WAYS];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (sk[w] == row) {
+                touch(s, w);
+                return &data[(s * WAYS + w) * rb];
+            }
+        }
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
-        const uint64_t s = mix(row) % sets;
-        uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
+        if (sets == 0) return;
+        const uint64_t s = set_of(row);
+        uint32_t* sk = &keys[s * WAYS];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (sk[w] == row) {
+                touch(s, w);
+                return;
+            }
+        }
+        const uint32_t order = lru[s];
+        const uint32_t w = (order >> 28) & 0xFu;
+        lru[s] = (order << 4) | w;
+        if (sk[w] == EMPTY) ++used;
+        sk[w] = row;
         std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
     }
 };
@@ -358,12 +391,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+    // set once every slot is free: close() drains until max_inflight slots are back, so a failure above must find 0 here
+    impl_->max_inflight = max_inflight;
     impl_->cache.init(cache_rows, row_bytes);
     impl_->error.clear();
     impl_->keep_us = 0;
@@ -420,6 +454,7 @@ void PleReader::close() {
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
+    m.max_inflight = 0;   // a later open that fails before its reads are set up has none to drain
     m.cache.init(0);
     m.threaded = false;
     m.stop = false;
@@ -459,9 +494,9 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)
-    // SpecMoEOff++: up to 16 * 16 = 256 speculative verify rows fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
+    // Up to 32 * 16 = 512 speculative verify rows (covers T=17..32) fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
     // The q4_lite shape only (cmake/strata_geometry.cmake); every other build keeps the 64 below (Flash-Next, Hy4-Flash, ...).
-    constexpr size_t kStackMisses = 256;
+    constexpr size_t kStackMisses = 512;
 #else
     constexpr size_t kStackMisses = 64;
 #endif

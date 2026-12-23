@@ -655,7 +655,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
     const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
     const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
-    const rawLevel = effortOf(thinking ?? (isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
+    const isNemoRoute = route.kind === 'local' && (/^nemochonk/i.test(String(route.modelId ?? '')) || route.arch === 'nemochonk');   // NemoChonk-Nano-95B-A7B: three levels (profile.mjs NEMOCHONK_LOCAL_EFFORTS), High is its own default
+    const isGlimmerRoute = route.kind === 'local' && (/^(?:muse-glimmer|glimmer-)/i.test(String(route.modelId ?? '')) || route.arch === 'muse-glimmer');   // Meta Muse-Glimmer 1.5: four levels (low/medium/high/xhigh), X-High is its own default
+    const isDsv41Route = route.kind === 'local' && (/^deepseek(?:-v4\.1-flash|41)/i.test(String(route.modelId ?? '')) || /^deepseek/i.test(String(route.arch ?? '')));   // DeepSeek-V4.1-Flash-1214: High is its own default (thinking ON)
+    const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isDsv41Route || isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
     const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
@@ -694,7 +697,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (fit?.action === 'summarize') {
         reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
-        const done = await beforeAbort(() => compactChat(runtime, sessionId), setupSignal);
+        const done = await beforeAbort(() => compactChat(runtime, sessionId, setupSignal), setupSignal);
         reporter.clear();
         if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
       }
@@ -2004,10 +2007,10 @@ ${note.text}
    * Summarise the older part of a chat with the Harness's /compact and say what happened. Never throws.
    * ok:true carries the figures before and after; ok:false says why (nothing to summarise, busy, failed).
    */
-  async function compactChat(runtime, sessionId) {
+  async function compactChat(runtime, sessionId, signal) {
     const before = await contextOf(runtime, sessionId);
     let result;
-    try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }))?.result; }
+    try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, { signal }))?.result; }
     catch (e) { return { ok: false, reason: /not.found|no such/i.test(String(e.message)) ? 'nothing' : 'failed', before, text: String(e.message ?? e) }; }
     const text = String(result?.text ?? '');
     log('agent · compact: ' + (result?.kind ?? 'none') + ' ' + text.slice(0, 140));
@@ -2045,7 +2048,7 @@ ${note.text}
     c.wake?.close(); c.wake = null;
     let done;
     c.holding = true;   // a restart of the Harness waits until the summary is done (busyChats)
-    try { done = await compactChat(runtime, known); }
+    try { done = await compactChat(runtime, known, signal); }
     finally { c.holding = false; notifyIdle(); if (watched && !c.turn && !c.starting && rt === runtime && !c.wake) armWake(c, runtime, known); }
     if (done.ok) {
       const note = summarizedNote(done.before, done.after, 0);

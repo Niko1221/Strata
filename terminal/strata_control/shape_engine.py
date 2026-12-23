@@ -32,7 +32,7 @@ DIR = "shapes"
 FAMILY_PREFIX = "qwen4exp_"
 SHAPE_RE = re.compile(r"[a-z][a-z0-9_]{1,21}[a-z0-9]")                    # q4_lite, q4_mid: the geometry header's name (include/strata/core/geometries/<name>.hpp)
 #: component ids that already mean something else; a shape never becomes one of them
-RESERVED = frozenset({"strata-engine", "strata-dsv41", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
+RESERVED = frozenset({"strata-engine", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
 #: The reason, inside WORDS["start_failed"]'s "...did not start correctly ({why})", when a shape engine cannot say its shape (owner, 11-09)
 NO_SHAPE_ANSWER = "it does not say which model shape it was built for"
 KEEP_VERSIONS = 2                                                           # the installed shape engine and the one before it
@@ -81,12 +81,12 @@ def _pc_backend() -> str | None:
 
 def label(shape: str, title: str | None = None, backend: str | None = None) -> str:
     """The plain name of the engine of `shape` for a person: the model's title when there is one, else (one engine, owner decision 2026-12-14) the model's own name from PROGRAM_TITLES, never the
-    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD (hip) keeps today's text: there `strata-q4-lite` is a real program (`backend`,
-    else this PC's)."""
+    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD too since 0.2.34 (no package holds the program `strata-q4-lite` any more; `backend` is
+    kept for the callers)."""
     if isinstance(title, str) and title.strip():
         return title.strip()
     name = PROGRAM_TITLES.get(shape)
-    if name and (backend or _pc_backend()) != "hip":
+    if name:
         return name
     return shape
 
@@ -151,7 +151,13 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE})
+#: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
+NEMOCHONK_SHAPE = "nemochonk"
+#: Meta Muse-Glimmer 1.5 30B is the fifth (`strata-glimmer`, component id strata-glimmer by the general rule): own program, no Qwen geometry, `--version` names it.
+GLIMMER_SHAPE = "glimmer"
+#: DeepSeek-V4.1-Flash-1214 is the sixth (`strata-dsv41`, component id strata-dsv41 by the general rule): own program, no Qwen geometry, `--version` names it.
+DSV41_SHAPE = "dsv41"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE, DSV41_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -161,6 +167,12 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-inkling"
     elif shape == LING32_SHAPE:
         base = "strata-ling32"
+    elif shape == NEMOCHONK_SHAPE:
+        base = "strata-nemochonk"
+    elif shape == GLIMMER_SHAPE:
+        base = "strata-glimmer"
+    elif shape == DSV41_SHAPE:
+        base = "strata-dsv41"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -170,8 +182,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
-#: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B"}
+#: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -292,6 +304,18 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         # Ling-3.2-Air's engine has no Qwen geometry either: `strata-ling32 --version` names it ("strata-ling32 <version>")
         if not first.startswith("strata-ling32"):
             return False, NO_SHAPE_ANSWER
+    elif shape == NEMOCHONK_SHAPE:
+        # NemoChonk-Nano-95B-A7B's engine has no Qwen geometry either: `strata-nemochonk --version` names it ("strata-nemochonk <version> ...")
+        if not first.startswith("strata-nemochonk"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == GLIMMER_SHAPE:
+        # Muse-Glimmer 1.5's engine has no Qwen geometry either: `strata-glimmer --version` names it ("strata-glimmer <version> ...")
+        if not first.startswith("strata-glimmer"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == DSV41_SHAPE:
+        # DeepSeek-V4.1-Flash-1214's engine has no Qwen geometry either: `strata-dsv41 --version` names it ("strata-dsv41 <version> ...")
+        if not first.startswith("strata-dsv41"):
+            return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)
         if not ok:
@@ -392,13 +416,16 @@ def planned_package(shape: str, components: Path | None = None, hardware: dict |
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
+    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them, or the shape's
+    `.updates/state.json` names them: the package a rollback or `strata components use` pinned, and the previous one a rollback returns to (#10015:
+    an update deleted the pinned package and left the pin naming nothing)."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
     ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
     for item in ordered[KEEP_VERSIONS:]:
-        if item.root.name == keep_name or folder_use.in_use(item.root):
+        if item.root.name in kept or folder_use.in_use(item.root):
             continue
         shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
         removed.append(item.root.name)
@@ -417,7 +444,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
     row["offered"] = pkg.version
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
     row.update(status="available", download_bytes=pkg.size)
@@ -425,11 +452,11 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
 
 
 def title_of(shape: str) -> str | None:
-    """The title a person reads for the engine of `shape` when no feed is at hand (an engine file): Inkling-2-Mini's; None for the others (their geometry's name is shown)."""
+    """The title a person reads for the engine of `shape` when no feed is at hand (an engine file): Inkling-2-Mini's; the model's own name for Qwen4 and NemoChonk (PROGRAM_TITLES); None for the others (their geometry's name is shown)."""
     if shape == INKLING_SHAPE:
         from strata_control import inkling_family
         return inkling_family.TITLE
-    return PROGRAM_TITLES.get(shape) if _pc_backend() != "hip" else None          # Qwen4-35B-A3B: its own name, not `q4_lite` (AMD keeps today's text)
+    return PROGRAM_TITLES.get(shape)          # Qwen4-35B-A3B: its own name, not `q4_lite` (on AMD too since 0.2.34)
 
 
 def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: Path, fmt: str, total: int) -> dict:
@@ -492,6 +519,31 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     return result
 
 
+def same_build_installed(shape: str, components: Path | None, pkg) -> bool:
+    """Is a package of the SAME version, backend, variant and archs as the feed's `pkg` installed? An engine is the right one for a PC by its card family, not only by its
+    version: a PC whose first install saw only its RX 6000 card holds 0.1.84 rdna2, and when the feed now picks 0.1.84 rx9070 for the R9700 the versions are equal but the package
+    is not the one installed (QA0234 GHV-N-9290a)."""
+    from strata_control import feed as feedmod
+    want = feedmod.version_key(pkg.version)
+    for item in installed(shape, components):
+        if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
+                and set(item.archs) == set(pkg.archs)):
+            return True
+    return False
+
+
+def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None) -> bool:
+    """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
+    from strata_control import feed as feedmod
+    if not have:
+        return True
+    if feedmod.version_key(pkg.version) > feedmod.version_key(have):
+        return True
+    if feedmod.version_key(pkg.version) < feedmod.version_key(have):
+        return False
+    return not same_build_installed(shape, components, pkg)
+
+
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
     """Bring the engine of `shape` up to the feed's: fetch the newest package that fits this PC (resumable download, archive SHA-256, the manifest hash the signed feed names,
     the package signature, every file's hash, the shape named in the manifest), put it NEXT TO the older ones, start it once (`--version`) and only then keep it. The Strata engine is
@@ -508,7 +560,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -539,8 +591,10 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             raise refused
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
+        same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)
         result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+                      note=(f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
+                            else WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
     finally:
@@ -648,6 +702,12 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)
+    if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
+        # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
+        try:
+            return find(shape, components, full=False, title=title).exe
+        except ec.EngineMissing:
+            pass
     if not have:
         emit(WORDS["fetching"].format(model=name))
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,

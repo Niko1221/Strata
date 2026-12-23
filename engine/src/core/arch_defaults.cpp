@@ -2,12 +2,14 @@
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
+#include "strata/core/gfx103_extra.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
 #include "strata/core/halo_q4.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,18 +52,64 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         };
         if (defaults026) return t;   // STRATA_DEFAULTS=026: v0.2.6's table, the prompt half only
         // decode (bit-identical on the R9700 measurement above)
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        // Not in the Qwen4-35B-A3B (q4_lite shape) build: its verify windows read the QSA top-2048 cells with 8 query heads a KV head, and there the
+        // lane-cell scorer is the slow one: Ultra on a Windows R9700, the same ids (200 of 200, start and 16K), decode at 16K 161 tok/s without it
+        // against 135 with it (+19 %), the 890M (gfx1150) +39 % / +40 % at 4K / 16K (R9700-DEC, GFX1150, 2026-12-16).  STRATA_ATTN_LANECELL=1 still turns it on.
         t.push_back({"STRATA_ATTN_LANECELL", "1"});
+#endif
+        t.push_back({"STRATA_PF_PAD", "1"});
+        t.push_back({"STRATA_TOPK_REG_MIN_BLOCKS", "4096"});
+        t.push_back({"STRATA_Q8_PACKED", "1"});
+        t.push_back({"STRATA_Q6_PACKED", "1"});
+        t.push_back({"STRATA_MMVF_ROWS", "1"});
         t.push_back({"STRATA_ATTN_MERGE_V2", "1"});
+        t.push_back({"STRATA_ATTN_V3", "1"});
+        t.push_back({"STRATA_SELECT_LONG", "1"});
+        t.push_back({"STRATA_EXPERT_V2", "1"});
+        t.push_back({"STRATA_EXPERT_V2K", "1"});
         t.push_back({"STRATA_TSUM", "1"});
         t.push_back({"STRATA_EXPDEC", "1"});
-        // AMD-Q (p620, R9700, IQ3_S, serve, interleaved pairs): the constant-trip loads of Blackwell's BW-DENSE (bit 0 the router-shaped bf16 read,
-        // bit 1 the GDN a/b projection) and two load-ordering variants of the Q8 hyper-connection read (2 rows a warp loaded together in the
-        // up read, the down read's staging loads of all tokens together); each is the same arithmetic in the same order (kernel hashes equal).
+        t.push_back({"STRATA_LFUSE", "1"});
+        t.push_back({"STRATA_GDN_SPLIT", "1"});
+        t.push_back({"STRATA_QFUSE", "1"});
+        t.push_back({"STRATA_PLE_BATCH", "1"});
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+        if (windows) t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
         return t;
     }
+#if defined(STRATA_HIP_GFX1150)
+    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) {
+        // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M's own table, so a fresh install needs no environment.  It is the
+        // switch set setup used to write into a gfx1150 config (setup.py GFX1150_SWITCHES: the gfx1151 table less HCD_EXACT, which needs
+        // the gfx1151 hipBLASLt table) less ATTN_LANECELL (slow at long context: 890M decode after 4K / 16K +43 / +40 % without it), plus
+        // HIP_PROMPT_F16 (the prompt's 16-bit GEMMs in FP16).  Measured on the 890M (Qwen4 GSQ-RCO-IQ3_S, the Control's fresh config, the
+        // iGPU prompt set on, 2 rotated rounds): prompt 4K / 16K 364 / 352 -> 412 / 417 tok/s with HIP_PROMPT_F16, -> 440 / 428 with the
+        // switches too (notes-gfx1150.md).  STRATA_IGPU_DEFAULTS=0 turns the table off with the prompt set; a value in the environment wins.
+        const char* off1150 = std::getenv("STRATA_IGPU_DEFAULTS");
+        if (!windows || (off1150 != nullptr && off1150[0] == '0') || defaults026) return t;   // measured on Windows only: Linux keeps the empty table
+        t = {
+            {"STRATA_GDN_HEAD", "1"}, {"STRATA_GDN_PP", "2"}, {"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_NOY", "1"},
+            {"STRATA_CVEC_FUSE", "1"}, {"STRATA_PF_PAD", "1"}, {"STRATA_HIP_PROMPT_F16", "1"},
+            {"STRATA_Q8_PACKED", "1"}, {"STRATA_Q6_PACKED", "1"}, {"STRATA_MMVF_ROWS", "1"}, {"STRATA_EXPERT_V2", "1"},
+            {"STRATA_TSUM", "1"}, {"STRATA_LFUSE", "1"}, {"STRATA_GDN_SPLIT", "1"}, {"STRATA_QFUSE", "1"},
+            {"STRATA_PLE_BATCH", "1"}, {"STRATA_SH_STREAM", "1"},
+            // the Wave32 decode GEMVs (rdna_gr / rdna_mmvq).  Not bit-identical; decode-path quality vs BF16 measured the same (golden probes
+            // teacher-forced one token per request, 36 x 160 tokens: top-1 0.96042 / KL 0.044561 against 0.95937 / 0.045222 without it, a repeat of
+            // the latter 0.95885 / 0.045756); GSQ decode at d0 / 4K / 16K 35.4 / 37.2 / 36.6 -> 37.5 / 38.6 / 37.8 tok/s.
+            {"STRATA_HIP_FAST_DEC", "1"},
+            // PP890 (0.2.34): the prompt experts of the i-quant pairs on the 890M's fused decode -> LDS -> WMMA kernels (STRATA_PP890_MOE) with FP16 down
+            // rows (STRATA_PF_DM16).  Compiled only into a gfx1150 build (STRATA_HIP_GFX1150).  Measured on the 890M (GSQ-RCO-IQ3_S, the Control's fresh
+            // config, plain runs, 2 rotated rounds): prompt 4K / 16K 444 / 432 -> 613 / 611 tok/s; golden vs BF16 (36 probes, prompt path) top-1 0.95972 /
+            // KL 0.044790 against 0.95972 / 0.044398 without.  STRATA_PP890_MOE=0 / STRATA_PF_DM16=0 in the environment turn them off.
+            {"STRATA_PP890_MOE", "1"},
+            {"STRATA_PF_DM16", "1"},
+        };
+        return t;
+    }
+#endif
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
@@ -80,8 +128,12 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_Q8_PACKED", "1"},       // the packed Q8_0 decode layout: +2.3% (S26)
         {"STRATA_Q6_PACKED", "1"},       // the packed Q6_K heads (S26)
         {"STRATA_MMVF_ROWS", "1"},       // bf16 multi-row GEMV, 4 rows per block (S25)
-        {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25)
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25); not in the HIP Qwen4 (q4_lite) build: see the gfx12 table above
+#endif
         {"STRATA_EXPERT_V2", "1"},       // the grouped decode experts, IQ3_S gate/up + IQ4_NL down (S26)
+        {"STRATA_ATTN_V3", "1"},         // Wave32 V3 decode attention (#9519)
+        {"STRATA_SELECT_LONG", "1"},     // Wave32 long-context decode QSA select (#9583)
         {"STRATA_TSUM", "1"},            // several warp sums as one transposed butterfly (S26)
         {"STRATA_LFUSE", "1"},           // fewer launches around the shared expert and the KV append (S26)
         {"STRATA_GDN_SPLIT", "1"},       // the GDN step over 4 blocks per head (S25/S26)
@@ -144,6 +196,13 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
     // keeps its own rule below.
     if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+#if defined(STRATA_HIP_GFX1150)
+    // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M on Windows gets the matrix-core prompt set by default.  Measured on the
+    // 890M (EVO-X1, Qwen4-35B-A3B Compact v3 on the main strata, 3 rotated rounds): prompt 163.6 / 156.4 -> 349.2 / 341.5 tok/s at 4K / 16K
+    // (x2.13 / x2.18); golden vs BF16 top-1 0.94462 -> 0.94427, KL 0.076249 -> 0.075327 (pair KL 0.0042).  The set is the 780M's table
+    // below (igpu_default_env), not the gfx1151 one: PF_F16=2 / PF_P1A were slower on the 890M (notes-gfx1150.md).  STRATA_IGPU_PROMPT_SET=0 turns it off.
+    if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) return true;
+#endif
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
 }
 
@@ -204,6 +263,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         t = {
             {"STRATA_HIP_WMMA", "1"},
             {"STRATA_PF_GEMM", "1"},
+            {"STRATA_PF_HCDOWN", "1"},
             {"STRATA_PA_FAST", "1"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_PF_FUSED", "1"},
@@ -255,19 +315,27 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
     return parallel_stack_table();
 }
 
-std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots) {
+std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots, bool piped_mtp) {
     if (!linux_cuda || batch_slots < 2) return {};
-    return parallel_stack_table();
+    auto t = parallel_stack_table();
+    if (piped_mtp)   // #6160: STRATA_BATCH_SELF_COMMIT turns STRATA_PIPED_MTP off
+        t.erase(std::remove_if(t.begin(), t.end(), [](const auto& kv) { return kv.first == "STRATA_BATCH_SELF_COMMIT"; }), t.end());
+    return t;
 }
 
-std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots) {
+std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots, bool piped_mtp) {
     std::vector<std::string> set;
-    for (const auto& kv : parallel_default_env_cuda(linux_cuda, batch_slots)) {
+    for (const auto& kv : parallel_default_env_cuda(linux_cuda, batch_slots, piped_mtp)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
         set_default(kv);
         set.push_back(kv.first);
     }
     return set;
+}
+
+void apply_self_commit_default() {
+    for (const auto& kv : parallel_stack_table())
+        if (kv.first == "STRATA_BATCH_SELF_COMMIT" && std::getenv(kv.first.c_str()) == nullptr) set_default(kv);
 }
 
 std::vector<std::pair<std::string, std::string>> gdn_default_env_cuda(bool linux_cuda) {
@@ -354,6 +422,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 for (size_t i = 0; i < wm11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", wm11[i].c_str() + 7);
                 std::fprintf(stderr, "\n");
             }
+            std::vector<std::string> sp11;
+            for (const auto& kv : gfx11_discrete_spec_env(gcn_arch)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                sp11.push_back(kv.first);
+            }
+            if (!sp11.empty())
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): the cost-aware MTP window is on by default (the draft depth follows what a draft costs; "
+                                     "STRATA_SPEC_COST=0 or STRATA_GFX11_DEFAULTS=0 turns it off)\n");
             std::vector<std::string> par11;
             for (const auto& kv : gfx11_discrete_parallel_env(gcn_arch, batch_slots)) {
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;
@@ -364,6 +441,42 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): exact parallel-request switches on for %d batch slots (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
                              batch_slots);
                 for (size_t i = 0; i < par11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", par11[i].c_str() + 7);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+    {   // discrete RDNA2 (gfx1030 / gfx1031 / gfx1032, gfx103_extra.hpp); strictly separate from gfx11 / gfx12 / gfx1151
+#if defined(_WIN32)
+        const bool win103 = true;
+#else
+        const bool win103 = false;
+#endif
+        if (!integrated) {
+            std::vector<std::string> ex103;
+            for (const auto& kv : gfx103_discrete_exact_env(gcn_arch, win103)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                ex103.push_back(kv.first);
+            }
+            if (!ex103.empty()) {
+                std::fprintf(stderr, "strata: gfx103 (RDNA2): %zu exact speed switches on by default (STRATA_GFX103_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                             ex103.size());
+                for (size_t i = 0; i < ex103.size(); ++i) {
+                    const char* nm = std::strncmp(ex103[i].c_str(), "STRATA_", 7) == 0 ? ex103[i].c_str() + 7 : ex103[i].c_str();
+                    std::fprintf(stderr, "%s%s", i ? " " : "", nm);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::vector<std::string> f103;
+            for (const auto& kv : gfx103_discrete_fast_env(gcn_arch)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                f103.push_back(kv.first);
+            }
+            if (!f103.empty()) {
+                std::fprintf(stderr, "strata: gfx103 (RDNA2): %zu fast decode/HC switches on by default (STRATA_GFX103_FAST_DEFAULTS=0 or STRATA_GFX103_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
+                             f103.size());
+                for (size_t i = 0; i < f103.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", f103[i].c_str() + 7);
                 std::fprintf(stderr, "\n");
             }
         }
@@ -381,24 +494,20 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             std::fprintf(stderr, "\n");
         }
     }
-    {   // gfx12 defaults that change the answers (gfx12_extra.hpp): the matrix-core QSA scorer from 28,672 tokens; its own line
-        const auto vc = gfx12_value_changing_env(gcn_arch);
-        bool any = false, kq = false;
-        for (const auto& kv : vc) {
+    {   // gfx12 matrix-core prompt & MoE defaults (gfx12_extra.hpp): Strata's own native WMMA kernels (zero MMQ)
+        (void) mmq_built;
+        std::vector<std::string> wm12;
+        for (const auto& kv : gfx12_value_changing_env(gcn_arch)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;
             set_default(kv);
-            if (kv.first == "STRATA_MMQ_KQ") kq = true; else any = true;
+            wm12.push_back(kv.first);
         }
-        if (kq && !mmq_built)   // a build without MMQ: the 'prompt kernels' line (prefill.cpp mmq_plan) follows in every such build once a prompt runs
-            std::fprintf(stderr, "strata: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on Strata's own kernels; "
-                                 "the 'prompt kernels' line below gives the counts\n");
-        else if (kq)   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
-            std::fprintf(stderr, "strata: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on llama.cpp's MMQ kernels (+10..17%% prompt speed on an R9700, "
-                                 "first-token KL against the FP16 path about 0.03; STRATA_MMQ_KQ=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
-        const char* wm = std::getenv("STRATA_SELECT_WMMA");   // the line is only true while the scorer switch is not set to 0
-        if (any && !(wm != nullptr && wm[0] == '0'))
-            std::fprintf(stderr, "strata: gfx12 (RDNA4): the matrix-core QSA block scorer is on once a prompt is past 28,672 tokens (+5.7%% prompt speed at 98K on an R9700, shorter prompts unchanged; "
-                                 "the first-token KL against the warp kernel is 0.002 on average above 30K; STRATA_SELECT_WMMA=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
+        if (!wm12.empty()) {
+            std::fprintf(stderr, "strata: gfx12 (RDNA4): %zu matrix-core prompt & MoE switches on by default (STRATA_GFX12_WMMA_DEFAULTS=0 or STRATA_GFX12_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
+                         wm12.size());
+            for (size_t i = 0; i < wm12.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", wm12[i].c_str() + 7);
+            std::fprintf(stderr, "\n");
+        }
     }
     if (strata::kernels::gfx_arch_is_gfx12(gcn_arch) && std::getenv("STRATA_GDN_CHUNKED") == nullptr) {   // the length-gated chunked GDN scan (prefill/kernels.cu: gdn_chunked_auto)
         const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");

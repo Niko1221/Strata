@@ -29,10 +29,19 @@ bool dense_i8_tc_decode_enabled();
 bool dense_i8_tc_prefill_enabled();
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.
-/// `T` in [1..16], `n_in` multiple of 32 (Q8_0) or 256 (Q4_K/Q5_K/Q6_K/IQ4_XS).
+/// `T` in [1..128], `n_in` multiple of 32 (Q8_0) or 256 (Q4_K/Q5_K/Q6_K/IQ4_XS).
 /// Returns true if launched; false if caller should fall back to `native_mmvq`.
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
+
+/// Pre-pack a Q8_0 / Q6_K dense trunk matrix into row-scaled INT8 (int8_t* wi8, float* wsc) for zero-inner-loop-scale
+/// verify TC execution (must be called outside CUDA Graph capture; safe no-op if VRAM headroom is tight).
+bool dense_i8_tc_w8a8_prepare(int ggml_type, const void* weights, int n_in, int n_out, void* stream);
+
+/// CUDA sm_80+ 0.000000-ULP exact-tree INT8 Tensor Core GEMM (Q8_0 & Q6_K, T=1..128):
+/// bit-identical IEEE-754 output to T=1 native_mmvq (SmallTraits<Q80Block, 8> / Q6KTraits).
+bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                                 int n_in, int n_out, int T, void* stream);
 
 /// Verify policy for T<=8: FUSE override or nv8211 default, unless K512 is disabled.
 bool dense_i8_tc_q8_small_fuse_enabled();

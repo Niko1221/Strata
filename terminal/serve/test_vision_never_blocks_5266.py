@@ -62,7 +62,7 @@ class ReadPicturesBox(unittest.TestCase):
 
     def test_main_applies_it_before_the_engine_arguments_are_made(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\(cfg\)\)\)")
+        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\((?:qwen4_kind\.amd_main_cpu_reader\(cfg\)|cfg)\)\)\)")      # 0.2.34: the AMD main route reads pictures on the CPU (amd_main_cpu_reader) before the rest
 
 
 class ReaderFromTheEngineInUse(unittest.TestCase):
@@ -113,7 +113,7 @@ class ReaderThatDoesNotStart(unittest.TestCase):
 
     def test_main_wraps_the_reader_start_so_a_failure_never_stops_the_engine(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"vision = Vision\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
+        self.assertRegex(text, r"reader_class = MuseVision if [^\n]+ else Vision\n\s+vision = reader_class\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
 
 
 class LogOfTheReader(unittest.TestCase):

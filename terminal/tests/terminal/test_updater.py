@@ -912,6 +912,25 @@ class Cli(UpdaterCase):
     def common(self):
         return ["--feed", str(self.release), "--components-dir", str(self.components), "--model-config", str(self.config)]
 
+    def test_check_says_a_damaged_copy_is_damaged_and_update_repairs_it(self):      # #10186
+        (folder,) = self.publish(("0.1.46", fx.GOOD_ENGINE))
+        target = self.components / "engine" / folder.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(folder, target)
+        library = next(p for p in target.iterdir() if p.name.startswith(("cudart", "libcudart", "libggml")))
+        body = bytearray(library.read_bytes())
+        body[5] ^= 0xFF
+        library.write_bytes(bytes(body))
+        code, text, _ = self.cli("update", "--check", *self.common())
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"damaged: 0.1.46 ({folder.name}): {library.name} does not match its recorded SHA-256", text)
+        self.assertIn("`strata update` downloads a clean copy from the signed feed", text)
+        code, text, _ = self.cli("update", *self.common())
+        self.assertEqual(code, 0, text)
+        self.assertEqual(ec.resolve(self.components, backend=self.family["backend"], full=True).version, "0.1.46")
+        code, text, _ = self.cli("update", "--check", *self.common())
+        self.assertNotIn("damaged", text)
+
     def test_cached_update_notice_is_dropped_when_versions_change(self):
         self.install_current()
         self.publish(("0.1.46", fx.GOOD_ENGINE))
