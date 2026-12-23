@@ -82,8 +82,10 @@ FILES = {
 }
 #: Exact routed-expert Section 4 byte totals of the pinned .strata packs (sum of all 14,336 Section 3 entries; #10948).
 EXPERT_BYTES = {
-    "Ultra": 45_325_910_016,     # 42.213043 GiB -> 42.22 GiB covers 100% of routed experts
-    "Compact": 32_981_778_432,   # 30.716675 GiB -> 30.72 GiB covers 100% of routed experts
+    "Ultra": 45_325_910_016,         # 42.213043 GiB -> 42.22 GiB covers 100% of routed experts
+    "Compact": 32_981_778_432,       # 30.716675 GiB -> 30.72 GiB covers 100% of routed experts
+    "CHiPS-Ultra": 45_325_910_016,   # Kujirachan CHiPS leaves Section 4 routed experts untouched
+    "CHiPS-Compact": 32_981_778_432,
 }
 TOKENIZER_FILES = {
     "tekken.json": (33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
