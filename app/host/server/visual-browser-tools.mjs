@@ -6,6 +6,8 @@
  *   2. `agent/visual-browser-mcp.mjs` -> `/api/visual-browser/call` (Agent Harness MCP turns)
  */
 
+import { parseRilActions, VISUAL_BROWSER_RIL_TOOL } from './visual-browser-ril.mjs';
+
 export const VISUAL_BROWSER_TOOLS = Object.freeze([
   {
     name: 'browser_search',
@@ -141,6 +143,8 @@ export const VISUAL_BROWSER_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  // Opt-in compact RIL-style tool; the default tool surface stays unchanged.
+  ...(process.env.STRATA_VISUAL_BROWSER_RIL === '1' ? [VISUAL_BROWSER_RIL_TOOL] : []),
 ]);
 
 export const VISUAL_BROWSER_VERBS = Object.freeze({
@@ -155,12 +159,13 @@ export const VISUAL_BROWSER_VERBS = Object.freeze({
   browser_set_viewport: ['Resizing browser viewport', 'Resized browser viewport', "Couldn't resize viewport"],
   browser_inspect_design: ['Inspecting page design', 'Inspected page design', "Couldn't inspect page design"],
   browser_update_html: ['Updating live HTML preview', 'Updated live HTML preview', "Couldn't update HTML preview"],
+  browser_ril: ['Running compact RIL actions', 'Ran compact RIL actions', "Couldn't run the RIL actions"],
 });
 
 export function visualToolLabel(name, args = {}, state = 'running') {
   const tuple = VISUAL_BROWSER_VERBS[name] ?? ['Using the browser', 'Used the browser', 'The browser step failed'];
   const verb = state === 'error' ? tuple[2] : state === 'done' ? tuple[1] : tuple[0];
-  const rawTarget = args.query ?? args.url ?? args.title ?? (args.ref ? `@${String(args.ref).replace(/^@/, '')}` : '') ?? args.preset ?? args.direction ?? args.key ?? '';
+  const rawTarget = args.query ?? args.url ?? args.title ?? args.actions ?? (args.ref ? `@${String(args.ref).replace(/^@/, '')}` : '') ?? args.preset ?? args.direction ?? args.key ?? '';
   const target = String(rawTarget ?? '').trim().slice(0, 120);
   return { verb, target };
 }
@@ -264,6 +269,17 @@ export async function executeVisualBrowserTool(visualBrowser, {
         workspacePath,
         mode,
       });
+    case 'browser_ril': {
+      const actions = parseRilActions(args.actions);
+      const ran = [];
+      let last = null;
+      for (const action of actions) {
+        last = await executeVisualBrowserTool(visualBrowser, { sessionId, name: action.name, args: action.args, workspacePath, mode, history, savedHtml, signal });
+        ran.push(`${action.name} ${JSON.stringify(action.args)}`);
+      }
+      const steps = ran.map((line, i) => `${i + 1}. ${line}`).join('\n');
+      return { text: `${steps}\n${last?.text ?? ''}`, frame: last?.llmFrame ?? last?.frame ?? null };
+    }
     default:
       throw new Error(`Unknown visual browser tool: ${cleanName}`);
   }
