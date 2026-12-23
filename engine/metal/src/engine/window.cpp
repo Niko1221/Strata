@@ -1064,6 +1064,23 @@ private:
     void mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR, int n, const int32_t* tokens,
                           int slice, bool full);
     bool coop_k4();
+    // The routed-expert dispatches take their group count from the plan (an indirect dispatch). The RDNA4 driver runs one as a host step
+    // (barrier, copy of the counts, drain; two a layer), which also takes the dispatch off the command ring. On a discrete GPU the
+    // dispatch is direct instead: the most groups the plan can name, and the kernel leaves the surplus groups at once (g >= plan[P_NG]).
+    // STRATA_METAL_MOE_INDIRECT=1 / 0 forces the indirect / direct dispatch.
+    bool moe_direct() const {
+        static const bool on = [&] {
+            const char* e = std::getenv("STRATA_METAL_MOE_INDIRECT");
+            if (e && *e) return *e == '0';
+            return !cx_->unified_memory();
+        }();
+        return on;
+    }
+    template <class A>
+    void moe_groups(mtl::Dispatch& d, uint32_t gx, const A& a, int plan_word) {
+        if (moe_direct()) { d.grid[0] = gx; d.grid[1] = a.n_tok * a.topk; d.grid[2] = 1; }
+        else { d.indirect = &plan_; d.ind_off = plan_word * 4; }
+    }
     // the prompt GEMM kernels use MetalPerformancePrimitives, which the RDNA4 translator cannot lower: off by default on a discrete GPU
     bool prompt_gemm_env_on() const {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
@@ -2723,8 +2740,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             for (int c = -1; c < 3; ++c)
                 g.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->table()));
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = (use_gu_sg ? P_ICOLD_GU : P_IGU) * 4;
+        if (use_gu_sg) { g.indirect = &plan_; g.ind_off = P_ICOLD_GU * 4; }
+        else moe_groups(g, a.gx_gu, a, P_IGU);
         if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
         if (cut_l_) cut_l_->push_back(l);
         push(ds, g);
@@ -2761,8 +2778,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             for (int c = -1; c < 3; ++c)
                 dd.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->table()));
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = (use_dn_sg ? P_ICOLD_DN : P_IDN) * 4;
+        if (use_dn_sg) { dd.indirect = &plan_; dd.ind_off = P_ICOLD_DN * 4; }
+        else moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         if (use_dn_sg) {
             mtl::Dispatch dh = dd;
@@ -4707,8 +4724,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = P_IGU * 4;
+        moe_groups(g, a.gx_gu, a, P_IGU);
         push(ds, g);
         nb_ = true;
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
@@ -4716,8 +4732,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         dd.p = P(lib_, dnn, {}, dnn);
         dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = P_IDN * 4;
+        moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         GlueArgs ca{N, 1, N, TOPK};
         mtl::Dispatch cb;
@@ -5140,8 +5155,7 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
-        g.indirect = &plan_;
-        g.ind_off = P_IGU * 4;
+        moe_groups(g, a.gx_gu, a, P_IGU);
         push(ds, g);
         nb_ = true;
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, n);
@@ -5149,8 +5163,7 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
         dd.p = P(lib_, dnn, {}, dnn);
         dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
-        dd.indirect = &plan_;
-        dd.ind_off = P_IDN * 4;
+        moe_groups(dd, a.gx_dn, a, P_IDN);
         push(ds, dd);
         GlueArgs ca{N, (uint32_t) n, N, TOPK};
         mtl::Dispatch cb;
