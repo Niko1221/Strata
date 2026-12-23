@@ -4367,6 +4367,15 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             mhead_t_.bytes = dvocab_.size() * rb;
         }
     }
+    if (!cx_->unified_memory()) {   // a discrete GPU: the drafter reads its weights several times a round; over PCIe that took 23 ms a round, from the card 3 ms (STRATA_METAL_MTP_VRAM=0 keeps host memory)
+        const char* ev = std::getenv("STRATA_METAL_MTP_VRAM");
+        if (!(ev && *ev == '0')) {
+            cx_->to_vram(Wm_);
+            cx_->to_vram(mq8_);
+            cx_->to_vram(mnorm_);
+            if (mhead_.handle) cx_->to_vram(mhead_);
+        }
+    }
     mtp_on_ = true;
     if (g_draft_state) bind_draft(*g_draft_state);
     {
