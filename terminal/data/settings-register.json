@@ -2323,7 +2323,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:531",
+    "docs/INTEL.md:540",
     "docs/DETAILS.md:1743"
    ],
    "first_commit": "4058aa782b",
@@ -5502,7 +5502,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5184,
+     "line": 5244,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5516,7 +5516,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:509"
+    "docs/INTEL.md:522"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -5532,7 +5532,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6546,
+     "line": 6623,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5546,7 +5546,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:510"
+    "docs/INTEL.md:523"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -8133,43 +8133,49 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5198,
+     "line": 5209,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5253,
+     "line": 5268,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6339,
+     "line": 6354,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6583,
+     "line": 6598,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7273,
+     "line": 6631,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7661,
+     "line": 7312,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7873,
+     "line": 7700,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 7912,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8184,7 +8190,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:587",
-    "docs/INTEL.md:548",
+    "docs/INTEL.md:574",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -9138,7 +9144,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6640,
+     "line": 6617,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -22354,7 +22360,7 @@
     "docs/DETAILS.md:1832",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:141",
-    "docs/INTEL.md:49",
+    "docs/INTEL.md:56",
     "docs/QWEN4_35B.md:482",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:113",
@@ -22366,7 +22372,8 @@
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:154",
-    "docs/INTEL.md:726"
+    "docs/INTEL.md:499",
+    "docs/INTEL.md:735"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -22413,7 +22420,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4340,
+     "line": 4351,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79570,7 +79577,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:708"
+    "docs/INTEL.md:734"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -79861,7 +79868,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:707"
+    "docs/INTEL.md:733"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -96021,7 +96028,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:526"
+    "docs/INTEL.md:535"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -98965,7 +98972,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:340",
     "docs/DETAILS.md:1434",
-    "docs/INTEL.md:46"
+    "docs/INTEL.md:46",
+    "docs/INTEL.md:538"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -99224,7 +99232,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:529",
+    "docs/INTEL.md:538",
     "docs/DETAILS.md:1338",
     "docs/AMD_HIP.md:340",
     "docs/TROUBLESHOOTING.md:268"
