@@ -3336,7 +3336,8 @@ static bool pcie_auto_split_ok() {
 double g_last_h2d_gbps = -1.0;   // the last probe's reading, for the prompt planner (#2824)
 double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     constexpr size_t kBytes = 32ull << 20;
-    constexpr int kBursts = 4;
+    constexpr int kBursts = 6;
+    constexpr int kWakeCopies = 8;   // 8 x 32 MiB = 256 MiB continuous DMA train (0 extra VRAM) to wake ASPM / P8 links
     void* h = nullptr;
     void* d = nullptr;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
@@ -3364,7 +3365,9 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 #else
-    // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards) with ASPM Gen1 wake-up retry.
+    // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards). When a cold P8/ASPM link reads
+    // < 10 GB/s (e.g. Gen1/Gen2 1.7-3.4 GB/s on laptop dGPUs), sleeping idly lets the link stay downclocked;
+    // pumping a continuous 256 MiB DMA train on the same 32 MiB buffer wakes P-state / PCIe Gen4 cleanly.
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     bool ok = cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess;
     double bw_best = -1.0;
@@ -3379,7 +3382,10 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         const double cur = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
         if (cur > bw_best) bw_best = cur;
         if (b >= 1 && bw_best >= 10.0) break;
-        if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (cur < 10.0 && b + 1 < kBursts) {
+            for (int w = 0; w < kWakeCopies; ++w) cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
+            ok = cudaDeviceSynchronize() == cudaSuccess;
+        }
     }
     if (ev0 != nullptr) cudaEventDestroy(ev0);
     if (ev1 != nullptr) cudaEventDestroy(ev1);
