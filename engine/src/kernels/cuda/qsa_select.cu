@@ -5756,13 +5756,27 @@ __global__ void __launch_bounds__(256) tp_keys_f16_v2_kernel(const float* __rest
 
 // STRATA_SELECT_F16_EXACT=2|3 Pass 1: FP16 m16n8k16 Pass 1 plus zeroing per-16-query-tile flags, union counts, and
 // deduplication bitmaps on blockIdx.y == 0 before the early exit.
-__global__ void tp_pack_keys(const float2* __restrict__ k, uint2* __restrict__ dst, int64_t reach) {
-    const int i = blockIdx.x*256 + threadIdx.x, row = i >> 5, c = i & 31;
-    const int j = row*64 + (c >> 2)*8 + (c & 3);
-    const float2 a = row < reach ? k[j] : make_float2(0.f,0.f);
-    const float2 b = row < reach ? k[j+4] : make_float2(0.f,0.f);
-    dst[(row>>5)*1024 + (c>>2)*128 + (row&31)*4 + (c&3)] =
-        make_uint2(pack_f16x2<false>(a.x,a.y), pack_f16x2<false>(b.x,b.y));
+__global__ void __launch_bounds__(128) tp_pack_keys(const float2* __restrict__ k, uint2* __restrict__ dst,
+                                                    int64_t reach) {
+    __shared__ __align__(16) uint32_t s_f16[8][65];   // 2,080 B: 0-way read bank conflicts
+    const int t = threadIdx.x;
+    const int64_t row_base = (int64_t) blockIdx.x * 8;
+#pragma unroll
+    for (int i = t; i < 256; i += 128) {
+        const int r = i >> 5, c4 = i & 31;
+        const int64_t row = row_base + r;
+        const float4 v = (row < reach) ? reinterpret_cast<const float4*>(k + row * 64)[c4]
+                                       : make_float4(0.f, 0.f, 0.f, 0.f);
+        s_f16[r][2 * c4]     = pack_f16x2<false>(v.x, v.y);
+        s_f16[r][2 * c4 + 1] = pack_f16x2<false>(v.z, v.w);
+    }
+    __syncthreads();
+    const int s = t >> 4, lane16 = t & 15, r = lane16 >> 1, tig0 = (lane16 & 1) * 2;
+    const int64_t tile32 = row_base >> 5, n = (row_base >> 3) & 3;
+    const int64_t dst_idx = tile32 * 1024 + (int64_t) s * 128 + n * 32 + r * 4 + tig0;
+    *reinterpret_cast<uint4*>(dst + dst_idx) =
+        make_uint4(s_f16[r][8 * s + tig0], s_f16[r][8 * s + 4 + tig0],
+                   s_f16[r][8 * s + tig0 + 1], s_f16[r][8 * s + 4 + tig0 + 1]);
 }
 template<bool Packed>
 __global__ void __launch_bounds__(128, 3)
@@ -5772,7 +5786,7 @@ tp_score1_f16_v2_kernel(const float* __restrict__ pooled, const float* __restric
                         int* __restrict__ tile_ucnt, uint32_t* __restrict__ tile_mask, const uint2* __restrict__ packed) {
 #if !STRATA_SEL_SM80
     (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach;
-    (void) mask_words; (void) out; (void) tiles; (void) tile_ucnt; (void) tile_mask;
+    (void) mask_words; (void) out; (void) tiles; (void) tile_ucnt; (void) tile_mask; (void) packed;
     __trap();
 #else
     __shared__ __align__(16) SmemTcV2F16 U;
@@ -5829,20 +5843,25 @@ tp_score1_f16_v2_kernel(const float* __restrict__ pooled, const float* __restric
     for (int it = 0; it < TCF_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TCF_ITER + it) * TCF_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
-        if constexpr (!Packed) {
         __syncthreads();
+        if constexpr (Packed) {
+            const uint4* pk4 = reinterpret_cast<const uint4*>(packed + b0 * 32);
+            uint4* sk4 = reinterpret_cast<uint4*>(&U.sK[0][0]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sk4[t + i * 128] = pk4[t + i * 128];
+        } else {
 #pragma unroll 1
-        for (int i = t; i < TCF_NB * (IDX_DIM / 4); i += 128) {
-            const int r = i >> 5, c = i & 31;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
-            const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
-            const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
-            const int col_swz = (2 * c) ^ ((r & 7) << 2);
-            *reinterpret_cast<uint2*>(&U.sK[r][col_swz]) = make_uint2(p0, p1);
+            for (int i = t; i < TCF_NB * (IDX_DIM / 4); i += 128) {
+                const int r = i >> 5, c = i & 31;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+                const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
+                const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
+                const int col_swz = (2 * c) ^ ((r & 7) << 2);
+                *reinterpret_cast<uint2*>(&U.sK[r][col_swz]) = make_uint2(p0, p1);
+            }
         }
         __syncthreads();
-        }
         float acc0[4][4], acc1[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
@@ -5858,7 +5877,7 @@ tp_score1_f16_v2_kernel(const float* __restrict__ pooled, const float* __restric
             for (int n = 0; n < 4; ++n) {
                 uint32_t k0, k1;
                 if constexpr (Packed) {
-                    const uint2 pair = packed[b0*32 + (s*4+n)*32 + lane];
+                    const uint2 pair = reinterpret_cast<const uint2*>(&U.sK[0][0])[(s * 4 + n) * 32 + lane];
                     k0 = pair.x;
                     k1 = pair.y;
                 } else {
@@ -6772,65 +6791,67 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
     }
 }
 
-// 10-bit (1024-bin) parallel radix select over `n` items in SMEM or L2 with TPB_T = 512 threads (2 bins/thread).
-// Returns the exact top (10 * NPASS) bits of the weighted order-statistic threshold (20 bits for NPASS=2, 30 bits for
-// NPASS=3), with no __match_any_sync loops and 4 KB histogram SMEM (keeping total SMEM <= 45.6 KB for 2 CTAs/SM).
-template <int NPASS>
-__device__ uint32_t tp_select_10bit(const uint32_t* __restrict__ keys, const int32_t* __restrict__ blk, int n,
-                                    int width, bool unit, int64_t n_bid, int w_tail, int* hist, int* s_wscan,
-                                    int* s_misc) {
+constexpr int TPB_BAND = 256;
+
+template <bool SmallBlk>
+struct TpBandBlk;
+template <>
+struct TpBandBlk<true> {
+    using type = uint16_t;
+};
+template <>
+struct TpBandBlk<false> {
+    using type = int32_t;
+};
+
+// 8-bit (256-bin) parallel radix select over `n` items in SMEM or L2 with TPB_BAND = 256 threads (1 bin/thread).
+// Returns the exact top (8 * NPASS) bits of the weighted order-statistic threshold (24 bits for NPASS=3, full
+// 32 bits for NPASS=4), keeping histogram SMEM at 1,024 B so tp_band_f16_v2_kernel stays <= 32 KiB (3+ CTAs/SM).
+template <int NPASS, typename BlkT>
+__device__ uint32_t tp_select_8bit(const uint32_t* __restrict__ keys, const BlkT* __restrict__ blk, int n,
+                                   int width, bool unit, int64_t n_bid, int w_tail, int* hist, int* s_wscan,
+                                   int& s_digit, int& s_above) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     uint32_t prefix = 0u;
     int above = 0;
 #pragma unroll
     for (int pass = 0; pass < NPASS; ++pass) {
-        const int shift = 22 - pass * 10;   // 22, 12, 2
-        const uint32_t hi_mask = (pass == 0) ? 0u : (0xffffffffu << (shift + 10));
+        const int shift = 24 - pass * 8;   // 24, 16, 8, 0
+        const uint32_t hi_mask = (pass == 0) ? 0u : (0xffffffffu << (shift + 8));
         hist[t] = 0;
-        hist[t + TPB_T] = 0;
         __syncthreads();
-        for (int i = t; i < n; i += TPB_T) {
+        for (int i = t; i < n; i += TPB_BAND) {
             const uint32_t k = keys[i];
             if ((k & hi_mask) == prefix) {
-                const int w = unit ? 1 : (blk[i] == n_bid ? w_tail : R);
-                atomicAdd(&hist[(k >> shift) & 1023u], w);
+                const int w = unit ? 1 : ((int64_t) blk[i] == n_bid ? w_tail : R);
+                atomicAdd(&hist[(k >> shift) & 255u], w);
             }
         }
         __syncthreads();
-        const int b0 = 1023 - 2 * t;
-        const int c0 = hist[b0];
-        const int c1 = hist[b0 - 1];
-        const int local = c0 + c1;
-        int x = local;
+        const int rbin = 255 - t;
+        const int v = hist[rbin];
+        int sx = v;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, x, o);
-            if (lane >= o) x += y;
+            const int sy = __shfl_up_sync(0xffffffffu, sx, o);
+            if (lane >= o) sx += sy;
         }
-        if (lane == 31) s_wscan[warp] = x;
+        if (lane == 31) s_wscan[warp] = sx;
         __syncthreads();
-        int prev = 0;
+        int inc = sx;
 #pragma unroll
-        for (int w2 = 0; w2 < TPB_T / 32; ++w2) {
-            if (w2 < warp) prev += s_wscan[w2];
+        for (int w2 = 0; w2 < TPB_BAND / 32; ++w2) {
+            if (w2 < warp) inc += s_wscan[w2];
         }
-        const int bef = above + prev + x - local;
-        const int aft = above + prev + x;
-        if (bef < width && (aft >= width || t == TPB_T - 1)) {
-            if (bef + c0 >= width) {
-                s_misc[0] = b0;
-                s_misc[1] = bef;
-            } else if (aft >= width) {
-                s_misc[0] = b0 - 1;
-                s_misc[1] = bef + c0;
-            } else {
-                s_misc[0] = 0;
-                s_misc[1] = bef + c0;
-            }
+        const int bef = above + inc - v;
+        const int aft = above + inc;
+        if (bef < width && (aft >= width || t == 255)) {
+            s_digit = rbin;
+            s_above = bef;
         }
         __syncthreads();
-        prefix |= ((uint32_t) s_misc[0] << shift);
-        above = s_misc[1];
+        prefix |= ((uint32_t) s_digit << shift);
+        above = s_above;
         __syncthreads();
     }
     return prefix;
@@ -6838,14 +6859,16 @@ __device__ uint32_t tp_select_10bit(const uint32_t* __restrict__ keys, const int
 
 // STRATA_SELECT_F16_EXACT=2|3 Pass 2:
 //   - Folds exact block_scores_tail_kernel into warp 0 (bit-identical score written to scores[qi, n_bid], -1 launch);
-//   - 20-bit (2-pass 10-bit) strided sample lower bound Fk;
+//   - 24-bit (3-pass 8-bit) strided sample lower bound Fk;
 //   - Vectorized float4 (scores) + uint4 (packed BF16 kn, 8 B/block total) Step 3 scan with 4-block warp compaction,
-//     writing c_lo/c_blk to SMEM (40 KB) and sequential c_hi to L2 cand_hi (zero Step 4b/5 random gathers);
-//   - 30-bit (3-pass 10-bit) exact bracket [tlo_k, thi_k] = [tlo_30, thi_30 | 3];
+//     writing c_lo (20 KiB) + uint16_t c_blk (10 KiB for reach <= 65536) to SMEM and c_hi to L2 cand_hi;
+//   - Exact 32-bit (4-pass 8-bit) bracket [tlo_k, thi_k], zero random gathers and 1,024 B histogram SMEM;
 //   - Single coalesced partition into definite winners W (L > thi_k -> win_blk), ambiguous band B (U >= tlo_k &&
 //     L <= thi_k -> band_blk + atomic tile_mask dedup into 16-query tile_ublk), and discarded losers (U < tlo_k).
-// Total SMEM = 40,960 B dynamic + ~4.6 KB static = ~45.6 KB -> 2 CTAs/SM on sm_80..sm_120 with carveout=100.
-__global__ void __launch_bounds__(TPB_T, 2)
+// Total SMEM (SmallBlk=true) = 30,720 B dynamic + 1,108 B static = 31,828 B (31.1 KiB <= 32 KiB) -> 3 CTAs/SM sm_120,
+// 4+ CTAs/SM sm_90 with 80 regs/thread budget (STACK:0).
+template <bool SmallBlk>
+__global__ void __launch_bounds__(TPB_BAND, 3)
 tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead, const float* __restrict__ q_idx,
                       const int32_t* __restrict__ steps, int64_t max_blocks, int64_t mask_words,
                       const uint32_t* __restrict__ kn_bf16, float2* __restrict__ qc, int* __restrict__ mode,
@@ -6853,15 +6876,18 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
                       int32_t* __restrict__ tile_ublk, int* __restrict__ win_cnt, int* __restrict__ win_cells,
                       int* __restrict__ band_cnt, int32_t* __restrict__ win_blk, int32_t* __restrict__ band_blk,
                       uint32_t* __restrict__ cand_hi) {
+    using BlkT = typename TpBandBlk<SmallBlk>::type;
     extern __shared__ __align__(16) uint32_t tp_sm[];
-    uint32_t* c_lo = tp_sm;                                             // [kCandCap] sample -> lower keys
-    int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] candidate block ids
-    __shared__ int hist[1024];                                          // 4,096 B
-    __shared__ int s_wscan[TPB_T / 32];
-    __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_qbad[TPB_T / 32];
-    __shared__ int s_wcnt, s_wcells, s_bcnt, s_res_cnt, s_tover;
+    uint32_t* c_lo = tp_sm;                                         // [kCandCap] sample -> lower keys (20,480 B)
+    BlkT* c_blk = reinterpret_cast<BlkT*>(tp_sm + tp::kCandCap);    // [kCandCap] candidate block ids (10,240 B / 20,480 B)
+    __shared__ union {
+        int hist[256];                                              // 1,024 B (Steps 2 & 4)
+        struct { double hn[TPB_BAND / 32][2]; int qbad[TPB_BAND / 32]; } s1; // 160 B (Step 1)
+        int wf[TPB_BAND / 32];                                      // 32 B (Step 3)
+    } u;
+    __shared__ int s_wscan[TPB_BAND / 32];                          // 32 B
+    __shared__ int s_digit, s_above, s_wsum, s_n, s_bad, s_wcnt, s_wcells, s_bcnt, s_res_cnt, s_tover;
     __shared__ float s_P, s_Q, s_tail_score;
-    __shared__ double s_hn[TPB_T / 32][2];
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int64_t qi = blockIdx.x;
@@ -6903,42 +6929,46 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
     }
 
     {   // 1. Query head norm sums a = sum_h |qf_h|, c = sum_h |r_{q,h}| rounded up in binary64 + |q| <= 65504 guard.
-        const float x = q_idx[qi * IDX_HEADS * IDX_DIM + t];
-        bool qbad = !(fabsf(x) <= tp::kF16MaxFinite);
+        const int q_off = (warp >> 1) * IDX_DIM + (warp & 1) * 64 + lane * 2;
+        const float2 qv = *reinterpret_cast<const float2*>(q_idx + qi * IDX_HEADS * IDX_DIM + q_off);
+        bool qbad = false;
         double sf = 0.0, sd = 0.0;
-        if (!qbad) {
-            const float xh = __uint_as_float(tf32_hi(x));
-            const float xl = __uint_as_float(tf32_hi(x - xh));
-            const float xf = f16_rn_dev(x);
-            const double dq = fmax(fabs(((double) xh - (double) xf) + (double) xl), fabs((double) xl));
-            sf = __dmul_ru((double) xf, (double) xf);
-            sd = __dmul_ru(dq, dq);
-        }
+        auto accum_q = [&](float x) {
+            if (!(fabsf(x) <= tp::kF16MaxFinite)) {
+                qbad = true;
+            } else {
+                const float xh = __uint_as_float(tf32_hi(x));
+                const float xl = __uint_as_float(tf32_hi(x - xh));
+                const float xf = f16_rn_dev(x);
+                const double dq = fmax(fabs(((double) xh - (double) xf) + (double) xl), fabs((double) xl));
+                sf = __dadd_ru(sf, __dmul_ru((double) xf, (double) xf));
+                sd = __dadd_ru(sd, __dmul_ru(dq, dq));
+            }
+        };
+        accum_q(qv.x);
+        accum_q(qv.y);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             sf = __dadd_ru(sf, __shfl_xor_sync(0xffffffffu, sf, o));
             sd = __dadd_ru(sd, __shfl_xor_sync(0xffffffffu, sd, o));
         }
         qbad = __any_sync(0xffffffffu, qbad);
-        if (lane == 0) { s_hn[warp][0] = sf; s_hn[warp][1] = sd; s_qbad[warp] = qbad ? 1 : 0; }
+        if (lane == 0) { u.s1.hn[warp][0] = sf; u.s1.hn[warp][1] = sd; u.s1.qbad[warp] = qbad ? 1 : 0; }
         if (t == 0) {
             s_n = 0; s_bad = 0; s_wcnt = 0; s_wcells = 0; s_bcnt = 0; s_res_cnt = 0; s_tover = 0;
         }
         __syncthreads();
         if (t == 0) {
             int qb = 0;
-            for (int w = 0; w < TPB_T / 32; ++w) qb |= s_qbad[w];
+            for (int w = 0; w < TPB_BAND / 32; ++w) qb |= u.s1.qbad[w];
             if (qb != 0) {
                 s_P = tp_inf();
                 s_Q = tp_inf();
             } else {
                 double a = 0.0, c = 0.0;
                 for (int hh = 0; hh < IDX_HEADS; ++hh) {
-                    double ef = 0.0, ed = 0.0;
-                    for (int w = 0; w < 4; ++w) {
-                        ef = __dadd_ru(ef, s_hn[4 * hh + w][0]);
-                        ed = __dadd_ru(ed, s_hn[4 * hh + w][1]);
-                    }
+                    const double ef = __dadd_ru(u.s1.hn[2 * hh][0], u.s1.hn[2 * hh + 1][0]);
+                    const double ed = __dadd_ru(u.s1.hn[2 * hh][1], u.s1.hn[2 * hh + 1][1]);
                     a = __dadd_ru(a, __dsqrt_ru(ef));
                     c = __dadd_ru(c, __dsqrt_ru(ed));
                 }
@@ -6954,13 +6984,13 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
     const float P = s_P, Q = s_Q;
     const int64_t nb = n_bid + 1;
     const int w_tail = (int) (n_kv - n_bid * R);
-    bool full = !(P <= tp::kMaxEps && Q <= tp::kMaxEps) || (n_bid >= max_blocks);
+    bool full = !(P <= tp::kMaxEps && Q <= tp::kMaxEps) || (n_bid >= max_blocks) || (SmallBlk && n_bid > 65535);
     uint32_t Fk = 0u;
-    if (!full && nb > tp::kCandCap) {   // 2. Strided sample lower-bound floor Fk (20-bit, 2 passes of 10-bit).
+    if (!full && nb > tp::kCandCap) {   // 2. Strided sample lower-bound floor Fk (24-bit, 3 passes of 8-bit).
         int64_t stride = tp::kSampleStride;
         while ((nb + stride - 1) / stride > tp::kCandCap) stride *= 2;
         const int ns = (int) ((nb + stride - 1) / stride);
-        for (int i = t; i < ns; i += TPB_T) {
+        for (int i = t; i < ns; i += TPB_BAND) {
             const int64_t b = (int64_t) i * stride;
             uint32_t k = 0u;
             if (b < n_bid) {
@@ -6974,7 +7004,8 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
         }
         __syncthreads();
         const int ks = (int) (2 * ((width + R * stride - 1) / (R * stride)) + 16);
-        Fk = tp_select_10bit<2>(c_lo, c_blk, ns, ks < ns ? ks : ns, true, n_bid, w_tail, hist, s_wscan, s_misc);
+        Fk = tp_select_8bit<3, BlkT>(c_lo, c_blk, ns, ks < ns ? ks : ns, true, n_bid, w_tail, u.hist, s_wscan,
+                                     s_digit, s_above);
     }
 
     uint32_t* my_cand_hi = cand_hi + qi * tp::kCandCap;
@@ -6998,41 +7029,43 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
                 if (lk >= Fk) wf += R;
                 if (uk >= Fk) {
                     const int pos = atomicAdd(&s_n, 1);
-                    if (pos < tp::kCandCap) { c_lo[pos] = lk; c_blk[pos] = (int32_t) t; my_cand_hi[pos] = uk; }
+                    if (pos < tp::kCandCap) { c_lo[pos] = lk; c_blk[pos] = static_cast<BlkT>(t); my_cand_hi[pos] = uk; }
                 }
             }
         }
-        for (int64_t i0 = 0; i0 < n4; i0 += TPB_T) {
+        for (int64_t i0 = 0; i0 < n4; i0 += TPB_BAND) {
             const int64_t i = i0 + t;
-            int my_cnt = 0;
-            uint32_t lk_a[4], uk_a[4];
-            int32_t blk_a[4];
+            unsigned keep_mask = 0u;
+            int64_t b0 = 0;
+            uint32_t lk0 = 0u, lk1 = 0u, lk2 = 0u, lk3 = 0u;
+            uint32_t uk0 = 0u, uk1 = 0u, uk2 = 0u, uk3 = 0u;
             if (i < n4) {
                 const float4 sv = sc4[i];
-                const int64_t b0 = lead + (i << 2);
+                b0 = lead + (i << 2);
                 const uint4 kv = (lead == 0)
                                      ? kn4[i]
                                      : make_uint4(kn_bf16[b0], kn_bf16[b0 + 1], kn_bf16[b0 + 2], kn_bf16[b0 + 3]);
-                const float s_v[4] = {sv.x, sv.y, sv.z, sv.w};
-                const uint32_t k_v[4] = {kv.x, kv.y, kv.z, kv.w};
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                auto eval_lane = [&](float s_val, uint32_t k_val, unsigned bit, uint32_t& lk_out, uint32_t& uk_out) {
                     float lo, hi, e;
-                    if (!tp_interval(s_v[j], unpack_kn_bf16_dev(k_v[j]), P, Q, lo, hi, e)) {
+                    if (!tp_interval(s_val, unpack_kn_bf16_dev(k_val), P, Q, lo, hi, e)) {
                         bad = true;
                     } else {
                         const uint32_t lk = order_key(lo), uk = order_key(hi);
                         if (lk >= Fk) wf += R;
                         if (uk >= Fk) {
-                            lk_a[my_cnt] = lk;
-                            uk_a[my_cnt] = uk;
-                            blk_a[my_cnt] = (int32_t) (b0 + j);
-                            ++my_cnt;
+                            lk_out = lk;
+                            uk_out = uk;
+                            keep_mask |= bit;
                         }
                     }
-                }
+                };
+                eval_lane(sv.x, kv.x, 1u, lk0, uk0);
+                eval_lane(sv.y, kv.y, 2u, lk1, uk1);
+                eval_lane(sv.z, kv.z, 4u, lk2, uk2);
+                eval_lane(sv.w, kv.w, 8u, lk3, uk3);
             }
-            if (__any_sync(0xffffffffu, my_cnt > 0)) {
+            if (__any_sync(0xffffffffu, keep_mask != 0u)) {
+                const int my_cnt = __popc(keep_mask);
                 int ps = my_cnt;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
@@ -7043,15 +7076,21 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
                 int wbase = 0;
                 if (lane == 0) wbase = atomicAdd(&s_n, wtot);
                 wbase = __shfl_sync(0xffffffffu, wbase, 0);
-                const int p0 = wbase + ps - my_cnt;
-                for (int u = 0; u < my_cnt; ++u) {
-                    const int pos = p0 + u;
-                    if (pos < tp::kCandCap) {
-                        c_lo[pos] = lk_a[u];
-                        c_blk[pos] = blk_a[u];
-                        my_cand_hi[pos] = uk_a[u];
+                int pos = wbase + ps - my_cnt;
+                auto emit_lane = [&](unsigned bit, int64_t b_idx, uint32_t lk, uint32_t uk) {
+                    if (keep_mask & bit) {
+                        if (pos < tp::kCandCap) {
+                            c_lo[pos] = lk;
+                            c_blk[pos] = static_cast<BlkT>(b_idx);
+                            my_cand_hi[pos] = uk;
+                        }
+                        ++pos;
                     }
-                }
+                };
+                emit_lane(1u, b0 + 0, lk0, uk0);
+                emit_lane(2u, b0 + 1, lk1, uk1);
+                emit_lane(4u, b0 + 2, lk2, uk2);
+                emit_lane(8u, b0 + 3, lk3, uk3);
             }
         }
         if (tail0 + t < n_bid) {
@@ -7064,7 +7103,7 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
                 if (lk >= Fk) wf += R;
                 if (uk >= Fk) {
                     const int pos = atomicAdd(&s_n, 1);
-                    if (pos < tp::kCandCap) { c_lo[pos] = lk; c_blk[pos] = (int32_t) b; my_cand_hi[pos] = uk; }
+                    if (pos < tp::kCandCap) { c_lo[pos] = lk; c_blk[pos] = static_cast<BlkT>(b); my_cand_hi[pos] = uk; }
                 }
             }
         }
@@ -7077,7 +7116,11 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
                 if (lk >= Fk) {
                     wf += w_tail;
                     const int pos = atomicAdd(&s_n, 1);
-                    if (pos < tp::kCandCap) { c_lo[pos] = lk; c_blk[pos] = (int32_t) n_bid; my_cand_hi[pos] = lk; }
+                    if (pos < tp::kCandCap) {
+                        c_lo[pos] = lk;
+                        c_blk[pos] = static_cast<BlkT>(n_bid);
+                        my_cand_hi[pos] = lk;
+                    }
                 }
             }
         }
@@ -7085,33 +7128,34 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) wf += __shfl_xor_sync(0xffffffffu, wf, o);
     bad = __any_sync(0xffffffffu, bad);
-    if (lane == 0) { s_wf[warp] = wf; if (bad) s_bad = 1; }
+    if (lane == 0) { u.wf[warp] = wf; if (bad) s_bad = 1; }
     __syncthreads();
     if (t == 0) {
         int W = 0;
-        for (int w = 0; w < TPB_T / 32; ++w) W += s_wf[w];
-        s_misc[0] = W;
+        for (int w = 0; w < TPB_BAND / 32; ++w) W += u.wf[w];
+        s_wsum = W;
     }
     __syncthreads();
     const int n = s_n;
-    full = full || s_bad != 0 || n > tp::kCandCap || s_misc[0] < width;
+    full = full || s_bad != 0 || n > tp::kCandCap || s_wsum < width;
     if (!full) {
-        // 4. Exact 30-bit bracket [tlo_k, thi_k] = [tlo_30, thi_30 | 3], zero random gathers.
-        const uint32_t tlo_k = tp_select_10bit<3>(c_lo, c_blk, n, (int) width, false, n_bid, w_tail, hist, s_wscan, s_misc);
-        const uint32_t thi_k =
-            tp_select_10bit<3>(my_cand_hi, c_blk, n, (int) width, false, n_bid, w_tail, hist, s_wscan, s_misc) | 0x3u;
+        // 4. Exact 32-bit bracket [tlo_k, thi_k], zero random gathers.
+        const uint32_t tlo_k = tp_select_8bit<4, BlkT>(c_lo, c_blk, n, (int) width, false, n_bid, w_tail, u.hist,
+                                                      s_wscan, s_digit, s_above);
+        const uint32_t thi_k = tp_select_8bit<4, BlkT>(my_cand_hi, c_blk, n, (int) width, false, n_bid, w_tail, u.hist,
+                                                      s_wscan, s_digit, s_above);
         // 5. Partition candidates into definite winners W (L > thi_k), band B (L <= thi_k && U >= tlo_k), and losers.
         int32_t* my_win = win_blk + qi * tp::kWinCap;
         int32_t* my_band = band_blk + qi * tp::kBandCap;
         uint32_t* my_mask = tile_mask + (int64_t) t16 * mask_words;
         int32_t* my_ublk = tile_ublk + (int64_t) t16 * tp::kTileUnionCap;
-        for (int i0 = 0; i0 < n; i0 += TPB_T) {
+        for (int i0 = 0; i0 < n; i0 += TPB_BAND) {
             const int i = i0 + t;
             bool is_win = false, is_band = false;
             int32_t b = 0;
             int w = 0;
             if (i < n) {
-                b = c_blk[i];
+                b = (int32_t) c_blk[i];
                 w = (b < n_bid) ? R : w_tail;
                 const uint32_t lk = c_lo[i];
                 const uint32_t uk = my_cand_hi[i];
@@ -8050,20 +8094,28 @@ bool tp_f16_v2_device_ok() {
             }
         }
         if (good) {
-            const int band_dyn = (int) ((size_t) two_pass::kCandCap * 8u);
-            const cudaError_t e_dyn =
-                cudaFuncSetAttribute(tp_band_f16_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, band_dyn);
-            if (e_dyn != cudaSuccess) {
+            const int band_dyn_small = (int) ((size_t) two_pass::kCandCap * 6u);
+            const int band_dyn_large = (int) ((size_t) two_pass::kCandCap * 8u);
+            const cudaError_t e_dyn1 =
+                cudaFuncSetAttribute(tp_band_f16_v2_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     band_dyn_small);
+            const cudaError_t e_dyn2 =
+                cudaFuncSetAttribute(tp_band_f16_v2_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     band_dyn_large);
+            if (e_dyn1 != cudaSuccess || e_dyn2 != cudaSuccess) {
                 (void) cudaGetLastError();
                 good = false;
             }
         }
         if (good) {
-            // 100% SMEM carveout hints (2 CTAs/SM for tp_band_f16_v2 @ ~45.6 KB, 3+ for score1/rescore, 4 for topk).
+            // 100% SMEM carveout hints (3 CTAs/SM for tp_band_f16_v2<true> @ ~31.1 KiB on sm_120, 4+ on sm_90).
             if (cudaFuncSetAttribute(tp_score1_f16_v2_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
                 cudaSuccess)
                 (void) cudaGetLastError();
-            if (cudaFuncSetAttribute(tp_band_f16_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
+            if (cudaFuncSetAttribute(tp_band_f16_v2_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
+                cudaSuccess)
+                (void) cudaGetLastError();
+            if (cudaFuncSetAttribute(tp_band_f16_v2_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
                 cudaSuccess)
                 (void) cudaGetLastError();
             if (cudaFuncSetAttribute(tp_rescore_tile16_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
@@ -8122,7 +8174,8 @@ bool qsa_two_pass_check_on() {
 }
 int64_t qsa_two_pass_min_blocks() {
     static const int64_t v = [] {
-        const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
+        const char* e = std::getenv("STRATA_SELECT_TP_MIN_BLOCKS");
+        if (!e || !e[0]) e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
         const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
         return (int64_t) (x < 0 ? 0 : x);
     }();
@@ -8192,7 +8245,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
         static std::atomic<bool> said_f16_v2{false};
         if (!said_f16_v2.exchange(true))
             std::fprintf(stderr, "qsa select: exact FP16 two-pass v2 on (STRATA_SELECT_F16_EXACT=%d): calls whose last "
-                                 "query has %lld+ blocks run FP16 m16n8k16 Pass 1, vectorized BF16-norm 30-bit band "
+                                 "query has %lld+ blocks run FP16 m16n8k16 Pass 1, vectorized BF16-norm 32-bit band "
                                  "partition, 16-query-tile exact 3xTF32 union rescore%s (the same cells as the 3xTF32 "
                                  "scorer)\n",
                          f16_m, (long long) qsa_two_pass_min_blocks(),
@@ -8216,7 +8269,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
         // Its earlier lifetime can stage one 128-component half key per block.
         if (op.pack_keys(nq, reach, L.total-L.cand_hi)) {
             uint2* packed = reinterpret_cast<uint2*>(cand_hi);
-            tp_pack_keys<<<(unsigned)(((reach+31)/32)*4), 256, 0, st>>>(
+            tp_pack_keys<<<(unsigned)(((reach+31)/32)*4), 128, 0, st>>>(
                 reinterpret_cast<const float2*>(pooled), packed, reach);
             tp_score1_f16_v2_kernel<true><<<dim3((unsigned)qtiles32, (unsigned)btiles_f16),128,0,st>>>(
                 pooled, q_idx, steps, nq, max_blocks, reach, L.mask_words, scores, tiles, tile_ucnt, tile_mask, packed);
@@ -8225,9 +8278,15 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
             tp_score1_f16_v2_kernel<false><<<dim3((unsigned)qtiles32, (unsigned)btiles_f16),128,0,st>>>(
                 pooled, q_idx, steps, nq, max_blocks, reach, L.mask_words, scores, tiles, tile_ucnt, tile_mask, nullptr);
         }
-        tp_band_f16_v2_kernel<<<(unsigned) nq, TPB_T, (size_t) two_pass::kCandCap * 8u, st>>>(
-            scores, dead, q_idx, steps, max_blocks, L.mask_words, kn_bf16, qc, mode, tiles, tile_ucnt, tile_mask,
-            tile_ublk, win_cnt, win_cells, band_cnt, win_blk, band_blk, cand_hi);
+        if (reach <= 65536) {
+            tp_band_f16_v2_kernel<true><<<(unsigned) nq, TPB_BAND, (size_t) two_pass::kCandCap * 6u, st>>>(
+                scores, dead, q_idx, steps, max_blocks, L.mask_words, kn_bf16, qc, mode, tiles, tile_ucnt, tile_mask,
+                tile_ublk, win_cnt, win_cells, band_cnt, win_blk, band_blk, cand_hi);
+        } else {
+            tp_band_f16_v2_kernel<false><<<(unsigned) nq, TPB_BAND, (size_t) two_pass::kCandCap * 8u, st>>>(
+                scores, dead, q_idx, steps, max_blocks, L.mask_words, kn_bf16, qc, mode, tiles, tile_ucnt, tile_mask,
+                tile_ublk, win_cnt, win_cells, band_cnt, win_blk, band_blk, cand_hi);
+        }
         const int64_t chunks = std::max<int64_t>(1, std::min<int64_t>(16, (512 + (int64_t) qtiles - 1) / (int64_t) qtiles));
         tp_rescore_tile16_v2_kernel<<<dim3(qtiles, (unsigned) chunks), 128, 0, st>>>(
             pooled, q_idx, steps, nq, max_blocks, tiles, tile_ucnt, tile_ublk, scores);
