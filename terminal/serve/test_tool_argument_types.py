@@ -52,7 +52,8 @@ class ToolArgumentTypes(unittest.TestCase):
                                     ("+10", 10 if declared == "integer" else 10.0),
                                     ("010", 10 if declared == "integer" else 10.0),
                                     ("ten", "ten"), ("True", "True"), ("1_000", "1_000"),
-                                    ("inf", "inf"), ("nan", "nan"), ("+1e999", "+1e999")):
+                                    ("inf", "inf"), ("nan", "nan"), ("+1e999", "+1e999"),
+                                    ("NaN", "NaN"), ("-Infinity", "-Infinity"), ("1e999", "1e999")):
                 with self.subTest(declared=declared, value=value):
                     self.check_value(declared, value, expected)
         self.check_value("number", ".5", 0.5)

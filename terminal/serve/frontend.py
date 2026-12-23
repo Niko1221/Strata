@@ -2267,6 +2267,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):
+        return value                    # #11144: json.loads reads NaN, Infinity and 1e999, which are not JSON when written back
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)
