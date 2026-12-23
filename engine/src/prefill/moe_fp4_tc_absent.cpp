@@ -17,6 +17,7 @@ bool model_has_input_scale() { return true; }
 void want_dm_f16(bool) {}
 bool dm_f16_used() { return false; }
 void set_row_scale_override(int) {}
+void set_v5_override(int) {}
 
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {
     std::fprintf(stderr, "strata: fp4_tc::quantize_act called in a build without sm_120a/sm_121a kernels\n");

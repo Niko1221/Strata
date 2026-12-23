@@ -931,6 +931,156 @@ int main(int argc, char** argv) {
         run_dm_mode(false, true, 17, 16);
         run_dm_mode(true, true, 65, 16);
     }
+    // Verify V5 (TR=128, AB=48, 16B XOR swizzle) matches V4 0-ULP bit-for-bit across edge token counts and DM16.
+    {
+        auto run_v5_parity = [&](int T, int E, bool dm16) {
+            const size_t gu_row = (size_t) (N / 64) * BS;
+            const size_t d_row = (size_t) (FF / 64) * BS;
+            const size_t up_off = (size_t) FF * gu_row;
+            const size_t down_off = (size_t) (2 * FF) * gu_row;
+            const size_t tail_off = down_off + (size_t) N * d_row;
+            const size_t stride = ((tail_off + 16 + 63) / 64) * 64;
+            std::mt19937 rng(9001u + (unsigned) T + (dm16 ? 1000u : 0u));
+            std::uniform_real_distribution<float> xdist(-1.2f, 1.2f);
+            std::vector<uint8_t> h_blobs((size_t) E * stride, 0);
+            for (int e = 0; e < E; ++e) {
+                uint8_t* bp = h_blobs.data() + (size_t) e * stride;
+                const size_t total_blocks = (2 * (size_t) FF * (N / 64)) + ((size_t) N * (FF / 64));
+                for (size_t b = 0; b < total_blocks; ++b) {
+                    uint8_t* blk = bp + b * BS;
+                    for (int sub = 0; sub < 4; ++sub) blk[sub] = (uint8_t) (0x24 + (rng() % 28));
+                    for (int q = 0; q < 32; ++q) blk[4 + q] = (uint8_t) (rng() & 0xffu);
+                }
+                const float scales[4] = {0.012f, 0.014f, 0.011f, 0.0f};
+                std::memcpy(bp + tail_off, scales, 16);
+            }
+            std::vector<float> h_x((size_t) T * N, 0.0f);
+            for (int i = 0; i < T * N; ++i) h_x[(size_t) i] = xdist(rng);
+            const int64_t rows = (int64_t) T * K;
+            std::vector<int32_t> h_ids((size_t) rows);
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k) h_ids[(size_t) t * K + k] = (t * 7 + k) % E;
+
+            DevBuf d_blobs(h_blobs.size());
+            DevBuf d_x(h_x.size() * sizeof(float));
+            DevBuf d_ids(h_ids.size() * sizeof(int32_t));
+            DevBuf d_gu(fused::group_bytes(rows, E));
+            DevBuf d_slot((size_t) rows * sizeof(int32_t));
+            DevBuf d_src((size_t) rows * sizeof(int32_t));
+            DevBuf d_xq(fused::act_bytes(T, N));
+            DevBuf d_hq(fused::act_bytes(rows, FF));
+            const size_t dm_bytes = (size_t) rows * N * (dm16 ? sizeof(uint16_t) : sizeof(float));
+            DevBuf d_dm_v4(dm_bytes);
+            DevBuf d_dm_v5(dm_bytes);
+
+            ck(cudaMemcpyAsync(d_blobs.p, h_blobs.data(), h_blobs.size(), cudaMemcpyHostToDevice, s), "V5 H2D blobs");
+            ck(cudaMemcpyAsync(d_x.p, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, s), "V5 H2D x");
+            ck(cudaMemcpyAsync(d_ids.p, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s), "V5 H2D ids");
+            ck(cudaMemsetAsync(d_dm_v4.p, 0xaa, dm_bytes, s), "V5 poison v4");
+            ck(cudaMemsetAsync(d_dm_v5.p, 0x55, dm_bytes, s), "V5 poison v5");
+
+            fused::group(d_ids.as<int32_t>(), rows, K, E, d_gu.p, d_slot.as<int32_t>(), d_src.as<int32_t>(), s);
+            const fused::NativeGeom ng{T_NVFP4, T_NVFP4, gu_row, d_row, up_off, down_off};
+            fused::Batch b;
+            b.e0 = 0;
+            b.e1 = E;
+            for (int e = 0; e < E; ++e) b.blob[e] = d_blobs.as<uint8_t>() + (size_t) e * stride;
+
+            fp4_tc::set_row_scale_override(0);
+            fp4_tc::set_v5_override(0);
+            fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_v4.as<float>(), s, dm16, nullptr);
+
+            fp4_tc::set_v5_override(1);
+            fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+            fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm_v5.as<float>(), s, dm16, nullptr);
+            fp4_tc::set_v5_override(-1);
+            fp4_tc::set_row_scale_override(-1);
+
+            ck(cudaStreamSynchronize(s), "V5 sync");
+            std::vector<uint8_t> h4(dm_bytes), h5(dm_bytes);
+            ck(cudaMemcpy(h4.data(), d_dm_v4.p, dm_bytes, cudaMemcpyDeviceToHost), "V5 D2H v4");
+            ck(cudaMemcpy(h5.data(), d_dm_v5.p, dm_bytes, cudaMemcpyDeviceToHost), "V5 D2H v5");
+            const bool exact = (std::memcmp(h4.data(), h5.data(), dm_bytes) == 0);
+            double max_abs = 0.0;
+            size_t n_diff = 0;
+            if (!exact) {
+                if (dm16) {
+                    const auto* p4 = reinterpret_cast<const __half*>(h4.data());
+                    const auto* p5 = reinterpret_cast<const __half*>(h5.data());
+                    for (size_t i = 0; i < dm_bytes / 2; ++i) {
+                        if (h4[2 * i] != h5[2 * i] || h4[2 * i + 1] != h5[2 * i + 1]) ++n_diff;
+                        max_abs = std::max(max_abs, std::fabs((double) __half2float(p4[i]) - (double) __half2float(p5[i])));
+                    }
+                } else {
+                    const auto* p4 = reinterpret_cast<const float*>(h4.data());
+                    const auto* p5 = reinterpret_cast<const float*>(h5.data());
+                    for (size_t i = 0; i < dm_bytes / 4; ++i) {
+                        if (std::memcmp(p4 + i, p5 + i, 4) != 0) ++n_diff;
+                        max_abs = std::max(max_abs, std::fabs((double) p4[i] - (double) p5[i]));
+                    }
+                }
+            }
+            std::printf("  FP4 V5 vs V4 T=%d E=%d dm16=%d: %s (diff=%zu max_abs=%.6e)\n",
+                        T, E, (int) dm16, exact ? "0-ULP bit-exact" : "MISMATCH", n_diff, max_abs);
+            if (!exact) {
+                std::fprintf(stderr, "prefill_fp4_tc_test: V5 vs V4 mismatch at T=%d E=%d dm16=%d\n", T, E, (int) dm16);
+                std::exit(1);
+            }
+        };
+        for (int T : {1, 17, 64, 65, 128, 129, 517}) {
+            run_v5_parity(T, 16, false);
+            run_v5_parity(T, 16, true);
+        }
+        // Quick paired latency probe V4 vs V5 at T=2048, E=16 (same synthetic shape)
+        {
+            const int T = 2048, E = 16;
+            const size_t gu_row = (size_t) (N / 64) * BS;
+            const size_t d_row = (size_t) (FF / 64) * BS;
+            const size_t up_off = (size_t) FF * gu_row;
+            const size_t down_off = (size_t) (2 * FF) * gu_row;
+            const size_t tail_off = down_off + (size_t) N * d_row;
+            const size_t stride = ((tail_off + 16 + 63) / 64) * 64;
+            std::vector<uint8_t> h_blobs((size_t) E * stride, 0x2a);
+            const float scales[4] = {0.01f, 0.01f, 0.01f, 0.0f};
+            for (int e = 0; e < E; ++e) std::memcpy(h_blobs.data() + (size_t) e * stride + tail_off, scales, 16);
+            const int64_t rows = (int64_t) T * K;
+            std::vector<int32_t> h_ids((size_t) rows);
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k) h_ids[(size_t) t * K + k] = (t + k) % E;
+            DevBuf d_blobs(h_blobs.size()), d_x((size_t) T * N * 4), d_ids((size_t) rows * 4);
+            DevBuf d_gu(fused::group_bytes(rows, E)), d_slot((size_t) rows * 4), d_src((size_t) rows * 4);
+            DevBuf d_xq(fused::act_bytes(T, N)), d_hq(fused::act_bytes(rows, FF)), d_dm((size_t) rows * N * 2);
+            ck(cudaMemcpyAsync(d_blobs.p, h_blobs.data(), h_blobs.size(), cudaMemcpyHostToDevice, s), "bench H2D blobs");
+            ck(cudaMemsetAsync(d_x.p, 0, (size_t) T * N * 4, s), "bench zero x");
+            ck(cudaMemcpyAsync(d_ids.p, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice, s), "bench H2D ids");
+            fused::group(d_ids.as<int32_t>(), rows, K, E, d_gu.p, d_slot.as<int32_t>(), d_src.as<int32_t>(), s);
+            const fused::NativeGeom ng{T_NVFP4, T_NVFP4, gu_row, d_row, up_off, down_off};
+            fused::Batch b; b.e0 = 0; b.e1 = E;
+            for (int e = 0; e < E; ++e) b.blob[e] = d_blobs.as<uint8_t>() + (size_t) e * stride;
+            auto time_ver = [&](int v5) {
+                fp4_tc::set_row_scale_override(0);
+                fp4_tc::set_v5_override(v5);
+                for (int w = 0; w < 3; ++w) {
+                    fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+                    fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm.as<float>(), s, true, nullptr);
+                }
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                cudaEventRecord(e0, s);
+                for (int r = 0; r < 10; ++r) {
+                    fp4_tc::quantize_act(d_x.as<float>(), T, N, d_xq.p, s);
+                    fp4_tc::experts(b, ng, E, rows, d_gu.p, d_xq.p, d_src.as<int32_t>(), d_hq.p, d_dm.as<float>(), s, true, nullptr);
+                }
+                cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+                fp4_tc::set_v5_override(-1); fp4_tc::set_row_scale_override(-1);
+                return ms / 10.0f;
+            };
+            const float t4 = time_ver(0), t5 = time_ver(1);
+            std::printf("  FP4 T=2048 E=16 dm16=1 latency: V4=%.3f ms vs V5=%.3f ms (%.2fx)\n", t4, t5, t5 > 0 ? t4 / t5 : 0.0f);
+        }
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         run_bench_case(512, 512, s);
         run_bench_case(2048, 512, s);

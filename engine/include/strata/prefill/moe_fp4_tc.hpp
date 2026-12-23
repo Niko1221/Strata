@@ -43,6 +43,9 @@ bool dm_f16_used();
 /// Override STRATA_PF_FP4_ROW_SCALE without re-reading env on hot launches: -1 = read env, 0 = off, 1 = on.
 void set_row_scale_override(int mode);
 
+/// Override STRATA_PF_FP4_V5 without re-reading env on hot launches: -1 = read env, 0 = off, 1 = on.
+void set_v5_override(int mode);
+
 /// Quantize x [rows][cols] FP32 (cols a multiple of 64) into `xa` (fused::act_bytes(rows, cols): 80 bytes per 64 values).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
