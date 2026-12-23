@@ -285,7 +285,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 args[at + 1] = local_spec
         split = layer_split_value(cfg)
         # setup writes `--layer-split auto` into "args": a "layer_split" set later wins over it, the person's own flag stays
-        if split != "auto" and "--layer-split" not in mine_flags and ("--layer-split", "auto") in zip(args, args[1:]):
+        if split != "auto" and "--layer-split" not in mine_flags and [b for a, b in zip(args, args[1:]) if a == "--layer-split"][-1:] == ["auto"]:
             args = _strip_flag(args, "--layer-split")
         if "--layer-split" not in args and "--ep-split" not in args:
             if split != "auto":
@@ -296,7 +296,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 if is_cuda and n_gpus <= max_g and counts[-1] > 0:
                     split = ",".join(map(str, counts))
                 else:
-                    if announce:
+                    if announce and not exe and is_cuda and n_gpus <= max_g:      # `strata serve --plan`: no engine to ask
+                        print(f'[strata] "layer_split": {split} is turned into layers per card when the server starts (the engine gives the layer count then); here it is "auto"', flush=True)
+                    elif announce:
                         print(f'[strata] "layer_split": {split} is not used: only the CUDA engine splits the layers, over 2 to 4 cards, and every number must be '
                               f"below the model's layer count ({layers or 'not known: the engine did not say'})", flush=True)
                     split = "auto"

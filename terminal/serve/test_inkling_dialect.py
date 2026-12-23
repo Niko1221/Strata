@@ -282,6 +282,20 @@ class TestInklingDialect(unittest.TestCase):
             self.assertIn('"layer_split"', got[1])
         self.assertEqual(start(2, "auto", backend="hip"), (None, ""))
 
+    def test_layer_split_without_an_engine_to_ask_and_a_later_flag_6809(self):
+        cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "layer_split": "12", "drafting": "off", "args": ["--native", "m.strata", "--layer-split", "auto"]}
+        # `strata serve --plan` builds the arguments without an engine: the value is not refused, only not counted yet
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args = inkling_kind.engine_args(cfg)
+        self.assertEqual(args[args.index("--layer-split") + 1], "auto")
+        self.assertIn("when the server starts", out.getvalue())
+        self.assertNotIn("not used", out.getvalue())
+        # a replica's own "args" come after setup's `--layer-split auto`, and the engine reads the last one
+        with mock.patch.object(inkling_kind, "probe", return_value={"layers": "24"}):
+            args = inkling_kind.engine_args({**cfg, "args": [*cfg["args"], "--layer-split", "16,8"]}, "strata-inkling")
+        self.assertEqual([b for a, b in zip(args, args[1:]) if a == "--layer-split"][-1], "16,8")
+
     def test_malformed_layer_split_ends_the_start_in_one_line_6809(self):
         # setup's `--layer-split auto` keeps child_env from checking the value, so the budget warning's engine_args is the first to see it
         import tempfile
