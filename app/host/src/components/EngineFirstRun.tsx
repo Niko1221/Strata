@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Brand } from './Brand';
 import { Bar, Btn, Icon } from './ui';
 import { api } from '../lib/client';
+import { hostFetch } from '../lib/host-token';
 import { useDownloadEta } from '../lib/download-eta';
 import type { NativeJob } from '../lib/native';
 import { megabytes } from '../lib/format';
@@ -133,7 +134,7 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
         setBusy(true);
         setProblem('');
         try {
-            const response = await fetch('/api/engine/from-file', { method: 'POST', headers: { 'x-file-name': picked.name }, body: picked });
+            const response = await hostFetch('/api/engine/from-file', { method: 'POST', headers: { 'x-file-name': picked.name }, body: picked });
             const body = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(body?.error ?? `The file could not be used (${response.status}).`);
             started.current = true;

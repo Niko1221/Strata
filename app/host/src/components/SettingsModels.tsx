@@ -1,4 +1,5 @@
 import { takeCustomConnectionRequest } from '../lib/connect-only';
+import { hostFetch } from '../lib/host-token';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { useImeKeys } from '../lib/ime-keys';
@@ -65,7 +66,7 @@ export function SettingsModels() {
         setError('');
         setNotice('');
         try {
-            const response = await fetch('/api/model-providers/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft), signal: controller.signal });
+            const response = await hostFetch('/api/model-providers/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft), signal: controller.signal });
             const data = await response.json() as {
                 models?: ApiModel[];
                 error?: string;

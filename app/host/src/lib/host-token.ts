@@ -20,16 +20,40 @@ export function needsToken(input: RequestInfo | URL, init: RequestInit | undefin
   } catch { return false; }
 }
 
+export function withHostToken(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+  if (typeof window === 'undefined') return init;
+  const token = hostToken();
+  if (!token || !needsToken(input, init, window.location.href)) return init;
+  const headers = new Headers(init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined));
+  if (!headers.has(TOKEN_HEADER)) headers.set(TOKEN_HEADER, token);
+  return { ...init, headers };
+}
+
+export function hostFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  return fetch(input, withHostToken(input, init));
+}
+
 export function installHostToken(): void {
   if (typeof window === 'undefined' || (window.fetch as { strataToken?: boolean }).strataToken) return;
   const original = window.fetch.bind(window);
   const wrapped = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const token = hostToken();
-    if (!token || !needsToken(input, init, window.location.href)) return original(input, init);
-    const headers = new Headers(init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined));
-    headers.set(TOKEN_HEADER, token);
-    return original(input, { ...init, headers });
+    return original(input, withHostToken(input, init));
   }) as typeof window.fetch & { strataToken?: boolean };
   wrapped.strataToken = true;
-  window.fetch = wrapped;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (!desc || (desc.writable && !desc.get)) {
+      window.fetch = wrapped;
+    } else if (desc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrapped,
+        writable: true,
+        configurable: true,
+        enumerable: desc.enumerable ?? true,
+      });
+    }
+  } catch {
+    // Some iframe sandboxes expose a non-configurable getter-only window.fetch;
+    // callers using hostFetch still attach the host token directly.
+  }
 }

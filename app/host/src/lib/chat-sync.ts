@@ -1,4 +1,5 @@
 import type { Session } from './types';
+import { hostFetch } from './host-token';
 import {
   HOST_FLAG_KEY, PENDING_KEY, TransportError, readBrowserSessions,
   type ChatTransport, type HostChatEntry, type StorageLike,
@@ -13,7 +14,7 @@ const BASE = () => (globalThis as { __STRATA_HOST__?: string }).__STRATA_HOST__ 
 /** Names this window to the host, so the event of its own save is not mistaken for another window's. */
 export const WINDOW_ID = `w_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
 
-export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch(...args)): ChatTransport {
+export function createHttpTransport(fetchImpl: typeof fetch = (...args) => hostFetch(...args)): ChatTransport {
   const headers = (extra: Record<string, string> = {}) => ({ 'x-strata-client': 'ui', 'x-strata-window': WINDOW_ID, ...extra });
   async function call(method: string, path: string, init: { body?: string; headers?: Record<string, string> } = {}): Promise<Response> {
     let res: Response;
