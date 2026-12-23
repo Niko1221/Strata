@@ -127,6 +127,11 @@ int main() {
             check(fs::exists(oldf) && fs::exists(oldm), "drop: the files are there");
             check(s.drop_superseded({1, 2}, {}, true).empty() && s.drop_superseded({1, 2, 3, 4}, {}, false).empty() && s.size() == 2,
                   "drop: a shorter or a differently steered image supersedes nothing");
+            // #11200: an equal-length snapshot is not extended and must keep its persistent SSD copy intact
+            check(s.drop_superseded({1, 2, 3}, {}, true).empty() && s.size() == 2 && fs::exists(oldf) && fs::exists(oldm),
+                  "drop: an equal-length identical snapshot is kept on SSD (#11200)");
+            // put() still deduplicates equal-length snapshots written to SSD directly
+            check(s.put(img({50, 51}, 9), A, e2) && s.size() == 2, "put: equal-length SSD write replaces prior SSD copy");
             const auto gone = s.drop_superseded({1, 2, 3, 4, 5}, {}, true);
             check(gone == std::vector<size_t>({3}) && s.size() == 1 && !fs::exists(oldf) && !fs::exists(oldm) && !s.find(old.serial),
                   "drop: the superseded spill is deleted with its index file and entry");
@@ -279,6 +284,9 @@ int main() {
 #endif
         check(sp.drop_superseded(next, {}, true).empty() && sp.size() == 1, "agent: without the chain nothing is known");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
+        // #11200: an equal-length snapshot carrying the same checkpoints must not be dropped by rewritten-tail matching either
+        check(sp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})).empty() && sp.size() == 1,
+              "agent: equal-length identical snapshot with checkpoints is kept (#11200)");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
               "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
         std::error_code ec2;

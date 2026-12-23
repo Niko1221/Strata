@@ -545,9 +545,11 @@ public:
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
 #ifdef STRATA_WITH_LOOP
-            if (superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!same_live(entries_[i], ids, imgs, cvec, loop_key) &&
+                superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #else
-            if (superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!same_live(entries_[i], ids, imgs, cvec) &&
+                superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #endif
         return out;
     }
@@ -650,6 +652,19 @@ private:
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
         return b;
+    }
+    /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
+    static bool same_live(const Entry& e, const std::vector<int32_t>& ids,
+                          const std::vector<ConversationImageKey>& imgs, bool cvec
+#ifdef STRATA_WITH_LOOP
+                          , uint64_t loop_key
+#endif
+                          ) {
+        return e.cvec == cvec
+#ifdef STRATA_WITH_LOOP
+               && e.loop_key == loop_key
+#endif
+               && e.live.ids == ids && e.live.imgs == imgs;
     }
     /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
     static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
