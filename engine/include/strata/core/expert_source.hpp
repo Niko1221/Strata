@@ -824,11 +824,21 @@ public:
     /// margin - the soft --resident-experts mode's second try when the whole complement does not fit;
     /// false when not even one expert fits.  On Windows the mapped experts leave the working set before any reading.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
+    /// **The unified startup pass (STRATA_UNIFIED_STARTUP).**  A per-layer GPU-fill hook for `pin_cache_complement`'s
+    /// region path: after the path reads a whole layer's three role regions into its wave buffers (to copy that
+    /// layer's complement experts into the RAM arena), it calls `gpu_fill(layer, bufs, skips)` so the caller fills
+    /// the GPU cache slots from the SAME buffers - one drive read feeds both destinations instead of the wave fill
+    /// and the complement build each reading the whole layer.  `bufs[r]` is role region r's buffer, `skips[r]` the
+    /// sector offset the bytes land at (exactly what `read_layer_regions` produces).  Return false on a GPU-fill
+    /// failure: the complement build then fails the way any fill failure does, and the caller decides (the profile
+    /// fill treats a post-wave failure as fatal).  Null (the default) keeps the two-pass flow byte-identical.
+    using GpuFillFn = std::function<bool(int64_t layer, uint8_t* const* bufs, const uint64_t* skips)>;
     bool pin_cache_complement(
         const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr,
+        const GpuFillFn* gpu_fill = nullptr);
     /// A layer split: the prompt path borrows the TAIL SLOTS of every stage's cache - CUDA0's own part
     /// first, then every stage in order.  Set these BEFORE `pin_cache_complement` to keep those slots' experts
     /// in the RAM copy too: each region lists its stage's (layer, expert) pairs, the highest cache slot first,

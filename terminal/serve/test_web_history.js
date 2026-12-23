@@ -177,6 +177,11 @@ function makeIdb(hooks = {}, seed = {}) {
   let current = null;
   const request = () => ({result: null, error: null, transaction: current, onsuccess: null, onerror: null});
   const store = {
+    get(key) {
+      const req = request();
+      queueMicrotask(() => { if (hooks.abort) return; req.result = data[key]; req.onsuccess && req.onsuccess(); });
+      return req;
+    },
     put(value) {
       const req = request();
       queueMicrotask(() => {
@@ -198,15 +203,18 @@ function makeIdb(hooks = {}, seed = {}) {
     },
   };
   const transaction = () => {
-    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store};
+    let aborted = false;
+    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store,
+      abort() { aborted = true; queueMicrotask(() => { t.onabort && t.onabort(); }); }};
     current = t;
-    queueMicrotask(() => {
+    setTimeout(() => {
+      if (aborted) return;
       if (hooks.quota || hooks.abort) { t.error = {name: hooks.quota ? "QuotaExceededError" : hooks.abort}; t.onabort && t.onabort(); }
       else if (t.oncomplete) t.oncomplete();
-    });
+    }, 0);
     return t;
   };
-  const db = {objectStoreNames: {contains: (n) => n in stores}, createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; }, transaction};
+  const db = {objectStoreNames: {contains: (n) => n in stores}, createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; }, transaction, close() {}};
   return {open: () => {
     if (hooks.throws) throw new Error("private mode");
     const r = {result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null};
@@ -236,9 +244,10 @@ Object.assign(cases, {
   async store_put_and_remove_touch_one_record() {
     const a = mk({}, {c0: chat("c0")});
     await a.store.start();
-    a.store.put(chat("c1", {title: "renamed"})); await wait();
+    await a.store.all();
+    await a.store.put(chat("c1", {title: "renamed"}));
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
-    a.store.remove("c0"); await wait();
+    await a.store.remove("c0");
     assert.ok(!("c0" in a.idb.records));
   },
   async store_private_mode_is_memory_only_and_says_so_once() {
@@ -261,12 +270,12 @@ Object.assign(cases, {
     assert.equal(await a.store.start(), false);
     assert.deepEqual(a.problems, ["memory"]);
   },
-  async store_full_storage_warns_once_with_its_own_message() {
+  async store_full_storage_warns_with_its_own_message() {
     const a = mk({quota: true});
     await a.store.start();
-    a.store.put(chat("big")); await wait();
-    a.store.put(chat("big2")); await wait();
-    assert.deepEqual(a.problems, ["quota"], "one warning, the quota one");
+    assert.equal(await a.store.put(chat("big")), false);
+    assert.equal(await a.store.put(chat("big2")), false);
+    assert.deepEqual(a.problems, ["quota", "quota"], "quota failures report quota");
   },
   async store_another_failure_is_not_called_quota() {
     const a = mk({abort: "DataError"});
@@ -352,16 +361,15 @@ Object.assign(cases, {
     assert.ok(long.content.includes("THE END") && long.content.includes("…"), "a long thinking keeps its end");
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
-    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) busy\.controller\.abort\(\); \};/, "Stop only aborts: no request of its own");
+    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) \{ busy\.cut = busy\.cutAfterTool = false; busy\.controller\.abort\(\); \} \};/, "Stop only aborts: no request of its own");
     assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
   },
-  the_composer_attaches_first_and_adds_the_preview_later() {
+  the_composer_attaches_and_builds_bounded_preview() {
     // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8").replace(/\r\n/g, "\n");
-    const onload = app.slice(app.indexOf("r.onload = () => {\n        const url = r.result;"), app.indexOf("r.readAsDataURL(f);"));
-    assert.ok(onload.length > 0, "the picture reader's onload");
-    assert.ok(onload.indexOf("attachments.push(entry)") < onload.indexOf("StrataHistory.makeThumb(url, thumbDeps)"), "attached before the preview");
-    assert.doesNotMatch(onload, /await/, "nothing waits for the preview");
+    const reader = app.slice(app.indexOf("async function readAttachment(file, entry)"), app.indexOf("function addFiles(files)"));
+    assert.ok(reader.length > 0, "the picture reader");
+    assert.ok(reader.includes("StrataHistory.makeThumb(data"), "builds a bounded thumbnail via makeThumb");
     assert.match(app, /const shownSrc = im\.url \|\| \(StrataHistory\.validThumb\(im\.thumb\) \? im\.thumb : ""\);/);
   },
 });

@@ -101,7 +101,8 @@ int main(int argc, char** argv) {
         } else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     mtl::Context cx;
-    const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, std::getenv("GEMV_F16") ? "#define STRATA_METAL_F16 1\n" : "");
+    const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, std::string(std::getenv("GEMV_F16") ? "#define STRATA_METAL_F16 1\n" : "") +
+                                                                                      (std::getenv("GEMV_DECODE_ONCE") ? "#define GEMV_DECODE_ONCE 1\n" : ""));
     std::printf("device %s\n", cx.device_name().c_str());
     const int MAXT = 8;
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");

@@ -5,6 +5,7 @@
 // Tuned for Intel Xe2 Battlemage (bmg-g31 Arc Pro B70 32 GiB / bmg-g21 B580) + portable spir64.
 
 #include "ds4_sycl_rt.hpp"
+#include "ds4_sycl_q10_esimd.hpp"
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 
@@ -1988,7 +1989,14 @@ const char* name(int t) {
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (groups <= 0) return true;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (a.tg == kQ1_0 &&
+        sycl_q10::q10_moe_gu_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                   a.tr[0], a.tr[1], groups, ne_max, a.n_embd, a.n_ff, a.limit,
+                                   a.xq, a.xd, a.h)) {
+        return true;
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     if (ne_max <= 1) {
 #define GU1(T) launch_quant_gu<T, 1>(sq, a, groups, tbl)
         DS4_SYCL_IQ_SWITCH(a.tg, GU1)
@@ -2004,7 +2012,14 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (groups <= 0) return true;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (a.td == kQ1_0 &&
+        sycl_q10::q10_moe_dn_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                   a.tr[2], groups, ne_max, a.n_embd, a.n_ff,
+                                   a.hq, a.hd, a.part)) {
+        return true;
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     if (ne_max <= 1) {
 #define DN1(T) launch_quant_dn<T, 1>(sq, a, groups, tbl)
         DS4_SYCL_IQ_SWITCH(a.td, DN1)
@@ -2082,10 +2097,18 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     bool done[x3::kMaxMvJobs] = {};
     for (int i = 0; i < n; ++i) {
         if (done[i]) continue;
+        if (jobs[i].type == kQ1_0 &&
+            sycl_q10::q10_mv_esimd(sq, dev, jobs[i].w, jobs[i].ld, jobs[i].xq, jobs[i].xd,
+                                   jobs[i].y, jobs[i].ycs, jobs[i].bias, jobs[i].alpha,
+                                   jobs[i].n, jobs[i].k, jobs[i].ncol)) {
+            done[i] = true;
+            continue;
+        }
         const int ty = jobs[i].type;
         IqJobs batch{};
         int nb = 0, max_n = 0, max_c = 1;
@@ -2123,7 +2146,10 @@ bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* 
 bool use_wmma_dense_gemm() { return false; }
 bool use_fp32_dense_gemm() { return false; }
 void f16_to_f32(const uint16_t*, int, float*, int, int, int, cudaStream_t) {}
-int default_fat_rows() { return 0; }
+int default_fat_rows() {
+    // On Xe2 Battlemage (Arc Pro B70 / B580), busy prefill experts run coalesced f16_rows + 181-TFLOPS XMX FP16 DPAS.
+    return sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus ? 32 : 0;
+}
 bool device_is_gb10() { return false; }
 bool gemm_f16_f32_wmma(const uint16_t*, int, const uint16_t*, int, float*, int, int, int, int, float, cudaStream_t) {
     return false;

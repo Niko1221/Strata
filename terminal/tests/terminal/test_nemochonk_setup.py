@@ -43,7 +43,7 @@ def ns(**kw):
 class Table(unittest.TestCase):
     def test_the_two_builds_are_offered_and_the_community_files_are_known(self):
         fam = strata_setup.NEMOCHONK_FAMILIES[F.FAMILY]
-        self.assertEqual(list(fam["models"]), ["Ultra", "Compact"])
+        self.assertEqual(list(fam["models"]), ["Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"])
         sizes = strata_setup.sizes_of_family(fam)
         for name in ("Ultra", "Compact", "BF16-MXFP4", "Q4_K_M"):
             self.assertIn(name, sizes)

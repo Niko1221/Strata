@@ -636,6 +636,17 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
 
 } // namespace http_detail
 
+inline bool nc_http_should_reuse_prefix(bool has_images) {
+    // Pictures are not represented in prompt_ids, so reusing a cached text prefix would skip them (#11017).
+    return !has_images;
+}
+
+inline bool nc_http_should_split_prefix(bool has_images, int split_pos, int cache_n, int prompt_len) {
+    // Requests with images must enter the image encoding branch rather than the text-only prefix-checkpoint branch,
+    // even when reasoning_effort=none appends [THINK][/THINK] after [/INST] (#11017).
+    return !has_images && split_pos > cache_n && split_pos < prompt_len;
+}
+
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
@@ -898,7 +909,11 @@ inline int run_openai_http_server(NcEngine& eng,
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
         std::string err;
-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+        const bool has_images = !image_urls.empty() && eng.has_mmproj();
+        // Pictures are not in prompt_ids, so a reused text prefix would skip them (the image path needs cache_n == 0): start a picture request fresh (#11017).
+        const int cache_n = nc_http_should_reuse_prefix(has_images)
+                                ? eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err)
+                                : (eng.reset_state(), 0);
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -914,10 +929,11 @@ inline int run_openai_http_server(NcEngine& eng,
         // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
         // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
         // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
+        // Requests with pictures must skip this text-only branch so images are not silently dropped (#11017).
         const int split_pos = nc_prefix_split_pos(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
             TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+        if (nc_http_should_split_prefix(has_images, split_pos, cache_n, (int)prompt_ids.size())) {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
