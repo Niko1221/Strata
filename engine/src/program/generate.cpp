@@ -18768,14 +18768,60 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // #11116: large SSD spills (e.g. multi-GB snapshots at ~377K context on a slow drive) can take >60 s to write
+        // or flush. Beat the watchdog while blocks move (and grant bounded session_phase_limit_s during fsync) ONLY on
+        // foreground spills or while the foreground request is actively waiting on spill_writer, so a background write
+        // can never mask a real GPU/decode hang.
+        std::atomic<bool> spill_wait_active{false};
+        std::atomic<uint64_t> spill_flush_bytes{0};
+        struct SpillWaitScope {
+            std::atomic<bool>& active;
+            std::atomic<uint64_t>& flush_bytes;
+            const char* prev;
+            SpillWaitScope(std::atomic<bool>& a, std::atomic<uint64_t>& fb)
+                : active(a), flush_bytes(fb), prev(strata::core::progress().where.load(std::memory_order_relaxed)) {
+                strata::core::progress_at("request: waiting for SSD conversation spill");
+                active.store(true, std::memory_order_release);
+                const uint64_t cur_fb = flush_bytes.load(std::memory_order_acquire);
+                if (cur_fb > 0) strata::core::progress_allow(strata::core::session_phase_limit_s(cur_fb));
+                else strata::core::progress_beat();
+            }
+            ~SpillWaitScope() {
+                active.store(false, std::memory_order_release);
+                strata::core::progress_allow(0);
+                strata::core::progress_at(prev ? prev : "request");
+            }
+        };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
-        auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
+        auto spill_write = [&](const strata::core::SavedConversation& img, const char* why, bool foreground = false) -> uint64_t {
             try {
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
+                strata::core::SessionWriteOptions wopts;
+                const char* prev_where = foreground ? strata::core::progress().where.load(std::memory_order_relaxed) : nullptr;
+                wopts.progress = [&](uint64_t done, uint64_t) {
+                    spill_flush_bytes.store(0, std::memory_order_release);
+                    if (foreground || spill_wait_active.load(std::memory_order_acquire)) {
+                        if (foreground)
+                            strata::core::progress_at("request: writing parked conversation to SSD, MiB", (int64_t) (done >> 20));
+                        strata::core::progress_allow(0);
+                    }
+                };
+                wopts.phase = [&](const char* phase, uint64_t bytes) {
+                    spill_flush_bytes.store(bytes, std::memory_order_release);
+                    if (foreground || spill_wait_active.load(std::memory_order_acquire)) {
+                        if (foreground) strata::core::progress_at(phase);
+                        strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
+                    }
+                };
+                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wopts);
+                spill_flush_bytes.store(0, std::memory_order_release);
+                if (foreground) {
+                    strata::core::progress_allow(0);
+                    strata::core::progress_at(prev_where ? prev_where : "request");
+                }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
                     if (const auto en = spill.find(serial)) {
@@ -18791,6 +18837,8 @@ int main(int argc, char** argv) {
                 }
                 return ok ? serial : 0;
             } catch (...) {
+                spill_flush_bytes.store(0, std::memory_order_release);
+                if (foreground) strata::core::progress_allow(0);
                 std::fprintf(stderr, "strata serve: conversation cache: could not spill to the SSD tier (%s): out of memory\n", why);
                 return 0;
             }
@@ -18811,7 +18859,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
                 return false;
             }
-            return spill_write(img, why) != 0;
+            return spill_write(img, why, /*foreground=*/true) != 0;
         };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
@@ -18881,7 +18929,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 const uint64_t key = spill_key(img);
-                const uint64_t serial = spill_write(img, "direct");
+                const uint64_t serial = spill_write(img, "direct", /*foreground=*/true);
                 if (serial != 0) {
                     spill_done[key] = serial;
                     spill_failed.erase(key);
@@ -18924,7 +18972,10 @@ int main(int argc, char** argv) {
             size_t n = 0;
             if (spill_writer) {
                 n += spill_writer->take_queued().size();
-                spill_writer->wait_idle();
+                {
+                    const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+                    spill_writer->wait_idle();
+                }
                 for (auto& d : spill_writer->take_done()) n += d.serial == 0 ? 1 : 0;   // (a written one is counted below)
             }
             spill_done.clear();
@@ -19208,7 +19259,10 @@ int main(int argc, char** argv) {
                             const size_t b = conversations.oldest_evictable_bytes();
                             if (b == 0 || !conversations.evict_oldest()) return 0;
                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
-                                spill_writer->wait_idle();
+                                {
+                                    const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+                                    spill_writer->wait_idle();
+                                }
                                 spill_reclaim();
                             }
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
@@ -19222,6 +19276,7 @@ int main(int argc, char** argv) {
                         (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
                         (uint64_t) conversations.evictable_bytes(), settling,
                         [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
+                            const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
                             if (!spill_writer->wait_done()) return false;
                             spill_reclaim();
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
@@ -28154,7 +28209,10 @@ int main(int argc, char** argv) {
                 });
                 if (held > floor_tokens) {
                     const auto t0 = Clock::now();
-                    spill_writer->wait_idle();
+                    {
+                        const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+                        spill_writer->wait_idle();
+                    }
                     auto done = spill_writer->take_done();
                     size_t at = SIZE_MAX;
                     std::pair<int64_t, bool> m{0, false};
@@ -28261,7 +28319,10 @@ int main(int argc, char** argv) {
                                         const size_t b = conversations.oldest_evictable_bytes();
                                         if (b == 0 || !conversations.evict_oldest()) return 0;
                                         if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
-                                            spill_writer->wait_idle();
+                                            {
+                                                const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+                                                spill_writer->wait_idle();
+                                            }
                                             spill_reclaim();
                                         }
                                         if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
@@ -28283,6 +28344,15 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        // #11116: beat the serve watchdog per 16 MiB block while reading a large parked snapshot from a slow SSD
+                        struct SpillReadStage {
+                            SpillReadStage() { strata::core::progress_at("request: reading parked conversation from SSD"); strata::core::progress_beat(); }
+                            ~SpillReadStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+                        } spill_read_stage;
+                        limits.progress = [](uint64_t done, uint64_t) {
+                            strata::core::progress_at("request: reading parked conversation from SSD, MiB", (int64_t) (done >> 20));
+                            strata::core::progress_beat();
+                        };
                         bool ram_short = false;
                         if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
@@ -28996,6 +29066,10 @@ int main(int argc, char** argv) {
                 }
             }
             if (incoming) {
+                struct RestoreStage {
+                    RestoreStage() { strata::core::progress_at("request: restoring parked conversation"); strata::core::progress_beat(); }
+                    ~RestoreStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+                } restore_stage;
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
                 if (!swapped_parked && any_shared_kv() && !incoming->live.ids.empty()) {
                     truncate_main_shared_kv(0, nullptr);
