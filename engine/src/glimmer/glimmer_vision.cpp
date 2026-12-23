@@ -1859,7 +1859,8 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
     return true;
 }
 
-#if !defined(STRATA_VISION_CUDA)
+// The HIP build has its own streaming encoder (hip/glimmer_vision_hip.cu), but not this cuBLAS path.
+#if !defined(STRATA_VISION_CUDA) || defined(STRATA_GLIMMER_HIP)
 namespace vision_detail {
 
 struct CudaVisionState {};
