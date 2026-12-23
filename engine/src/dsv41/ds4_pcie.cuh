@@ -144,12 +144,15 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     }
     // (a verify window) each entry whose expert streamed: its slot into the window's plan - the grouping that follows
     // takes it as a VRAM expert (a failed read: the entry stays the CPU lane's, which left it out - the token goes
-    // without it, as a token does)
+    // without it, as a token does). When plan2 (wplan2) is non-null, write only the newly-streamed entries there
+    // (0 elsewhere) so VRAM experts can run before the pull while streamed experts run in a second pass.
     if (blockIdx.x == 0 && wplan != nullptr)
         for (int e = tid; e < went; e += blockDim.x) {
             const int i = vp->ent[e];
-            if (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i]) continue;
-            wplan[e] = copy ? s_dst[i] : s_src[i];
+            const unsigned long long d =
+                (i >= 0 && i < k && s_src[i] != 0ull && !s_bad[i]) ? (copy ? s_dst[i] : s_src[i]) : 0ull;
+            if (d != 0ull) wplan[e] = d;
+            if (plan2 != nullptr) plan2[e] = d;
         }
 }
 
@@ -159,9 +162,11 @@ inline void stream_fetch(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, 
     strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k, nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
+// (and when wplan2 != nullptr, only the newly-streamed entries into wplan2, 0 elsewhere)
 inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
-                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
-    strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, nullptr, kSlots, wplan, T * 8);
+                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s,
+                             unsigned long long* wplan2 = nullptr) {
+    strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, wplan2, kSlots, wplan, T * 8);
 }
 
 }  // namespace strata::ds4::pcie
