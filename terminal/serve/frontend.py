@@ -2552,9 +2552,10 @@ def _closing_tag_stub(text: str) -> bool:
 
 
 class _AliasMap(dict):
-    """#5904 + #10785: tool-name alias map that strips invisible Unicode format characters (category Cf, e.g.
+    """#5904 + #10785: tool-name alias map that normalizes invisible Unicode format characters (category Cf, e.g.
     U+200B ZERO WIDTH SPACE) on lookup so `tools\\u200bwrite`, `tools.\\u200bwrite`, or `wri\\u200bte` still
-    resolves to the declared tool name (emitted under the declared name, never the corrupted spelling)."""
+    resolves to the declared tool name (emitted under the declared name, never the corrupted spelling), while
+    rejecting ambiguous separator collisions when multiple declared tools match."""
     _INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
 
     def __init__(self, mapping=(), *, declared=()):
@@ -2571,29 +2572,53 @@ class _AliasMap(dict):
             return (name,)
         if not any(cls._is_invisible(c) for c in name):
             return (name,)
+        stripped = "".join(c for c in name if not cls._is_invisible(c))
         out = [name]
-        for repl in ("", ".", "_", " "):
-            cand = "".join(repl if cls._is_invisible(c) else c for c in name)
+        if stripped not in out:
+            out.append(stripped)
+        for sep in (".", "_", " "):
+            parts: list[str] = []
+            in_cf = False
+            for ch in name:
+                if cls._is_invisible(ch):
+                    if not in_cf:
+                        parts.append(sep)
+                        in_cf = True
+                else:
+                    parts.append(ch)
+                    in_cf = False
+            cand = "".join(parts)
             if cand not in out:
                 out.append(cand)
         return tuple(out)
 
+    def _resolve_invisible(self, name):
+        if not isinstance(name, str):
+            return None
+        if name in self._declared:
+            return name
+        exact = dict.get(self, name, None)
+        if exact is not None:
+            return exact
+        cands = self._candidates(name)
+        if len(cands) <= 1:
+            return None
+        targets: set[str] = set()
+        for c in cands[1:]:
+            if c in self._declared:
+                targets.add(c)
+            else:
+                value = dict.get(self, c, None)
+                if value is not None:
+                    targets.add(value)
+        return next(iter(targets)) if len(targets) == 1 else None
+
     def get(self, name, default=None):
-        for i, c in enumerate(self._candidates(name)):
-            if i > 0 and c in self._declared:
-                return c
-            value = dict.get(self, c, None)
-            if value is not None:
-                return value
-        return default
+        resolved = self._resolve_invisible(name)
+        return resolved if resolved is not None else default
 
     def __contains__(self, name):
-        for i, c in enumerate(self._candidates(name)):
-            if i > 0 and c in self._declared:
-                return True
-            if dict.__contains__(self, c):
-                return True
-        return False
+        return self._resolve_invisible(name) is not None
 
 
 class OutputParser:
