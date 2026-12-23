@@ -50,6 +50,11 @@ inline bool draft_copy_env(bool fallback = false) {
     return execution::PolicyBinding::get().spec.copy.value_or(fallback);
 }
 
+/// Opt-in JSON-v2 schema/nested-object/constant-value DraftCopy upgrades (STRATA_DRAFT_COPY_JSON_V2=1, default off).
+inline bool draft_copy_json_v2_env(bool fallback = false) {
+    return parse_draft_copy_override(std::getenv("STRATA_DRAFT_COPY_JSON_V2"), fallback);
+}
+
 /// Whether a SuffixDrafter proposal may bypass the greedy first-token agreement veto (`sbuf[0] == drafts[0]`)
 /// and be evaluated directly by DraftPolicy::choose(). Always false when STRATA_DRAFT_COPY is off.
 inline bool draft_copy_veto_bypass(bool dc_enabled, int source, int k) {
@@ -93,7 +98,15 @@ public:
         record_start_key_.clear();
         prompt_byte_cursor_ = 0;
         last_record_anchor_pos_ = 0;
+        const_field_vals_.clear();
+        lex_.json_v2 = json_v2_;
     }
+
+    void set_json_v2(bool on) {
+        json_v2_ = on;
+        lex_.json_v2 = on;
+    }
+    bool json_v2_enabled() const { return json_v2_; }
 
     /// Zero-alloc reply token cue scan (JSON structural cue + ASCII digit cue).
     /// Returns true once at least 4 ASCII digit tokens have been observed in the reply.
@@ -123,7 +136,8 @@ public:
         const bool at_boundary = !lex_.in_str &&
                                  (lex_.last_delim == '}' || lex_.last_delim == ']' ||
                                   lex_.last_delim == '{' || lex_.last_delim == ',');
-        silence_.observe(proposed, accepted, at_boundary);
+        const bool nested_json = json_v2_ && lex_.stack.size() >= 2;
+        silence_.observe(proposed, accepted, at_boundary, json_v2_, nested_json);
     }
 
     /// Auto-detect contiguous single-digit token IDs ('0'..'9') via ShadowCodec::encode("0123456789").
@@ -315,16 +329,19 @@ private:
             }
         }
 
-        void observe(int proposed, int accepted, bool boundary_transition = false) {
+        void observe(int proposed, int accepted, bool boundary_transition = false,
+                     bool json_v2 = false, bool nested_json = false) {
             if (accepted <= 0) {
-                if (!(boundary_transition && proposed <= 2)) ++consec_zero;
+                const int boundary_max = json_v2 ? 3 : 2;
+                if (!(boundary_transition && proposed <= boundary_max)) ++consec_zero;
             } else {
                 consec_zero = 0;
             }
             win_prop += proposed;
             win_acc += accepted;
             ++win_n;
-            if (consec_zero >= 3) {
+            const int zero_lim = (json_v2 && nested_json) ? 4 : 3;
+            if (consec_zero >= zero_lim) {
                 silent_for = cooldown_len;
                 cooldown_len = cooldown_len < 128 ? cooldown_len * 2 : 128;
                 win_prop = win_acc = win_n = consec_zero = 0;
@@ -355,6 +372,14 @@ private:
         std::string obj_close_reopen;  // exact substring from '}' to next '{' in an array
         bool in_array = false;
         bool from_csv = false;
+        bool from_schema = false;
+    };
+
+    struct ConstFieldStat {
+        std::string val;
+        std::string type;
+        int streak = 0;
+        bool invalidated = false;
     };
 
     struct RefList {
@@ -589,6 +614,7 @@ private:
             bool expecting_val = false;
             bool val_started = false;
             bool val_closed = false;
+            bool num_ws_ended = false;
             int obj_idx = -1;
             int field_idx = -1;
             bool in_array = false;
@@ -599,6 +625,7 @@ private:
         };
         std::vector<Frame> stack;
         std::vector<Cont> containers;
+        bool json_v2 = false;
         bool in_str = false;
         bool esc = false;
         bool str_is_key_cand = false;
@@ -695,18 +722,26 @@ private:
             if (c == '\n') {
                 line_ws.clear();
                 line_has_non_ws = false;
+                if (json_v2 && !stack.empty() && stack.back().expecting_val &&
+                    stack.back().val_started && !stack.back().val_closed) {
+                    stack.back().num_ws_ended = true;
+                }
                 if (last_delim != 0 && ws_since_delim.size() < 24) ws_since_delim.push_back(c);
                 return;
             }
             if (c == ' ' || c == '\t' || c == '\r') {
                 if (!line_has_non_ws && c != '\r' && line_ws.size() < 24) line_ws.push_back(c);
+                if (json_v2 && !stack.empty() && stack.back().expecting_val &&
+                    stack.back().val_started && !stack.back().val_closed) {
+                    stack.back().num_ws_ended = true;
+                }
                 if (last_delim != 0 && ws_since_delim.size() < 24) ws_since_delim.push_back(c);
                 return;
             }
 
             const bool at_line_start = !line_has_non_ws;
             line_has_non_ws = true;
-            if (c != '{' && c != ',') { last_delim = 0; ws_since_delim.clear(); }
+            if (c != '{' && c != ',' && (!json_v2 || (c != '}' && c != ']'))) { last_delim = 0; ws_since_delim.clear(); }
 
             if (c == '"') {
                 in_str = true;
@@ -743,6 +778,7 @@ private:
                     (!containers.empty() && containers.back().ch == '{')) {
                     stack.back().val_closed = true;
                 }
+                if (json_v2) { last_delim = '}'; ws_since_delim.clear(); }
             } else if (c == '[') {
                 std::string pkey;
                 if (!stack.empty() && stack.back().expecting_val) {
@@ -756,6 +792,7 @@ private:
                     (!containers.empty() && containers.back().ch == '{')) {
                     stack.back().val_closed = true;
                 }
+                if (json_v2) { last_delim = ']'; ws_since_delim.clear(); }
             } else if (c == ':') {
                 after_key_colon = true;
                 if (!stack.empty()) {
@@ -763,6 +800,7 @@ private:
                     fr.expecting_val = true;
                     fr.val_started = false;
                     fr.val_closed = false;
+                    fr.num_ws_ended = false;
                     fr.obj_idx = -1;
                     fr.field_idx = -1;
                     int best_oi = -1, best_fi = -1, best_score = -1;
@@ -789,6 +827,7 @@ private:
                     stack.back().expecting_val = false;
                     stack.back().val_started = false;
                     stack.back().val_closed = false;
+                    stack.back().num_ws_ended = false;
                     after_field_comma = true;
                 }
                 last_delim = ',';
@@ -1000,6 +1039,83 @@ private:
         }
     }
 
+    void parse_properties_block_v2(size_t& i, const std::string& parent_key, bool in_array,
+                                   size_t& scan_budget, int depth) {
+        if (depth > 4 || objects_.size() >= 16 || scan_budget == 0) return;
+        skip_ws(prompt_raw_, i);
+        if (i >= prompt_raw_.size() || prompt_raw_[i] != '{') return;
+        ++i;
+        SchemaObject obj;
+        obj.parent_key = parent_key;
+        obj.in_array = in_array;
+        obj.from_schema = true;
+        std::vector<std::pair<std::string, std::pair<size_t, size_t>>> nested_spans;
+        while (i < prompt_raw_.size() && obj.fields.size() < 32 && scan_budget > 0) {
+            skip_ws(prompt_raw_, i);
+            if (i >= prompt_raw_.size() || prompt_raw_[i] == '}') { ++i; break; }
+            std::string key;
+            if (!read_json_str(prompt_raw_, i, key, 64)) break;
+            skip_ws(prompt_raw_, i);
+            if (i >= prompt_raw_.size() || prompt_raw_[i] != ':') break;
+            ++i;
+            skip_ws(prompt_raw_, i);
+            const size_t val_start = i;
+            if (i >= prompt_raw_.size() || prompt_raw_[i] != '{') break;
+            if (!skip_balanced(prompt_raw_, i, '{', '}', scan_budget)) break;
+            const size_t val_end = i;
+            const size_t body_len = (val_end - val_start) < 64 ? (val_end - val_start) : size_t{64};
+            const std::string_view body(prompt_raw_.data() + val_start, body_len);
+            std::string ftype = "string";
+            const size_t tp = body.find("\"type\"");
+            if (tp != std::string_view::npos && tp < 48) {
+                size_t ti = tp + 6;
+                skip_ws(body, ti);
+                if (ti < body.size() && body[ti] == ':') {
+                    ++ti;
+                    (void) read_json_str(body, ti, ftype, 32);
+                }
+            }
+            if ((ftype == "object" || ftype == "array") && nested_spans.size() < 8 && val_end > val_start + 16) {
+                nested_spans.push_back({key, {val_start, val_end}});
+            }
+            obj.fields.push_back({std::move(key), std::move(ftype)});
+            skip_ws(prompt_raw_, i);
+            if (i < prompt_raw_.size() && prompt_raw_[i] == ',') ++i;
+        }
+        add_object_unique(std::move(obj));
+        for (const auto& ns : nested_spans) {
+            if (objects_.size() >= 16 || scan_budget == 0) break;
+            const size_t s0 = ns.second.first;
+            const size_t s1 = ns.second.second;
+            const std::string_view span(prompt_raw_.data() + s0, s1 - s0);
+            const size_t items_rel = span.find("\"items\"");
+            const size_t props_rel = span.find("\"properties\"");
+            if (props_rel == std::string_view::npos) continue;
+            const bool is_arr_item = (items_rel != std::string_view::npos && items_rel < props_rel);
+            size_t ni = s0 + props_rel + 12;
+            skip_ws(prompt_raw_, ni);
+            if (ni < s1 && prompt_raw_[ni] == ':') {
+                ++ni;
+                parse_properties_block_v2(ni, ns.first, is_arr_item, scan_budget, depth + 1);
+            }
+        }
+    }
+
+    void parse_prompt_examples_v2() {
+        // Bounded scan of prompt_raw_ for clean example JSON objects (strictly gated on balanced
+        // objects with >= 2 fields) when no formal JSON Schema `"properties"` was present.
+        const size_t scan_lim = prompt_raw_.size() < 32768 ? prompt_raw_.size() : size_t{32768};
+        LearnState ex_learn;
+        std::vector<SchemaObject> found;
+        for (size_t i = 0; i < scan_lim && found.size() < 8; ++i) {
+            ex_learn.feed(prompt_raw_[i], found);
+        }
+        for (auto& obj : found) {
+            obj.from_schema = true;
+            add_object_unique(std::move(obj));
+        }
+    }
+
     void parse_prompt_schemas() {
         size_t pos = 0;
         size_t scan_budget = prompt_raw_.size() * 2 + 1024;
@@ -1009,10 +1125,23 @@ private:
             skip_ws(prompt_raw_, i);
             if (i >= prompt_raw_.size() || prompt_raw_[i] != ':') { pos += 12; continue; }
             ++i;
+            if (json_v2_) {
+                bool arr_hint = false;
+                if (pos > 0) {
+                    const size_t look_back = pos > 64 ? (pos - 64) : 0;
+                    const std::string_view before(prompt_raw_.data() + look_back, pos - look_back);
+                    arr_hint = (before.find("\"items\"") != std::string_view::npos);
+                }
+                const size_t start_i = i;
+                parse_properties_block_v2(i, "", arr_hint, scan_budget, 0);
+                pos = (i > start_i) ? i : (pos + 12);
+                continue;
+            }
             skip_ws(prompt_raw_, i);
             if (i >= prompt_raw_.size() || prompt_raw_[i] != '{') { pos += 12; continue; }
             ++i;
             SchemaObject obj;
+            obj.from_schema = true;
             while (i < prompt_raw_.size() && obj.fields.size() < 32 && scan_budget > 0) {
                 skip_ws(prompt_raw_, i);
                 if (i >= prompt_raw_.size() || prompt_raw_[i] == '}') { ++i; break; }
@@ -1043,6 +1172,9 @@ private:
             }
             add_object_unique(std::move(obj));
             pos += 12;
+        }
+        if (json_v2_ && objects_.empty()) {
+            parse_prompt_examples_v2();
         }
         if (csv_headers_.size() >= 3) {
             SchemaObject csv_obj;
@@ -1136,7 +1268,7 @@ private:
                     break;
                 }
                 if (ve > vs + 1 && ve - (vs + 1) <= 128) {
-                    observe_committed_kv(key, reply_utf8_.substr(vs + 1, ve - vs - 1), ve + 1);
+                    observe_committed_kv(key, reply_utf8_.substr(vs + 1, ve - vs - 1), ve + 1, "string");
                 }
                 kv_scanned_ = ve + 1;
                 i = ve + 1;
@@ -1144,12 +1276,28 @@ private:
                 size_t ve = vs + 1;
                 while (ve < reply_utf8_.size() && (ve - vs) <= 32 && is_json_num_char(reply_utf8_[ve])) ++ve;
                 if (ve < reply_utf8_.size() && is_json_num_delim(reply_utf8_[ve])) {
-                    if (ve - vs <= 32) observe_committed_kv(key, reply_utf8_.substr(vs, ve - vs), ve);
+                    if (ve - vs <= 32) observe_committed_kv(key, reply_utf8_.substr(vs, ve - vs), ve, "number");
                     kv_scanned_ = ve;
                     i = ve;
                 } else if (ve < reply_utf8_.size() || (ve - vs) > 32) {
                     kv_scanned_ = ve;
                     i = ve;
+                } else {
+                    kv_scanned_ = ks - 1;
+                    break;
+                }
+            } else if (json_v2_ && (reply_utf8_[vs] == 't' || reply_utf8_[vs] == 'f' || reply_utf8_[vs] == 'n')) {
+                const char* lit = (reply_utf8_[vs] == 't') ? "true" : ((reply_utf8_[vs] == 'f') ? "false" : "null");
+                const size_t llen = std::strlen(lit);
+                if (vs + llen < reply_utf8_.size()) {
+                    if (reply_utf8_.compare(vs, llen, lit) == 0 && is_json_num_delim(reply_utf8_[vs + llen])) {
+                        observe_committed_kv(key, lit, vs + llen, (reply_utf8_[vs] == 'n') ? "null" : "boolean");
+                        kv_scanned_ = vs + llen;
+                        i = vs + llen;
+                    } else {
+                        i = cp + 2;
+                        kv_scanned_ = i;
+                    }
                 } else {
                     kv_scanned_ = ks - 1;
                     break;
@@ -1161,8 +1309,24 @@ private:
         }
     }
 
-    void observe_committed_kv(const std::string& key, const std::string& val, size_t val_end_pos) {
+    void observe_committed_kv(const std::string& key, const std::string& val, size_t val_end_pos,
+                              const char* val_type = "string") {
         if (val.empty()) return;
+        if (json_v2_ && val.size() <= 48 && const_field_vals_.size() < 64) {
+            auto& st = const_field_vals_[key];
+            if (!st.invalidated) {
+                if (st.streak == 0) {
+                    st.val = val;
+                    st.type = val_type;
+                    st.streak = 1;
+                } else if (st.val == val && st.type == val_type) {
+                    if (st.streak < 16) ++st.streak;
+                } else {
+                    st.invalidated = true;
+                    st.streak = 0;
+                }
+            }
+        }
         if (!csv_rows_.empty()) {
             const auto it = key_to_csv_col_.find(key);
             if (it != key_to_csv_col_.end() && it->second == 0) {
@@ -1255,13 +1419,28 @@ private:
         const auto& fr = st.stack.back();
         const std::string colon = (st.saw_colon_space || !st.saw_colon_tight) ? "\": " : "\":";
 
-        // Case 0: Just opened `{` inside an array where we know the item schema.
-        if (fr.last_key.empty() && fr.in_array && st.last_delim == '{') {
+        // Case 0: Just opened `{` inside an array (or under json_v2_: nested/root object) where we know the schema.
+        if (fr.last_key.empty() && st.last_delim == '{' && (fr.in_array || json_v2_)) {
             const SchemaObject* picked = nullptr;
-            for (const auto& obj : objects_) {
-                if (!obj.in_array || obj.fields.empty()) continue;
-                if (obj.parent_key == fr.parent_key) { picked = &obj; break; }
-                if (picked == nullptr && fr.parent_key.empty()) picked = &obj;
+            if (fr.in_array) {
+                for (const auto& obj : objects_) {
+                    if (!obj.in_array || obj.fields.empty()) continue;
+                    if (obj.parent_key == fr.parent_key) { picked = &obj; break; }
+                    if (picked == nullptr && fr.parent_key.empty()) picked = &obj;
+                }
+            } else if (json_v2_) {
+                if (!fr.parent_key.empty()) {
+                    for (const auto& obj : objects_) {
+                        if (obj.in_array || obj.fields.empty()) continue;
+                        if (obj.parent_key == fr.parent_key) { picked = &obj; break; }
+                    }
+                } else if (st.stack.size() == 1) {
+                    for (const auto& obj : objects_) {
+                        if (!obj.from_schema || obj.in_array || !obj.parent_key.empty() || obj.fields.empty()) continue;
+                        picked = &obj;
+                        break;
+                    }
+                }
             }
             if (picked != nullptr) {
                 const std::string& want_ws = picked->open_first_ws;
@@ -1281,7 +1460,8 @@ private:
         const bool after_comma = !fr.expecting_val && !fr.last_key.empty() && st.last_delim == ',';
         const bool value_done = fr.expecting_val && fr.val_closed;
         const bool prim_done = fr.expecting_val && fr.val_started && !fr.val_closed &&
-                               (st.ends_with("true", 4) || st.ends_with("false", 5));
+                               (st.ends_with("true", 4) || st.ends_with("false", 5) ||
+                                (json_v2_ && st.ends_with("null", 4)));
         if (!after_comma && !value_done && !prim_done) return false;
 
         const size_t next_fi = (size_t) fr.field_idx + 1;
@@ -1313,6 +1493,16 @@ private:
             out_text = obj.close_ws + obj.obj_close_reopen + obj.open_first_ws + "\"" + f0.key + colon +
                        open_val_for_type(f0.type);
             rolled_new_record = true;
+            return true;
+        }
+        // Case 3 (json_v2_): Last field of a nested non-array object finished -> emit `}` to pop back to parent object.
+        if (json_v2_ && next_fi == fields.size() && (value_done || prim_done) && !obj.in_array && st.stack.size() >= 2) {
+            std::string cws = obj.close_ws;
+            if (cws.empty() && fr.field_on_newline) {
+                const auto& par = st.stack[st.stack.size() - 2];
+                if (par.field_on_newline) cws = "\n" + par.field_indent;
+            }
+            out_text = cws + "}";
             return true;
         }
         return false;
@@ -1469,6 +1659,19 @@ private:
                 }
             }
         }
+        if (json_v2_) {
+            const auto cit = const_field_vals_.find(key);
+            if (cit != const_field_vals_.end() && !cit->second.invalidated && cit->second.streak >= 2) {
+                const bool is_str_const = (cit->second.type == "string");
+                if ((in_string && is_str_const) || (!in_string && !is_str_const)) {
+                    if (format_value_suffix(cit->second.val, cit->second.type, in_string, val_prefix,
+                                            out_val_text, matched_complete_num)) {
+                        if (!in_string) matched_complete_num = true;
+                        return true;
+                    }
+                }
+            }
+        }
         return false;
     }
 
@@ -1591,6 +1794,8 @@ private:
     std::string record_start_key_;
     size_t prompt_byte_cursor_ = 0;
     size_t last_record_anchor_pos_ = 0;
+    bool json_v2_ = false;
+    std::unordered_map<std::string, ConstFieldStat> const_field_vals_;
 };
 
 }  // namespace strata::spec

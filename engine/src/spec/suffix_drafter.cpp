@@ -1783,11 +1783,17 @@ bool SuffixDrafter::draft_copy_default() {
     return parse_draft_copy_override(std::getenv("STRATA_DRAFT_COPY"),fallback);
 }
 
+void SuffixDrafter::set_draft_copy_json_v2(bool on) {
+    draft_copy_json_v2_ = on;
+    if (shadow_ && shadow_->draft_copy) shadow_->draft_copy->set_json_v2(on);
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     v2_ = v2_default();
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
+    draft_copy_json_v2_ = draft_copy_json_v2_env(false);
     ways_ = v2_ ? WAYS : 4;
     sam_mode_ = sam_default();
     if (sam_mode_) {
@@ -1807,6 +1813,7 @@ void SuffixDrafter::configure_from_env() {
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
     v3_ = v3_default();
     draft_copy_ = draft_copy_default();
+    set_draft_copy_json_v2(draft_copy_json_v2_env(false));
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -2129,7 +2136,12 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     const bool dc_committed = has_dc_ctx && tick_silence && hist_.size() == committed_len;
     const bool dc_tail = has_dc_ctx && !tick_silence && hist_.size() > committed_len;
     if (dc_committed || dc_tail) {
-        if (!shadow_->draft_copy) shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+        if (!shadow_->draft_copy) {
+            shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+            shadow_->draft_copy->set_json_v2(draft_copy_json_v2_);
+        } else if (shadow_->draft_copy->json_v2_enabled() != draft_copy_json_v2_) {
+            shadow_->draft_copy->set_json_v2(draft_copy_json_v2_);
+        }
         const bool digit_cue = shadow_->draft_copy->scan_reply_tokens(
             hist_, shadow_->prompt_len, committed_len, shadow_->codec);
         if (eff_digit0 < 0) {
@@ -2161,7 +2173,10 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     if (nl > 0) last_source_ = 1;
 
     // Fast path: confident full-length raw hit or no shadow codec bound / still inside prompt.
-    if (max_k <= 0 || (nl >= max_k && last_match_ >= 12)) return nl;
+    // Under opt-in JSON-v2, do not let a long reply-boilerplate match skip DraftCopy (which knows the current record's values).
+    const bool reply_raw_hit = draft_copy_ && draft_copy_json_v2_ && shadow_ &&
+                               shadow_->prompt_len > 0 && last_hit_end_ >= shadow_->prompt_len;
+    if (max_k <= 0 || (nl >= max_k && last_match_ >= 12 && !reply_raw_hit)) return nl;
     if (!shadow_ || shadow_->codec.encode == nullptr || shadow_->prompt_len == 0 || hist_.size() <= shadow_->prompt_len) {
         return nl;
     }
@@ -2294,7 +2309,10 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
             : shadow_->draft_copy->propose(
                   hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
         const bool take_dc = dc_k > 0 && (cur_k == 0 ||
-            (last_source_ == 1 && dc_k >= 2 && (last_match_ < 12 || dc_k > cur_k)) ||
+            (last_source_ == 1 && dc_k >= 2 &&
+             (last_match_ < 12 || dc_k > cur_k ||
+              (draft_copy_json_v2_ && dc_src == kSourceDraftCopySource &&
+               last_hit_end_ >= shadow_->prompt_len))) ||
             (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));
         if (take_dc) {
             std::copy(dc_buf, dc_buf + dc_k, out);

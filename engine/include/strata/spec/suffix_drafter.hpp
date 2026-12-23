@@ -117,6 +117,9 @@ public:
     static bool draft_copy_default();
     void set_draft_copy(bool on) { draft_copy_ = on; }
     bool draft_copy_enabled() const { return draft_copy_; }
+    /// Opt-in DraftCopy JSON-v2 schema/nested-object/constant-value mode (STRATA_DRAFT_COPY_JSON_V2=1, default off).
+    void set_draft_copy_json_v2(bool on);
+    bool draft_copy_json_v2_enabled() const { return draft_copy_json_v2_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -198,6 +201,7 @@ private:
     bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
     bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
     bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
+    bool draft_copy_json_v2_ = false; // opt-in STRATA_DRAFT_COPY_JSON_V2=1 nested/constant-value upgrades
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
