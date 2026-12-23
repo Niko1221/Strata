@@ -47,9 +47,12 @@ def _choice(label: str, options: tuple[str, ...]):
 
 def _effort(value: str) -> str:
     from strata_control import qwen4_family
+    low = str(value or "").strip().lower()
+    if low in ("medium", "med"):
+        return "medium"
     got = qwen4_family.effort_of(value)
     if got is None:
-        raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
+        raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}, medium.")
     return got
 
 
@@ -377,7 +380,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk")):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -578,6 +581,16 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         s.model = nemochonk_fit.recommend(vrams, comp.ram_gb or 0, unified=unified, mac=mac,
                                           vision=s.vision not in ("off", "no"),
                                           ram_available_gib=ram_avail)
+    if s.family == "glimmer" and not s.model and not s.model_path:
+        from strata_control import glimmer_fit
+        cards = comp.usable_gpus
+        is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        s.model = glimmer_fit.recommend(comp.main_vram_gb, comp.ram_gb or 32.0, is_uma=is_uma, gpus=2 if len(cards) >= 2 else 1)
+    if s.family == "deepseek41" and not s.model and not s.model_path:
+        from strata_control import dsv41_fit
+        cards = comp.usable_gpus
+        is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -636,8 +649,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
@@ -652,10 +665,12 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             notices.append(S.Notice("warn", "A new API key was made, because the server is shared beyond this computer.",
                                     "It is saved with the preset; show it with: strata launch --show-key", after_write=True))
     notices += gpu_notices(s, comp)
+    notices += S.check_cpu_isa()
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
-    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.gpus)
+    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=S._cards_unified(comp.gpus, comp.engine_vendor), vendor=comp.engine_vendor, cards=comp.gpus)
+    notices += S.check_glimmer(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=bool(comp.usable_gpus and (comp.usable_gpus[0].get("unified_gb") or comp.usable_gpus[0].get("uma"))), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)
@@ -1166,6 +1181,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 return fail("This Terminal does not carry the model list, so the screens cannot open. Install it again with the one-line installer.", 5)
             from strata_cli.launch import app
             return _tui(app.run_tui, None, catalog=catalog, feed=a.feed, open_page=bool(a.open),
+                        retune=bool(getattr(a, "retune", False)),
                         restart=bool(getattr(a, "restart", False)), guided_extra=s.extra)
         if catalog is None:
             return fail("This Terminal does not carry the model list. Install it again with the one-line installer.", 5)

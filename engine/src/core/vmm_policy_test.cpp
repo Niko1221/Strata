@@ -35,6 +35,15 @@ int main() {
         CHECK(hip_vmm_enabled(arch, true, false, "1"));
     }
 
+    // #7884 / #10938: Linux HIP keeps grown K/V chunks mapped instead of remapping back into xcache
+    using strata::core::hip_kv_trim_keep_mapped;
+    CHECK(hip_kv_trim_keep_mapped(true, false, nullptr));
+    CHECK(hip_kv_trim_keep_mapped(true, false, ""));
+    CHECK(hip_kv_trim_keep_mapped(true, false, "1"));
+    CHECK(!hip_kv_trim_keep_mapped(true, false, "0"));     // explicit opt-out restores hand-back
+    CHECK(!hip_kv_trim_keep_mapped(true, true, nullptr));  // Windows HIP unchanged
+    CHECK(!hip_kv_trim_keep_mapped(false, false, nullptr));// CUDA unchanged
+
     std::printf("vmm_policy_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

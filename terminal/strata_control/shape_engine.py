@@ -32,7 +32,7 @@ DIR = "shapes"
 FAMILY_PREFIX = "qwen4exp_"
 SHAPE_RE = re.compile(r"[a-z][a-z0-9_]{1,21}[a-z0-9]")                    # q4_lite, q4_mid: the geometry header's name (include/strata/core/geometries/<name>.hpp)
 #: component ids that already mean something else; a shape never becomes one of them
-RESERVED = frozenset({"strata-engine", "strata-dsv41", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
+RESERVED = frozenset({"strata-engine", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
 #: The reason, inside WORDS["start_failed"]'s "...did not start correctly ({why})", when a shape engine cannot say its shape (owner, 11-09)
 NO_SHAPE_ANSWER = "it does not say which model shape it was built for"
 KEEP_VERSIONS = 2                                                           # the installed shape engine and the one before it
@@ -153,7 +153,11 @@ INKLING_SHAPE = "inkling2"
 LING32_SHAPE = "ling32"
 #: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
 NEMOCHONK_SHAPE = "nemochonk"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE})
+#: Meta Muse-Glimmer 1.5 30B is the fifth (`strata-glimmer`, component id strata-glimmer by the general rule): own program, no Qwen geometry, `--version` names it.
+GLIMMER_SHAPE = "glimmer"
+#: DeepSeek-V4.1-Flash-1214 is the sixth (`strata-dsv41`, component id strata-dsv41 by the general rule): own program, no Qwen geometry, `--version` names it.
+DSV41_SHAPE = "dsv41"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE, DSV41_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -165,6 +169,10 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-ling32"
     elif shape == NEMOCHONK_SHAPE:
         base = "strata-nemochonk"
+    elif shape == GLIMMER_SHAPE:
+        base = "strata-glimmer"
+    elif shape == DSV41_SHAPE:
+        base = "strata-dsv41"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -175,7 +183,7 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -299,6 +307,14 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     elif shape == NEMOCHONK_SHAPE:
         # NemoChonk-Nano-95B-A7B's engine has no Qwen geometry either: `strata-nemochonk --version` names it ("strata-nemochonk <version> ...")
         if not first.startswith("strata-nemochonk"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == GLIMMER_SHAPE:
+        # Muse-Glimmer 1.5's engine has no Qwen geometry either: `strata-glimmer --version` names it ("strata-glimmer <version> ...")
+        if not first.startswith("strata-glimmer"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == DSV41_SHAPE:
+        # DeepSeek-V4.1-Flash-1214's engine has no Qwen geometry either: `strata-dsv41 --version` names it ("strata-dsv41 <version> ...")
+        if not first.startswith("strata-dsv41"):
             return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)
@@ -686,6 +702,12 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)
+    if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
+        # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
+        try:
+            return find(shape, components, full=False, title=title).exe
+        except ec.EngineMissing:
+            pass
     if not have:
         emit(WORDS["fetching"].format(model=name))
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,

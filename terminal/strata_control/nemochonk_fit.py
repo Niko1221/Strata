@@ -157,8 +157,8 @@ ENGINE_FLAGS_BY_KIND = {"gguf": ENGINE_FLAGS, "pack": PACK_ENGINE_FLAGS}
 
 
 def engine_flags(model_path=None, kind: str | None = None) -> dict:
-    """The flag set of a start: `pack` for one of our `.strata` files (ncx), else `gguf` (the PR engine: community GGUF and the original safetensors folder)."""
-    k = kind or ("pack" if str(model_path or "").lower().endswith(".strata") else "gguf")
+    """The flag set of a start: `pack` for our `.strata` packs and GSQ-RCO `.gguf` builds (unified `ncx` runtime), else `gguf` (the PR engine: community GGUF and the original safetensors folder)."""
+    k = kind or ("pack" if (F.is_ncx_model_path(model_path) or str(model_path or "").lower().endswith(".strata")) else "gguf")
     return ENGINE_FLAGS_BY_KIND[k]
 
 
@@ -213,7 +213,7 @@ def plan_nemochonk(
     """Build recommended `strata-nemochonk` launch plan & CLI args for the detected hardware (PR #10138's function; `build` Ultra / Compact sizes the host-RAM need of our packs, `kv` and the budgets
     add `--kv`, `--vram-reserve-gb`, `--vram-experts-gb`, `--cpu-threads`).  `mtp_gguf` is the file that supplies the MTP head: a GGUF (`--mtp-gguf`) or our DMTP5 pack shard (`--mtp-dir`)."""
     asym = asymmetric_pair(gpus)
-    pack = build in F.MODEL_FILES
+    pack = build in F.ALL_MODEL_FILES
     use_mtp = bool(mtp and (not gguf or gguf_has_mtp or mtp_gguf))
     if pack and mtp and not mtp_gguf:
         use_mtp = False                                  # our pack's head is the DMTP5 shard: no file, no drafter
@@ -298,14 +298,39 @@ def dmtp5_wanted_metal(choice) -> bool:
 
 # =========================================================================================================== our pack rules
 
+def trunk_gib(build: str | None = None) -> float:
+    """VRAM trunk footprint of a build: compact ~2.36–2.56 GiB for GSQ-RCO GGUF builds, 4.95 GiB for .strata packs."""
+    if build and build in F.GSQRCO_LAYOUT:
+        return float(F.GSQRCO_LAYOUT[build]["trunk_gib"])
+    return TRUNK_GIB
+
+
+def section2_gib(build: str | None = None) -> float:
+    """Section 2 lookahead head VRAM footprint: 0.0 for GSQ-RCO GGUF builds, 0.10 GiB for .strata packs."""
+    if build and build in F.GSQRCO_LAYOUT:
+        return 0.0
+    return SECTION2_GIB
+
+
+def embd_ram_gib(build: str | None = None) -> float:
+    """Host-RAM token embedding table footprint: 1.50 GiB for GSQ-RCO GGUF builds (resident in RAM), 0.0 for .strata packs."""
+    if build and build in F.GSQRCO_LAYOUT:
+        return float(F.GSQRCO_LAYOUT[build]["embd_ram_gib"])
+    return 0.0
+
+
 def experts_gib(build: str) -> float:
-    """The routed experts of a build (the pack less the trunk and Section 2): 28 layers x 512 experts."""
-    return max(0.0, F.FILES[F.build_file(build)][0] / GIB - TRUNK_GIB - SECTION2_GIB)
+    """The routed experts of a build (exact Section 4 byte total for .strata packs, verified GSQ-RCO MoE size, or file size less trunk and Section 2): 28 layers x 512 experts."""
+    if build in F.GSQRCO_LAYOUT:
+        return float(F.GSQRCO_LAYOUT[build]["experts_gib"])
+    if build in F.EXPERT_BYTES:
+        return F.EXPERT_BYTES[build] / GIB
+    return max(0.0, F.ALL_FILES[F.build_file(build)][0] / GIB - TRUNK_GIB - SECTION2_GIB)
 
 
 def memory_gb(build: str) -> float:
-    """The whole pack in GB (what the model lists call the memory the model wants)."""
-    return F.FILES[F.build_file(build)][0] / 1e9
+    """The whole pack / GGUF in GB (what the model lists call the memory the model wants)."""
+    return F.ALL_FILES[F.build_file(build)][0] / 1e9
 
 
 def kv_gib(ctx: int, kv: str = F.DEFAULT_KV, dmtp5: bool = True) -> float:
@@ -322,12 +347,12 @@ def scratch_gib(card_gib: float | None = None) -> float:
     return 0.85
 
 
-def fixed_gib(slots: int = 1, dmtp5: bool = True, card_gib: float | None = None, *, cpu_only: bool = False) -> float:
+def fixed_gib(slots: int = 1, dmtp5: bool = True, card_gib: float | None = None, *, cpu_only: bool = False, build: str | None = None) -> float:
     """VRAM that does not depend on where the experts are or on the context: CUDA/HIP context overhead, trunk, Section 2, GDP state (+ verify history when drafting), DMTP5, and card-sized scratch
     (aligned with ncx_main.cu Engine::plan; the engine's own driver margin, F.ENGINE_VRAM_MARGIN_GIB, is taken off the card separately)."""
     ctx_oh = 0.0 if cpu_only else CTX_OVERHEAD_GIB
     gdp = (GDP_STATE_GIB if dmtp5 else GDP_BASE_GIB) * max(1, int(slots))
-    return ctx_oh + TRUNK_GIB + SECTION2_GIB + gdp + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + scratch_gib(card_gib)
+    return ctx_oh + trunk_gib(build) + section2_gib(build) + gdp + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + scratch_gib(card_gib)
 
 
 def dmtp5_word(choice) -> str | None:
@@ -365,10 +390,10 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
     return F.default_dmtp5(backend, card, unified, vram_gib=vram_gib)
 
 
-def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None) -> str:
+def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
-    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and discrete cards of VISION_GPU_MIN_GIB (40 GiB) or more default to gpu; smaller discrete cards (8 / 12 / 16 / 20 / 24 / 32 GB)
-    default to cpu to keep ~2 GiB of VRAM for hot experts while remaining user-overridable to gpu anytime."""
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) default to gpu; GSQ-RCO builds (compact ~2.5 GiB trunk) default to cpu on <20-22 GB discrete cards and gpu on >=24 GB;
+    .strata packs keep VISION_GPU_MIN_GIB (40 GiB) to maximize hot experts on 24/32 GB cards."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
@@ -377,7 +402,8 @@ def vision_device(choice=None, vram_gib: float | None = None, unified: bool = Fa
         return word
     if unified:
         return "gpu"
-    return "gpu" if vram_gib and float(vram_gib) + VISION_SLACK_GIB >= F.VISION_GPU_MIN_GIB else "cpu"
+    min_gib = F.GSQRCO_VISION_GPU_MIN_GIB if F.is_gsqrco_build(build) else F.VISION_GPU_MIN_GIB
+    return "gpu" if vram_gib and float(vram_gib) + VISION_SLACK_GIB >= min_gib else "cpu"
 
 
 def vision_words(device: str, vision: bool = True) -> str:
@@ -421,7 +447,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     idle PC uses); `vram_reserve_gib` the person's "GPU memory for other apps" (the only video memory held back).  The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
     DGX Spark, a Mac; `mac` for the Metal share).  Returns a dict: tier (vram | hybrid | nvme), tier_mode (A | B | C), ctx, kv, slots (always 1 while the engine has no slot flag), dmtp5, vision,
     vram_use_gib, ram_use_gib, ssd_gib, resident_pct, fits, need_more_gib, words, warnings, cards."""
-    if build not in F.MODEL_FILES:
+    if build not in F.ALL_MODEL_FILES:
         raise KeyError(build)
     tier = tier_flag(tier)
     if backend == "metal":                              # the Mac engine: one pool, no pictures, the engine's own KV (nothing to choose); drafting ON unless said off (DEFAULT_DMTP5_METAL)
@@ -432,6 +458,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     ram = max(0.0, float(ram_gib or 0.0))
     warnings: list[str] = []
     experts = experts_gib(build)
+    embd_ram = embd_ram_gib(build)
+    is_gsq = F.is_gsqrco_build(build)
     used_cards = pick_cards(cards, unified)
     profile = F.resource_profile(profile)
     keep = F.ram_reserve_gib(profile, ram, ram_reserve_gib)                  # the RAM the system keeps (the person's number, else 2 GiB, else a fifth of the RAM)
@@ -462,19 +490,20 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     use_dmtp5 = dmtp5_wanted(dmtp5, card_gib, unified, backend, card)
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
-    vdev = vision_device(vision_device_choice, card_gib, unified)       # the CARD decides (24 GiB or more), not what the person keeps back of it
+    vdev = vision_device(vision_device_choice, card_gib, unified, build=build)       # the CARD decides, not what the person keeps back of it
     hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
-    fixed = fixed_gib(slots, use_dmtp5, card_gib, cpu_only=not discrete and not unified)
+    fixed = fixed_gib(slots, use_dmtp5, card_gib, cpu_only=not discrete and not unified, build=build)
     if discrete:
         room = vram - fixed
         if room < kv_gib(MIN_CONTEXT * 2, kv, use_dmtp5) and use_dmtp5 and str(dmtp5).lower() not in ("on", "true", "1", "yes"):
             use_dmtp5 = False                     # no room for the drafter's extra KV layer: it is left out (unless the person asked for it)
-            fixed = fixed_gib(slots, False, card_gib)
+            fixed = fixed_gib(slots, False, card_gib, build=build)
+    elastic_limit = 32.5 if is_gsq else 24.5
     elastic = bool(discrete and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX
-                   and ((card_gib is not None and card_gib <= 24.5) or want_ctx > 131_072))   # ncx CUDA elastic KV + VMM shrinkable PoolArena (auto on <=24.5 GiB or ctx > 128K)
+                   and ((card_gib is not None and card_gib <= elastic_limit) or want_ctx > 131_072))   # ncx CUDA elastic KV + VMM shrinkable PoolArena
     kv_total = kv_gib(want_ctx, kv, use_dmtp5)
     kv_on_card = kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
@@ -486,21 +515,21 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
         exp_vram = max(0.0, min(experts, (vram - per_fixed - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second)))
         peak_exp_vram = max(0.0, min(experts, (vram - (fixed + kv_total) - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second))) if elastic else exp_vram
-        pinned = max(0.0, free_ram - keep - vision_ram)                       # the rest of the free RAM (less the reserve) holds the experts the card cannot (including those VMM evicts as elastic KV grows)
+        pinned = max(0.0, free_ram - keep - vision_ram - embd_ram)                # the rest of the free RAM (less reserve, CPU vision, and RAM embd) holds spilled experts
         rest = experts - peak_exp_vram
         exp_ram = min(rest, pinned)
         ssd = max(0.0, rest - exp_ram)
         vram_use = min(vram, per_fixed) + exp_vram
-        host_fixed = 0.0
+        host_fixed = embd_ram
     elif unified:
-        per_fixed = fixed + kv_on_card
+        per_fixed = fixed + kv_on_card + embd_ram
         exp_vram = max(0.0, min(experts, vram - per_fixed - vision_gib))
         exp_ram = 0.0
         ssd = max(0.0, experts - exp_vram)
         vram_use = min(vram, per_fixed + exp_vram + vision_gib)
         host_fixed = 0.0
     else:                                             # no card: the processor holds everything the RAM can
-        host_fixed = fixed + kv_on_card
+        host_fixed = fixed + kv_on_card + embd_ram
         avail_ram = max(0.0, free_ram - keep - vision_ram)
         exp_vram = 0.0
         exp_ram = min(experts, max(0.0, avail_ram - host_fixed))
@@ -532,14 +561,14 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         if vram < min_vram:
             fits, need_more = False, min_vram - vram
     elif unified:
-        min_pool = fixed + kv_on_card + vision_gib
+        min_pool = fixed + kv_on_card + embd_ram + vision_gib
         if vram < min_pool:
             fits, need_more = False, min_pool - vram
         elif backend == "metal" and ssd > 0.05:       # the Metal engine has no tiers: it maps the whole pack, so what does not fit the Mac's pool is a build this Mac cannot run
             fits, need_more = False, ssd
     elif free_ram - keep < host_fixed + vision_ram:
         fits, need_more = False, host_fixed + vision_ram + keep - free_ram
-    ram_use = exp_ram + vision_ram + (host_fixed if not discrete and not unified else 0.0)
+    ram_use = exp_ram + vision_ram + host_fixed
     words = describe(chosen, vram_use, ram_use, ssd, exp_vram, experts, fits, need_more, discrete=discrete, unified=unified, cards=len(used_cards))
     if ssd > 0.5 and chosen != "nvme" and tier in ("vram", "hybrid"):
         warnings.append(f"--tier {tier} asked for more memory than this PC has: {ssd:.1f} GiB of experts would not fit; the engine reads them from the SSD.")
@@ -551,10 +580,12 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         warnings.append(f"The engine uses two cards at most: the {MAX_GPUS} biggest are used.")
     if refused:
         warnings.append(F.DRAFT_NOT_ON_THIS_CARD_WORDS)
-    return {"build": build, "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
+    return {"build": build, "format": "gguf" if is_gsq else "strata", "trunk_gib": round(trunk_gib(build), 2), "embd_ram_gib": round(embd_ram, 2),
+            "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
             "vision_words": (F.METAL_NO_PICTURES_WORDS if backend == "metal" else vision_words(vdev, bool(vision))), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
-            "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2), "ram_budget_gib": round(max(0.0, min(experts, free_ram - keep - vision_ram)), 2) if not unified else 0.0,
+            "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2),
+            "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
 
@@ -577,16 +608,30 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
     return f"{where}part read from the SSD (slow): {ssd:.1f} GiB of {experts:.1f} GiB of experts, the rest in video memory and RAM"
 
 
-def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
+def recommend_gsqrco(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
+    """The highest-precision GSQ-RCO GGUF build (`GSQ-3.25` -> `GSQ-3.0` -> `GSQ-2.75`) that fits without SSD spill and with RAM margin; falls back to `GSQ-2.75`."""
+    if mac:
+        kw.setdefault("backend", "metal")
+    for candidate in ("GSQ-3.25", "GSQ-3.0", "GSQ-2.75"):
+        p = plan(candidate, cards, ram_gib, unified=unified, mac=mac, **kw)
+        if not p["fits"] or p["ssd_gib"] > RECOMMEND_SSD_GIB:
+            continue
+        if p["ram_use_gib"] > 0.0 and (p["ram_free_gib"] - p["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
+            continue
+        return candidate
+    return "GSQ-2.75"
+
+
+def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, include_gsqrco: bool = False, **kw) -> str:
     """The build this PC should get: Ultra (the better one) when it fits with at most RECOMMEND_SSD_GIB read from the SSD and at least RECOMMEND_RAM_MARGIN_GIB of free RAM headroom left
-    whenever Ultra uses host RAM; otherwise Compact."""
+    whenever Ultra uses host RAM; otherwise Compact (or the best-fitting GSQ-RCO build when `include_gsqrco=True`)."""
     if mac:
         kw.setdefault("backend", "metal")                # a Mac is judged by the Metal rule (the whole pack must fit the pool): a 64 GB Mac is recommended Compact, not an Ultra its row says does not fit
     ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)
     if not ultra["fits"] or ultra["ssd_gib"] > RECOMMEND_SSD_GIB:
-        return "Compact"
+        return recommend_gsqrco(cards, ram_gib, unified=unified, mac=mac, **kw) if include_gsqrco else "Compact"
     if ultra["ram_use_gib"] > 0.0 and (ultra["ram_free_gib"] - ultra["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
-        return "Compact"
+        return recommend_gsqrco(cards, ram_gib, unified=unified, mac=mac, **kw) if include_gsqrco else "Compact"
     return "Ultra"
 
 
@@ -670,7 +715,7 @@ def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: s
         if not F.default_dmtp5(backend, lead, unified=True):
             return False
         try:
-            return bool(plan(build if build in F.MODEL_FILES else F.DEFAULT_BUILD, [], ram_gib, ctx=ctx, vision=vision, backend=backend, unified=True, card=lead)["dmtp5"])
+            return bool(plan(build if build in F.ALL_MODEL_FILES else F.DEFAULT_BUILD, [], ram_gib, ctx=ctx, vision=vision, backend=backend, unified=True, card=lead)["dmtp5"])
         except Exception:                                 # noqa: BLE001
             return False
     if not gpus or lead is None:
@@ -678,7 +723,7 @@ def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: s
     if not F.default_dmtp5(backend, lead, vram_gib=_vram_gib(lead)):
         return False
     try:
-        return bool(plan(build if build in F.MODEL_FILES else F.DEFAULT_BUILD, [_vram_gib(g) for g in gpus], ram_gib, ctx=ctx, vision=vision, backend=backend, card=lead)["dmtp5"])
+        return bool(plan(build if build in F.ALL_MODEL_FILES else F.DEFAULT_BUILD, [_vram_gib(g) for g in gpus], ram_gib, ctx=ctx, vision=vision, backend=backend, card=lead)["dmtp5"])
     except Exception:                                 # noqa: BLE001 - a plan that cannot be worked out: the plain start
         return False
 
@@ -692,7 +737,7 @@ def supported_context(build: str, cards, ram_gib: float, **kw) -> list[int]:
 def download_gib(build: str, *, vision: bool = True, dmtp5: bool = True, have=()) -> float:
     """The download in GiB, tokenizer files not included, less what `have` (file names) already is."""
     names = [n for n in F.files_of(build, vision, dmtp5) if n not in set(have)]
-    return sum(F.FILES[n][0] for n in names) / GIB
+    return sum(F.ALL_FILES[n][0] for n in names) / GIB
 
 
 # ---- the engine's own plan: only where the engine has a plan command (ENGINE_FLAGS["gpu_plan"]; the community engine has none) ----

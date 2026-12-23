@@ -595,7 +595,7 @@ int main(int argc, char** argv) {
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
     // Q4_K as the down format (Ornith-1.5-35B Q4_K_M: Q4_K gate/up with Q4_K down in 20 of 41 layers, Q6_K in the rest), at the Qwen3.6 shape and a small one.
-    // In a q4_lite build these rows run only where q4_opt_lossy() lets Q4_K down through (skipped elsewhere).
+    // In a q4_lite build these rows run only where native_expert_i8_supported() lets Q4_K down through (q4_opt_lossy(), or gfx1030 / 1031 / 1032; skipped elsewhere).
     for (const auto& pr : std::vector<std::pair<int, int>>{{12, 12}, {13, 12}, {14, 12}}) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);

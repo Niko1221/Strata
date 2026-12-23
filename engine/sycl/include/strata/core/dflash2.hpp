@@ -104,7 +104,12 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor {
+        std::string name, dtype;
+        int64_t rows = 0, cols = 0;
+        uint64_t off = 0, bytes = 0;
+        uint8_t* prompt_panel = nullptr;
+    };
     int conv_stride() const { return 4 * (N_ / group_); }
     const Tensor& find(const std::string& name) const;
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }

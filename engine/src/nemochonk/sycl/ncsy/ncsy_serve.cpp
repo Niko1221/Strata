@@ -279,7 +279,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
             float ro_a[3];
             if (use_spec_req) {
-                for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
+                for (int s = 0; s < 3; ++s) ro_a[s] = e.hc_read("wide_residual_readout.read_logit", s);
             }
             const bool pp_borrowed = e.pp_borrow_begin(n - reused);
             int o = reused;
@@ -342,9 +342,12 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (next == 2) finish = "stop";
                 std::vector<int32_t> em;
                 bool stop = (next == 2);
-                while (!stop && gen_cnt < max_new && e.past + MtpState::HIST_SLOTS < e.o.max_ctx) {
+                // The first token already counts toward the remaining context.
+                // Let mtp_spec_cycle shorten the last window to fit (#10605).
+                const int limit = std::min(max_new, e.o.max_ctx - n);
+                while (!stop && gen_cnt < limit) {
                     if (stop_req()) { finish = "stopped"; break; }
-                    const int budget = max_new - gen_cnt;
+                    const int budget = limit - gen_cnt;
                     mtp_spec_cycle(e, next, budget, em, stop);
                     for (int32_t tk : em) {
                         live.push_back(next);

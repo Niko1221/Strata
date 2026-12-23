@@ -1,0 +1,4832 @@
+// engine/src/glimmer/tests/glimmer_unit_tests.cu
+// CUDA unit and regression tests for strata-glimmer.
+//
+// Coverage:
+//   1. SWA future-row causal isolation and multi-KV ring wraparound
+//      (direct Split-KV kernels for FP16/Q8_0/Q5_0/Q4_0 + DFlash-2 GQA-4,
+//      plus full 4-layer synthetic GlimmerEngine across all 4 KV modes and sw_win <= 0).
+//   2. Prefix-reuse SWA target ring eviction and DFlash-2 draft KV eviction.
+//   3. End-to-end GlimmerEngine loader with synthetic target+draft GGUF using
+//      unaligned selector_rank=65, negative loader rejection cases, and wide-q geometry.
+//   4. TopK-16 (1-stage and 2-stage) and k_dflash_selector_chain15 edge cases.
+//   5. Leviathan and ZE verify parity with and without live drafts (Top-64 vs fallback).
+//   6. Kernel-vs-CPU FP64/FP32 reference parity (RMSNorm, Q8_1, Q4_K multi/split-K,
+//      Q8_0 exact 4,352-byte bounds, GLIMMER_NO_TC16=1, ActBufFormat transitions).
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include "../glimmer_model.hpp"
+#include "../glimmer_host_dequant.hpp"
+#include "../glimmer_cpu_selector.hpp"
+#include "../glimmer_suffix.hpp"
+#include "../glimmer_cpu_ffn.hpp"
+#include "../glimmer_kv_pool.hpp"
+#include "../glimmer_protocol.hpp"
+#include "../glimmer_vision_cuda.hpp"
+#define private public
+#include "../glimmer_engine.hpp"
+#undef private
+#include "../glimmer_engine.cu"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace strata::glimmer;
+namespace kern = strata::glimmer::kernels;
+
+struct TestFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+#define CHECK_TRUE(cond, msg)                                                                  \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::ostringstream oss_;                                                           \
+            oss_ << "FAIL [" << __FILE__ << ":" << __LINE__ << "] " << (msg);                  \
+            throw TestFailure(oss_.str());                                                     \
+        }                                                                                      \
+    } while (0)
+
+#define CHECK_EQ(a, b, msg)                                                                    \
+    do {                                                                                       \
+        const auto va_ = (a);                                                                  \
+        const auto vb_ = (b);                                                                  \
+        if (!(va_ == vb_)) {                                                                   \
+            std::ostringstream oss_;                                                           \
+            oss_ << "FAIL [" << __FILE__ << ":" << __LINE__ << "] " << (msg)                   \
+                 << " (got " << va_ << ", expected " << vb_ << ")";                            \
+            throw TestFailure(oss_.str());                                                     \
+        }                                                                                      \
+    } while (0)
+
+static long long current_pid() {
+#ifdef _WIN32
+    return static_cast<long long>(_getpid());
+#else
+    return static_cast<long long>(::getpid());
+#endif
+}
+
+static void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    const errno_t rc = _putenv_s(name, value ? value : "");
+    CHECK_EQ(rc, 0, std::string("_putenv_s failed for ") + name);
+#else
+    const int rc = ::setenv(name, value ? value : "", 1);
+    CHECK_EQ(rc, 0, std::string("setenv failed for ") + name);
+#endif
+}
+
+static void unset_env_var(const char* name) {
+#ifdef _WIN32
+    const errno_t rc = _putenv_s(name, "");
+    CHECK_EQ(rc, 0, std::string("_putenv_s unset failed for ") + name);
+#else
+    const int rc = ::unsetenv(name);
+    CHECK_EQ(rc, 0, std::string("unsetenv failed for ") + name);
+#endif
+}
+
+static bool unset_env_var_nothrow(const char* name) {
+#ifdef _WIN32
+    return _putenv_s(name, "") == 0;
+#else
+    return ::unsetenv(name) == 0;
+#endif
+}
+
+static void check_all_finite(const std::vector<float>& v, const char* label) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        CHECK_TRUE(std::isfinite(v[i]),
+                   std::string(label) + " produced non-finite value at index " + std::to_string(i));
+    }
+}
+
+template <typename T>
+struct DeviceBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+
+    DeviceBuf() = default;
+    explicit DeviceBuf(size_t n) : count(n) {
+        if (n > 0) GLIMMER_CUDA_CHECK(cudaMalloc(&ptr, n * sizeof(T)));
+    }
+    DeviceBuf(const DeviceBuf&) = delete;
+    DeviceBuf& operator=(const DeviceBuf&) = delete;
+    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), count(o.count) {
+        o.ptr = nullptr;
+        o.count = 0;
+    }
+    DeviceBuf& operator=(DeviceBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr = o.ptr;
+            count = o.count;
+            o.ptr = nullptr;
+            o.count = 0;
+        }
+        return *this;
+    }
+    ~DeviceBuf() { reset(); }
+
+    void reset() {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+            count = 0;
+        }
+    }
+    void zero() {
+        if (ptr && count) GLIMMER_CUDA_CHECK(cudaMemset(ptr, 0, count * sizeof(T)));
+    }
+    void poison_nan() {
+        static_assert(std::is_same_v<T, float>, "poison_nan requires DeviceBuf<float>");
+        if (ptr && count) {
+            std::vector<float> nans(count, std::numeric_limits<float>::quiet_NaN());
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ptr, nans.data(), count * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+    void upload(const T* src, size_t n) {
+        CHECK_TRUE(n <= count, "DeviceBuf::upload out of range");
+        if (n > 0) GLIMMER_CUDA_CHECK(cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    void upload(const std::vector<T>& v) { upload(v.data(), v.size()); }
+    std::vector<T> download() const {
+        std::vector<T> out(count);
+        if (count > 0) GLIMMER_CUDA_CHECK(cudaMemcpy(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) : state(seed) {}
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float uniform(float lo, float hi) {
+        const double u = static_cast<double>(next_u64() >> 11) * (1.0 / static_cast<double>(1ULL << 53));
+        return static_cast<float>(lo + (hi - lo) * u);
+    }
+};
+
+static uint16_t f32_to_fp16_bits(float f) {
+    __half h = __float2half_rn(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+static uint16_t f32_to_bf16_bits(float f) {
+    __nv_bfloat16 b = __float2bfloat16_rn(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &b, 2);
+    return u;
+}
+
+static float bf16_bits_to_f32(uint16_t u) {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static void encode_q8_0_row(const float* src, uint8_t* dst, int cols) {
+    CHECK_TRUE((cols % 32) == 0, "Q8_0 cols must be divisible by 32");
+    const int nb = cols / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float* x = src + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
+        const float d = amax / 127.0f;
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        uint8_t* blk = dst + static_cast<size_t>(b) * 34;
+        const uint16_t dh = f32_to_fp16_bits(d);
+        std::memcpy(blk, &dh, 2);
+        for (int j = 0; j < 32; ++j) {
+            int q = static_cast<int>(std::lrint(x[j] * id));
+            q = std::max(-127, std::min(127, q));
+            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
+    }
+}
+
+static void encode_q4_k_chunk(const float* src, uint8_t* dst) {
+    // 256 elements -> 144 bytes: f16 d, f16 dmin, 12B packed 6-bit scales/mins, 128B nibbles.
+    float sub_max[8]{};
+    float sub_min[8]{};
+    for (int g = 0; g < 8; ++g) {
+        float mn = 0.0f, mx = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = src[g * 32 + j];
+            if (v > mx) mx = v;
+            if (v < mn) mn = v;
+        }
+        sub_max[g] = mx;
+        sub_min[g] = -mn;
+    }
+    float max_scale = 0.0f, max_min = 0.0f;
+    for (int g = 0; g < 8; ++g) {
+        const float s = (sub_max[g] + sub_min[g]) / 15.0f;
+        max_scale = std::max(max_scale, s);
+        max_min = std::max(max_min, sub_min[g]);
+    }
+    const float d = max_scale / 63.0f;
+    const float dmin = max_min / 63.0f;
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const float inv_dm = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+
+    uint8_t sc[8]{}, mn[8]{};
+    for (int g = 0; g < 8; ++g) {
+        const float s = (sub_max[g] + sub_min[g]) / 15.0f;
+        sc[g] = static_cast<uint8_t>(std::max(0, std::min(63, static_cast<int>(std::lrint(s * inv_d)))));
+        mn[g] = static_cast<uint8_t>(std::max(0, std::min(63, static_cast<int>(std::lrint(sub_min[g] * inv_dm)))));
+    }
+
+    const uint16_t dh = f32_to_fp16_bits(d);
+    const uint16_t dmh = f32_to_fp16_bits(dmin);
+    std::memcpy(dst + 0, &dh, 2);
+    std::memcpy(dst + 2, &dmh, 2);
+    const float d_q = fp16_bits_to_f32(dh);
+    const float dm_q = fp16_bits_to_f32(dmh);
+
+    std::memset(dst + 4, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        dst[4 + j] = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+        dst[8 + j] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+        dst[12 + j] = static_cast<uint8_t>((sc[j + 4] & 15u) | ((mn[j + 4] & 15u) << 4));
+    }
+
+    uint8_t* qs = dst + 16;
+    std::memset(qs, 0, 128);
+    for (int pair = 0; pair < 4; ++pair) {
+        const int g0 = pair * 2;
+        const int g1 = g0 + 1;
+        const float eff_d0 = d_q * sc[g0];
+        const float eff_m0 = dm_q * mn[g0];
+        const float eff_d1 = d_q * sc[g1];
+        const float eff_m1 = dm_q * mn[g1];
+        for (int j = 0; j < 32; ++j) {
+            int q0 = (eff_d0 > 0.0f) ? static_cast<int>(std::lrint((src[g0 * 32 + j] + eff_m0) / eff_d0)) : 0;
+            int q1 = (eff_d1 > 0.0f) ? static_cast<int>(std::lrint((src[g1 * 32 + j] + eff_m1) / eff_d1)) : 0;
+            q0 = std::max(0, std::min(15, q0));
+            q1 = std::max(0, std::min(15, q1));
+            qs[pair * 32 + j] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4));
+        }
+    }
+}
+
+static void encode_q4_k_matrix(const float* src, uint8_t* dst, int rows, int cols) {
+    CHECK_TRUE((cols % 256) == 0, "Q4_K cols must be divisible by 256");
+    const int chunks = cols / 256;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < chunks; ++c) {
+            encode_q4_k_chunk(src + (static_cast<size_t>(r) * cols + c * 256),
+                              dst + (static_cast<size_t>(r) * chunks + c) * 144);
+        }
+    }
+}
+
+static std::vector<uint8_t> make_matrix_bytes(uint32_t type, int n_in, int n_out, SplitMix64& rng,
+                                              float scale = 0.05f) {
+    const size_t total = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
+    std::vector<float> vals(total);
+    for (size_t i = 0; i < total; ++i) vals[i] = rng.uniform(-scale, scale);
+    if (type == 0) {
+        std::vector<uint8_t> out(total * 4);
+        std::memcpy(out.data(), vals.data(), out.size());
+        return out;
+    }
+    if (type == 1) {
+        std::vector<uint8_t> out(total * 2);
+        auto* h = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < total; ++i) h[i] = f32_to_fp16_bits(vals[i]);
+        return out;
+    }
+    if (type == 30) {
+        std::vector<uint8_t> out(total * 2);
+        auto* b = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < total; ++i) b[i] = f32_to_bf16_bits(vals[i]);
+        return out;
+    }
+    if (type == 8) {
+        CHECK_TRUE((n_in % 32) == 0, "Q8_0 matrix requires n_in % 32 == 0");
+        const size_t row_b = static_cast<size_t>(n_in / 32) * 34;
+        std::vector<uint8_t> out(static_cast<size_t>(n_out) * row_b);
+        for (int r = 0; r < n_out; ++r) {
+            encode_q8_0_row(vals.data() + static_cast<size_t>(r) * n_in, out.data() + r * row_b, n_in);
+        }
+        return out;
+    }
+    if (type == 12) {
+        CHECK_TRUE((n_in % 256) == 0, "Q4_K matrix requires n_in % 256 == 0");
+        std::vector<uint8_t> out(static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 144);
+        encode_q4_k_matrix(vals.data(), out.data(), n_out, n_in);
+        return out;
+    }
+    throw TestFailure("Unsupported synthetic tensor type: " + std::to_string(type));
+}
+
+static std::vector<uint8_t> make_vec_bytes_f32(int len, float val) {
+    std::vector<float> v(static_cast<size_t>(len), val);
+    std::vector<uint8_t> out(v.size() * 4);
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+class GgufWriter {
+public:
+    void add_str(const std::string& key, const std::string& val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 8);
+        append_str(kv_buf_, val);
+        ++n_kv_;
+    }
+    void add_u32(const std::string& key, uint32_t val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 4);
+        append_u32(kv_buf_, val);
+        ++n_kv_;
+    }
+    void add_i32(const std::string& key, int32_t val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 5);
+        append_bytes(kv_buf_, &val, 4);
+        ++n_kv_;
+    }
+    void add_f32(const std::string& key, float val) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 6);
+        append_bytes(kv_buf_, &val, 4);
+        ++n_kv_;
+    }
+    void add_u32_array(const std::string& key, const std::vector<uint32_t>& vals) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 9);
+        append_u32(kv_buf_, 4);
+        append_u64(kv_buf_, vals.size());
+        for (uint32_t v : vals) append_u32(kv_buf_, v);
+        ++n_kv_;
+    }
+    void add_tensor(const std::string& name, const std::vector<uint64_t>& shape,
+                    uint32_t type, const std::vector<uint8_t>& data) {
+        pad_to_32(data_buf_);
+        const uint64_t off = data_buf_.size();
+        append_bytes(data_buf_, data.data(), data.size());
+
+        append_str(ti_buf_, name);
+        append_u32(ti_buf_, static_cast<uint32_t>(shape.size()));
+        for (uint64_t d : shape) append_u64(ti_buf_, d);
+        append_u32(ti_buf_, type);
+        append_u64(ti_buf_, off);
+        ++n_tensors_;
+    }
+    void write_to(const std::filesystem::path& path) const {
+        std::vector<uint8_t> hdr;
+        append_bytes(hdr, "GGUF", 4);
+        append_u32(hdr, 3);
+        append_u64(hdr, n_tensors_);
+        append_u64(hdr, n_kv_);
+        append_bytes(hdr, kv_buf_.data(), kv_buf_.size());
+        append_bytes(hdr, ti_buf_.data(), ti_buf_.size());
+        pad_to_32(hdr);
+
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        CHECK_TRUE(static_cast<bool>(f), "Failed to open GGUF output: " + path.string());
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        f.write(reinterpret_cast<const char*>(data_buf_.data()), static_cast<std::streamsize>(data_buf_.size()));
+        CHECK_TRUE(static_cast<bool>(f), "Failed to write GGUF output: " + path.string());
+    }
+
+private:
+    static void append_bytes(std::vector<uint8_t>& buf, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+    static void append_u32(std::vector<uint8_t>& buf, uint32_t v) { append_bytes(buf, &v, 4); }
+    static void append_u64(std::vector<uint8_t>& buf, uint64_t v) { append_bytes(buf, &v, 8); }
+    static void append_str(std::vector<uint8_t>& buf, const std::string& s) {
+        append_u64(buf, s.size());
+        append_bytes(buf, s.data(), s.size());
+    }
+    static void pad_to_32(std::vector<uint8_t>& buf) {
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+    }
+
+    uint64_t n_tensors_ = 0;
+    uint64_t n_kv_ = 0;
+    std::vector<uint8_t> kv_buf_;
+    std::vector<uint8_t> ti_buf_;
+    std::vector<uint8_t> data_buf_;
+};
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& tag) {
+        path = std::filesystem::temp_directory_path() /
+               ("strata_glimmer_ut_" + tag + "_" + std::to_string(current_pid()));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct SynthTargetSpec {
+    int n_layers = 4;
+    int n_embd = 256;
+    int n_ff = 512;
+    int n_head = 2;
+    int n_kv = 2;
+    int head_dim = 128;
+    int vocab = 256;
+    int sw_win = 16;
+    uint32_t mat_type = 1; // 1=F16, 8=Q8_0, 12=Q4_K
+    uint32_t embd_type = 0;
+    int embd_w_override = 0;
+    bool rank3_embd = false;
+    bool rank4_unit_embd = false;
+    bool include_pattern = true;
+    uint64_t seed = 0x12345678ULL;
+};
+
+static void write_synthetic_target_gguf(const std::filesystem::path& path, const SynthTargetSpec& s) {
+    SplitMix64 rng(s.seed);
+    GgufWriter gw;
+    gw.add_str("general.architecture", "muse-glimmer");
+    gw.add_u32("muse-glimmer.block_count", static_cast<uint32_t>(s.n_layers));
+    gw.add_u32("muse-glimmer.embedding_length", static_cast<uint32_t>(s.n_embd));
+    gw.add_u32("muse-glimmer.feed_forward_length", static_cast<uint32_t>(s.n_ff));
+    gw.add_u32("muse-glimmer.attention.head_count", static_cast<uint32_t>(s.n_head));
+    gw.add_u32("muse-glimmer.attention.head_count_kv", static_cast<uint32_t>(s.n_kv));
+    gw.add_u32("muse-glimmer.attention.key_length", static_cast<uint32_t>(s.head_dim));
+    if (s.sw_win >= 0) {
+        gw.add_u32("muse-glimmer.attention.sliding_window", static_cast<uint32_t>(s.sw_win));
+    } else {
+        gw.add_i32("muse-glimmer.attention.sliding_window", static_cast<int32_t>(s.sw_win));
+    }
+    gw.add_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw.add_f32("muse-glimmer.rope.freq_base", 500000.0f);
+    gw.add_f32("muse-glimmer.final_logit_softcapping", 20.0f);
+    gw.add_f32("muse-glimmer.logit_scale", 1.0f);
+    gw.add_u32("tokenizer.ggml.bos_token_id", 0u);
+    gw.add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(s.vocab - 1));
+    gw.add_u32("tokenizer.ggml.eot_token_id", static_cast<uint32_t>(s.vocab - 2));
+    if (s.include_pattern) {
+        std::vector<uint32_t> pat(static_cast<size_t>(s.n_layers), 1u);
+        if (s.n_layers >= 4) pat[s.n_layers - 1] = 0u; // mix sliding and full layers
+        gw.add_u32_array("muse-glimmer.attention.sliding_window_pattern", pat);
+    }
+
+    const int ew = (s.embd_w_override > 0) ? s.embd_w_override : s.n_embd;
+    if (s.rank3_embd) {
+        const auto data = make_matrix_bytes(0, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), 16u, static_cast<uint64_t>(s.vocab / 16)}, 0, data);
+    } else if (s.rank4_unit_embd) {
+        const auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab), 1u, 1u},
+                      s.embd_type, data);
+    } else {
+        const auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        gw.add_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab)}, s.embd_type, data);
+    }
+
+    const auto one_h = make_vec_bytes_f32(s.n_embd, 1.0f);
+    const auto one_d = make_vec_bytes_f32(s.head_dim, 1.0f);
+    const int q_dim = s.n_head * s.head_dim;
+    const int kv_dim = s.n_kv * s.head_dim;
+
+    for (int l = 0; l < s.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        gw.add_tensor(p + "attn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "post_attention_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "ffn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "post_ffw_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        gw.add_tensor(p + "attn_q_norm.weight", {static_cast<uint64_t>(s.head_dim)}, 0, one_d);
+        gw.add_tensor(p + "attn_k_norm.weight", {static_cast<uint64_t>(s.head_dim)}, 0, one_d);
+
+        gw.add_tensor(p + "attn_q.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_k.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_v.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+        gw.add_tensor(p + "attn_output.weight", {static_cast<uint64_t>(q_dim), static_cast<uint64_t>(s.n_embd)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, q_dim, s.n_embd, rng, 0.06f));
+        gw.add_tensor(p + "ffn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+        gw.add_tensor(p + "ffn_up.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+        gw.add_tensor(p + "ffn_down.weight", {static_cast<uint64_t>(s.n_ff), static_cast<uint64_t>(s.n_embd)},
+                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_ff, s.n_embd, rng, 0.06f));
+    }
+    gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+    gw.add_tensor("output.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.vocab)},
+                  1, make_matrix_bytes(1, s.n_embd, s.vocab, rng, 0.15f));
+    gw.write_to(path);
+}
+
+struct SynthDraftSpec {
+    int n_embd = 6656;
+    int n_ff = 64;
+    int n_head = 2;
+    int n_kv = 2;
+    int head_dim = 128;
+    int vocab = 64;
+    int sw_win = 16;
+    int selector_rank = 65; // unaligned mod 32
+    uint32_t sel_pred_type = 30;
+    uint32_t sel_succ_type = 30;
+    uint64_t seed = 0xCAFEBABEULL;
+};
+
+static void write_synthetic_draft_gguf(const std::filesystem::path& path, const SynthDraftSpec& d) {
+    SplitMix64 rng(d.seed);
+    GgufWriter gw;
+    gw.add_str("general.architecture", "dflash");
+    gw.add_u32("dflash.block_count", 1u);
+    gw.add_u32("dflash.embedding_length", static_cast<uint32_t>(d.n_embd));
+    gw.add_u32("dflash.feed_forward_length", static_cast<uint32_t>(d.n_ff));
+    gw.add_u32("dflash.attention.head_count", static_cast<uint32_t>(d.n_head));
+    gw.add_u32("dflash.attention.head_count_kv", static_cast<uint32_t>(d.n_kv));
+    gw.add_u32("dflash.attention.key_length", static_cast<uint32_t>(d.head_dim));
+    gw.add_u32("dflash.attention.sliding_window", static_cast<uint32_t>(d.sw_win));
+    gw.add_u32("dflash.block_size", 16u);
+    gw.add_u32("dflash.conv_kernel_size", 2u);
+    gw.add_u32("dflash.conv_group_size", 16u);
+    gw.add_u32("dflash.selector_rank", static_cast<uint32_t>(d.selector_rank));
+    gw.add_u32("dflash.selector_top_k", 16u);
+    gw.add_u32("tokenizer.ggml.mask_token_id", 1u);
+    gw.add_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw.add_f32("dflash.rope.freq_base", 500000.0f);
+    gw.add_f32("dflash.logit_scale", 1.0f);
+    gw.add_f32("dflash.final_logit_softcapping", 0.0f);
+    gw.add_u32_array("dflash.target_layers", {1u, 2u, 3u, 4u, 5u});
+
+    const auto one_h = make_vec_bytes_f32(d.n_embd, 1.0f);
+    const auto one_d = make_vec_bytes_f32(d.head_dim, 1.0f);
+    const auto conv_base = make_vec_bytes_f32(4 * d.n_embd, 0.05f);
+
+    gw.add_tensor("fc.weight", {static_cast<uint64_t>(5 * d.n_embd), static_cast<uint64_t>(d.n_embd)},
+                  12, make_matrix_bytes(12, 5 * d.n_embd, d.n_embd, rng, 0.01f));
+    gw.add_tensor("enc.output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("selector_hidden.weight",
+                  {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.selector_rank)},
+                  0, make_matrix_bytes(0, d.n_embd, d.selector_rank, rng, 0.02f));
+    gw.add_tensor("selector_predecessor.weight",
+                  {static_cast<uint64_t>(d.selector_rank), static_cast<uint64_t>(d.vocab)},
+                  d.sel_pred_type, make_matrix_bytes(d.sel_pred_type, d.selector_rank, d.vocab, rng, 0.05f));
+    gw.add_tensor("selector_successor.weight",
+                  {static_cast<uint64_t>(d.selector_rank), static_cast<uint64_t>(d.vocab)},
+                  d.sel_succ_type, make_matrix_bytes(d.sel_succ_type, d.selector_rank, d.vocab, rng, 0.05f));
+
+    const int dq_dim = d.n_head * d.head_dim;
+    const int dkv_dim = d.n_kv * d.head_dim;
+    gw.add_tensor("blk.0.attn_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("blk.0.ffn_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
+    gw.add_tensor("blk.0.attn_q_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
+    gw.add_tensor("blk.0.attn_k_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
+    gw.add_tensor("blk.0.attn_q.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dq_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dq_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_k.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_v.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
+                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_output.weight", {static_cast<uint64_t>(dq_dim), static_cast<uint64_t>(d.n_embd)},
+                  12, make_matrix_bytes(12, dq_dim, d.n_embd, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_gate.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
+                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_up.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
+                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+    gw.add_tensor("blk.0.ffn_down.weight", {static_cast<uint64_t>(d.n_ff), static_cast<uint64_t>(d.n_embd)},
+                  1, make_matrix_bytes(1, d.n_ff, d.n_embd, rng, 0.02f));
+    gw.add_tensor("blk.0.attn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
+    gw.add_tensor("blk.0.attn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
+                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+    gw.add_tensor("blk.0.ffn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
+    gw.add_tensor("blk.0.ffn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
+                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+    gw.write_to(path);
+}
+
+static int count_diffs_bits(const float* a, const float* b, int n) {
+    int diffs = 0;
+    for (int i = 0; i < n; ++i) {
+        uint32_t ua = 0, ub = 0;
+        std::memcpy(&ua, &a[i], 4);
+        std::memcpy(&ub, &b[i], 4);
+        if (ua != ub) ++diffs;
+    }
+    return diffs;
+}
+
+// ============================================================================
+// Test 1: SWA future-row causal leak + multi-KV wraparound
+// ============================================================================
+static void run_causal_leak_kernel_case(KvMode mode, int pos0, int sw_win, int kv_cap, int num_splits) {
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int head_dim = 128;
+    constexpr int T = 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int n_out = T * n_head * head_dim;
+
+    SplitMix64 rng(0x51A00001ULL ^ (static_cast<uint64_t>(pos0) << 16) ^
+                   (static_cast<uint64_t>(static_cast<int>(mode)) << 8));
+
+    std::vector<float> h_q(n_out), h_k(T * n_kv * head_dim), h_v0(T * n_kv * head_dim), h_v1(T * n_kv * head_dim);
+    std::vector<float> h_qn(head_dim, 1.0f), h_kn(head_dim, 1.0f);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        const float v = rng.uniform(-0.8f, 0.8f);
+        h_v0[i] = v;
+        h_v1[i] = v;
+    }
+    // Vary ONLY V[pos0 + 1] (row 1): 0 in run 0, non-zero in run 1.
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v0[n_kv * head_dim + i] = 0.0f;
+        h_v1[n_kv * head_dim + i] = rng.uniform(0.5f, 1.5f);
+    }
+
+    DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v0.size()), d_qn(head_dim), d_kn(head_dim);
+    DeviceBuf<float> d_out0(n_out), d_out1(n_out);
+    DeviceBuf<float> d_po(static_cast<size_t>(T) * n_head * num_splits * head_dim);
+    DeviceBuf<float> d_pm(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<float> d_pl(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<int> d_pos(1);
+    d_qn.upload(h_qn);
+    d_kn.upload(h_kn);
+
+    // Pre-fill ring slots [0..pos0) using the real write kernels.
+    std::vector<float> h_pf_k(static_cast<size_t>(pos0) * n_kv * head_dim);
+    std::vector<float> h_pf_v(static_cast<size_t>(pos0) * n_kv * head_dim);
+    for (float& x : h_pf_k) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_pf_v) x = rng.uniform(-0.5f, 0.5f);
+    // Also build a variant mutating the oldest required live slot for row 0 (abs_pos = pos0 - sw_win + 1).
+    std::vector<float> h_pf_v_oldest = h_pf_v;
+    const int oldest_live_pos = pos0 - sw_win + 1;
+    CHECK_TRUE(oldest_live_pos >= 0 && oldest_live_pos < pos0, "Invalid oldest_live_pos");
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_pf_v_oldest[static_cast<size_t>(oldest_live_pos) * n_kv * head_dim + i] = 8.0f;
+    }
+    DeviceBuf<float> d_pf_k(h_pf_k.size()), d_pf_v(h_pf_v.size());
+    d_pf_k.upload(h_pf_k);
+
+    const int zero_pos = 0;
+    const dim3 g1(n_kv, (T + 1) / 2, num_splits);
+    const dim3 g2(n_head, T);
+    std::vector<float> out0, out1, out_oldest;
+    DeviceBuf<float> d_out_oldest(n_out);
+
+    if (mode == KvMode::Fp16) {
+        const size_t kv_elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+        DeviceBuf<__half> ck(kv_elems), cv(kv_elems);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_kv, pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, kv_cap,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, kv_cap,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            kern::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    } else if (mode == KvMode::Q8_0) {
+        const size_t kv_bytes = static_cast<size_t>(kv_cap) * kern::kv8_stride(n_kv, head_dim);
+        DeviceBuf<int8_t> ck(kv_bytes), cv(kv_bytes);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_kv, pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr,
+                n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            kern::k_gqa_attention_q8_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    } else {
+        const bool is_q5 = (mode == KvMode::Q5_0);
+        const size_t kv_bytes = static_cast<size_t>(kv_cap) * kern::kvq_stride(n_kv, head_dim, is_q5);
+        DeviceBuf<uint8_t> ck(kv_bytes), cv(kv_bytes);
+        auto run_once = [&](const std::vector<float>& hpfv, const std::vector<float>& hv, DeviceBuf<float>& d_out) {
+            ck.zero();
+            cv.zero();
+            d_pf_v.upload(hpfv);
+            d_pos.upload(&zero_pos, 1);
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, pos0), head_dim / 2>>>(
+                    nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, pos0), head_dim / 2>>>(
+                    nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            d_q.upload(h_q);
+            d_k.upload(h_k);
+            d_v.upload(hv);
+            d_pos.upload(&pos0, 1);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256>>>(
+                    d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_head + n_kv, T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                    ck.ptr, cv.ptr, d_pos.ptr,
+                    n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, kv_cap);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256>>>(
+                    d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        run_once(h_pf_v, h_v0, d_out0);
+        run_once(h_pf_v, h_v1, d_out1);
+        run_once(h_pf_v_oldest, h_v0, d_out_oldest);
+        out0 = d_out0.download();
+        out1 = d_out1.download();
+        out_oldest = d_out_oldest.download();
+    }
+
+    check_all_finite(out0, "SWA causal leak out0");
+    check_all_finite(out1, "SWA causal leak out1");
+    check_all_finite(out_oldest, "SWA causal leak out_oldest");
+    const int row_elems = n_head * head_dim;
+    const int row0_diffs = count_diffs_bits(out0.data(), out1.data(), row_elems);
+    const int row1_diffs = count_diffs_bits(out0.data() + row_elems, out1.data() + row_elems, row_elems);
+    const int oldest_diffs = count_diffs_bits(out0.data(), out_oldest.data(), row_elems);
+    CHECK_EQ(row0_diffs, 0, "SWA causal leak detected on row 0");
+    CHECK_TRUE(row1_diffs > 0, "Non-tautology check failed: varying V[pos0+1] did not affect row 1");
+    CHECK_TRUE(oldest_diffs > 0, "Oldest required live slot mutation did not affect row 0");
+}
+
+static void run_gqa4_swa_isolation_case(int kv_len, int sw_win, int kv_cap, int num_splits) {
+    constexpr int n_head = 32;
+    constexpr int n_kv = 8;
+    constexpr int head_dim = 128;
+    constexpr int T = 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int n_out = T * n_head * head_dim;
+    const size_t kv_elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+
+    SplitMix64 rng(0xD5A00001ULL ^ static_cast<uint64_t>(kv_len));
+    std::vector<float> h_q(n_out);
+    std::vector<__half> h_k(kv_elems), h_v(kv_elems);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+    for (size_t i = 0; i < kv_elems; ++i) {
+        h_k[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+        h_v[i] = __float2half_rn(rng.uniform(-0.5f, 0.5f));
+    }
+
+    DeviceBuf<float> d_q(n_out), d_out_base(n_out), d_out_mut(n_out);
+    DeviceBuf<__half> d_k(kv_elems), d_v(kv_elems);
+    DeviceBuf<float> d_po(static_cast<size_t>(T) * n_head * num_splits * head_dim);
+    DeviceBuf<float> d_pm(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<float> d_pl(static_cast<size_t>(T) * n_head * num_splits);
+    DeviceBuf<int> d_kv_len(1);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_kv_len.upload(&kv_len, 1);
+
+    auto run_once = [&](const std::vector<__half>& hv, DeviceBuf<float>& d_out) {
+        d_v.upload(hv);
+        d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+        kern::k_gqa4_attention_fp16_split_s1<false><<<dim3(n_kv, (T + 1) / 2, num_splits), 256>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+            d_kv_len.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, num_splits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+            d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    run_once(h_v, d_out_base);
+    const auto base = d_out_base.download();
+    check_all_finite(base, "DFlash-2 GQA-4 base");
+
+    // Mutate an evicted slot (abs_pos = kv_len - sw_win - 1) and verify 0 components change.
+    const int evicted_slot = ((kv_len - sw_win - 1) % kv_cap + kv_cap) % kv_cap;
+    auto h_v_ev = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_ev[static_cast<size_t>(evicted_slot) * n_kv * head_dim + i] = __float2half_rn(12.0f);
+    }
+    run_once(h_v_ev, d_out_mut);
+    CHECK_EQ(count_diffs_bits(base.data(), d_out_mut.download().data(), n_out), 0,
+             "DFlash-2 GQA-4 read evicted past ring slot");
+
+    // Mutate an out-of-window future slot (abs_pos = kv_len) and verify 0 components change.
+    const int future_slot = kv_len % kv_cap;
+    auto h_v_fut = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_fut[static_cast<size_t>(future_slot) * n_kv * head_dim + i] = __float2half_rn(-12.0f);
+    }
+    run_once(h_v_fut, d_out_mut);
+    CHECK_EQ(count_diffs_bits(base.data(), d_out_mut.download().data(), n_out), 0,
+             "DFlash-2 GQA-4 read future out-of-window ring slot");
+
+    // Mutate the oldest required live slot (abs_pos = kv_len - sw_win) and verify finite change.
+    const int oldest_live_slot = ((kv_len - sw_win) % kv_cap + kv_cap) % kv_cap;
+    auto h_v_old = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_old[static_cast<size_t>(oldest_live_slot) * n_kv * head_dim + i] = __float2half_rn(7.5f);
+    }
+    run_once(h_v_old, d_out_mut);
+    const auto out_old = d_out_mut.download();
+    check_all_finite(out_old, "DFlash-2 GQA-4 oldest live slot mutation");
+    CHECK_TRUE(count_diffs_bits(base.data(), out_old.data(), n_out) > 0,
+               "DFlash-2 GQA-4 oldest required live slot mutation did not affect output");
+
+    // Non-tautology: mutate an active in-window slot (abs_pos = kv_len - 1).
+    const int live_slot = (kv_len - 1) % kv_cap;
+    auto h_v_live = h_v;
+    for (int i = 0; i < n_kv * head_dim; ++i) {
+        h_v_live[static_cast<size_t>(live_slot) * n_kv * head_dim + i] = __float2half_rn(9.0f);
+    }
+    run_once(h_v_live, d_out_mut);
+    const auto out_live = d_out_mut.download();
+    check_all_finite(out_live, "DFlash-2 GQA-4 live slot mutation");
+    CHECK_TRUE(count_diffs_bits(base.data(), out_live.data(), n_out) > 0,
+               "DFlash-2 GQA-4 non-tautology check failed");
+}
+
+static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
+    constexpr int W = 16;
+    constexpr int kv_cap = 32;
+    for (KvMode mode : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0}) {
+        run_causal_leak_kernel_case(mode, W, W, kv_cap, 8);
+        run_causal_leak_kernel_case(mode, kv_cap, W, kv_cap, 8);
+    }
+    // DFlash-2 GQA-4 non-causal SWA isolation pre-wrap and post-wrap.
+    run_gqa4_swa_isolation_case(W + 2, W, kv_cap, 8);
+    run_gqa4_swa_isolation_case(kv_cap + 2, W, kv_cap, 8);
+
+    // Full synthetic 4-layer GGUF across all 4 KV modes past pos=16 and pos=32.
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 2;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 256;
+    spec.sw_win = 16;
+    spec.mat_type = 1;
+    const auto gguf_path = tmp.path / "target_4l_swa16.gguf";
+    write_synthetic_target_gguf(gguf_path, spec);
+
+    std::vector<int32_t> prompt(36);
+    for (int i = 0; i < 36; ++i) prompt[i] = (i * 7 + 3) % (spec.vocab - 4);
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    for (KvMode mode : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0}) {
+        GlimmerEngine eng_batch(gguf_path.string(), "", 1, 256, mode);
+        GlimmerEngine eng_step(gguf_path.string(), "", 1, 256, mode);
+        RunStats st_batch{}, st_step{};
+        const auto out_batch = eng_batch.generate(prompt, 8, greedy, false, st_batch);
+
+        // Step-by-step 1-token prefill across pos=16 and pos=32, then generate 8 tokens.
+        for (int i = 0; i < static_cast<int>(prompt.size()) - 1; ++i) {
+            eng_step.prefill_tokens(&prompt[i], 1, i);
+        }
+        const auto out_step = eng_step.generate(
+            {prompt.back()}, 8, greedy, false, st_step, nullptr,
+            static_cast<int>(prompt.size()) - 1);
+        CHECK_EQ(out_batch.size(), out_step.size(), "KV mode output length mismatch");
+        for (size_t i = 0; i < out_batch.size(); ++i) {
+            CHECK_EQ(out_batch[i], out_step[i],
+                     "Multi-token prefill diverged from 1-tok step-by-step past pos=16/32");
+        }
+    }
+
+    // Verify sw_win == 0 normalizes to full context (matches explicit full-context reference)
+    // and sw_win < 0 is rejected cleanly.
+    {
+        SynthTargetSpec sw0_spec = spec;
+        sw0_spec.sw_win = 0;
+        SynthTargetSpec full_spec = spec;
+        full_spec.sw_win = 256; // >= max_ctx=256 -> full context
+        const auto p0 = tmp.path / "target_sw_0.gguf";
+        const auto pf = tmp.path / "target_sw_full.gguf";
+        write_synthetic_target_gguf(p0, sw0_spec);
+        write_synthetic_target_gguf(pf, full_spec);
+        GlimmerEngine eng0(p0.string(), "", 1, 256, KvMode::Fp16);
+        GlimmerEngine engf(pf.string(), "", 1, 256, KvMode::Fp16);
+        CHECK_EQ(eng0.impl_->target_sw_win, 0, "sw_win == 0 must normalize target_sw_win to 0");
+        CHECK_EQ(eng0.impl_->target_swa_ring_cap, 0, "sw_win == 0 must disable ring wraparound");
+        RunStats st0{}, stf{};
+        const auto out0 = eng0.generate(prompt, 4, greedy, false, st0);
+        const auto outf = engf.generate(prompt, 4, greedy, false, stf);
+        CHECK_EQ(static_cast<int>(out0.size()), 4, "sw_win == 0 normalization failed");
+        CHECK_TRUE(out0 == outf, "sw_win == 0 greedy output must match full-context reference");
+    }
+    {
+        SynthTargetSpec sw_spec = spec;
+        sw_spec.sw_win = -1;
+        const auto p = tmp.path / "target_sw_neg1.gguf";
+        write_synthetic_target_gguf(p, sw_spec);
+        bool threw = false;
+        try {
+            GlimmerEngine eng(p.string(), "", 1, 256, KvMode::Fp16);
+        } catch (const std::exception& e) {
+            threw = (std::string(e.what()).find("non-negative target sliding_window") != std::string::npos);
+        }
+        CHECK_TRUE(threw, "sw_win < 0 must throw descriptive error");
+    }
+
+    std::printf("[PASS] test_swa_causal_leak_and_wraparound\n");
+}
+
+// ============================================================================
+// Test 2 & 3: Prefix-reuse eviction + real target+draft loader (selector_rank=65)
+// ============================================================================
+static void test_prefix_eviction_and_loader(const TempDir& tmp) {
+    // Part A: Target SWA ring eviction (max_ctx=2560, sw_win=16 -> ring_cap=2048).
+    {
+        SynthTargetSpec spec;
+        spec.n_layers = 4;
+        spec.n_embd = 256;
+        spec.n_ff = 512;
+        spec.n_head = 2;
+        spec.n_kv = 2;
+        spec.head_dim = 128;
+        spec.vocab = 256;
+        spec.sw_win = 16;
+        spec.mat_type = 1;
+        const auto p = tmp.path / "target_evict.gguf";
+        write_synthetic_target_gguf(p, spec);
+
+        GlimmerEngineOptions eopt{};
+        eopt.target_gguf = p.string();
+        eopt.max_context = 2560;
+        eopt.kv_mode = KvMode::Fp16;
+        eopt.prefill_chunk = 256; // ensure compact SWA ring (16 + 256 < 2560) triggers eviction deterministically
+        GlimmerEngine eng(eopt);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+
+        std::vector<int32_t> prefix(24);
+        for (int i = 0; i < 24; ++i) prefix[i] = (i * 5 + 1) % 200;
+        std::vector<int32_t> turn2 = prefix;
+        turn2.push_back(42);
+        turn2.push_back(43);
+
+        RunStats st1{}, st2{}, st_fresh{};
+        (void)eng.generate(prefix, 4, greedy, true, st1);
+        CHECK_EQ(st1.cached_tokens, 0, "First turn should have 0 cached tokens");
+        const auto out_reuse = eng.generate(turn2, 4, greedy, true, st2);
+        CHECK_TRUE(st2.cached_tokens > 0, "Prefix reuse within window must have cached_tokens > 0");
+
+        // Fresh reference for turn2.
+        GlimmerEngine eng_ref(p.string(), "", 1, 2560, KvMode::Fp16);
+        const auto out_fresh = eng_ref.generate(turn2, 4, greedy, false, st_fresh);
+        CHECK_TRUE(out_reuse == out_fresh, "Prefix reuse tokens must match fresh prefill");
+
+        // Advance past physical SWA ring capacity (2048) to trigger eviction.
+        std::vector<int32_t> long_prompt = prefix;
+        long_prompt.resize(2080);
+        for (int i = 24; i < 2080; ++i) long_prompt[i] = (i * 11 + 7) % 200;
+        RunStats st_long{}, st_evicted{};
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+        const auto out_after_evict = eng.generate(turn2, 4, greedy, true, st_evicted);
+        CHECK_EQ(st_evicted.cached_tokens, 0, "Evicted target SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(out_after_evict == out_fresh, "Post-eviction output must match fresh prefill");
+    }
+
+    // Part B: Real end-to-end target + draft GGUF with unaligned selector_rank=65 + draft eviction.
+    const auto tgt_path = tmp.path / "target_5l_6656.gguf";
+    const auto dft_path = tmp.path / "draft_1l_rank65.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 12; // Q4_K
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    ds.selector_rank = 65; // unaligned mod 32
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    {
+        GlimmerEngineOptions dopt{};
+        dopt.target_gguf = tgt_path.string();
+        dopt.draft_gguf = dft_path.string();
+        dopt.max_context = 2560;
+        dopt.kv_mode = KvMode::Fp16;
+        dopt.prefill_chunk = 256; // exercise multi-chunk skipped-tap draft KV floor deterministically
+        GlimmerEngine eng(dopt);
+        CHECK_TRUE(eng.draft_config().enabled, "Draft engine must be enabled");
+        CHECK_EQ(eng.draft_config().selector_rank, 65, "Draft selector_rank must be 65");
+
+        std::vector<int32_t> short_p(24);
+        for (int i = 0; i < 24; ++i) short_p[i] = (i * 3 + 2) % 50;
+        std::vector<int32_t> short_p2 = short_p;
+        short_p2.push_back(7);
+        short_p2.push_back(9);
+
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st1{}, st2{}, st_long{}, st_evict{}, st_fresh{};
+        const auto gen1 = eng.generate(short_p, 8, greedy, true, st1);
+        CHECK_TRUE(!gen1.empty(), "Target+draft generate() must emit tokens");
+        for (int32_t t : gen1) CHECK_TRUE(t >= 0 && t < ts.vocab, "Drafted/verified token out of vocab");
+
+        const auto gen2 = eng.generate(short_p2, 6, greedy, true, st2);
+        CHECK_TRUE(st2.cached_tokens > 0, "Draft prefix reuse within window must have cached_tokens > 0");
+        const auto gen_fresh = eng.generate(short_p2, 6, greedy, false, st_fresh);
+        CHECK_TRUE(gen2 == gen_fresh, "Draft prefix reuse tokens must match fresh prefill");
+
+        // Trigger skipped-tap draft KV floor (cached=24, chunk [24..1048) <= tap_start_pos=1084).
+        std::vector<int32_t> long_p = short_p;
+        long_p.resize(1100);
+        for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
+        (void)eng.generate(long_p, 2, greedy, true, st_long);
+        const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
+        CHECK_EQ(st_evict.cached_tokens, 0, "Draft KV floor eviction must reset cached_tokens to 0");
+        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post draft-eviction output must match fresh prefill");
+
+        // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
+        SampleOptions sampled;
+        sampled.temperature = 0.8f;
+        sampled.top_k = 16;
+        sampled.top_p = 0.9f;
+        sampled.seed = 14275320ULL;
+        RunStats st_samp{};
+        const auto gen_s = eng.generate(short_p, 8, sampled, false, st_samp);
+        CHECK_TRUE(!gen_s.empty(), "Sampled DFlash-2 generate() must emit tokens");
+        for (int32_t t : gen_s) CHECK_TRUE(t >= 0 && t < ts.vocab, "Sampled token out of vocab");
+    }
+
+    // Part C: Negative loader rejection tests.
+    auto expect_throw = [](const auto& fn, const std::string& substr, const std::string& label) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            threw = true;
+            const std::string msg = e.what();
+            CHECK_TRUE(msg.find(substr) != std::string::npos,
+                       label + " unexpected error message: " + msg);
+        }
+        CHECK_TRUE(threw, label + " should have thrown");
+    };
+
+    // C1: mismatched token_embd width [32, 64] when n_embd=64.
+    {
+        SynthTargetSpec bad;
+        bad.n_layers = 1;
+        bad.n_embd = 64;
+        bad.n_ff = 64;
+        bad.n_head = 1;
+        bad.n_kv = 1;
+        bad.head_dim = 64;
+        bad.vocab = 64;
+        bad.embd_w_override = 32;
+        const auto p = tmp.path / "bad_embd_w.gguf";
+        write_synthetic_target_gguf(p, bad);
+        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+                     "token_embd.weight", "mismatched token_embd width");
+    }
+    // C2: rank-3 token_embd rejected; rank-4 with trailing unit dims {64,64,1,1} accepted.
+    {
+        SynthTargetSpec bad;
+        bad.n_layers = 1;
+        bad.n_embd = 64;
+        bad.n_ff = 64;
+        bad.n_head = 1;
+        bad.n_kv = 1;
+        bad.head_dim = 64;
+        bad.vocab = 64;
+        bad.rank3_embd = true;
+        const auto p = tmp.path / "bad_embd_rank3.gguf";
+        write_synthetic_target_gguf(p, bad);
+        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+                     "2D matrix", "rank-3 token_embd");
+    }
+    {
+        SynthTargetSpec good4;
+        good4.n_layers = 1;
+        good4.n_embd = 256;
+        good4.n_ff = 256;
+        good4.n_head = 2;
+        good4.n_kv = 2;
+        good4.head_dim = 128;
+        good4.vocab = 64;
+        good4.sw_win = 16;
+        good4.mat_type = 1;
+        good4.rank4_unit_embd = true;
+        const auto p = tmp.path / "good_embd_rank4_unit.gguf";
+        write_synthetic_target_gguf(p, good4);
+        GlimmerEngine eng(p.string(), "", 1, 64, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng.generate({1, 2, 3, 4}, 4, greedy, false, st);
+        CHECK_EQ(static_cast<int>(out.size()), 4, "rank-4 unit-dim token_embd generate length mismatch");
+        for (int32_t t : out) CHECK_TRUE(t >= 0 && t < good4.vocab, "rank-4 unit-dim token out of vocab");
+    }
+    // C3: F16 selector tables auto-convert cleanly to BF16; unsupported qtype rejected.
+    {
+        SynthDraftSpec conv_d = ds;
+        conv_d.sel_pred_type = 1; // F16 converts to BF16 cleanly
+        conv_d.sel_succ_type = 1;
+        const auto p = tmp.path / "conv_draft_sel_f16.gguf";
+        write_synthetic_draft_gguf(p, conv_d);
+        GlimmerEngine eng_conv(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng_conv.generate({1, 2, 3, 4}, 4, greedy, false, st);
+        CHECK_EQ(static_cast<int>(out.size()), 4, "F16->BF16 converted selector generate length mismatch");
+    }
+
+    // Part D: Wide-q execution (H=256, FF=512, q_dim=2048).
+    {
+        SynthTargetSpec wq;
+        wq.n_layers = 2;
+        wq.n_embd = 256;
+        wq.n_ff = 512;
+        wq.n_head = 16; // 16 * 128 = 2048
+        wq.n_kv = 2;
+        wq.head_dim = 128;
+        wq.vocab = 256;
+        wq.sw_win = 16;
+        wq.mat_type = 1;
+        const auto p = tmp.path / "target_wide_q.gguf";
+        write_synthetic_target_gguf(p, wq);
+        GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng.generate({1, 2, 3, 4, 5, 6, 7, 8}, 6, greedy, false, st);
+        CHECK_EQ(static_cast<int>(out.size()), 6, "Wide-q generate length mismatch");
+        for (int32_t t : out) CHECK_TRUE(t >= 0 && t < wq.vocab, "Wide-q token out of vocab");
+    }
+
+    std::printf("[PASS] test_prefix_eviction_and_loader\n");
+}
+
+// ============================================================================
+// Test 4: Selector & TopK-16 edge cases (1-stage and 2-stage)
+// ============================================================================
+static void run_topk_and_selector_case(
+    const std::vector<float>& row_logits,
+    const std::vector<uint16_t>& pred_bf16,
+    const std::vector<uint16_t>& succ_bf16,
+    const std::vector<float>& gate_f32,
+    int vocab, int rank, bool use_two_stage,
+    std::vector<kern::DraftCand>& out_cands_row0,
+    uint8_t& out_cnt_row0,
+    std::vector<int32_t>& out_ids,
+    std::vector<float>& out_q_row0) {
+    constexpr int kRows = 15;
+    constexpr int kSplits = 16;
+    std::vector<float> logits(static_cast<size_t>(kRows) * vocab);
+    for (int r = 0; r < kRows; ++r) {
+        std::memcpy(logits.data() + static_cast<size_t>(r) * vocab,
+                    row_logits.data(), static_cast<size_t>(vocab) * sizeof(float));
+    }
+
+    DeviceBuf<float> d_logits(logits.size());
+    DeviceBuf<kern::DraftCand> d_part(kRows * kSplits * 16), d_cands(kRows * 16);
+    DeviceBuf<uint8_t> d_part_cnt(kRows * kSplits), d_cnt(kRows);
+    DeviceBuf<__nv_bfloat16> d_pred(pred_bf16.size()), d_succ(succ_bf16.size());
+    DeviceBuf<float> d_gate(gate_f32.size()), d_q(kRows * 16);
+    DeviceBuf<int32_t> d_ids(16), d_anchor(1);
+
+    d_logits.upload(logits);
+    d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(pred_bf16.data()), pred_bf16.size());
+    d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(succ_bf16.data()), succ_bf16.size());
+    d_gate.upload(gate_f32);
+    const int32_t anchor = 0;
+    d_anchor.upload(&anchor, 1);
+
+    if (use_two_stage) {
+        kern::k_topk16_s1<<<dim3(kSplits, kRows), 256>>>(d_logits.ptr, d_part.ptr, d_part_cnt.ptr, vocab, kSplits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::k_topk16_s2<<<kRows, 32>>>(d_part.ptr, d_part_cnt.ptr, d_cands.ptr, kSplits, vocab, d_cnt.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    } else {
+        kern::k_topk16<<<kRows, 256>>>(d_logits.ptr, d_cands.ptr, vocab, d_cnt.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    }
+    kern::k_dflash_selector_chain15<<<1, 512>>>(
+        d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+        d_ids.ptr, d_q.ptr, d_anchor.ptr, rank, vocab, d_cnt.ptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto cands = d_cands.download();
+    const auto cnts = d_cnt.download();
+    const auto ids = d_ids.download();
+    const auto qs = d_q.download();
+    out_cands_row0.assign(cands.begin(), cands.begin() + 16);
+    out_cnt_row0 = cnts[0];
+    out_ids = ids;
+    out_q_row0.assign(qs.begin(), qs.begin() + 16);
+}
+
+static void test_selector_and_topk16_edges() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    constexpr int kRank = 32;
+
+    for (bool two_stage : {false, true}) {
+        // 4a. All-NaN logits -> {-inf, 0}, cnt=0, q=0.0 across all 16 lanes.
+        {
+            const int vocab = 64;
+            std::vector<float> logits(vocab, qnan);
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 255;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 0, "All-NaN topk16 cnt must be 0");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_TRUE(c[k].score == ninf && c[k].id == 0, "All-NaN slot must be {-inf, 0}");
+                CHECK_EQ(q[k], 0.0f, "All-NaN selector q must be 0.0 across all 16 lanes");
+            }
+            CHECK_EQ(ids[1], 0, "All-NaN selector output ID must be 0");
+        }
+
+        // 4b. 15 finite + NaN / -inf -> exact candidate set, uniqueness, winner, per-lane q.
+        {
+            const int vocab = 64;
+            std::vector<float> logits(vocab, qnan);
+            std::vector<int> expected_ids(15);
+            for (int i = 0; i < 15; ++i) {
+                expected_ids[i] = i * 3 + 1;
+                logits[expected_ids[i]] = 10.0f - static_cast<float>(i);
+            }
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 15, "15-finite topk16 cnt must be 15");
+            for (int k = 0; k < 15; ++k) {
+                CHECK_TRUE(std::isfinite(c[k].score), "Expected finite score in slots 0..14");
+                CHECK_TRUE(c[k].id != INT32_MAX && c[k].id >= 0 && c[k].id < vocab, "No sentinel ID allowed");
+                CHECK_EQ(c[k].id, expected_ids[k], "15-finite exact candidate ID order mismatch");
+                CHECK_EQ(c[k].score, 10.0f - static_cast<float>(k), "15-finite exact candidate score mismatch");
+                for (int j = k + 1; j < 15; ++j) {
+                    CHECK_TRUE(c[k].id != c[j].id, "Duplicate candidate ID in TopK-16");
+                }
+            }
+            CHECK_TRUE(c[15].score == ninf && c[15].id == 0, "Empty slot 15 must be {-inf, 0}");
+            CHECK_EQ(ids[1], expected_ids[0], "15-finite zero-gate winning ID mismatch");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_EQ(q[k], (k == 0) ? 1.0f : 0.0f, "15-finite per-lane q mismatch");
+            }
+        }
+
+        // 4e. Distinct subsequent chain rows (rows 0, 1, and 14) with non-zero bilinear rerank.
+        {
+            constexpr int kRows = 15;
+            constexpr int kSplits = 16;
+            const int vocab = 32;
+            std::vector<float> logits(static_cast<size_t>(kRows) * vocab, ninf);
+            for (int r = 0; r < kRows; ++r) {
+                // Base logits favor token 2 on every row; bilinear rerank flips row 1 -> 5, row 14 -> 9.
+                logits[static_cast<size_t>(r) * vocab + 2] = 1.0f;
+                logits[static_cast<size_t>(r) * vocab + 5] = 0.5f;
+                logits[static_cast<size_t>(r) * vocab + 9] = 0.5f;
+            }
+            // Row 0 chooses token 2 (zero gate); anchor = 0.
+            // Row 1 has pred=2, gate[1,0]=1 -> prefers token 5 (succ[5,0]=4).
+            // Row 14 has pred=2 (from row 13 zero gate), gate[14,1]=1 -> prefers token 9 (succ[9,1]=4).
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            const uint16_t one_bf16 = f32_to_bf16_bits(1.0f);
+            const uint16_t four_bf16 = f32_to_bf16_bits(4.0f);
+            pred[2 * kRank + 0] = one_bf16;
+            pred[2 * kRank + 1] = one_bf16;
+            succ[5 * kRank + 0] = four_bf16;
+            succ[9 * kRank + 1] = four_bf16;
+            std::vector<float> gate(kRows * kRank, 0.0f);
+            gate[1 * kRank + 0] = 1.0f;
+            gate[14 * kRank + 1] = 1.0f;
+
+            DeviceBuf<float> d_logits(logits.size()), d_gate(gate.size()), d_q(kRows * 16);
+            DeviceBuf<kern::DraftCand> d_part(kRows * kSplits * 16), d_cands(kRows * 16);
+            DeviceBuf<uint8_t> d_part_cnt(kRows * kSplits), d_cnt(kRows);
+            DeviceBuf<__nv_bfloat16> d_pred(pred.size()), d_succ(succ.size());
+            DeviceBuf<int32_t> d_ids(16), d_anchor(1);
+            d_logits.upload(logits);
+            d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(pred.data()), pred.size());
+            d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(succ.data()), succ.size());
+            d_gate.upload(gate);
+            const int32_t anchor = 0;
+            d_anchor.upload(&anchor, 1);
+
+            if (two_stage) {
+                kern::k_topk16_s1<<<dim3(kSplits, kRows), 256>>>(d_logits.ptr, d_part.ptr, d_part_cnt.ptr, vocab, kSplits);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                kern::k_topk16_s2<<<kRows, 32>>>(d_part.ptr, d_part_cnt.ptr, d_cands.ptr, kSplits, vocab, d_cnt.ptr);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+            } else {
+                kern::k_topk16<<<kRows, 256>>>(d_logits.ptr, d_cands.ptr, vocab, d_cnt.ptr);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+            }
+            kern::k_dflash_selector_chain15<<<1, 512>>>(
+                d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+                d_ids.ptr, d_q.ptr, d_anchor.ptr, kRank, vocab, d_cnt.ptr);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            const auto cands = d_cands.download();
+            const auto ids = d_ids.download();
+            const auto qs = d_q.download();
+            CHECK_EQ(ids[1], 2, "Chain row 0 expected ID 2");
+            CHECK_EQ(ids[2], 5, "Chain row 1 expected reranked ID 5");
+            CHECK_EQ(ids[15], 9, "Chain row 14 expected reranked ID 9");
+            auto check_row_onehot = [&](int r, int expected_id, const char* label) {
+                int win_lane = -1;
+                for (int k = 0; k < 16; ++k) {
+                    if (cands[r * 16 + k].id == expected_id) { win_lane = k; break; }
+                }
+                CHECK_TRUE(win_lane >= 0, std::string(label) + " missing expected winner lane");
+                for (int k = 0; k < 16; ++k) {
+                    CHECK_EQ(qs[r * 16 + k], (k == win_lane) ? 1.0f : 0.0f,
+                             std::string(label) + " one-hot q mismatch");
+                }
+            };
+            check_row_onehot(0, 2, "Chain row 0");
+            check_row_onehot(1, 5, "Chain row 1");
+            check_row_onehot(14, 9, "Chain row 14");
+        }
+
+        // 4c. [NaN, -inf, NaN, NaN] zero-gate -> ID 1, q[0] == 1.0.
+        {
+            const int vocab = 4;
+            std::vector<float> logits = {qnan, ninf, qnan, qnan};
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            std::vector<float> gate(15 * kRank, 0.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(static_cast<int>(cnt), 1, "[NaN,-inf,NaN,NaN] cnt must be 1");
+            CHECK_EQ(c[0].id, 1, "[NaN,-inf,NaN,NaN] top candidate must be ID 1");
+            CHECK_EQ(ids[1], 1, "[NaN,-inf,NaN,NaN] selector must pick ID 1");
+            CHECK_EQ(q[0], 1.0f, "[NaN,-inf,NaN,NaN] q[0] must be 1.0");
+            for (int k = 1; k < 16; ++k) CHECK_EQ(q[k], 0.0f, "Non-winning lanes must have q == 0.0");
+        }
+
+        // 4d. BF16 2^80 rerank-overflow -> ID 1 with matching one-hot q(1) == 1.0.
+        {
+            const int vocab = 4;
+            const uint16_t pos_2_80 = f32_to_bf16_bits(std::ldexp(1.0f, 80));
+            const uint16_t neg_2_80 = f32_to_bf16_bits(-std::ldexp(1.0f, 80));
+            std::vector<float> logits = {qnan, 0.0f, 0.0f, 0.0f};
+            std::vector<uint16_t> pred(static_cast<size_t>(vocab) * kRank, pos_2_80);
+            std::vector<uint16_t> succ(static_cast<size_t>(vocab) * kRank, 0);
+            // Alternate +2^80 / -2^80 so dot product produces (+inf) + (-inf) = NaN for all candidates.
+            for (int tok = 0; tok < vocab; ++tok) {
+                for (int k = 0; k < kRank; ++k) {
+                    succ[tok * kRank + k] = (k & 1) ? neg_2_80 : pos_2_80;
+                }
+            }
+            std::vector<float> gate(15 * kRank, 1.0f);
+            std::vector<kern::DraftCand> c;
+            uint8_t cnt = 0;
+            std::vector<int32_t> ids;
+            std::vector<float> q;
+            run_topk_and_selector_case(logits, pred, succ, gate, vocab, kRank, two_stage, c, cnt, ids, q);
+            CHECK_EQ(ids[1], 1, "BF16 2^80 rerank-overflow must fall back to valid ID 1");
+            int lane_of_1 = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (c[k].id == 1 && std::isfinite(c[k].score)) { lane_of_1 = k; break; }
+            }
+            CHECK_TRUE(lane_of_1 >= 0, "Expected ID 1 in topk candidates");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_EQ(q[k], (k == lane_of_1) ? 1.0f : 0.0f, "One-hot q(1)=1.0 mismatch");
+            }
+        }
+    }
+
+    std::printf("[PASS] test_selector_and_topk16_edges\n");
+}
+
+// ============================================================================
+// Test 5: Leviathan & ZE verify parity WITH AND WITHOUT live drafts
+// ============================================================================
+static void run_leviathan_one(const std::vector<float>& logits,
+                              const int32_t* h_draft_ids,
+                              const kern::DraftCand* h_cands,
+                              const float* h_cand_q,
+                              int top_k, float top_p, float min_p,
+                              uint64_t seed, int32_t& out_id, int32_t& out_acc) {
+    const int vocab = static_cast<int>(logits.size());
+    const int rows = (h_draft_ids != nullptr) ? 2 : 1;
+    std::vector<float> full(static_cast<size_t>(rows) * vocab, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(full.data() + static_cast<size_t>(r) * vocab, logits.data(),
+                    static_cast<size_t>(vocab) * sizeof(float));
+    }
+    DeviceBuf<float> d_logits(full.size());
+    DeviceBuf<int32_t> d_out(rows), d_acc(rows);
+    DeviceBuf<int32_t> d_draft(h_draft_ids ? rows : 0);
+    DeviceBuf<kern::DraftCand> d_cands(h_cands ? 16 : 0);
+    DeviceBuf<float> d_cq(h_cand_q ? 16 : 0);
+    d_logits.upload(full);
+    if (h_draft_ids) d_draft.upload(h_draft_ids, rows);
+    if (h_cands) d_cands.upload(h_cands, 16);
+    if (h_cand_q) d_cq.upload(h_cand_q, 16);
+
+    kern::k_verify_leviathan<<<rows, 256>>>(
+        d_logits.ptr,
+        h_draft_ids ? d_draft.ptr : nullptr,
+        h_cands ? d_cands.ptr : nullptr,
+        h_cand_q ? d_cq.ptr : nullptr,
+        d_out.ptr, d_acc.ptr,
+        vocab, 1.0f, top_k, top_p, min_p, seed, 1u);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    out_id = d_out.download()[0];
+    out_acc = d_acc.download()[0];
+}
+
+static void run_ze_one(const std::vector<float>& logits, const int32_t* h_draft_ids,
+                       int top_k, float top_p, float min_p, uint64_t seed,
+                       int32_t& out_id, int32_t& out_acc) {
+    const int vocab = static_cast<int>(logits.size());
+    const int rows = (h_draft_ids != nullptr) ? 2 : 1;
+    std::vector<float> full(static_cast<size_t>(rows) * vocab, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(full.data() + static_cast<size_t>(r) * vocab, logits.data(),
+                    static_cast<size_t>(vocab) * sizeof(float));
+    }
+    DeviceBuf<float> d_logits(full.size());
+    DeviceBuf<int32_t> d_out(rows), d_acc(rows);
+    DeviceBuf<int32_t> d_draft(h_draft_ids ? rows : 0);
+    d_logits.upload(full);
+    if (h_draft_ids) d_draft.upload(h_draft_ids, rows);
+
+    kern::k_verify_exp_race<<<rows, 256>>>(
+        d_logits.ptr,
+        h_draft_ids ? d_draft.ptr : nullptr,
+        d_out.ptr, d_acc.ptr,
+        vocab, 1.0f, top_k, top_p, min_p, seed, 7ULL);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    out_id = d_out.download()[0];
+    out_acc = d_acc.download()[0];
+}
+
+static void test_verify_parity_with_and_without_drafts() {
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const std::vector<uint64_t> special_seeds = {14275320ULL, 16600942ULL, 1ULL, 42ULL, 99999ULL};
+
+    // 5a. Live-draft Leviathan strict acceptance & Top-64 vs fallback residual CDF parity.
+    {
+        const int vocab = 96;
+        std::vector<float> logits(vocab, ninf);
+        const float vals[8] = {2.0f, 1.7f, 1.5f, 1.2f, 0.9f, 0.5f, 0.2f, -0.3f};
+        const int ids8[8] = {3, 17, 29, 41, 55, 68, 79, 91};
+        for (int i = 0; i < 8; ++i) logits[ids8[i]] = vals[i];
+
+        std::vector<kern::DraftCand> cands(16, {ninf, -1});
+        std::vector<float> cq(16, 0.0f);
+        for (int i = 0; i < 8; ++i) {
+            cands[i] = {vals[i], ids8[i]};
+            cq[i] = 0.0f;
+        }
+
+        // Draft with p_x == 0 (token 0 has logit -inf) must NEVER be accepted.
+        {
+            int32_t draft[2] = {3, 0};
+            cq[8] = 1.0f;
+            cands[8] = {0.0f, 0};
+            for (uint64_t s = 0; s < 64; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (1000ULL + s);
+                int32_t id = -1, acc = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "p_x == 0 draft must never be accepted (Top-64)");
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "p_x == 0 draft must never be accepted (fallback)");
+            }
+            cq[8] = 0.0f;
+            cands[8] = {ninf, -1};
+        }
+
+        // Draft with q_x == 0 (token 17 has positive p_x, zero q_x) must NEVER be accepted.
+        {
+            int32_t draft[2] = {3, 17};
+            for (uint64_t s = 0; s < 64; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (2000ULL + s);
+                int32_t id = -1, acc = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "q_x == 0 draft must never be accepted (Top-64)");
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id, acc);
+                CHECK_EQ(acc, 0, "q_x == 0 draft must never be accepted (fallback)");
+            }
+        }
+
+        // One-hot q(d)=1.0 on a valid draft token (ids8[1]=17): parity between Top-64 (K=8) and fallback (K=0).
+        {
+            int32_t draft[2] = {3, 17};
+            cq[1] = 1.0f;
+            int accepts = 0;
+            for (uint64_t s = 0; s < 256; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (3000ULL + s * 37ULL);
+                int32_t id_t = -1, acc_t = -1, id_f = -1, acc_f = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 1.0f, 0.0f, seed, id_t, acc_t);
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 1.0f, 0.0f, seed, id_f, acc_f);
+                CHECK_EQ(id_t, id_f, "Live-draft one-hot Leviathan Top-64 vs fallback ID mismatch");
+                CHECK_EQ(acc_t, acc_f, "Live-draft one-hot Leviathan Top-64 vs fallback accept mismatch");
+                if (acc_t) {
+                    CHECK_EQ(id_t, 17, "Accepted draft must emit drafted token");
+                    ++accepts;
+                }
+            }
+            CHECK_TRUE(accepts > 0 && accepts < 256, "Non-tautology: expected mix of accepts and rejects");
+        }
+
+        // Non-one-hot partial q with top_p=0.75: parity across 256 seeds including special seeds.
+        {
+            int32_t draft[2] = {3, 3};
+            const float qv[8] = {0.55f, 0.15f, 0.10f, 0.05f, 0.05f, 0.04f, 0.03f, 0.03f};
+            for (int i = 0; i < 8; ++i) cq[i] = qv[i];
+            int ze_accepts = 0;
+            for (uint64_t s = 0; s < 256; ++s) {
+                const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (4000ULL + s * 17ULL);
+                int32_t id_t = -1, acc_t = -1, id_f = -1, acc_f = -1;
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 8, 0.75f, 0.0f, seed, id_t, acc_t);
+                run_leviathan_one(logits, draft, cands.data(), cq.data(), 0, 0.75f, 0.0f, seed, id_f, acc_f);
+                CHECK_EQ(id_t, id_f, "Live-draft partial-q Leviathan residual CDF ID mismatch");
+                CHECK_EQ(acc_t, acc_f, "Live-draft partial-q Leviathan residual CDF accept mismatch");
+
+                int32_t zid_t = -1, zacc_t = -1, zid_f = -1, zacc_f = -1;
+                run_ze_one(logits, draft, 8, 0.75f, 0.0f, seed, zid_t, zacc_t);
+                run_ze_one(logits, draft, 0, 0.75f, 0.0f, seed, zid_f, zacc_f);
+                CHECK_EQ(zacc_t, (zid_t == draft[1]) ? 1 : 0, "ZE Top-64 independent acceptance oracle mismatch");
+                CHECK_EQ(zacc_f, (zid_f == draft[1]) ? 1 : 0, "ZE fallback independent acceptance oracle mismatch");
+                CHECK_EQ(zid_t, zid_f, "Live-draft ZE Top-64 vs fallback ID mismatch");
+                CHECK_EQ(zacc_t, zacc_f, "Live-draft ZE Top-64 vs fallback accept mismatch");
+                ze_accepts += zacc_t;
+            }
+            CHECK_TRUE(ze_accepts > 0 && ze_accepts < 256,
+                       "Non-tautology: ZE live-draft sweep must observe both accepts and rejects");
+        }
+    }
+
+    // 5b. No-draft invariance cases (Top-64 vs fallback across special seeds).
+    auto check_nodraft_pair = [&](const std::vector<float>& logits, int k_a, int k_b,
+                                  float top_p, const char* label) {
+        for (uint64_t s = 0; s < 64; ++s) {
+            const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (9000ULL + s * 13ULL);
+            int32_t ia = -1, aa = -1, ib = -1, ab = -1;
+            run_leviathan_one(logits, nullptr, nullptr, nullptr, k_a, top_p, 0.0f, seed, ia, aa);
+            run_leviathan_one(logits, nullptr, nullptr, nullptr, k_b, top_p, 0.0f, seed, ib, ab);
+            CHECK_EQ(aa, 0, std::string("Leviathan no-draft must report accept=0: ") + label);
+            CHECK_EQ(ab, 0, std::string("Leviathan no-draft must report accept=0: ") + label);
+            CHECK_EQ(ia, ib, std::string("Leviathan no-draft parity failed: ") + label);
+
+            int32_t za = -1, zaa = -1, zb = -1, zab = -1;
+            run_ze_one(logits, nullptr, k_a, top_p, 0.0f, seed, za, zaa);
+            run_ze_one(logits, nullptr, k_b, top_p, 0.0f, seed, zb, zab);
+            CHECK_EQ(zaa, 0, std::string("ZE no-draft must report accept=0: ") + label);
+            CHECK_EQ(zab, 0, std::string("ZE no-draft must report accept=0: ") + label);
+            CHECK_EQ(za, zb, std::string("ZE no-draft parity failed: ") + label);
+        }
+    };
+
+    // [1] + [0]*65 + [-2] (vocab=67): verify K=65 strictly keeps [0..64], K=66 keeps [0..65],
+    // and K=67 == K=0 (exact fallback parity across seeds).
+    {
+        std::vector<float> v(67, 0.0f);
+        v[0] = 1.0f;
+        v[66] = -2.0f;
+        for (uint64_t s = 0; s < 64; ++s) {
+            const uint64_t seed = (s < special_seeds.size()) ? special_seeds[s] : (8000ULL + s * 11ULL);
+            int32_t id65 = -1, acc = 0, id66 = -1;
+            run_leviathan_one(v, nullptr, nullptr, nullptr, 65, 1.0f, 0.0f, seed, id65, acc);
+            CHECK_TRUE(id65 >= 0 && id65 < 65, "[1]+[0]*65+[-2] K=65 emitted excluded token");
+            run_leviathan_one(v, nullptr, nullptr, nullptr, 66, 1.0f, 0.0f, seed, id66, acc);
+            CHECK_TRUE(id66 >= 0 && id66 < 66, "[1]+[0]*65+[-2] K=66 emitted excluded token");
+        }
+        check_nodraft_pair(v, 67, 0, 1.0f, "[1]+[0]*65+[-2] K=67 vs 0");
+    }
+    // [0,0,0] (top_p=0.25) and [0,0,0,-100] (K=3 Top-64 vs K=0 fallback, top_p=0.25)
+    check_nodraft_pair({0.0f, 0.0f, 0.0f}, 3, 0, 0.25f, "[0,0,0] top_p=0.25");
+    check_nodraft_pair({0.0f, 0.0f, 0.0f, -100.0f}, 3, 0, 0.25f, "[0,0,0,-100] top_p=0.25");
+
+    // Extreme-tail exact 256-bit top_p=0.5 cases: K=4 (Top-64) == K=0 (fallback).
+    check_nodraft_pair({0.0f, 0.0f, -16.0f, -16.0f, ninf}, 4, 0, 0.5f, "[0,0,-16,-16,-inf] top_p=0.5");
+    check_nodraft_pair({0.0f, 0.0f, -36.5f, -36.5f, ninf}, 4, 0, 0.5f, "[0,0,-36.5,-36.5,-inf] top_p=0.5");
+    check_nodraft_pair({0.0f, 0.0f, -100.0f, -100.0f, ninf}, 4, 0, 0.5f, "[0,0,-100,-100,-inf] top_p=0.5");
+
+    // [-inf, +inf] -> always ID 1.
+    check_nodraft_pair({ninf, pinf}, 1, 0, 1.0f, "[-inf,+inf]");
+    for (uint64_t seed : special_seeds) {
+        int32_t id = -1, acc = 0;
+        run_leviathan_one({ninf, pinf}, nullptr, nullptr, nullptr, 1, 1.0f, 0.0f, seed, id, acc);
+        CHECK_EQ(id, 1, "[-inf,+inf] must always select token 1");
+    }
+
+    // [+inf, +inf, +inf] and [+inf, +inf, +inf, -inf] (K=3 Top-64 vs K=0 fallback).
+    check_nodraft_pair({pinf, pinf, pinf}, 3, 0, 1.0f, "[+inf,+inf,+inf]");
+    check_nodraft_pair({pinf, pinf, pinf, ninf}, 3, 0, 1.0f, "[+inf,+inf,+inf,-inf]");
+    for (uint64_t seed : special_seeds) {
+        int32_t id = -1, acc = 0;
+        run_leviathan_one({pinf, pinf, pinf, ninf}, nullptr, nullptr, nullptr, 3, 1.0f, 0.0f, seed, id, acc);
+        CHECK_TRUE(id >= 0 && id <= 2, "[+inf,+inf,+inf,-inf] must never emit -inf token 3");
+    }
+
+    std::printf("[PASS] test_verify_parity_with_and_without_drafts\n");
+}
+
+// ============================================================================
+// Test 6: Kernel-vs-CPU FP64/FP32 reference parity + GLIMMER_NO_TC16 + ActBufFormat
+// ============================================================================
+static std::vector<float> cpu_dequant_q4k_mat(const std::vector<uint8_t>& raw, int N, int K) {
+    std::vector<float> out(static_cast<size_t>(N) * K);
+    const size_t row_b = static_cast<size_t>(K / 256) * 144;
+    for (int r = 0; r < N; ++r) {
+        const bool ok = strata::glimmer::dequant_row(
+            12, raw.data() + r * row_b, out.data() + static_cast<size_t>(r) * K, K);
+        CHECK_TRUE(ok, "cpu_dequant_q4k_mat failed");
+    }
+    return out;
+}
+
+static std::vector<float> cpu_dequant_q8_0_mat(const std::vector<uint8_t>& raw, int N, int K) {
+    std::vector<float> out(static_cast<size_t>(N) * K);
+    const size_t row_b = static_cast<size_t>(K / 32) * 34;
+    for (int r = 0; r < N; ++r) {
+        const bool ok = strata::glimmer::dequant_row(
+            8, raw.data() + r * row_b, out.data() + static_cast<size_t>(r) * K, K);
+        CHECK_TRUE(ok, "cpu_dequant_q8_0_mat failed");
+    }
+    return out;
+}
+
+static void check_matmul_parity(const std::vector<float>& w_f32, const std::vector<float>& x_f32,
+                                const std::vector<float>& y_gpu, int T, int N, int K,
+                                double max_abs_tol, double rel_rms_tol, const char* label) {
+    double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) {
+                ref += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) *
+                       static_cast<double>(x_f32[static_cast<size_t>(t) * K + k]);
+            }
+            const double got = static_cast<double>(y_gpu[static_cast<size_t>(t) * N + n]);
+            const double err = std::fabs(got - ref);
+            max_abs = std::max(max_abs, err);
+            sum_err2 += err * err;
+            sum_ref2 += ref * ref;
+        }
+    }
+    const double rel_rms = (sum_ref2 > 0.0) ? std::sqrt(sum_err2 / sum_ref2) : std::sqrt(sum_err2);
+    CHECK_TRUE(max_abs <= max_abs_tol && rel_rms <= rel_rms_tol,
+               std::string(label) + " mismatch max_abs=" + std::to_string(max_abs) +
+                   " rel_rms=" + std::to_string(rel_rms));
+}
+
+static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
+    SplitMix64 rng(0xFEEDFACE1234ULL);
+    const bool has_tc16 = (prop.major >= 8);
+
+    // 6a. k_rmsnorm_vec (T<=32 and T>32) + k_residual_rmsnorm_vec vs FP64 CPU reference.
+    for (int T : {4, 40}) {
+        constexpr int H = 512;
+        constexpr float eps = 1e-5f;
+        std::vector<float> h_x(T * H), h_res(T * H), h_br(T * H), h_w(H), h_pw(H), h_nw(H);
+        for (float& v : h_x) v = rng.uniform(-2.0f, 2.0f);
+        for (float& v : h_res) v = rng.uniform(-1.0f, 1.0f);
+        for (float& v : h_br) v = rng.uniform(-1.0f, 1.0f);
+        for (float& v : h_w) v = rng.uniform(0.5f, 1.5f);
+        for (float& v : h_pw) v = rng.uniform(0.5f, 1.5f);
+        for (float& v : h_nw) v = rng.uniform(0.5f, 1.5f);
+
+        DeviceBuf<float> d_x(h_x.size()), d_w(H), d_y(h_x.size());
+        DeviceBuf<float> d_res(h_res.size()), d_br(h_br.size()), d_pw(H), d_nw(H), d_on(h_res.size());
+        d_x.upload(h_x); d_w.upload(h_w);
+        d_res.upload(h_res); d_br.upload(h_br); d_pw.upload(h_pw); d_nw.upload(h_nw);
+
+        d_y.poison_nan();
+        d_on.poison_nan();
+        const float post_eps = 1e-8f;
+        kern::launch_rmsnorm(d_x.ptr, d_w.ptr, d_y.ptr, T, H, eps, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        kern::launch_residual_rmsnorm(d_res.ptr, d_br.ptr, d_pw.ptr, d_nw.ptr, d_on.ptr, T, H, post_eps, eps, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto y_gpu = d_y.download();
+        const auto res_gpu = d_res.download();
+        const auto on_gpu = d_on.download();
+        check_all_finite(y_gpu, "k_rmsnorm_vec output");
+        check_all_finite(res_gpu, "k_residual_rmsnorm_vec residual");
+        check_all_finite(on_gpu, "k_residual_rmsnorm_vec norm output");
+        double max_rms_err = 0.0, max_res_err = 0.0, max_on_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            double sx = 0.0, sb = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const double xv = h_x[t * H + i];
+                const double bv = h_br[t * H + i];
+                sx += xv * xv;
+                sb += bv * bv;
+            }
+            const double xinv = 1.0 / std::sqrt(sx / H + eps);
+            const double binv = 1.0 / std::sqrt(sb / H + post_eps);
+            double sr = 0.0;
+            std::vector<double> u(H);
+            for (int i = 0; i < H; ++i) {
+                const double yref = h_x[t * H + i] * xinv * h_w[i];
+                max_rms_err = std::max(max_rms_err, std::fabs(y_gpu[t * H + i] - yref));
+                u[i] = h_res[t * H + i] + h_br[t * H + i] * binv * h_pw[i];
+                max_res_err = std::max(max_res_err, std::fabs(res_gpu[t * H + i] - u[i]));
+                sr += u[i] * u[i];
+            }
+            const double rinv = 1.0 / std::sqrt(sr / H + eps);
+            for (int i = 0; i < H; ++i) {
+                const double oref = u[i] * rinv * h_nw[i];
+                max_on_err = std::max(max_on_err, std::fabs(on_gpu[t * H + i] - oref));
+            }
+        }
+        CHECK_TRUE(max_rms_err < 1e-5, "k_rmsnorm_vec error too large");
+        CHECK_TRUE(max_res_err < 1e-5 && max_on_err < 1e-5, "k_residual_rmsnorm_vec error too large");
+    }
+
+    // 6b. k_quantize_q8_1 exact check (including zero block and clamped > 65504 block).
+    {
+        constexpr int n_blocks = 8;
+        constexpr int n_total = n_blocks * 32;
+        std::vector<float> h_x(n_total, 0.0f);
+        for (int i = 0; i < 6 * 32; ++i) h_x[i] = rng.uniform(-3.0f, 3.0f);
+        // Block 6 stays all zero; block 7 tests finite clamp > 65504.
+        for (int j = 0; j < 32; ++j) h_x[7 * 32 + j] = (j & 1) ? 100000.0f : -100000.0f;
+
+        DeviceBuf<float> d_x(n_total);
+        DeviceBuf<kern::Q81BlockRaw> d_q(n_blocks);
+        d_x.upload(h_x);
+        kern::k_quantize_q8_1<<<(n_total + 255) / 256, 256>>>(d_x.ptr, d_q.ptr, n_total);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto q_gpu = d_q.download();
+        for (int b = 0; b < n_blocks; ++b) {
+            float amax = 0.0f, sum = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const float v = h_x[b * 32 + j];
+                amax = std::max(amax, std::fabs(v));
+                sum += v;
+            }
+            const float d_ref = std::fabs(amax / 127.0f) > 65504.0f ? 65504.0f : (amax / 127.0f);
+            const float s_ref = std::fabs(sum) > 65504.0f ? std::copysign(65504.0f, sum) : sum;
+            const __half2 ds_got = q_gpu[b].ds;
+            CHECK_EQ(__half2float(__low2half(ds_got)), __half2float(__float2half(d_ref)), "Q8_1 d mismatch");
+            CHECK_EQ(__half2float(__high2half(ds_got)), __half2float(__float2half(s_ref)), "Q8_1 s mismatch");
+            for (int j = 0; j < 32; ++j) {
+                int8_t q_ref = 0;
+                if (amax != 0.0f) {
+                    const float qf = std::round(h_x[b * 32 + j] / d_ref);
+                    q_ref = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, qf)));
+                }
+                CHECK_EQ(static_cast<int>(q_gpu[b].qs[j]), static_cast<int>(q_ref), "Q8_1 qs mismatch");
+            }
+        }
+    }
+
+    // 6c-6e. TC16 kernels require sm_80+; skip explicitly on sm_75 while running supported suites.
+    if (!has_tc16) {
+        std::printf("[SKIP] tc16 kernel subtests require sm_80+ (got sm_%d%d)\n", prop.major, prop.minor);
+    } else {
+        // 6c. k_tc16_q4k_multi_cpasync (T=8 and T=16) vs CPU FP64 dequantized reference.
+        {
+            constexpr int K = 256;
+            constexpr int n0 = 256, n1 = 128, n2 = 64, n3 = 64;
+            auto w0_raw = make_matrix_bytes(12, K, n0, rng, 0.2f);
+            auto w1_raw = make_matrix_bytes(12, K, n1, rng, 0.2f);
+            auto w2_raw = make_matrix_bytes(12, K, n2, rng, 0.2f);
+            auto w3_raw = make_matrix_bytes(12, K, n3, rng, 0.2f);
+            auto w0_f = cpu_dequant_q4k_mat(w0_raw, n0, K);
+            auto w1_f = cpu_dequant_q4k_mat(w1_raw, n1, K);
+            auto w2_f = cpu_dequant_q4k_mat(w2_raw, n2, K);
+            auto w3_f = cpu_dequant_q4k_mat(w3_raw, n3, K);
+
+            DeviceBuf<uint8_t> d_w0(w0_raw.size()), d_w1(w1_raw.size()), d_w2(w2_raw.size()), d_w3(w3_raw.size());
+            d_w0.upload(w0_raw); d_w1.upload(w1_raw); d_w2.upload(w2_raw); d_w3.upload(w3_raw);
+
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                DeviceBuf<float> d_y0(T * n0), d_y1(T * n1), d_y2(T * n2), d_y3(T * n3);
+                d_x.upload(h_x);
+                d_y0.poison_nan(); d_y1.poison_nan(); d_y2.poison_nan(); d_y3.poison_nan();
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                const bool ok = tc16::launch_tc16_q4k_multi(
+                    d_w0.ptr, d_y0.ptr, n0, d_w1.ptr, d_y1.ptr, n1,
+                    d_w2.ptr, d_y2.ptr, n2, d_w3.ptr, d_y3.ptr, n3,
+                    d_q8.ptr, K, T, nullptr);
+                CHECK_TRUE(ok, "launch_tc16_q4k_multi failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y0 = d_y0.download(), y1 = d_y1.download(), y2 = d_y2.download(), y3 = d_y3.download();
+                check_all_finite(y0, "tc16_q4k_multi y0");
+                check_all_finite(y1, "tc16_q4k_multi y1");
+                check_all_finite(y2, "tc16_q4k_multi y2");
+                check_all_finite(y3, "tc16_q4k_multi y3");
+                check_matmul_parity(w0_f, h_x, y0, T, n0, K, 0.2, 0.03, "tc16_q4k_multi y0");
+                check_matmul_parity(w1_f, h_x, y1, T, n1, K, 0.2, 0.03, "tc16_q4k_multi y1");
+                check_matmul_parity(w2_f, h_x, y2, T, n2, K, 0.2, 0.03, "tc16_q4k_multi y2");
+                check_matmul_parity(w3_f, h_x, y3, T, n3, K, 0.2, 0.03, "tc16_q4k_multi y3");
+            }
+        }
+
+        // 6d. k_tc16_q4k_wide_splitk_s1 (BM=16, 32, 64; T=8, 16; K=1024, sk=4) vs CPU FP64 reference.
+        {
+            constexpr int K = 1024;
+            constexpr int N = 128;
+            constexpr int sk = 4;
+            auto w_raw = make_matrix_bytes(12, K, N, rng, 0.15f);
+            auto w_f = cpu_dequant_q4k_mat(w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K), d_y(T * N);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                const size_t sc_n = static_cast<size_t>(sk) * T * N;
+                DeviceBuf<float> d_sc(sc_n);
+                d_x.upload(h_x);
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                for (int bm : {16, 32, 64}) {
+                    d_y.poison_nan();
+                    d_sc.poison_nan();
+                    const bool ok = tc16::launch_tc16_q4k_splitk(
+                        d_w.ptr, d_q8.ptr, d_y.ptr, d_sc.ptr, sc_n, K, N, T, nullptr, bm, sk);
+                    CHECK_TRUE(ok, "launch_tc16_q4k_splitk failed");
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                    const auto y_gpu = d_y.download();
+                    check_all_finite(y_gpu, "tc16_q4k_wide_splitk");
+                    check_matmul_parity(w_f, h_x, y_gpu, T, N, K, 0.35, 0.03, "tc16_q4k_wide_splitk");
+                }
+            }
+        }
+
+        // 6e. Q8_0 exact 4,352-byte bounds test (K=256, N=16 -> 16 * 272 == 4,352 bytes exact allocation).
+        {
+            constexpr int K = 256;
+            constexpr int N = 16;
+            constexpr size_t exact_bytes = 4352;
+            auto w_raw = make_matrix_bytes(8, K, N, rng, 0.25f);
+            CHECK_EQ(w_raw.size(), exact_bytes, "Q8_0 K=256 N=16 must be exactly 4352 bytes");
+            auto w_f = cpu_dequant_q8_0_mat(w_raw, N, K);
+
+            // Exact 4,352-byte cudaMalloc so compute-sanitizer memcheck catches any 1-byte over-read.
+            DeviceBuf<uint8_t> d_w(exact_bytes);
+            d_w.upload(w_raw);
+            for (int T : {8, 16}) {
+                std::vector<float> h_x(T * K);
+                for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+                DeviceBuf<float> d_x(T * K), d_y(T * N);
+                DeviceBuf<kern::Q81BlockRaw> d_q8(T * (K / 32));
+                d_x.upload(h_x);
+                kern::k_quantize_q8_1<<<(T * K + 255) / 256, 256>>>(d_x.ptr, d_q8.ptr, T * K);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+                d_y.poison_nan();
+                const bool ok = tc16::launch_tc16_ext(8, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nullptr);
+                CHECK_TRUE(ok, "launch_tc16_ext(Q8_0) failed on 4352-byte buffer");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y2 = d_y.download();
+                check_all_finite(y2, "Q8_0 exact 4352B 2stage");
+                check_matmul_parity(w_f, h_x, y2, T, N, K, 0.15, 0.025, "Q8_0 exact 4352B 2stage");
+
+                // Also test splitk_s1/s2 directly on exact 4352-byte buffer (sk=2 exercises empty split path).
+                constexpr int sk = 2;
+                DeviceBuf<float> d_sc(static_cast<size_t>(sk) * T * N);
+                d_y.poison_nan();
+                d_sc.poison_nan();
+                const dim3 g1(1u, static_cast<unsigned>(sk));
+                if (T <= 8) {
+                    tc16::ext::k_tc16_q8_0_splitk_s1<1><<<g1, 256>>>(
+                        d_w.ptr, reinterpret_cast<const tc16::Q81Block*>(d_q8.ptr), d_sc.ptr, K, N, T, sk);
+                } else {
+                    tc16::ext::k_tc16_q8_0_splitk_s1<2><<<g1, 256>>>(
+                        d_w.ptr, reinterpret_cast<const tc16::Q81Block*>(d_q8.ptr), d_sc.ptr, K, N, T, sk);
+                }
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                tc16::ext::k_tc16_q8_0_splitk_s2<0><<<dim3(static_cast<unsigned>(T), 1u), 256>>>(
+                    d_sc.ptr, d_y.ptr, N, T, sk);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto ys = d_y.download();
+                check_all_finite(ys, "Q8_0 exact 4352B splitk");
+                check_matmul_parity(w_f, h_x, ys, T, N, K, 0.15, 0.025, "Q8_0 exact 4352B splitk");
+            }
+        }
+    }
+
+    // 6f. GLIMMER_NO_TC16=1 and ActBufFormat transitions via GlimmerEngine::Impl::project_inner.
+    {
+        SynthTargetSpec spec;
+        spec.n_layers = 2;
+        spec.n_embd = 256;
+        spec.n_ff = 512;
+        spec.n_head = 2;
+        spec.n_kv = 2;
+        spec.head_dim = 128;
+        spec.vocab = 256;
+        spec.sw_win = 16;
+        spec.mat_type = 12; // Q4_K
+        const auto p = tmp.path / "target_q4k_tc16.gguf";
+        write_synthetic_target_gguf(p, spec);
+
+        std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        SampleOptions greedy;
+        greedy.temperature = 0.0f;
+        RunStats st0{}, st1{};
+        unset_env_var("GLIMMER_NO_TC16");
+        std::vector<int32_t> out_tc16_on;
+        {
+            GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+            if (has_tc16) {
+                CHECK_TRUE(!eng.impl_->disable_tc16, "disable_tc16 must be false when GLIMMER_NO_TC16 unset");
+                CHECK_TRUE(eng.impl_->allow_tc16(eng.impl_->ws[0]),
+                           "allow_tc16() must be true on sm_80+ when GLIMMER_NO_TC16 unset");
+            }
+            out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
+        }
+        set_env_var("GLIMMER_NO_TC16", "1");
+        try {
+            GlimmerEngineOptions impl_opts;
+            impl_opts.target_gguf = p.string();
+            impl_opts.gpus = 1;
+            impl_opts.max_context = 128;
+            impl_opts.kv_mode = KvMode::Fp16;
+            impl_opts.elastic = false;
+            impl_opts.kv_init_tokens = 128;
+            impl_opts.mmproj_keep_ram = true;
+            impl_opts.image_cache_mib = 0;
+            GlimmerEngine::Impl impl(impl_opts);
+            CHECK_TRUE(impl.disable_tc16, "GLIMMER_NO_TC16=1 must set disable_tc16");
+            CHECK_TRUE(!impl.allow_tc16(impl.ws[0]), "GLIMMER_NO_TC16=1 must disable allow_tc16()");
+
+            // ActBufFormat transitions: F16 -> BF16 -> F32 -> Q4_K(T=32, FP8/BF16) -> F16 -> Q4_K(T=8, Invalid).
+            auto& w = impl.ws[0];
+            constexpr int K = 256, N = 64;
+            std::vector<float> h_x32(32 * K);
+            for (float& v : h_x32) v = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_x(32 * K), d_y(32 * N);
+            d_x.upload(h_x32);
+
+            auto make_gpu_mat = [&](uint32_t gt, const std::vector<uint8_t>& bytes, DeviceBuf<uint8_t>& db) {
+                db = DeviceBuf<uint8_t>(bytes.size());
+                db.upload(bytes);
+                return GpuMatrix{db.ptr, static_cast<int>(gt), K, N, bytes.size(), 0, true, 1.0f};
+            };
+
+            const auto b_f16 = make_matrix_bytes(1, K, N, rng, 0.1f);
+            const auto b_bf16 = make_matrix_bytes(30, K, N, rng, 0.1f);
+            const auto b_f32 = make_matrix_bytes(0, K, N, rng, 0.1f);
+            const auto b_q4k = make_matrix_bytes(12, K, N, rng, 0.15f);
+            std::vector<float> f_f16(K * N), f_bf16(K * N), f_f32(K * N);
+            for (int i = 0; i < K * N; ++i) {
+                uint16_t u16 = 0;
+                std::memcpy(&u16, b_f16.data() + i * 2, 2);
+                f_f16[i] = fp16_bits_to_f32(u16);
+                std::memcpy(&u16, b_bf16.data() + i * 2, 2);
+                f_bf16[i] = bf16_bits_to_f32(u16);
+            }
+            std::memcpy(f_f32.data(), b_f32.data(), b_f32.size());
+            const auto f_q4k = cpu_dequant_q4k_mat(b_q4k, N, K);
+
+            DeviceBuf<uint8_t> db_f16, db_bf16, db_f32, db_q4k;
+            const GpuMatrix m_f16 = make_gpu_mat(1, b_f16, db_f16);
+            const GpuMatrix m_bf16 = make_gpu_mat(30, b_bf16, db_bf16);
+            const GpuMatrix m_f32 = make_gpu_mat(0, b_f32, db_f32);
+            const GpuMatrix m_q4k = make_gpu_mat(12, b_q4k, db_q4k);
+
+            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16");
+            check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16");
+
+            impl.project_inner(w, m_bf16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (w.sm_major >= 8) {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Bf16, "Expected ActBufFormat::Bf16 on sm_80+");
+            } else {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Invalid,
+                           "Expected ActBufFormat::Fp16 or Invalid for pre-sm_80 BF16 widening");
+            }
+            check_matmul_parity(f_bf16, h_x32, d_y.download(), 8, N, K, 5e-2, 2e-2, "ActBufFormat BF16");
+
+            impl.project_inner(w, m_f32, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected ActBufFormat::Invalid after F32");
+            check_matmul_parity(f_f32, h_x32, d_y.download(), 8, N, K, 1e-4, 1e-5, "ActBufFormat F32");
+
+            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
+                           w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
+                           w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
+                           w.x_f16_fmt == ActBufFormat::Int8Row,
+                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
+            check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
+
+            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16 transition back");
+            check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16 return");
+
+            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 8, false);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected Invalid after Q4_K T=8 (NO_TC16)");
+            CHECK_TRUE(w.q8_1_valid, "Expected q8_1_valid after Q4_K T=8 native fallback");
+            check_matmul_parity(f_q4k, h_x32, d_y.download(), 8, N, K, 0.25, 0.04, "NO_TC16 Q4_K T=8");
+
+            GlimmerEngine eng_off(p.string(), "", 1, 128, KvMode::Fp16);
+            const auto out_tc16_off = eng_off.generate(prompt, 4, greedy, false, st1);
+            CHECK_EQ(out_tc16_off.size(), out_tc16_on.size(), "GLIMMER_NO_TC16=1 output len mismatch");
+            CHECK_TRUE(out_tc16_off == out_tc16_on,
+                       "GLIMMER_NO_TC16=1 greedy output must match TC16-enabled path");
+        } catch (...) {
+            if (!unset_env_var_nothrow("GLIMMER_NO_TC16")) {
+                std::fprintf(stderr, "[glimmer_unit_tests] warning: failed to restore GLIMMER_NO_TC16\n");
+            }
+            throw;
+        }
+        unset_env_var("GLIMMER_NO_TC16");
+    }
+
+    std::printf("[PASS] test_kernel_cpu_reference_parity\n");
+}
+
+// ============================================================================
+// Helpers for Tests 7-11
+// ============================================================================
+static std::vector<uint8_t> make_valid_quant_bytes(int qtype, int n_in, int n_out, SplitMix64& rng) {
+    int blck = 0, bpb = 0;
+    CHECK_TRUE(qtype_block_geometry(qtype, blck, bpb), "Unsupported qtype geometry: " + std::to_string(qtype));
+    CHECK_TRUE((n_in % blck) == 0, "n_in not divisible by block size for qtype " + std::to_string(qtype));
+    const size_t blocks_per_row = static_cast<size_t>(n_in / blck);
+    const size_t row_bytes = blocks_per_row * static_cast<size_t>(bpb);
+    std::vector<uint8_t> buf(static_cast<size_t>(n_out) * row_bytes);
+
+    auto wr_u16 = [](uint8_t* p, uint16_t v) { std::memcpy(p, &v, 2); };
+    const uint16_t d_scales[4] = {
+        f32_to_fp16_bits(0.03125f),
+        f32_to_fp16_bits(0.0625f),
+        f32_to_fp16_bits(0.09375f),
+        f32_to_fp16_bits(0.125f),
+    };
+    const uint16_t d_small[4] = {
+        f32_to_fp16_bits(0.0078125f),
+        f32_to_fp16_bits(0.015625f),
+        f32_to_fp16_bits(0.0234375f),
+        f32_to_fp16_bits(0.03125f),
+    };
+
+    for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    }
+
+    if (qtype == 0) {
+        auto* f = reinterpret_cast<float*>(buf.data());
+        for (size_t i = 0; i < static_cast<size_t>(n_in) * n_out; ++i) f[i] = rng.uniform(-0.25f, 0.25f);
+        return buf;
+    }
+    if (qtype == 1) {
+        auto* h = reinterpret_cast<uint16_t*>(buf.data());
+        for (size_t i = 0; i < static_cast<size_t>(n_in) * n_out; ++i) h[i] = f32_to_fp16_bits(rng.uniform(-0.25f, 0.25f));
+        return buf;
+    }
+    if (qtype == 30) {
+        auto* b = reinterpret_cast<uint16_t*>(buf.data());
+        for (size_t i = 0; i < static_cast<size_t>(n_in) * n_out; ++i) b[i] = f32_to_bf16_bits(rng.uniform(-0.25f, 0.25f));
+        return buf;
+    }
+
+    const size_t total_blocks = static_cast<size_t>(n_out) * blocks_per_row;
+    for (size_t b = 0; b < total_blocks; ++b) {
+        uint8_t* blk = buf.data() + b * static_cast<size_t>(bpb);
+        const uint16_t d = d_scales[b & 3u];
+        const uint16_t dm = d_small[(b >> 1) & 3u];
+        switch (qtype) {
+        case 2:  // Q4_0
+        case 6:  // Q5_0
+        case 8:  // Q8_0
+        case 16: // IQ2_XXS
+        case 17: // IQ2_XS
+        case 18: // IQ3_XXS
+        case 19: // IQ1_S
+        case 20: // IQ4_NL
+        case 21: // IQ3_S
+        case 22: // IQ2_S
+        case 23: // IQ4_XS
+        case 42: // Q2_0
+            wr_u16(blk, d);
+            break;
+        case 3:  // Q4_1
+        case 7:  // Q5_1
+            wr_u16(blk, d);
+            wr_u16(blk + 2, f32_to_fp16_bits(-0.125f + 0.0625f * static_cast<float>(b & 3u)));
+            break;
+        case 10: // Q2_K
+            wr_u16(blk + 80, f32_to_fp16_bits(0.015625f));
+            wr_u16(blk + 82, f32_to_fp16_bits(0.0078125f));
+            break;
+        case 11: // Q3_K
+            wr_u16(blk + 108, f32_to_fp16_bits(0.00390625f));
+            break;
+        case 12: // Q4_K
+        case 13: // Q5_K
+            wr_u16(blk, f32_to_fp16_bits(0.0078125f));
+            wr_u16(blk + 2, dm);
+            break;
+        case 14: // Q6_K
+            wr_u16(blk + 208, f32_to_fp16_bits(0.00390625f));
+            break;
+        case 29: { // IQ1_M: top nibbles of blk+48/50/52/54 encode fp16 d = 0x2400 (0.015625f)
+            const uint16_t d_bits = f32_to_fp16_bits(0.015625f);
+            for (int j = 0; j < 4; ++j) {
+                uint16_t w = static_cast<uint16_t>(rng.next_u64() & 0x0FFFu);
+                w |= static_cast<uint16_t>(((d_bits >> (4 * j)) & 0x0Fu) << 12);
+                wr_u16(blk + 48 + j * 2, w);
+            }
+            break;
+        }
+        case 39: // MXFP4: E8M0 scale byte
+            blk[0] = static_cast<uint8_t>(122u + (b & 3u));
+            break;
+        case 40: // NVFP4: 4 UE4M3 scales (0x20..0x38 = 0.0625..0.5)
+            blk[0] = static_cast<uint8_t>(0x24u + ((b + 0) & 7u));
+            blk[1] = static_cast<uint8_t>(0x24u + ((b + 1) & 7u));
+            blk[2] = static_cast<uint8_t>(0x24u + ((b + 2) & 7u));
+            blk[3] = static_cast<uint8_t>(0x24u + ((b + 3) & 7u));
+            break;
+        default:
+            break;
+        }
+    }
+    return buf;
+}
+
+static std::vector<float> cpu_dequant_mat_all(int qtype, const std::vector<uint8_t>& raw, int N, int K) {
+    const size_t row_b = qtype_row_bytes(qtype, K);
+    CHECK_TRUE(row_b > 0, "cpu_dequant_mat_all invalid row_bytes for qtype " + std::to_string(qtype));
+    std::vector<float> out(static_cast<size_t>(N) * K);
+    double sum2 = 0.0;
+    for (int r = 0; r < N; ++r) {
+        const bool ok = strata::glimmer::dequant_row(
+            qtype, raw.data() + static_cast<size_t>(r) * row_b, out.data() + static_cast<size_t>(r) * K, K);
+        CHECK_TRUE(ok, "dequant_row failed for qtype " + std::to_string(qtype));
+    }
+    for (float v : out) {
+        CHECK_TRUE(std::isfinite(v), "dequant_row produced non-finite value for qtype " + std::to_string(qtype));
+        sum2 += static_cast<double>(v) * static_cast<double>(v);
+    }
+    CHECK_TRUE(sum2 > 1e-10, "Non-tautology failed: zero matrix for qtype " + std::to_string(qtype));
+    return out;
+}
+
+static std::vector<float> cpu_dequant_q8_1_mat(const std::vector<kern::Q81BlockRaw>& q8, int T, int K) {
+    const int nb = K / 32;
+    std::vector<float> out(static_cast<size_t>(T) * K);
+    for (int t = 0; t < T; ++t) {
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = q8[static_cast<size_t>(t) * nb + b];
+            const float d = __half2float(__low2half(blk.ds));
+            for (int j = 0; j < 32; ++j) {
+                out[static_cast<size_t>(t) * K + b * 32 + j] = d * static_cast<float>(blk.qs[j]);
+            }
+        }
+    }
+    return out;
+}
+
+static void check_matmul_parity_rel(const std::vector<float>& w_f32, const std::vector<float>& x_f32,
+                                    const std::vector<float>& y_gpu, int T, int N, int K,
+                                    double max_abs_tol, double rel_rms_tol, const std::string& label) {
+    double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) {
+                ref += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) *
+                       static_cast<double>(x_f32[static_cast<size_t>(t) * K + k]);
+            }
+            const double got = static_cast<double>(y_gpu[static_cast<size_t>(t) * N + n]);
+            CHECK_TRUE(std::isfinite(got), label + " produced non-finite output");
+            const double err = std::fabs(got - ref);
+            max_abs = std::max(max_abs, err);
+            sum_err2 += err * err;
+            sum_ref2 += ref * ref;
+        }
+    }
+    const double rel_rms = (sum_ref2 > 0.0) ? std::sqrt(sum_err2 / sum_ref2) : std::sqrt(sum_err2);
+    CHECK_TRUE(max_abs <= max_abs_tol || rel_rms <= rel_rms_tol,
+               label + " mismatch max_abs=" + std::to_string(max_abs) +
+                   " rel_rms=" + std::to_string(rel_rms));
+}
+
+// ============================================================================
+// Test 7: All quantized formats with NaN sentinels across T=1,2,4,6,8,15,16,17,256
+// ============================================================================
+static void test_all24_quants_nan_sentinel(const cudaDeviceProp& prop) {
+    (void)prop;
+    SplitMix64 rng(0xA1124001ULL);
+    constexpr int K = 256;
+    constexpr int N = 64;
+    const int kAllQuants[] = {
+        2, 3, 6, 7, 8,          // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0
+        10, 11, 12, 13, 14,     // Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
+        16, 17, 18, 19, 20,     // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL
+        21, 22, 23, 29,         // IQ3_S, IQ2_S, IQ4_XS, IQ1_M
+        39, 40, 42              // MXFP4, NVFP4, Q2_0
+    };
+    const int kAllTileTypes[] = {
+        0, 1, 30,
+        2, 3, 6, 7, 8,
+        10, 11, 12, 13, 14,
+        16, 17, 18, 19, 20,
+        21, 22, 23, 29,
+        39, 40, 42
+    };
+    const int kTokenCounts[] = {1, 2, 4, 6, 8, 15, 16, 17, 256};
+
+    // Pre-build Q8_1 activations for each T
+    std::vector<float> h_x_max(256 * K);
+    for (float& v : h_x_max) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x_max(h_x_max.size());
+    d_x_max.upload(h_x_max);
+    DeviceBuf<kern::Q81BlockRaw> d_q8_max(256 * (K / 32));
+    glimmer_quantize_q8_1(d_x_max.ptr, d_q8_max.ptr, K, 256, nullptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto h_q8_all = d_q8_max.download();
+    const auto h_xq_f32_all = cpu_dequant_q8_1_mat(h_q8_all, 256, K);
+
+    DeviceBuf<float> d_y_max(256 * N);
+
+    // 7a. glimmer_gemv_q8_1 + glimmer_tc16_dispatch across ALL 22 quant types and ALL 9 T values
+    for (int qt : kAllQuants) {
+        const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+        const std::string qn = qtype_name(qt);
+
+        for (int T : kTokenCounts) {
+            // Direct Q8_1 GEMV with NaN sentinel
+            d_y_max.poison_nan();
+            const bool ok_gemv = glimmer_gemv_q8_1(qt, d_w.ptr, d_q8_max.ptr, d_y_max.ptr, K, N, T, nullptr);
+            CHECK_TRUE(ok_gemv, "glimmer_gemv_q8_1 failed for " + qn + " T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y_max.download();
+            std::vector<float> y_gemv(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_gemv, ("gemv_" + qn).c_str());
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_gemv, T, N, K, 0.25, 0.05,
+                                    "gemv_q8_1 " + qn + " T=" + std::to_string(T));
+
+            // Unified TC16 dispatch with NaN sentinel
+            d_y_max.poison_nan();
+            const bool ok_tc = glimmer_tc16_dispatch(qt, d_w.ptr, d_q8_max.ptr, d_y_max.ptr, K, N, T, -1, nullptr);
+            CHECK_TRUE(ok_tc, "glimmer_tc16_dispatch failed for " + qn + " T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto yt_full = d_y_max.download();
+            std::vector<float> y_tc(yt_full.begin(), yt_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_tc, ("tc16_" + qn).c_str());
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_tc, T, N, K, 0.25, 0.05,
+                                    "tc16_dispatch " + qn + " T=" + std::to_string(T));
+        }
+    }
+
+    // 7b. glimmer_gemv_ffn_swiglu_q8_1 (homogeneous + mixed GSQ-RCO pairs including Q2_0 & NVFP4)
+    const std::pair<int, int> kSwigluPairs[] = {
+        {42, 42}, {40, 40}, {12, 12}, {10, 10}, {29, 29}, {19, 19}, {8, 8}, {14, 14},
+        {42, 40}, {16, 21}, {12, 13}, {29, 10},
+    };
+    for (const auto& [qg, qu] : kSwigluPairs) {
+        const auto wg_raw = make_valid_quant_bytes(qg, K, N, rng);
+        const auto wu_raw = make_valid_quant_bytes(qu, K, N, rng);
+        const auto wg_f = cpu_dequant_mat_all(qg, wg_raw, N, K);
+        const auto wu_f = cpu_dequant_mat_all(qu, wu_raw, N, K);
+        DeviceBuf<uint8_t> d_wg(wg_raw.size()), d_wu(wu_raw.size());
+        d_wg.upload(wg_raw); d_wu.upload(wu_raw);
+        for (int T : {1, 2, 4, 8, 15, 16, 17}) {
+            d_y_max.poison_nan();
+            const bool ok = glimmer_gemv_ffn_swiglu_q8_1(
+                qg, d_wg.ptr, qu, d_wu.ptr, d_q8_max.ptr, d_y_max.ptr, K, N, T, nullptr);
+            CHECK_TRUE(ok, "glimmer_gemv_ffn_swiglu_q8_1 failed for " +
+                               std::string(qtype_name(qg)) + "/" + qtype_name(qu));
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto yf = d_y_max.download();
+            double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int n = 0; n < N; ++n) {
+                    double rg = 0.0, ru = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = h_xq_f32_all[static_cast<size_t>(t) * K + k];
+                        rg += wg_f[static_cast<size_t>(n) * K + k] * xv;
+                        ru += wu_f[static_cast<size_t>(n) * K + k] * xv;
+                    }
+                    const double ref = (rg / (1.0 + std::exp(-rg))) * ru;
+                    const double got = yf[static_cast<size_t>(t) * N + n];
+                    CHECK_TRUE(std::isfinite(got), "swiglu produced non-finite value");
+                    const double err = std::fabs(got - ref);
+                    max_abs = std::max(max_abs, err);
+                    sum_err2 += err * err;
+                    sum_ref2 += ref * ref;
+                }
+            }
+            const double rel = (sum_ref2 > 0.0) ? std::sqrt(sum_err2 / sum_ref2) : std::sqrt(sum_err2);
+            CHECK_TRUE(max_abs <= 0.25 || rel <= 0.05,
+                       "swiglu parity failed " + std::string(qtype_name(qg)) + "/" + qtype_name(qu) +
+                           " T=" + std::to_string(T) + " max_abs=" + std::to_string(max_abs) +
+                           " rel=" + std::to_string(rel));
+        }
+    }
+
+    // 7c. glimmer_dequant_tile_{bf16,fp16,fp8_e4m3} across ALL 25 types (sub-range row0=7, n_rows=33)
+    constexpr int row0 = 7, n_rows = 33;
+    DeviceBuf<__nv_bfloat16> d_bf16(n_rows * K);
+    DeviceBuf<__half> d_fp16(n_rows * K);
+    DeviceBuf<uint8_t> d_fp8(n_rows * K);
+    DeviceBuf<float> d_fp8_scale(1);
+    for (int qt : kAllTileTypes) {
+        const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        const auto w_f = cpu_dequant_mat_all(qt, w_raw, N, K);
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+        const std::string qn = qtype_name(qt);
+
+        // BF16 tile
+        CHECK_TRUE(glimmer_dequant_tile_bf16(qt, d_w.ptr, d_bf16.ptr, row0, n_rows, K, nullptr),
+                   "dequant_tile_bf16 failed for " + qn);
+        // FP16 tile
+        CHECK_TRUE(glimmer_dequant_tile_fp16(qt, d_w.ptr, d_fp16.ptr, row0, n_rows, K, nullptr),
+                   "dequant_tile_fp16 failed for " + qn);
+        // FP8 E4M3 tile
+        CHECK_TRUE(glimmer_dequant_tile_fp8_e4m3(qt, d_w.ptr, d_fp8.ptr, d_fp8_scale.ptr,
+                                                 row0, n_rows, K, 1.0f, nullptr),
+                   "dequant_tile_fp8_e4m3 failed for " + qn);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto h_bf16 = d_bf16.download();
+        const auto h_fp16 = d_fp16.download();
+        const auto h_fp8 = d_fp8.download();
+        double max_bf = 0.0, max_fp = 0.0, max_f8 = 0.0;
+        for (int r = 0; r < n_rows; ++r) {
+            for (int c = 0; c < K; ++c) {
+                const double ref = w_f[static_cast<size_t>(row0 + r) * K + c];
+                const size_t idx = static_cast<size_t>(r) * K + c;
+                uint16_t ub = 0;
+                std::memcpy(&ub, &h_bf16[idx], 2);
+                const double vb = bf16_bits_to_f32(ub);
+                const double vf = __half2float(h_fp16[idx]);
+                const uint8_t e = h_fp8[idx];
+                const int exp8 = (e >> 3) & 0x0Fu;
+                const int man8 = e & 0x07u;
+                const float sign8 = (e & 0x80u) ? -1.0f : 1.0f;
+                double v8 = 0.0;
+                if (exp8 == 0) v8 = sign8 * std::ldexp(static_cast<double>(man8), -9);
+                else if (exp8 == 15 && man8 == 7) v8 = std::numeric_limits<double>::quiet_NaN();
+                else v8 = sign8 * std::ldexp(1.0 + static_cast<double>(man8) * 0.125, exp8 - 7);
+                CHECK_TRUE(std::isfinite(vb) && std::isfinite(vf) && std::isfinite(v8),
+                           "dequant_tile produced non-finite for " + qn);
+                const double denom = std::max(1.0, std::fabs(ref));
+                const double ref_f8 = std::max(-448.0, std::min(448.0, ref));
+                const double denom_f8 = std::max(1.0, std::fabs(ref_f8));
+                max_bf = std::max(max_bf, std::fabs(vb - ref) / denom);
+                max_fp = std::max(max_fp, std::fabs(vf - ref) / denom);
+                max_f8 = std::max(max_f8, std::fabs(v8 - ref_f8) / denom_f8);
+            }
+        }
+        CHECK_TRUE(max_bf <= 0.008 && max_fp <= 0.002 && max_f8 <= 0.07,
+                   "dequant_tile rel error too large for " + qn + " bf=" + std::to_string(max_bf) +
+                       " fp=" + std::to_string(max_fp) + " f8=" + std::to_string(max_f8));
+    }
+
+    std::printf("[PASS] test_all24_quants_nan_sentinel\n");
+}
+
+// ============================================================================
+// Test 8: Q4_1 and NVFP4 KV write + Split-KV + FlashAttention + Modulo wrap + 64-way reducer
+// ============================================================================
+static void cpu_dequant_kv_row_qad(bool is_nvfp4, const uint8_t* cache_row, int n_kv, int head_dim,
+                                   std::vector<float>& out) {
+    out.resize(static_cast<size_t>(n_kv) * head_dim);
+    if (!is_nvfp4) {
+        const bool ok = strata::glimmer::dequant_row(3, cache_row, out.data(), n_kv * head_dim);
+        CHECK_TRUE(ok, "cpu_dequant_kv_row_qad Q4_1 failed");
+    } else {
+        // 1x16 NVFP4 KV format: 1 byte E4M3FN scale + 8 bytes E2M1 pairs (9 B/block).
+        const int blocks = (n_kv * head_dim) / 16;
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t* blk = cache_row + static_cast<size_t>(b) * 9;
+            const float s = kern::nvfp4_e4m3_to_f32(blk[0]);
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t byte = blk[1 + j];
+                out[b * 16 + j * 2 + 0] = kern::nvfp4_e2m1_to_f32(byte & 0x0Fu) * s;
+                out[b * 16 + j * 2 + 1] = kern::nvfp4_e2m1_to_f32(byte >> 4) * s;
+            }
+        }
+    }
+}
+
+static void test_qad_kv_q4_1_and_nvfp4(const cudaDeviceProp& prop) {
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int head_dim = 128;
+    constexpr int sw_win = 2048;
+    constexpr int kv_cap = 2304; // Non-power-of-two compact modulo SWA ring
+    constexpr int max_pos_fill = 4099;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int wrap_positions[] = {2047, 2048, 2049, 2303, 2304, 2305, 4095, 4096, 4097};
+    SplitMix64 rng(0xBAD41F04ULL);
+
+    std::vector<float> h_qn(head_dim, 1.0f), h_kn(head_dim, 1.0f);
+    DeviceBuf<float> d_qn(head_dim), d_kn(head_dim);
+    d_qn.upload(h_qn); d_kn.upload(h_kn);
+    DeviceBuf<int> d_pos(1);
+
+    // Pre-generate full K, V streams up to pos 4098 so modulo wrap hits exact history
+    std::vector<float> h_k_all(static_cast<size_t>(max_pos_fill) * n_kv * head_dim);
+    std::vector<float> h_v_all(static_cast<size_t>(max_pos_fill) * n_kv * head_dim);
+    for (float& x : h_k_all) x = rng.uniform(-0.8f, 0.8f);
+    for (float& x : h_v_all) x = rng.uniform(-0.8f, 0.8f);
+
+    for (bool is_nvfp4 : {false, true}) {
+        const int stride = is_nvfp4 ? kern::kv_nvfp4_stride(n_kv, head_dim)
+                                    : kern::kv_q4_1_stride(n_kv, head_dim);
+        DeviceBuf<uint8_t> d_ck(static_cast<size_t>(kv_cap) * stride);
+        DeviceBuf<uint8_t> d_cv(static_cast<size_t>(kv_cap) * stride);
+        d_ck.zero(); d_cv.zero();
+
+        constexpr int num_splits = 16;
+        constexpr int T = 2;
+        DeviceBuf<float> d_q(T * n_head * head_dim);
+        DeviceBuf<float> d_out(T * n_head * head_dim);
+        DeviceBuf<float> d_po(static_cast<size_t>(T) * n_head * num_splits * head_dim);
+        DeviceBuf<float> d_pm(static_cast<size_t>(T) * n_head * num_splits);
+        DeviceBuf<float> d_pl(static_cast<size_t>(T) * n_head * num_splits);
+
+        std::vector<float> h_q(T * n_head * head_dim);
+        for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+        d_q.upload(h_q);
+
+        DeviceBuf<float> d_k_chunk(static_cast<size_t>(256) * n_kv * head_dim);
+        DeviceBuf<float> d_v_chunk(static_cast<size_t>(256) * n_kv * head_dim);
+        int cur_filled = 0;
+
+        auto fill_up_to = [&](int target_end) {
+            while (cur_filled < target_end) {
+                const int n = std::min(256, target_end - cur_filled);
+                const size_t off = static_cast<size_t>(cur_filled) * n_kv * head_dim;
+                const size_t cnt = static_cast<size_t>(n) * n_kv * head_dim;
+                d_k_chunk.upload(h_k_all.data() + off, cnt);
+                d_v_chunk.upload(h_v_all.data() + off, cnt);
+                d_pos.upload(&cur_filled, 1);
+                if (!is_nvfp4) {
+                    kern::k_qk_norm_rope_kv_q4_1<<<dim3(n_kv, n), 64>>>(
+                        nullptr, d_k_chunk.ptr, d_v_chunk.ptr, d_qn.ptr, d_kn.ptr,
+                        d_ck.ptr, d_cv.ptr, d_pos.ptr, n_head, n_kv, head_dim,
+                        1e-5f, 500000.0f, true, kv_cap);
+                } else {
+                    kern::k_qk_norm_rope_kv_nvfp4<<<dim3(n_kv, n), 64>>>(
+                        nullptr, d_k_chunk.ptr, d_v_chunk.ptr, d_qn.ptr, d_kn.ptr,
+                        d_ck.ptr, d_cv.ptr, d_pos.ptr, n_head, n_kv, head_dim,
+                        1e-5f, 500000.0f, true, kv_cap);
+                }
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                cur_filled += n;
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+
+        for (int pos : wrap_positions) {
+            fill_up_to(pos + T);
+            d_pos.upload(&pos, 1);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out.poison_nan();
+            const dim3 g1(n_kv, (T + 1) / 2, num_splits);
+            if (!is_nvfp4) {
+                kern::k_gqa_attention_q4_1_split_s1<2, false><<<g1, 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            } else {
+                kern::k_gqa_attention_nvfp4_split_s1<2, false><<<g1, 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                    d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, num_splits);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, num_splits);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_gpu = d_out.download();
+            check_all_finite(out_gpu, is_nvfp4 ? "NVFP4 split-KV wrap" : "Q4_1 split-KV wrap");
+
+            // Spot-check row 0, head 0 and head 16 against exact FP32 dequantized cache oracle
+            const auto h_ck = d_ck.download();
+            const auto h_cv = d_cv.download();
+            std::vector<float> kd, vd;
+            const int end_p = pos + 1;
+            const int start_p = std::max(0, end_p - sw_win);
+            for (int h_check : {0, 16}) {
+                const int kvh = h_check / 16;
+                const float* qv = h_q.data() + static_cast<size_t>(h_check) * head_dim;
+                double m = -1e300, l = 0.0;
+                std::vector<double> acc(head_dim, 0.0);
+                for (int p = start_p; p < end_p; ++p) {
+                    const int slot = p % kv_cap;
+                    cpu_dequant_kv_row_qad(is_nvfp4, h_ck.data() + static_cast<size_t>(slot) * stride,
+                                           n_kv, head_dim, kd);
+                    cpu_dequant_kv_row_qad(is_nvfp4, h_cv.data() + static_cast<size_t>(slot) * stride,
+                                           n_kv, head_dim, vd);
+                    double dot = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        dot += static_cast<double>(qv[d]) * static_cast<double>(kd[kvh * head_dim + d]);
+                    }
+                    const double s = dot * static_cast<double>(scale);
+                    const double nm = std::max(m, s);
+                    const double alpha = (l > 0.0) ? std::exp(m - nm) : 0.0;
+                    const double w = std::exp(s - nm);
+                    l = l * alpha + w;
+                    for (int d = 0; d < head_dim; ++d) {
+                        acc[d] = acc[d] * alpha + w * static_cast<double>(vd[kvh * head_dim + d]);
+                    }
+                    m = nm;
+                }
+                double max_err = 0.0;
+                for (int d = 0; d < head_dim; ++d) {
+                    const double ref = acc[d] / l;
+                    const double got = out_gpu[static_cast<size_t>(h_check) * head_dim + d];
+                    max_err = std::max(max_err, std::fabs(got - ref));
+                }
+                CHECK_TRUE(max_err <= 2e-4,
+                           std::string(is_nvfp4 ? "NVFP4" : "Q4_1") + " wrap pos=" +
+                               std::to_string(pos) + " h=" + std::to_string(h_check) +
+                               " max_err=" + std::to_string(max_err));
+            }
+        }
+
+        // FlashAttention prefill straddling kv_cap=2304 (pos0=2290, T=33 -> positions 2290..2322)
+        constexpr int pf_pos0 = 2290;
+        constexpr int pf_T = 33;
+        std::vector<float> h_pf_q(static_cast<size_t>(pf_T) * n_head * head_dim);
+        for (float& x : h_pf_q) x = rng.uniform(-0.4f, 0.4f);
+        DeviceBuf<float> d_pf_q(h_pf_q.size()), d_pf_out(h_pf_q.size());
+        d_pf_q.upload(h_pf_q);
+        d_pos.upload(&pf_pos0, 1);
+
+        // Non-TC FlashAttention prefill
+        d_pf_out.poison_nan();
+        if (!is_nvfp4) {
+            kern::k_gqa_flash_prefill_qad<false><<<dim3((pf_T + 3) / 4, 2 * n_kv), 256>>>(
+                d_pf_q.ptr, d_ck.ptr, d_cv.ptr, d_pf_out.ptr,
+                d_pos.ptr, pf_T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
+        } else {
+            kern::k_gqa_flash_prefill_qad<true><<<dim3((pf_T + 3) / 4, 2 * n_kv), 256>>>(
+                d_pf_q.ptr, d_ck.ptr, d_cv.ptr, d_pf_out.ptr,
+                d_pos.ptr, pf_T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
+        }
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        check_all_finite(d_pf_out.download(), is_nvfp4 ? "NVFP4 flash_prefill" : "Q4_1 flash_prefill");
+
+        if (prop.major >= 8) {
+            d_pf_out.poison_nan();
+            if (!is_nvfp4) {
+                kern::k_gqa_flash_tc_prefill_qad<false><<<dim3((pf_T + 3) / 4, n_kv), 128>>>(
+                    d_pf_q.ptr, d_ck.ptr, d_cv.ptr, d_pf_out.ptr,
+                    d_pos.ptr, pf_T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
+            } else {
+                kern::k_gqa_flash_tc_prefill_qad<true><<<dim3((pf_T + 3) / 4, n_kv), 128>>>(
+                    d_pf_q.ptr, d_ck.ptr, d_cv.ptr, d_pf_out.ptr,
+                    d_pos.ptr, pf_T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_all_finite(d_pf_out.download(), is_nvfp4 ? "NVFP4 flash_tc_prefill" : "Q4_1 flash_tc_prefill");
+        }
+    }
+
+    // 64-way split reducer with external CPU partial merge (<= 1e-5 vs FP64 reference)
+    {
+        constexpr int T = 2;
+        constexpr int n_gpu_sp = 63;
+        constexpr int sp_stride = 64;
+        const size_t n_rh = static_cast<size_t>(T) * n_head;
+        std::vector<float> h_po(n_rh * sp_stride * head_dim, 0.0f);
+        std::vector<float> h_pm(n_rh * sp_stride, -std::numeric_limits<float>::infinity());
+        std::vector<float> h_pl(n_rh * sp_stride, 0.0f);
+        std::vector<float> h_eo(n_rh * head_dim, 0.0f);
+        std::vector<float> h_em(n_rh, -std::numeric_limits<float>::infinity());
+        std::vector<float> h_el(n_rh, 0.0f);
+
+        for (size_t rh = 0; rh < n_rh; ++rh) {
+            for (int s = 0; s < n_gpu_sp; ++s) {
+                if ((s % 7) == 0) continue; // leave empty splits
+                h_pm[rh * sp_stride + s] = rng.uniform(-5.0f, 5.0f);
+                h_pl[rh * sp_stride + s] = rng.uniform(0.1f, 3.0f);
+                for (int d = 0; d < head_dim; ++d) {
+                    h_po[(rh * sp_stride + s) * head_dim + d] = rng.uniform(-2.0f, 2.0f);
+                }
+            }
+            if ((rh % 5) != 0) { // mix valid & empty external CPU partial
+                h_em[rh] = rng.uniform(-4.0f, 6.0f);
+                h_el[rh] = rng.uniform(0.5f, 4.0f);
+                for (int d = 0; d < head_dim; ++d) {
+                    h_eo[rh * head_dim + d] = rng.uniform(-2.0f, 2.0f);
+                }
+            }
+        }
+        DeviceBuf<float> d_po(h_po.size()), d_pm(h_pm.size()), d_pl(h_pl.size());
+        DeviceBuf<float> d_eo(h_eo.size()), d_em(h_em.size()), d_el(h_el.size());
+        DeviceBuf<float> d_out(n_rh * head_dim);
+        d_po.upload(h_po); d_pm.upload(h_pm); d_pl.upload(h_pl);
+        d_eo.upload(h_eo); d_em.upload(h_em); d_el.upload(h_el);
+        d_out.poison_nan();
+
+        kern::launch_gqa_split_reduce(
+            d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr,
+            T, n_head, head_dim, n_gpu_sp, sp_stride, nullptr,
+            d_eo.ptr, d_em.ptr, d_el.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_out.download();
+        check_all_finite(got, "64-way split reduce ext");
+
+        double max_err = 0.0;
+        for (size_t rh = 0; rh < n_rh; ++rh) {
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int s = 0; s < n_gpu_sp; ++s) {
+                const double ms = h_pm[rh * sp_stride + s];
+                if (std::isfinite(ms) && h_pl[rh * sp_stride + s] > 0.0f) mx = std::max(mx, ms);
+            }
+            if (std::isfinite(h_em[rh]) && h_el[rh] > 0.0f) mx = std::max(mx, static_cast<double>(h_em[rh]));
+            double denom = 0.0;
+            for (int s = 0; s < n_gpu_sp; ++s) {
+                const double ms = h_pm[rh * sp_stride + s];
+                if (std::isfinite(ms) && h_pl[rh * sp_stride + s] > 0.0f) {
+                    denom += static_cast<double>(h_pl[rh * sp_stride + s]) * std::exp(ms - mx);
+                }
+            }
+            const double we = (std::isfinite(h_em[rh]) && h_el[rh] > 0.0f) ? std::exp(h_em[rh] - mx) : 0.0;
+            denom += static_cast<double>(h_el[rh]) * we;
+            for (int d = 0; d < head_dim; ++d) {
+                double v = 0.0;
+                for (int s = 0; s < n_gpu_sp; ++s) {
+                    const double ms = h_pm[rh * sp_stride + s];
+                    if (std::isfinite(ms) && h_pl[rh * sp_stride + s] > 0.0f) {
+                        v += static_cast<double>(h_po[(rh * sp_stride + s) * head_dim + d]) * std::exp(ms - mx);
+                    }
+                }
+                v += static_cast<double>(h_eo[rh * head_dim + d]) * we;
+                const double ref = (denom > 0.0) ? (v / denom) : 0.0;
+                max_err = std::max(max_err, std::fabs(got[rh * head_dim + d] - ref));
+            }
+        }
+        CHECK_TRUE(max_err <= 1e-5, "64-way split reduce ext max_err=" + std::to_string(max_err));
+    }
+
+    std::printf("[PASS] test_qad_kv_q4_1_and_nvfp4\n");
+}
+
+// ============================================================================
+// Test 9: HostDFlashSelector vs GPU k_dflash_selector_chain15 bit-exactness
+// ============================================================================
+static void test_host_selector_vs_gpu() {
+    SplitMix64 rng(0x5E1EC702ULL);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    auto compare_cpu_vs_gpu = [&](int vocab, int rank, int32_t anchor,
+                                  const std::vector<uint16_t>& pred,
+                                  const std::vector<uint16_t>& succ,
+                                  const std::vector<kern::DraftCand>& cands,
+                                  const std::vector<float>& gate,
+                                  const std::vector<uint8_t>& cnts,
+                                  const char* label) {
+        HostDFlashSelector host_sel;
+        host_sel.bind(pred.data(), succ.data(), rank, vocab);
+        CHECK_EQ(host_sel.ram_bytes(), 2ULL * static_cast<size_t>(vocab) * rank * 2ULL,
+                 "HostDFlashSelector::ram_bytes mismatch");
+
+        std::vector<int32_t> cpu_ids(16, -99);
+        std::vector<float> cpu_q(15 * 16, -99.0f);
+        host_sel.select_chain15(cands.data(), gate.data(), cpu_ids.data(), cpu_q.data(), anchor, cnts.data());
+
+        DeviceBuf<__nv_bfloat16> d_pred(pred.size()), d_succ(succ.size());
+        DeviceBuf<kern::DraftCand> d_cands(cands.size());
+        DeviceBuf<float> d_gate(gate.size()), d_q(15 * 16);
+        DeviceBuf<int32_t> d_ids(16), d_anchor(1);
+        DeviceBuf<uint8_t> d_cnt(cnts.size());
+
+        d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(pred.data()), pred.size());
+        d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(succ.data()), succ.size());
+        d_cands.upload(cands);
+        d_gate.upload(gate);
+        d_cnt.upload(cnts);
+        d_anchor.upload(&anchor, 1);
+        d_q.poison_nan();
+
+        kern::k_dflash_selector_chain15<<<1, 512>>>(
+            d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+            d_ids.ptr, d_q.ptr, d_anchor.ptr, rank, vocab, d_cnt.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto gpu_ids = d_ids.download();
+        const auto gpu_q = d_q.download();
+        for (int i = 0; i < 16; ++i) {
+            CHECK_EQ(cpu_ids[i], gpu_ids[i],
+                     std::string(label) + " id mismatch at step " + std::to_string(i));
+        }
+        CHECK_EQ(count_diffs_bits(cpu_q.data(), gpu_q.data(), 15 * 16), 0,
+                 std::string(label) + " out_cand_q bit-exact mismatch");
+    };
+
+    // 9a. Random rank=256 full 15-step chain
+    {
+        constexpr int V = 128, R = 256;
+        std::vector<uint16_t> pred(V * R), succ(V * R);
+        for (auto& x : pred) x = f32_to_bf16_bits(rng.uniform(-0.5f, 0.5f));
+        for (auto& x : succ) x = f32_to_bf16_bits(rng.uniform(-0.5f, 0.5f));
+        std::vector<float> gate(15 * R);
+        for (auto& x : gate) x = rng.uniform(-1.0f, 1.0f);
+        std::vector<kern::DraftCand> cands(15 * 16);
+        std::vector<uint8_t> cnts(15, 16);
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                cands[r * 16 + c] = {rng.uniform(-2.0f, 2.0f), static_cast<int32_t>((r * 7 + c * 5) % V)};
+            }
+        }
+        compare_cpu_vs_gpu(V, R, 11, pred, succ, cands, gate, cnts, "random_rank256_chain15");
+    }
+
+    // 9b. Unaligned rank=65 + exact ties + NaNs + empty candidate rows
+    {
+        constexpr int V = 64, R = 65;
+        std::vector<uint16_t> pred(V * R, 0), succ(V * R, 0);
+        std::vector<float> gate(15 * R, 0.0f);
+        std::vector<kern::DraftCand> cands(15 * 16, {ninf, 0});
+        std::vector<uint8_t> cnts(15, 4);
+        // Row 0: empty
+        cnts[0] = 0;
+        // Row 1: exact score tie between ID 17 and ID 3 (ID 3 must win!)
+        cands[1 * 16 + 0] = {2.5f, 17};
+        cands[1 * 16 + 1] = {2.5f, 3};
+        cands[1 * 16 + 2] = {qnan, 9};
+        cands[1 * 16 + 3] = {2.5f, 25};
+        // Row 5: empty
+        cnts[5] = 0;
+        // Row 14: all NaN scores
+        cnts[14] = 2;
+        cands[14 * 16 + 0] = {qnan, 5};
+        cands[14 * 16 + 1] = {qnan, 8};
+        // Other rows: normal finite candidates with rerank
+        const uint16_t bf1 = f32_to_bf16_bits(1.0f);
+        for (int r = 0; r < 15; ++r) {
+            if (r == 0 || r == 1 || r == 5 || r == 14) continue;
+            cnts[r] = 3;
+            cands[r * 16 + 0] = {1.0f, (r + 1) % V};
+            cands[r * 16 + 1] = {0.9f, (r + 5) % V};
+            cands[r * 16 + 2] = {0.8f, (r + 9) % V};
+            pred[((r) % V) * R + 64] = bf1;
+            succ[((r + 5) % V) * R + 64] = f32_to_bf16_bits(3.0f);
+            gate[r * R + 64] = 1.0f;
+        }
+        compare_cpu_vs_gpu(V, R, 2, pred, succ, cands, gate, cnts, "edges_rank65_ties_nan_empty");
+    }
+
+    std::printf("[PASS] test_host_selector_vs_gpu\n");
+}
+
+// ============================================================================
+// Test 10: SuffixDrafter decoupled const peek(W) vs commit & cursor reset
+// ============================================================================
+static void test_suffix_peek_commit() {
+    SuffixDrafter sd;
+    // Build a prompt containing a repeated 4-gram pattern with 20 tokens of continuation
+    std::vector<int32_t> prompt = {
+        10, 20, 30, 40,
+        101, 102, 103, 104, 105, 106, 107, 108,
+        109, 110, 111, 112, 113, 114, 115, 116,
+        117, 118, 119, 120,
+        1, 2, 3, 4,
+        10, 20, 30, 40
+    };
+    sd.reset(prompt);
+    const size_t hist0 = sd.history_size();
+    const int cur0 = sd.cursor_pos();
+    const bool locked0 = sd.cursor_locked();
+    CHECK_EQ(hist0, prompt.size(), "SuffixDrafter initial history size mismatch");
+    CHECK_TRUE(!locked0, "SuffixDrafter must start unlocked");
+
+    // Repeated const peek across W = 1, 2, 4, 8, 16 must NEVER mutate state
+    const SuffixDrafter& csd = sd;
+    for (int W : {1, 2, 4, 8, 16}) {
+        const SuffixProposal p1 = csd.peek(W);
+        const SuffixProposal p2 = csd.peek(W);
+        CHECK_EQ(sd.history_size(), hist0, "peek() mutated history_size");
+        CHECK_EQ(sd.cursor_pos(), cur0, "peek() mutated cursor_pos");
+        CHECK_EQ(sd.cursor_locked(), locked0, "peek() mutated cursor_locked");
+        CHECK_EQ(p1.width, W, "peek(W) adaptive width mismatch");
+        CHECK_EQ(static_cast<int>(p1.ids.size()), W, "peek(W) ids size mismatch");
+        CHECK_TRUE(p1.ids == p2.ids, "Repeated peek(W) must be deterministic");
+        if (W >= 2) {
+            CHECK_TRUE(p1.has_draft(), "peek(W>=2) should have draft");
+            CHECK_EQ(p1.ids[0], 40, "peek anchor token mismatch");
+            for (int i = 1; i < W; ++i) {
+                CHECK_EQ(p1.ids[i], 100 + i, "peek continuation token mismatch");
+            }
+        }
+    }
+
+    // Wrong anchor must return empty proposal
+    CHECK_TRUE(!csd.peek(999, 8).has_draft(), "peek with mismatched anchor must return empty");
+
+    // Partial accept + commit locks cursor for O(1) follow-up
+    const SuffixProposal p8 = csd.peek(8);
+    CHECK_TRUE(p8.tentative_cursor >= 0, "Expected valid tentative_cursor");
+    const int32_t acc4[4] = {101, 102, 103, 104};
+    sd.commit(4, acc4, p8.tentative_cursor + 4);
+    CHECK_TRUE(sd.cursor_locked(), "commit() with valid next_cursor must lock cursor");
+    const SuffixProposal p_next = csd.peek(8);
+    CHECK_TRUE(p_next.from_cursor, "Locked follow-up peek must come from cursor");
+    CHECK_EQ(p_next.ids[0], 104, "Locked cursor anchor mismatch");
+    CHECK_EQ(p_next.ids[1], 105, "Locked cursor continuation mismatch");
+
+    // Rejection unlocks cursor cleanly
+    const int32_t rej[1] = {777};
+    sd.commit(1, rej, -1);
+    CHECK_TRUE(!sd.cursor_locked(), "commit() with next_cursor=-1 must unlock cursor");
+    CHECK_EQ(sd.cursor_pos(), -1, "Rejected commit must clear cursor_pos");
+
+    // Re-lock and verify reset_cursor() preserves history while clearing lock
+    const size_t sz_before = sd.history_size();
+    sd.reset_cursor();
+    CHECK_EQ(sd.history_size(), sz_before, "reset_cursor() must preserve history");
+    CHECK_TRUE(!sd.cursor_locked(), "reset_cursor() must clear lock");
+
+    // Non-matching tail returns no draft
+    const int32_t miss[4] = {900, 901, 902, 903};
+    sd.commit(4, miss, -1);
+    CHECK_TRUE(!csd.peek(16).has_draft(), "Non-matching 4-gram must return no draft");
+
+    std::printf("[PASS] test_suffix_peek_commit\n");
+}
+
+// ============================================================================
+// Test 11: cpu_ffn_slice_worker Base vs AVX2/AVX512 parity + SharedKvPageCore
+// ============================================================================
+static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
+    SplitMix64 rng(0xCFF90001ULL);
+
+    // Part A: cpu_ffn_slice_worker across mixed gate/up/down quant types (incl. Q2_0 & NVFP4)
+    {
+        struct Triplet { int g, u, d; };
+        const Triplet kTriplets[] = {
+            {42, 40, 12}, // Q2_0 / NVFP4 / Q4_K
+            {40, 42, 8},  // NVFP4 / Q2_0 / Q8_0
+            {10, 29, 23}, // Q2_K / IQ1_M / IQ4_XS
+            {19, 16, 21}, // IQ1_S / IQ2_XXS / IQ3_S
+            {2,  3,  7},  // Q4_0 / Q4_1 / Q5_1
+            {11, 13, 14}, // Q3_K / Q5_K / Q6_K
+            {1,  30, 39}, // F16 / BF16 / MXFP4
+        };
+        const CpuSimdLevel detected = cpu_ffn_detect_simd();
+        std::vector<CpuSimdLevel> levels = {CpuSimdLevel::Base};
+        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx2)) {
+            levels.push_back(CpuSimdLevel::Avx2);
+        }
+        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx512Vnni)) {
+            levels.push_back(CpuSimdLevel::Avx512Vnni);
+        }
+
+        constexpr int H = 256;
+        constexpr int C = 1;
+        constexpr int GD = 256;
+        constexpr int FF = C * GD;
+        constexpr int T = 5;
+
+        std::vector<float> h_x(T * H);
+        for (float& v : h_x) v = rng.uniform(-0.8f, 0.8f);
+
+        for (const auto& tr : kTriplets) {
+            const auto wg = make_valid_quant_bytes(tr.g, H, FF, rng);
+            const auto wu = make_valid_quant_bytes(tr.u, H, FF, rng);
+            const auto wd = make_valid_quant_bytes(tr.d, FF, H, rng);
+
+            std::vector<float> act_base(T * FF), y_base(T * H);
+            CpuFfnSliceParams p{};
+            p.x_f32 = h_x.data();
+            p.T = T;
+            p.n_embd = H;
+            p.c_groups = C;
+            p.group_dim = GD;
+            p.gate = {wg.data(), tr.g, H, FF, cpu_ffn_row_bytes(tr.g, H)};
+            p.up   = {wu.data(), tr.u, H, FF, cpu_ffn_row_bytes(tr.u, H)};
+            p.down = {wd.data(), tr.d, FF, H, cpu_ffn_row_bytes(tr.d, FF)};
+            p.act_mid = act_base.data();
+            p.y_cpu = y_base.data();
+            p.simd_override = CpuSimdLevel::Base;
+            cpu_ffn_slice_worker(p, 0, 1);
+            check_all_finite(y_base, "cpu_ffn Base output");
+
+            // Dense FP64 oracle check (sanity vs dequantized weights)
+            const auto wg_f = cpu_dequant_mat_all(tr.g, wg, FF, H);
+            const auto wu_f = cpu_dequant_mat_all(tr.u, wu, FF, H);
+            const auto wd_f = cpu_dequant_mat_all(tr.d, wd, H, FF);
+            std::vector<double> act_oracle(T * FF, 0.0);
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < FF; ++j) {
+                    double rg = 0.0, ru = 0.0;
+                    for (int k = 0; k < H; ++k) {
+                        const double xv = h_x[t * H + k];
+                        rg += wg_f[j * H + k] * xv;
+                        ru += wu_f[j * H + k] * xv;
+                    }
+                    act_oracle[t * FF + j] = (rg / (1.0 + std::exp(-rg))) * ru;
+                }
+            }
+            double se = 0.0, sr = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int n = 0; n < H; ++n) {
+                    double ref = 0.0;
+                    for (int j = 0; j < FF; ++j) ref += wd_f[n * FF + j] * act_oracle[t * FF + j];
+                    const double err = y_base[t * H + n] - ref;
+                    se += err * err;
+                    sr += ref * ref;
+                }
+            }
+            const double oracle_rel = (sr > 0.0) ? std::sqrt(se / sr) : std::sqrt(se);
+            CHECK_TRUE(oracle_rel <= 0.12,
+                       "cpu_ffn Base vs dense FP64 oracle rel=" + std::to_string(oracle_rel));
+
+            // Base vs AVX2 / AVX512 parity
+            for (CpuSimdLevel lv : levels) {
+                if (lv == CpuSimdLevel::Base) continue;
+                std::vector<float> act_v(T * FF), y_v(T * H);
+                CpuFfnSliceParams pv = p;
+                pv.act_mid = act_v.data();
+                pv.y_cpu = y_v.data();
+                pv.simd_override = lv;
+                cpu_ffn_slice_worker(pv, 0, 1);
+                check_all_finite(y_v, "cpu_ffn SIMD output");
+                double max_abs = 0.0, sum_e2 = 0.0, sum_r2 = 0.0;
+                for (size_t i = 0; i < y_base.size(); ++i) {
+                    const double e = std::fabs(y_v[i] - y_base[i]);
+                    max_abs = std::max(max_abs, e);
+                    sum_e2 += e * e;
+                    sum_r2 += static_cast<double>(y_base[i]) * y_base[i];
+                }
+                const double rms = std::sqrt(sum_r2 / std::max<size_t>(1, y_base.size()));
+                const double rel = (sum_r2 > 0.0) ? std::sqrt(sum_e2 / sum_r2) : std::sqrt(sum_e2);
+                CHECK_TRUE(rel <= 1e-4 && max_abs <= std::max(1e-2, 1e-4 * rms),
+                           std::string("cpu_ffn ") + cpu_ffn_simd_name(lv) +
+                               " vs Base mismatch max_abs=" + std::to_string(max_abs) +
+                               " rel=" + std::to_string(rel));
+            }
+        }
+
+        // Verify accumulate_y=true adds into pre-existing y_cpu (FP32 pre-norm join contract)
+        {
+            const auto wg = make_valid_quant_bytes(42, H, FF, rng);
+            const auto wu = make_valid_quant_bytes(40, H, FF, rng);
+            const auto wd = make_valid_quant_bytes(12, FF, H, rng);
+            std::vector<float> act(T * FF), y_fresh(T * H), y_acc(T * H, 1.5f);
+            CpuFfnSliceParams p{};
+            p.x_f32 = h_x.data(); p.T = T; p.n_embd = H; p.c_groups = C; p.group_dim = GD;
+            p.gate = {wg.data(), 42, H, FF, cpu_ffn_row_bytes(42, H)};
+            p.up   = {wu.data(), 40, H, FF, cpu_ffn_row_bytes(40, H)};
+            p.down = {wd.data(), 12, FF, H, cpu_ffn_row_bytes(12, FF)};
+            p.act_mid = act.data(); p.y_cpu = y_fresh.data();
+            cpu_ffn_slice_worker(p, 0, 1);
+            p.y_cpu = y_acc.data(); p.accumulate_y = true;
+            cpu_ffn_slice_worker(p, 0, 1);
+            for (size_t i = 0; i < y_fresh.size(); ++i) {
+                CHECK_TRUE(std::fabs(y_acc[i] - (1.5f + y_fresh[i])) < 1e-4f,
+                           "accumulate_y=true did not preserve FP32 pre-norm join sum");
+            }
+        }
+    }
+
+    // Part B: SharedKvPageCore CoW / eviction / deferred-release / OOM recovery invariants
+    {
+        SharedKvPageCore pool;
+        pool.init(16, 8, 8, 64);
+        CHECK_EQ(pool.free_pages(), 16, "Initial free_pages must be 16");
+
+        // Atomic OOM: request 10 pages when 8 left must leave state completely untouched
+        auto r0 = pool.prepare_write(0, 0, 8 * 64);
+        CHECK_TRUE(r0.ok && pool.free_pages() == 8, "Slot 0 write of 8 pages failed");
+        auto r_oom = pool.prepare_write(1, 0, 10 * 64); // exceeds max_pages_per_slot
+        CHECK_TRUE(!r_oom.ok, "Oversized prepare_write must fail");
+        pool.init(12, 8, 12, 64);
+        auto r_a = pool.prepare_write(0, 0, 6 * 64);
+        CHECK_TRUE(r_a.ok && pool.free_pages() == 6, "Initial 6-page alloc failed");
+        auto r_b = pool.prepare_write(1, 0, 7 * 64);
+        CHECK_TRUE(!r_b.ok, "OOM prepare_write must fail atomically");
+        CHECK_EQ(pool.free_pages(), 6, "OOM must not leak free pages");
+        CHECK_EQ(pool.active_pages[1], 0, "OOM must not mutate slot 1 active_pages");
+
+        // O(1) zero-copy prefix share + lazy CoW on partial-page write
+        int64_t shared_n = 0;
+        std::string err;
+        CHECK_TRUE(pool.share_prefix(0, 1, 4 * 64, shared_n, err), "share_prefix failed");
+        CHECK_EQ(shared_n, 4, "share_prefix count mismatch");
+        CHECK_EQ(pool.free_pages(), 6, "share_prefix must be zero-copy (no new allocs)");
+        const int32_t orig_p3 = pool.slot_pt(1)[3];
+        auto r_cow = pool.prepare_write(1, 3 * 64 + 10, 16);
+        CHECK_TRUE(r_cow.ok, "CoW partial-page write failed");
+        CHECK_EQ(r_cow.cow_copies.size(), 1u, "CoW partial write must emit 1 copy descriptor");
+        CHECK_EQ(r_cow.cow_copies[0].src, orig_p3, "CoW src page mismatch");
+        CHECK_TRUE(pool.slot_pt(1)[3] != orig_p3, "CoW must assign new phys page");
+        CHECK_EQ(pool.refcount[static_cast<size_t>(orig_p3)], 1u, "CoW must drop old shared refcount to 1");
+
+        // Deferred release: pages stay unavailable until fence retires
+        pool.release_from(1, 0, /*defer_fence=*/10);
+        CHECK_TRUE(pool.pending_release_pages > 0, "Deferred release must populate pending_releases");
+        const int64_t free_before = pool.free_pages();
+        CHECK_EQ(pool.complete_release(9), 0, "complete_release(9) must not retire fence 10");
+        CHECK_EQ(pool.free_pages(), free_before, "Premature recycle detected before fence 10");
+        const int64_t freed = pool.complete_release(10);
+        CHECK_TRUE(freed > 0 && pool.pending_release_pages == 0, "complete_release(10) must retire all pending pages");
+
+        // Radix prefix cache image-digest isolation
+        std::vector<int32_t> toks(128);
+        for (int i = 0; i < 128; ++i) toks[i] = i + 1;
+        const uint64_t imgA[2] = {0x1111ULL, 0ULL};
+        const uint64_t imgB[2] = {0x2222ULL, 0ULL};
+        CHECK_EQ(pool.publish_radix_prefix(0, toks.data(), 128, imgA), 2, "publish_radix_prefix failed");
+        CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgB), 0,
+                 "Different image digest must NEVER alias cached prefix");
+        CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgA), 2,
+                 "Matching image digest must hit cached prefix");
+
+        // Eviction only drops unreferenced (refcount == 1) cache entries
+        pool.release_from(0, 0);
+        pool.release_from(2, 0);
+        const int64_t free_pre_evict = pool.free_pages();
+        const int64_t evicted = pool.evict_idle_cached(12);
+        CHECK_TRUE(evicted == 2 && pool.free_pages() == free_pre_evict + 2,
+                   "evict_idle_cached must reclaim 2 unreferenced cached pages");
+
+        // Idle eviction ordering & active victim selection
+        const std::vector<KvSlotCandidate> cands = {
+            {0, false, true,  false, 10, 4, 0, 4}, // cached LRU
+            {1, false, false, false, 50, 2, 0, 2}, // uncached
+            {2, false, true,  false, 30, 4, 0, 4}, // cached prefer_slot
+            {3, false, true,  true,   1, 8, 0, 8}, // protected
+        };
+        const auto idle_ord = SharedKvPageCore::pick_idle_evict_order(cands, 2);
+        CHECK_EQ(idle_ord.size(), 3u, "Protected slot must be excluded from idle evict order");
+        CHECK_EQ(idle_ord[0], 1, "Uncached slot must be evicted first");
+        CHECK_EQ(idle_ord[1], 2, "prefer_slot must be evicted before LRU cached");
+        CHECK_EQ(idle_ord[2], 0, "LRU cached slot must be evicted last");
+
+        const std::vector<KvSlotCandidate> act_cands = {
+            {0, true, false, false, 10, 4, 1, 2},
+            {1, true, false, false, 20, 6, 3, 4},
+        };
+        CHECK_EQ(SharedKvPageCore::pick_active_victim(act_cands, 5), 1,
+                 "Active victim must pick slot solving deficit");
+
+        // TieredKvTracker 16 KiB alignment & atomic manifest round-trip
+        const auto man_path = (tmp.path / "kv_manifest.bin").string();
+        TieredKvTracker tr;
+        tr.configure(1024, 2048, 65536, man_path);
+        KvSsdSlabRecord rec{};
+        const KvPageHashKey key{1, 2, 3};
+        CHECK_TRUE(tr.add_ssd_slab(key, 0, kKvSsdSlabTokens, 12345, 4, 0xDEADBEEFu, rec), "add_ssd_slab failed");
+        CHECK_EQ(rec.aligned_bytes, kKvDirectAlignBytes, "SSD slab must align up to 16 KiB");
+        CHECK_EQ(rec.file_offset % kKvDirectAlignBytes, 0ULL, "SSD slab offset must be 16 KiB aligned");
+        CHECK_TRUE(tr.save_manifest_atomic(), "save_manifest_atomic failed");
+        TieredKvTracker tr2;
+        CHECK_TRUE(tr2.load_manifest(man_path), "load_manifest failed");
+        const auto* found = tr2.find_ssd_slab(key);
+        CHECK_TRUE(found != nullptr && found->crc32 == 0xDEADBEEFu, "Manifest round-trip mismatch");
+    }
+
+    std::printf("[PASS] test_cpu_ffn_and_shared_kv_pool\n");
+}
+
+// ============================================================================
+// Test 12: Ada Lovelace sm_89 Dedicated Kernels (NVFP4 e2m1x16 GEMV + TC,
+//          Q4_K 3-stage/fused-SwiGLU/Split-K, IQ3/IQ2_XXS K=512, Q4_K GPU embed,
+//          non-TMA attn_prompt_sm89 & TC paged batched decode across FP16/Q8_0/Q4_1/NVFP4)
+// ============================================================================
+static void test_ada_sm89_kernels(const cudaDeviceProp& prop) {
+    if (!(prop.major == 8 && prop.minor == 9)) {
+        std::printf("[SKIP] test_ada_sm89_kernels (requires sm_89, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+
+    SplitMix64 rng(0xADA89001ULL);
+
+    // 12a. Ada NVFP4 e2m1x16_bf16x2_scaled GEMV (T=1, 2, 3) + W4 TC GEMM (T=4, 16, 32)
+    {
+        constexpr int K = 512, N = 64;
+        const float gscale = 1.25f;
+        const auto w_raw = make_valid_quant_bytes(40, K, N, rng);
+        auto w_f32 = cpu_dequant_mat_all(40, w_raw, N, K);
+        for (float& v : w_f32) v *= gscale;
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+
+        std::vector<float> h_x(32 * K);
+        std::vector<__nv_bfloat16> h_x_bf16(32 * K);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = rng.uniform(-0.8f, 0.8f);
+            h_x_bf16[i] = __float2bfloat16(h_x[i]);
+        }
+        DeviceBuf<float> d_x(h_x.size()), d_y(32 * N);
+        DeviceBuf<__nv_bfloat16> d_x_bf16(h_x_bf16.size());
+        d_x.upload(h_x);
+        d_x_bf16.upload(h_x_bf16);
+
+        for (int T : {1, 2, 3}) {
+            d_y.poison_nan();
+            CHECK_TRUE(ada_sm89::launch_ada_nvfp4_gemv(d_w.ptr, d_x_bf16.ptr, d_y.ptr, K, N, T, gscale, nullptr),
+                       "launch_ada_nvfp4_gemv failed T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_sub, "ada_nvfp4_gemv");
+            check_matmul_parity_rel(w_f32, h_x, y_sub, T, N, K, 0.15, 0.02,
+                                    "ada_nvfp4_gemv T=" + std::to_string(T));
+        }
+
+        DeviceBuf<kern::Q81BlockRaw> d_q8(32 * (K / 32));
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xq_f32 = cpu_dequant_q8_1_mat(d_q8.download(), 32, K);
+
+        for (int T : {4, 16, 32}) {
+            d_y.poison_nan();
+            CHECK_TRUE(ada_sm89::launch_ada_nvfp4_w4_tc_gemm(d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, gscale, nullptr),
+                       "launch_ada_nvfp4_w4_tc_gemm failed T=" + std::to_string(T));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_sub, "ada_nvfp4_w4_tc_gemm");
+            check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, T, N, K, 0.25, 0.04,
+                                    "ada_nvfp4_w4_tc_gemm T=" + std::to_string(T));
+        }
+
+        // Microbenchmark NVFP4 e2m1x16 GEMV vs generic Q8_1 GEMV at real FFN shape (K=6656, N=19968, T=1)
+        {
+            constexpr int BK = 6656, BN = 19968;
+            const auto bw = make_valid_quant_bytes(40, BK, BN, rng);
+            DeviceBuf<uint8_t> d_bw(bw.size());
+            d_bw.upload(bw);
+            std::vector<float> bx(BK);
+            std::vector<__nv_bfloat16> bx_bf(BK);
+            for (int i = 0; i < BK; ++i) { bx[i] = rng.uniform(-0.5f, 0.5f); bx_bf[i] = __float2bfloat16(bx[i]); }
+            DeviceBuf<float> d_bx(BK), d_by(BN);
+            DeviceBuf<__nv_bfloat16> d_bx_bf(BK);
+            DeviceBuf<kern::Q81BlockRaw> d_bq8(BK / 32);
+            d_bx.upload(bx); d_bx_bf.upload(bx_bf);
+            glimmer_quantize_q8_1(d_bx.ptr, d_bq8.ptr, BK, 1, nullptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&e0));
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&e1));
+            for (int i = 0; i < 5; ++i) {
+                glimmer_gemv_q8_1(40, d_bw.ptr, d_bq8.ptr, d_by.ptr, BK, BN, 1, nullptr);
+                ada_sm89::launch_ada_nvfp4_gemv(d_bw.ptr, d_bx_bf.ptr, d_by.ptr, BK, BN, 1, 1.0f, nullptr);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            constexpr int kIters = 40;
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < kIters; ++i) glimmer_gemv_q8_1(40, d_bw.ptr, d_bq8.ptr, d_by.ptr, BK, BN, 1, nullptr);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e1));
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_old = 0.0f;
+            GLIMMER_CUDA_CHECK(cudaEventElapsedTime(&ms_old, e0, e1));
+
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < kIters; ++i) ada_sm89::launch_ada_nvfp4_gemv(d_bw.ptr, d_bx_bf.ptr, d_by.ptr, BK, BN, 1, 1.0f, nullptr);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(e1));
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_ada = 0.0f;
+            GLIMMER_CUDA_CHECK(cudaEventElapsedTime(&ms_ada, e0, e1));
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            const double bytes = static_cast<double>(bw.size());
+            std::printf("[ada_sm89] NVFP4 T=1 (6656x19968): old_q8_gemv=%.3fms (%.1f GB/s) vs ada_e2m1x16=%.3fms (%.1f GB/s, %.2fx)\n",
+                        ms_old / kIters, bytes / (ms_old / kIters * 1e6),
+                        ms_ada / kIters, bytes / (ms_ada / kIters * 1e6),
+                        ms_old / std::max(1e-6f, ms_ada));
+        }
+    }
+
+    // 12b. Ada INT8 TC dispatch (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS), Split-K (Q4_K, Q8_0), Fused Gate+Up->SwiGLU->Q8_1, GPU Q4_K Embed
+    {
+        constexpr int K = 1024, N = 64;
+        std::vector<float> h_x(32 * K);
+        for (float& v : h_x) v = rng.uniform(-0.7f, 0.7f);
+        DeviceBuf<float> d_x(h_x.size()), d_y(32 * N), d_scratch(8 * 32 * N);
+        d_x.upload(h_x);
+        DeviceBuf<kern::Q81BlockRaw> d_q8(32 * (K / 32));
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 32, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xq_f32 = cpu_dequant_q8_1_mat(d_q8.download(), 32, K);
+
+        for (int qt : {12, 16, 18, 21}) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            for (int T : {4, 16, 32}) {
+                d_y.poison_nan();
+                CHECK_TRUE(ada_sm89::launch_ada_tc_dispatch(qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, 0, nullptr),
+                           "launch_ada_tc_dispatch failed qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                auto y_all = d_y.download();
+                std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(T) * N);
+                check_all_finite(y_sub, "ada_tc_dispatch");
+                check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, T, N, K, 0.35, 0.05,
+                                        "ada_tc_dispatch qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            }
+        }
+
+        // Q4_K Split-K and Q8_0 Split-K
+        for (int qt : {8, 12}) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            d_y.poison_nan();
+            const bool ok = (qt == 8)
+                ? ada_sm89::launch_ada_tc_q8_0_splitk(d_w.ptr, d_q8.ptr, d_y.ptr, d_scratch.ptr, 8u * 32u * N, K, N, 16, nullptr)
+                : ada_sm89::launch_ada_tc_q4k_splitk(d_w.ptr, d_q8.ptr, d_y.ptr, d_scratch.ptr, 8u * 32u * N, K, N, 16, nullptr);
+            CHECK_TRUE(ok, "ada splitk failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto y_all = d_y.download();
+            std::vector<float> y_sub(y_all.begin(), y_all.begin() + static_cast<size_t>(16) * N);
+            check_matmul_parity_rel(w_f32, h_xq_f32, y_sub, 16, N, K, 0.25, 0.04, "ada_splitk qt=" + std::to_string(qt));
+        }
+
+        // Fused Q4_K Gate+Up->SwiGLU->Q8_1
+        {
+            constexpr int FF = 256, T = 16;
+            const auto wg = make_valid_quant_bytes(12, K, FF, rng);
+            const auto wu = make_valid_quant_bytes(12, K, FF, rng);
+            const auto wg_f = cpu_dequant_mat_all(12, wg, FF, K);
+            const auto wu_f = cpu_dequant_mat_all(12, wu, FF, K);
+            DeviceBuf<uint8_t> d_wg(wg.size()), d_wu(wu.size());
+            d_wg.upload(wg); d_wu.upload(wu);
+            DeviceBuf<kern::Q81BlockRaw> d_out_q8(T * (FF / 32));
+            CHECK_TRUE(ada_sm89::launch_ada_tc_q4k_ffn_gu_swiglu_q8_1(d_wg.ptr, d_wu.ptr, d_q8.ptr, d_out_q8.ptr, K, FF, T, nullptr),
+                       "launch_ada_tc_q4k_ffn_gu_swiglu_q8_1 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got_f = cpu_dequant_q8_1_mat(d_out_q8.download(), T, FF);
+            double sum_e2 = 0.0, sum_r2 = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int n = 0; n < FF; ++n) {
+                    double rg = 0.0, ru = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = h_xq_f32[static_cast<size_t>(t) * K + k];
+                        rg += wg_f[static_cast<size_t>(n) * K + k] * xv;
+                        ru += wu_f[static_cast<size_t>(n) * K + k] * xv;
+                    }
+                    const double ref = (rg / (1.0 + std::exp(-rg))) * ru;
+                    const double e = got_f[static_cast<size_t>(t) * FF + n] - ref;
+                    sum_e2 += e * e;
+                    sum_r2 += ref * ref;
+                }
+            }
+            const double rel = std::sqrt(sum_e2 / std::max(1e-12, sum_r2));
+            CHECK_TRUE(rel <= 0.03, "ada fused ffn_gu_swiglu_q8_1 rel_err=" + std::to_string(rel));
+        }
+
+        // GPU Q4_K Embedding Gather (raw & RMSNorm, including pad=-1)
+        {
+            constexpr int V = 32, H = 512, T = 4;
+            const auto emb_raw = make_valid_quant_bytes(12, H, V, rng);
+            const auto emb_f = cpu_dequant_mat_all(12, emb_raw, V, H);
+            DeviceBuf<uint8_t> d_emb(emb_raw.size());
+            d_emb.upload(emb_raw);
+            const std::vector<int32_t> h_ids = {3, 17, 0, -1};
+            DeviceBuf<int32_t> d_ids(T);
+            d_ids.upload(h_ids);
+            DeviceBuf<float> d_out(T * H);
+            for (bool do_rms : {false, true}) {
+                d_out.poison_nan();
+                CHECK_TRUE(ada_sm89::launch_ada_gather_embed_q4k(d_emb.ptr, d_ids.ptr, d_out.ptr, T, H, V, do_rms, 1e-5f, nullptr),
+                           "launch_ada_gather_embed_q4k failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got = d_out.download();
+                for (int t = 0; t < T; ++t) {
+                    const int id = h_ids[t];
+                    double ss = 0.0;
+                    if (id >= 0 && do_rms) {
+                        for (int c = 0; c < H; ++c) {
+                            const double v = emb_f[static_cast<size_t>(id) * H + c];
+                            ss += v * v;
+                        }
+                    }
+                    const double inv = (id >= 0 && do_rms) ? (1.0 / std::sqrt(ss / H + 1e-5)) : 1.0;
+                    for (int c = 0; c < H; ++c) {
+                        const double ref = (id >= 0) ? (emb_f[static_cast<size_t>(id) * H + c] * inv) : 0.0;
+                        const double err = std::fabs(got[static_cast<size_t>(t) * H + c] - ref);
+                        CHECK_TRUE(err < 1e-3, "ada_gather_embed_q4k mismatch err=" + std::to_string(err));
+                    }
+                }
+            }
+        }
+    }
+
+    // 12c. Ada Non-TMA attn_prompt_sm89 & TC paged batched decode across FP16, Q8_0, Q4_1, NVFP4
+    {
+        constexpr int n_head = 32, n_kv = 2, head_dim = 128, T_pf = 96;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        std::vector<float> h_q(T_pf * n_head * head_dim), h_k(T_pf * n_kv * head_dim), h_v(T_pf * n_kv * head_dim);
+        for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_k) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_v) x = rng.uniform(-0.6f, 0.6f);
+        DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_o_ada(h_q.size()), d_o_ref(h_q.size());
+        d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+        DeviceBuf<float> d_qn(head_dim), d_kn(head_dim);
+        d_qn.upload(std::vector<float>(head_dim, 1.0f));
+        d_kn.upload(std::vector<float>(head_dim, 1.0f));
+        DeviceBuf<int> d_pos(1);
+        d_pos.upload(std::vector<int>{0});
+
+        auto kv_stride_for = [&](kern::KvCacheFmt fmt) -> size_t {
+            if (fmt == kern::KvCacheFmt::Fp16) return static_cast<size_t>(n_kv * head_dim * 2);
+            if (fmt == kern::KvCacheFmt::Q8_0) return static_cast<size_t>(n_kv * (head_dim / 32) * 34);
+            if (fmt == kern::KvCacheFmt::Q4_1) return static_cast<size_t>(kern::kv_q4_1_stride(n_kv, head_dim));
+            return static_cast<size_t>(kern::kv_nvfp4_stride(n_kv, head_dim));
+        };
+        auto write_kv_rows = [&](kern::KvCacheFmt fmt, const float* dk, const float* dv,
+                                 uint8_t* ck, uint8_t* cv, int n_rows) {
+            if (fmt == kern::KvCacheFmt::Fp16) {
+                kern::k_qk_norm_rope_kv<<<dim3(n_kv, n_rows), head_dim / 2>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    reinterpret_cast<__half*>(ck), reinterpret_cast<__half*>(cv),
+                    d_pos.ptr, n_rows, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0, false);
+            } else if (fmt == kern::KvCacheFmt::Q8_0) {
+                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, n_rows), head_dim / 2>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    reinterpret_cast<int8_t*>(ck), reinterpret_cast<int8_t*>(cv),
+                    d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            } else if (fmt == kern::KvCacheFmt::Q4_1) {
+                kern::k_qk_norm_rope_kv_q4_1<<<dim3(n_kv, n_rows), 64>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    ck, cv, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            } else {
+                kern::k_qk_norm_rope_kv_nvfp4<<<dim3(n_kv, n_rows), 64>>>(
+                    nullptr, dk, dv, d_qn.ptr, d_kn.ptr,
+                    ck, cv, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 10000.0f, false, 0);
+            }
+        };
+
+        const kern::KvCacheFmt fmts[4] = {
+            kern::KvCacheFmt::Fp16, kern::KvCacheFmt::Q8_0, kern::KvCacheFmt::Q4_1, kern::KvCacheFmt::NvFp4
+        };
+        for (kern::KvCacheFmt fmt : fmts) {
+            const size_t rb = kv_stride_for(fmt);
+            DeviceBuf<uint8_t> d_ck(static_cast<size_t>(T_pf) * rb), d_cv(static_cast<size_t>(T_pf) * rb);
+            d_ck.zero(); d_cv.zero();
+            write_kv_rows(fmt, d_k.ptr, d_v.ptr, d_ck.ptr, d_cv.ptr, T_pf);
+            d_o_ada.poison_nan(); d_o_ref.poison_nan();
+            CHECK_TRUE(ada_attn::launch_ada_attn_prompt_sm89(
+                static_cast<int>(fmt), d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ada.ptr,
+                d_pos.ptr, T_pf, n_head, n_kv, head_dim, 0, 0, scale, prop.major, prop.minor, nullptr),
+                "launch_ada_attn_prompt_sm89 failed");
+            if (fmt == kern::KvCacheFmt::Fp16) {
+                kern::k_gqa_attention_fp16_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, reinterpret_cast<const __half*>(d_ck.ptr), reinterpret_cast<const __half*>(d_cv.ptr),
+                    d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else if (fmt == kern::KvCacheFmt::Q8_0) {
+                kern::k_gqa_attention_q8_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, reinterpret_cast<const int8_t*>(d_ck.ptr),
+                    reinterpret_cast<const int8_t*>(d_cv.ptr),
+                    d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else if (fmt == kern::KvCacheFmt::Q4_1) {
+                kern::k_gqa_attention_q4_1_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            } else {
+                kern::k_gqa_attention_nvfp4_w<<<dim3(n_head, T_pf), 256>>>(
+                    d_q.ptr, d_ck.ptr, d_cv.ptr, d_o_ref.ptr, d_pos.ptr, n_head, n_kv, head_dim, 0, 0, true, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto o_ada = d_o_ada.download();
+            const auto o_ref = d_o_ref.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < o_ada.size(); ++i) {
+                CHECK_TRUE(std::isfinite(o_ada[i]), "ada_attn_prompt_sm89 non-finite");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(o_ada[i]) - static_cast<double>(o_ref[i])));
+            }
+            CHECK_TRUE(max_diff <= 2e-2, "ada_attn_prompt_sm89 vs ref diff=" + std::to_string(max_diff));
+        }
+
+        // Batched paged decode parity (B=8, incl. slot=-1 pad, SWA + Paged global, with attn_gate)
+        constexpr int B = 8, page_tok = 64, max_pages = 4, swa_cap = 128;
+        std::vector<int32_t> h_sids = {0, 1, 2, 3, 4, 5, -1, -1};
+        std::vector<int32_t> h_spos = {31, 63, 75, 10, 90, 48, -1, -1};
+        std::vector<int32_t> h_pt(B * max_pages, 0);
+        for (int s = 0; s < B; ++s) {
+            for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = s * max_pages + p;
+        }
+        DeviceBuf<int32_t> d_sids(B), d_spos(B), d_pt(B * max_pages);
+        d_sids.upload(h_sids); d_spos.upload(h_spos); d_pt.upload(h_pt);
+        std::vector<float> h_qb(B * n_head * head_dim), h_gb(B * n_head * head_dim);
+        for (float& x : h_qb) x = rng.uniform(-0.6f, 0.6f);
+        for (float& x : h_gb) x = rng.uniform(-1.0f, 1.0f);
+        DeviceBuf<float> d_qb(h_qb.size()), d_gb(h_gb.size()), d_ob_ada(h_qb.size()), d_ob_ref(h_qb.size());
+        d_qb.upload(h_qb); d_gb.upload(h_gb);
+
+        for (kern::KvCacheFmt fmt : fmts) {
+            const size_t rb = kv_stride_for(fmt);
+            // Global paged KV test
+            const size_t total_rows = static_cast<size_t>(B * max_pages * page_tok);
+            DeviceBuf<uint8_t> d_pk(total_rows * rb), d_pv(total_rows * rb);
+            // Fill KV cache with valid quantized rows at pos=0 (replicated across pages)
+            DeviceBuf<float> d_kf(static_cast<size_t>(page_tok) * n_kv * head_dim);
+            DeviceBuf<float> d_vf(static_cast<size_t>(page_tok) * n_kv * head_dim);
+            d_kf.upload(std::vector<float>(h_k.begin(), h_k.begin() + static_cast<size_t>(page_tok) * n_kv * head_dim));
+            d_vf.upload(std::vector<float>(h_v.begin(), h_v.begin() + static_cast<size_t>(page_tok) * n_kv * head_dim));
+            write_kv_rows(fmt, d_kf.ptr, d_vf.ptr, d_pk.ptr, d_pv.ptr, page_tok);
+            for (int pg = 1; pg < B * max_pages; ++pg) {
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_pk.ptr + static_cast<size_t>(pg) * page_tok * rb, d_pk.ptr,
+                                              static_cast<size_t>(page_tok) * rb, cudaMemcpyDeviceToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_pv.ptr + static_cast<size_t>(pg) * page_tok * rb, d_pv.ptr,
+                                              static_cast<size_t>(page_tok) * rb, cudaMemcpyDeviceToDevice));
+            }
+            for (bool is_swa : {false, true}) {
+                d_ob_ada.poison_nan(); d_ob_ref.poison_nan();
+                const int sw_w = is_swa ? 64 : 0;
+                const int s_cap = is_swa ? swa_cap : 0;
+                CHECK_TRUE(ada_attn::launch_ada_attn_batched_decode_sm89(
+                    static_cast<int>(fmt), d_qb.ptr, d_pk.ptr, d_pv.ptr, d_gb.ptr, d_ob_ada.ptr,
+                    d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_tok,
+                    B, n_head, n_kv, head_dim, sw_w, s_cap, scale, prop.major, prop.minor, nullptr),
+                    "launch_ada_attn_batched_decode_sm89 failed");
+                kernels::launch_gqa_paged_batched_decode(
+                    fmt, d_qb.ptr, d_pk.ptr, d_pv.ptr, d_gb.ptr, d_ob_ref.ptr,
+                    d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_tok,
+                    B, n_head, n_kv, head_dim, sw_w, s_cap, scale, false, nullptr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto oa = d_ob_ada.download();
+                const auto orf = d_ob_ref.download();
+                double max_diff = 0.0;
+                for (size_t i = 0; i < oa.size(); ++i) {
+                    CHECK_TRUE(std::isfinite(oa[i]), "ada_attn_batched_decode non-finite");
+                    max_diff = std::max(max_diff, std::fabs(static_cast<double>(oa[i]) - static_cast<double>(orf[i])));
+                }
+                CHECK_TRUE(max_diff <= 2e-2, "ada_attn_batched_decode diff=" + std::to_string(max_diff));
+            }
+        }
+    }
+
+    std::printf("[PASS] test_ada_sm89_kernels\n");
+}
+
+static void test_iq_repack_r4(const cudaDeviceProp& prop) {
+    SplitMix64 rng(0xB410C455ULL);
+    constexpr int K = 512;
+    constexpr int N = 64;
+    const int kIqTypes[] = {16, 17, 18, 19, 21, 22, 29};
+    const int kTcT[] = {4, 8, 16, 32, 64};
+
+    std::vector<float> h_x_max(64 * K);
+    for (float& v : h_x_max) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x_max(h_x_max.size());
+    d_x_max.upload(h_x_max);
+    DeviceBuf<kern::Q81BlockRaw> d_q8_max(64 * (K / 32));
+    glimmer_quantize_q8_1(d_x_max.ptr, d_q8_max.ptr, K, 64, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto h_q8_all = d_q8_max.download();
+    const auto h_xq_f32_all = cpu_dequant_q8_1_mat(h_q8_all, 64, K);
+
+    DeviceBuf<float> d_y(64 * N);
+    DeviceBuf<float> d_scratch(8 * 64 * N);
+    DeviceBuf<__half> d_f16(N * K);
+    DeviceBuf<__nv_bfloat16> d_bf16(N * K);
+    DeviceBuf<kern::Q81BlockRaw> d_ffn_q8(32 * (N / 32));
+
+    const bool has_tc = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
+    for (int qt : kIqTypes) {
+        const int mode = r4::repack_mode_for_qtype(qt);
+        CHECK_TRUE(mode >= 0 && mode <= 5, "repack_mode_for_qtype invalid for qt=" + std::to_string(qt));
+        const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+        DeviceBuf<uint8_t> d_w(w_raw.size());
+        d_w.upload(w_raw);
+
+        const size_t rbytes = r4::repack_r4_bytes(K, N);
+        CHECK_TRUE(rbytes == static_cast<size_t>(N) * (K / 256) * 144u, "r4 byte count mismatch");
+        DeviceBuf<uint8_t> d_r4(rbytes);
+        CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_w.ptr, d_r4.ptr, K, N, nullptr),
+                   "launch_repack_iq_to_r4 failed for qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 1. Lossless weight dequant check (FP16 tile dequant vs exact host dequant)
+        CHECK_TRUE(r4::launch_dequant_r4_tile_fp16(mode, d_r4.ptr, d_f16.ptr, 0, N, K, nullptr),
+                   "launch_dequant_r4_tile_fp16 failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_f16 = d_f16.download();
+        double max_wdiff = 0.0;
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            const float got = __half2float(h_f16[i]);
+            const float ref_h = __half2float(__float2half(w_f32[i]));
+            max_wdiff = std::max(max_wdiff, std::fabs(static_cast<double>(got) - static_cast<double>(ref_h)));
+        }
+        CHECK_TRUE(max_wdiff <= 1e-4, "R4 FP16 lossless weight mismatch qt=" + std::to_string(qt) +
+                                      " max_wdiff=" + std::to_string(max_wdiff));
+
+        if (prop.major >= 8) {
+            CHECK_TRUE(r4::launch_dequant_r4_tile_bf16(mode, d_r4.ptr, d_bf16.ptr, 0, N, K, nullptr),
+                       "launch_dequant_r4_tile_bf16 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_bf16 = d_bf16.download();
+            double max_bfdiff = 0.0;
+            for (size_t i = 0; i < w_f32.size(); ++i) {
+                const float got = __bfloat162float(h_bf16[i]);
+                const float ref_b = __bfloat162float(__float2bfloat16(w_f32[i]));
+                max_bfdiff = std::max(max_bfdiff, std::fabs(static_cast<double>(got) - static_cast<double>(ref_b)));
+            }
+            CHECK_TRUE(max_bfdiff <= 1e-4, "R4 BF16 lossless weight mismatch qt=" + std::to_string(qt));
+        }
+
+        // 2. DP4A GEMV parity (T = 1, 4, 8, 16)
+        for (int T : {1, 4, 8, 16}) {
+            d_y.poison_nan();
+            CHECK_TRUE(r4::launch_r4_dp4a(mode, d_r4.ptr, d_q8_max.ptr, d_y.ptr, K, N, T, nullptr),
+                       "launch_r4_dp4a failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_got, "r4_dp4a");
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                    "r4_dp4a qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+        }
+
+        // 3. INT8 TC GEMM parity (T = 4, 8, 16, 32, 64; both main and Split-K paths)
+        if (has_tc) {
+            for (int T : kTcT) {
+                d_y.poison_nan();
+                CHECK_TRUE(r4::launch_r4_tc(mode, d_r4.ptr, d_q8_max.ptr, d_y.ptr,
+                                            d_scratch.ptr, d_scratch.count, K, N, T,
+                                            prop.major, prop.minor, prop.multiProcessorCount, nullptr),
+                           "launch_r4_tc failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y_full = d_y.download();
+                std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+                check_all_finite(y_got, "r4_tc");
+                check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                        "r4_tc qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+            }
+        }
+
+        // 4. Fused R4 Gate + Up + SwiGLU -> Q8_1 parity (SM80+, T = 4, 16, 32)
+        if (prop.major >= 8) {
+            const auto wu_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto wu_f32 = cpu_dequant_mat_all(qt, wu_raw, N, K);
+            DeviceBuf<uint8_t> d_wu(wu_raw.size());
+            d_wu.upload(wu_raw);
+            DeviceBuf<uint8_t> d_r4u(rbytes);
+            CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_wu.ptr, d_r4u.ptr, K, N, nullptr),
+                       "launch_repack_iq_to_r4 up failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            for (int T : {4, 16, 32}) {
+                CHECK_TRUE(r4::launch_r4_ffn_gu_swiglu_q8_1(
+                               mode, d_r4.ptr, d_r4u.ptr, d_q8_max.ptr, d_ffn_q8.ptr,
+                               K, N, T, prop.major, nullptr),
+                           "launch_r4_ffn_gu_swiglu_q8_1 failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got_q8 = d_ffn_q8.download();
+                std::vector<kern::Q81BlockRaw> got_sub(got_q8.begin(), got_q8.begin() + static_cast<size_t>(T) * (N / 32));
+                const auto got_f = cpu_dequant_q8_1_mat(got_sub, T, N);
+                double max_abs = 0.0, ref_max = 1e-6;
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < N; ++n) {
+                        double g = 0.0, u = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                            g += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) * xv;
+                            u += static_cast<double>(wu_f32[static_cast<size_t>(n) * K + k]) * xv;
+                        }
+                        const double ref = (g / (1.0 + std::exp(-g))) * u;
+                        ref_max = std::max(ref_max, std::fabs(ref));
+                        max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_f[static_cast<size_t>(t) * N + n]) - ref));
+                    }
+                }
+                // Q8_1 quantization error is <= 1/127 of block amax (~1.5% worst case)
+                CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3,
+                           "r4_ffn_gu_swiglu_q8_1 mismatch qt=" + std::to_string(qt) +
+                           " T=" + std::to_string(T) + " max_abs=" + std::to_string(max_abs) +
+                           " ref_max=" + std::to_string(ref_max));
+            }
+        }
+    }
+    std::printf("[PASS] test_iq_repack_r4 (all 7 IQ* types 100%% lossless + TC/DP4A/Fused-FFN/FP16/BF16)\n");
+}
+
+static std::vector<uint8_t> make_zero_weight_q4k_mat(int N, int K) {
+    const int nb = K / 256;
+    std::vector<uint8_t> out(static_cast<size_t>(N) * nb * 144, 0);
+    const uint16_t h_one = 0x3C00u; // FP16 1.0
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = out.data() + (static_cast<size_t>(r) * nb + b) * 144;
+            std::memcpy(blk + 0, &h_one, 2);
+            std::memcpy(blk + 2, &h_one, 2);
+            blk[4] = 1; blk[5] = 1; blk[6] = 1; blk[7] = 1;
+            blk[8] = 1; blk[9] = 1; blk[10] = 1; blk[11] = 1;
+            blk[12] = 0x11; blk[13] = 0x11; blk[14] = 0x11; blk[15] = 0x11;
+            std::memset(blk + 16, 0x11, 128);
+        }
+    }
+    return out;
+}
+
+static std::vector<float> make_cancellation_acts(int T, int K) {
+    std::vector<float> h_x(static_cast<size_t>(T) * K, 0.25f);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; k += 32) {
+            h_x[static_cast<size_t>(t) * K + k] = 127.0f;
+            h_x[static_cast<size_t>(t) * K + k + 16] = 63.0f;
+        }
+    }
+    return h_x;
+}
+
+static void test_dp4a_t16_and_pp_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 6 || (prop.major == 6 && prop.minor < 1)) {
+        std::printf("[SKIP] test_dp4a_t16_and_pp_parity (requires sm_61+)\n");
+        return;
+    }
+    constexpr int K = 512;
+    SplitMix64 rng(0x13572468ULL);
+    for (int N : {256, 257, 1024}) {
+        const auto w_bytes = make_matrix_bytes(12, K, N, rng, 0.15f);
+        const auto w_ref = cpu_dequant_q4k_mat(w_bytes, N, K);
+        DeviceBuf<uint8_t> d_w(w_bytes.size());
+        d_w.upload(w_bytes);
+        for (int T : {2, 3, 4, 5, 8, 9, 15, 16}) {
+            std::vector<float> h_x(static_cast<size_t>(T) * K);
+            for (float& v : h_x) v = rng.uniform(-0.6f, 0.6f);
+            DeviceBuf<float> d_x(h_x.size()), d_y(static_cast<size_t>(T) * N);
+            DeviceBuf<uint8_t> d_q8(static_cast<size_t>(T) * (K / 32) * sizeof(kern::Q81BlockRaw));
+            d_x.upload(h_x);
+            d_y.poison_nan();
+            glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, T, nullptr);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            CHECK_TRUE(dp4a_sm61::launch_dp4a_t16_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, K, N, T, nullptr),
+                       "launch_dp4a_t16_q4k returned false");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_matmul_parity(w_ref, h_x, d_y.download(), T, N, K, 0.35, 0.05,
+                                ("dp4a_t16 N=" + std::to_string(N) + " T=" + std::to_string(T)).c_str());
+        }
+    }
+    // Zero-weight cancellation & misaligned-pointer rejection for dp4a_t16 and dp4a_pp.
+    for (int mode = 0; mode < 2; ++mode) {
+        const int Kc = 256, Nc = 64, Tc = (mode == 0) ? 4 : 17;
+        const auto w_zero = make_zero_weight_q4k_mat(Nc, Kc);
+        const auto x_canc = make_cancellation_acts(Tc, Kc);
+        DeviceBuf<uint8_t> d_w(w_zero.size() + 16);
+        d_w.upload(w_zero.data(), w_zero.size());
+        DeviceBuf<float> d_x(x_canc.size()), d_y(static_cast<size_t>(Tc) * Nc);
+        DeviceBuf<uint8_t> d_q8(static_cast<size_t>(Tc) * (Kc / 32) * sizeof(kern::Q81BlockRaw));
+        d_x.upload(x_canc);
+        d_y.poison_nan();
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, Kc, Tc, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        const bool ok = (mode == 0)
+            ? dp4a_sm61::launch_dp4a_t16_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, Kc, Nc, Tc, nullptr)
+            : dp4a_sm61::launch_dp4a_prefill_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, Kc, Nc, Tc, nullptr);
+        CHECK_TRUE(ok, "dp4a zero-weight cancellation launch failed");
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto y = d_y.download();
+        check_all_finite(y, "dp4a cancellation");
+        for (float v : y) CHECK_TRUE(std::fabs(v) < 1e-4f, "dp4a zero-weight cancellation failed: got " + std::to_string(v));
+
+        std::vector<float> sentinel(static_cast<size_t>(Tc) * Nc, 42.0f);
+        d_y.upload(sentinel);
+        const bool bad = (mode == 0)
+            ? dp4a_sm61::launch_dp4a_t16_q4k(d_w.ptr + 1, d_q8.ptr, d_y.ptr, Kc, Nc, Tc, nullptr)
+            : dp4a_sm61::launch_dp4a_prefill_q4k(d_w.ptr + 1, d_q8.ptr, d_y.ptr, Kc, Nc, Tc, nullptr);
+        CHECK_TRUE(!bad, "dp4a must reject misaligned weights");
+        const auto y_after = d_y.download();
+        for (float v : y_after) CHECK_TRUE(v == 42.0f, "dp4a mutated output on rejected alignment");
+    }
+    struct PpShape { int N; int T; };
+    const PpShape shapes[] = {
+        {64, 17}, {65, 17}, {256, 32}, {512, 32}, {512, 33}, {513, 33},
+        {640, 32}, {640, 33}, {640, 64}, {640, 128}, {1921, 127}, {4096, 64},
+    };
+    for (const auto& s : shapes) {
+        const auto w_bytes = make_matrix_bytes(12, K, s.N, rng, 0.15f);
+        const auto w_ref = cpu_dequant_q4k_mat(w_bytes, s.N, K);
+        DeviceBuf<uint8_t> d_w(w_bytes.size());
+        d_w.upload(w_bytes);
+        std::vector<float> h_x(static_cast<size_t>(s.T) * K);
+        for (float& v : h_x) v = rng.uniform(-0.6f, 0.6f);
+        DeviceBuf<float> d_x(h_x.size()), d_y(static_cast<size_t>(s.T) * s.N);
+        DeviceBuf<uint8_t> d_q8(static_cast<size_t>(s.T) * (K / 32) * sizeof(kern::Q81BlockRaw));
+        d_x.upload(h_x);
+        d_y.poison_nan();
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, s.T, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        CHECK_TRUE(dp4a_sm61::launch_dp4a_prefill_q4k(d_w.ptr, d_q8.ptr, d_y.ptr, K, s.N, s.T, nullptr),
+                   "launch_dp4a_prefill_q4k returned false");
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        check_matmul_parity(w_ref, h_x, d_y.download(), s.T, s.N, K, 0.35, 0.05,
+                            ("dp4a_pp N=" + std::to_string(s.N) + " T=" + std::to_string(s.T)).c_str());
+    }
+    std::printf("[PASS] test_dp4a_t16_and_pp_parity\n");
+}
+
+static void test_kv_flash_fp32_prefill_causal_isolation(const cudaDeviceProp& prop) {
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    SplitMix64 rng(0x55AA1234ULL);
+    struct AttnCase { int T; int pos0; int sw_win; int kv_cap; };
+    const AttnCase cases[] = {
+        {17, 0,   0,  0},
+        {37, 113, 48, 128},
+    };
+    std::vector<float> one_d(head_dim, 1.0f);
+    DeviceBuf<float> d_norm(head_dim);
+    d_norm.upload(one_d);
+
+    for (const auto& ac : cases) {
+        const int kv_rows = (ac.kv_cap > 0) ? ac.kv_cap : (ac.pos0 + ac.T + 16);
+        std::vector<float> h_q(static_cast<size_t>(ac.T) * n_head * head_dim);
+        std::vector<float> h_k(static_cast<size_t>(ac.T) * n_kv * head_dim);
+        std::vector<float> h_v(static_cast<size_t>(ac.T) * n_kv * head_dim);
+        for (float& x : h_q) x = rng.uniform(-1.5f, 1.5f);
+        for (float& x : h_k) x = rng.uniform(-1.5f, 1.5f);
+        for (float& x : h_v) x = rng.uniform(-1.5f, 1.5f);
+        auto h_k2 = h_k, h_v2 = h_v;
+        for (size_t i = static_cast<size_t>(10) * n_kv * head_dim; i < h_k2.size(); ++i) {
+            h_k2[i] = rng.uniform(-1.5f, 1.5f);
+            h_v2[i] = rng.uniform(-1.5f, 1.5f);
+        }
+        DeviceBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_got(h_q.size());
+        DeviceBuf<int> d_pos(1);
+        d_pos.upload(&ac.pos0, 1);
+
+        // Pre-populate prefix [0..pos0) if pos0 > 0.
+        std::vector<float> h_pre_k, h_pre_v;
+        DeviceBuf<float> d_pre_k(ac.pos0 > 0 ? static_cast<size_t>(ac.pos0) * n_kv * head_dim : 1);
+        DeviceBuf<float> d_pre_v(ac.pos0 > 0 ? static_cast<size_t>(ac.pos0) * n_kv * head_dim : 1);
+        int zero_pos = 0;
+        DeviceBuf<int> d_zero(1);
+        d_zero.upload(&zero_pos, 1);
+        if (ac.pos0 > 0) {
+            h_pre_k.resize(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
+            h_pre_v.resize(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
+            for (float& x : h_pre_k) x = rng.uniform(-1.0f, 1.0f);
+            for (float& x : h_pre_v) x = rng.uniform(-1.0f, 1.0f);
+            d_pre_k.upload(h_pre_k);
+            d_pre_v.upload(h_pre_v);
+        }
+
+        if (prop.major < 8) {
+            const int stride8 = kern::kv8_stride(n_kv, head_dim);
+            DeviceBuf<int8_t> d_k8(static_cast<size_t>(kv_rows) * stride8);
+            DeviceBuf<int8_t> d_v8(static_cast<size_t>(kv_rows) * stride8);
+            if (ac.pos0 > 0) {
+                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                    nullptr, d_pre_k.ptr, d_pre_v.ptr, d_norm.ptr, d_norm.ptr,
+                    d_k8.ptr, d_v8.ptr, d_zero.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            }
+            d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+            d_got.poison_nan();
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                d_k8.ptr, d_v8.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            kern::k_gqa_flash_prefill_q8<<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                d_q.ptr, d_k8.ptr, d_v8.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto base_out = d_got.download();
+            check_all_finite(base_out, "k_gqa_flash_prefill_q8");
+
+            d_q.upload(h_q); d_k.upload(h_k2); d_v.upload(h_v2);
+            d_got.poison_nan();
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                d_k8.ptr, d_v8.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+            kern::k_gqa_flash_prefill_q8<<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                d_q.ptr, d_k8.ptr, d_v8.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto pert_out = d_got.download();
+            check_all_finite(pert_out, "k_gqa_flash_prefill_q8 causal_isolation");
+            const size_t prefix = static_cast<size_t>(10) * n_head * head_dim;
+            for (size_t i = 0; i < prefix; ++i) {
+                CHECK_TRUE(pert_out[i] == base_out[i], "k_gqa_flash_prefill_q8 causal isolation violated");
+            }
+            bool suffix_changed = false;
+            for (size_t i = prefix; i < pert_out.size(); ++i) {
+                if (pert_out[i] != base_out[i]) { suffix_changed = true; break; }
+            }
+            CHECK_TRUE(suffix_changed, "k_gqa_flash_prefill_q8 causal isolation positive control failed");
+        }
+
+        for (int is_q5 = 0; is_q5 <= 1; ++is_q5) {
+            const int strideq = kern::kvq_stride(n_kv, head_dim, is_q5 != 0);
+            DeviceBuf<uint8_t> d_kq(static_cast<size_t>(kv_rows) * strideq);
+            DeviceBuf<uint8_t> d_vq(static_cast<size_t>(kv_rows) * strideq);
+            if (ac.pos0 > 0) {
+                if (is_q5) {
+                    kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                        nullptr, d_pre_k.ptr, d_pre_v.ptr, d_norm.ptr, d_norm.ptr,
+                        d_kq.ptr, d_vq.ptr, d_zero.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                } else {
+                    kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                        nullptr, d_pre_k.ptr, d_pre_v.ptr, d_norm.ptr, d_norm.ptr,
+                        d_kq.ptr, d_vq.ptr, d_zero.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                }
+            }
+            d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+            d_got.poison_nan();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                    d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_flash_prefill_kvq<true><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                    d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_flash_prefill_kvq<false><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto base_out = d_got.download();
+            check_all_finite(base_out, is_q5 ? "kvq<Q5>" : "kvq<Q4>");
+
+            d_q.upload(h_q); d_k.upload(h_k2); d_v.upload(h_v2);
+            d_got.poison_nan();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                    d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_flash_prefill_kvq<true><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_head + n_kv, ac.T), head_dim / 2>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_norm.ptr, d_norm.ptr,
+                    d_kq.ptr, d_vq.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
+                kern::k_gqa_flash_prefill_kvq<false><<<dim3((ac.T + 3) / 4, 2 * n_kv), 256>>>(
+                    d_q.ptr, d_kq.ptr, d_vq.ptr, d_got.ptr, d_pos.ptr, ac.T, n_head, n_kv, head_dim, ac.sw_win, ac.kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto pert_out = d_got.download();
+            check_all_finite(pert_out, is_q5 ? "kvq<Q5> causal_isolation" : "kvq<Q4> causal_isolation");
+            const size_t prefix = static_cast<size_t>(10) * n_head * head_dim;
+            for (size_t i = 0; i < prefix; ++i) {
+                CHECK_TRUE(pert_out[i] == base_out[i],
+                           is_q5 ? "kvq<Q5> causal isolation violated" : "kvq<Q4> causal isolation violated");
+            }
+            bool suffix_changed = false;
+            for (size_t i = prefix; i < pert_out.size(); ++i) {
+                if (pert_out[i] != base_out[i]) { suffix_changed = true; break; }
+            }
+            CHECK_TRUE(suffix_changed,
+                       is_q5 ? "kvq<Q5> causal isolation positive control failed"
+                             : "kvq<Q4> causal isolation positive control failed");
+        }
+    }
+    std::printf("[PASS] test_kv_flash_fp32_prefill_causal_isolation\n");
+}
+
+static void test_image_placeholder_policy() {
+    CHECK_TRUE(image_placeholder_error(0, 0) == nullptr, "0,0 must pass");
+    CHECK_TRUE(image_placeholder_error(0, 1) == nullptr, "0,1 head fallback must pass");
+    CHECK_TRUE(image_placeholder_error(1, 1) == nullptr, "1,1 must pass");
+    CHECK_TRUE(image_placeholder_error(2, 2) == nullptr, "2,2 must pass");
+    CHECK_TRUE(image_placeholder_error(0, 2) != nullptr, "0,2 must fail");
+    CHECK_TRUE(image_placeholder_error(1, 2) != nullptr, "1,2 must fail");
+    CHECK_TRUE(image_placeholder_error(2, 1) != nullptr, "2,1 must fail");
+    std::printf("[PASS] test_image_placeholder_policy\n");
+}
+
+static void test_vision_cuda_parity() {
+    SplitMix64 rng(0xB16F00DULL);
+    // 1. bf16_gemm_tiled parity + x_staged reuse.
+    const int T = 45, K = 96, N = 77;
+    std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * K);
+    std::vector<float> w_f32(static_cast<size_t>(N) * K);
+    for (size_t i = 0; i < w_bf16.size(); ++i) {
+        const float v = rng.uniform(-0.8f, 0.8f);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        w_bf16[i] = static_cast<uint16_t>(bits >> 16);
+        const uint32_t back = static_cast<uint32_t>(w_bf16[i]) << 16;
+        std::memcpy(&w_f32[i], &back, 4);
+    }
+    std::vector<float> x(static_cast<size_t>(T) * K);
+    for (float& v : x) v = rng.uniform(-1.0f, 1.0f);
+    std::vector<float> y_gpu(static_cast<size_t>(T) * N, 0.0f);
+    std::vector<float> y_gpu2(static_cast<size_t>(T) * N, 0.0f);
+    CHECK_TRUE(vision_cuda::linear_bf16(w_bf16.data(), w_bf16.data(), K, N, x.data(), y_gpu.data(), T, false),
+               "vision_cuda::linear_bf16 cold failed");
+    CHECK_TRUE(vision_cuda::has_cached_weight(w_bf16.data()), "vision_cuda weight not cached");
+    CHECK_TRUE(vision_cuda::linear_bf16(w_bf16.data(), nullptr, K, N, x.data(), y_gpu2.data(), T, true),
+               "vision_cuda::linear_bf16 staged failed");
+    check_matmul_parity(w_f32, x, y_gpu, T, N, K, 1e-4, 1e-4, "vision_cuda::linear_bf16");
+    for (size_t i = 0; i < y_gpu.size(); ++i) {
+        CHECK_TRUE(y_gpu[i] == y_gpu2[i], "vision_cuda staged reuse mismatch");
+    }
+
+    // 2. attn_heads_kernel parity vs CPU reference.
+    const int P = 41, n_head = 4, D = 96, H = n_head * D;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    std::vector<float> q(static_cast<size_t>(P) * H), k(static_cast<size_t>(P) * H), v(static_cast<size_t>(P) * H);
+    for (float& e : q) e = rng.uniform(-0.7f, 0.7f);
+    for (float& e : k) e = rng.uniform(-0.7f, 0.7f);
+    for (float& e : v) e = rng.uniform(-0.7f, 0.7f);
+    std::vector<float> o_gpu(static_cast<size_t>(P) * H, 0.0f);
+    std::vector<float> o_cpu(static_cast<size_t>(P) * H, 0.0f);
+    CHECK_TRUE(vision_cuda::attention_heads(q.data(), k.data(), v.data(), o_gpu.data(), P, H, D, n_head, scale),
+               "vision_cuda::attention_heads failed");
+    for (int hd = 0; hd < n_head; ++hd) {
+        const int d0 = hd * D;
+        std::vector<float> scores(static_cast<size_t>(P));
+        for (int t = 0; t < P; ++t) {
+            const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int s = 0; s < P; ++s) {
+                const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) dot += qt[d] * ks[d];
+                scores[s] = dot * scale;
+                if (scores[s] > mx) mx = scores[s];
+            }
+            float sum = 0.0f;
+            for (int s = 0; s < P; ++s) { scores[s] = std::exp(scores[s] - mx); sum += scores[s]; }
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            float* ot = o_cpu.data() + static_cast<size_t>(t) * H + d0;
+            for (int s = 0; s < P; ++s) {
+                const float w = scores[s] * inv;
+                const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
+                for (int d = 0; d < D; ++d) ot[d] += w * vs[d];
+            }
+        }
+    }
+    check_all_finite(o_gpu, "vision_cuda::attention_heads");
+    double max_err = 0.0;
+    for (size_t i = 0; i < o_gpu.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(static_cast<double>(o_gpu[i]) - static_cast<double>(o_cpu[i])));
+    }
+    CHECK_TRUE(max_err < 1e-4, "vision_cuda::attention_heads max_err=" + std::to_string(max_err));
+    vision_cuda::clear_cache();
+    CHECK_TRUE(!vision_cuda::has_cached_weight(w_bf16.data()), "vision_cuda::clear_cache did not clear");
+    std::printf("[PASS] test_vision_cuda_parity (bf16_gemm_tiled + attn_heads_kernel max_err=%.2e)\n", max_err);
+}
+
+static void check_zero_ulp_bits(const std::vector<float>& ref, const std::vector<float>& got,
+                                const std::string& label) {
+    CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
+    for (size_t i = 0; i < ref.size(); ++i) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, &ref[i], sizeof(a));
+        std::memcpy(&b, &got[i], sizeof(b));
+        if (a != b) {
+            std::ostringstream oss;
+            oss << label << " bit mismatch at i=" << i
+                << " ref=" << ref[i] << " got=" << got[i];
+            throw TestFailure(oss.str());
+        }
+    }
+}
+
+static void test_q4k_gm_zero_ulp(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_q4k_gm_zero_ulp (requires sm_80+)\n");
+        return;
+    }
+    constexpr int K = 512, N = 256, T_max = 32;
+    const int nb32 = K / 32;
+    SplitMix64 rng(0x20261222ULL);
+    std::vector<float> hx(static_cast<size_t>(T_max) * K);
+    for (float& v : hx) v = rng.uniform(-1.0f, 1.0f);
+
+    DeviceBuf<float> dx(hx.size());
+    DeviceBuf<uint8_t> dq(static_cast<size_t>(T_max) * nb32 * sizeof(kern::Q81BlockRaw));
+    dx.upload(hx);
+    kern::k_quantize_q8_1<<<static_cast<unsigned>((hx.size() + 255) / 256), 256>>>(
+        dx.ptr, reinterpret_cast<kern::Q81BlockRaw*>(dq.ptr), static_cast<int>(hx.size()));
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+    const size_t wbytes = static_cast<size_t>(N) * (K / 256) * 144u;
+    std::vector<uint8_t> hw(wbytes);
+    for (uint8_t& b : hw) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    for (size_t off = 0; off < wbytes; off += 144u) {
+        const uint16_t d = 0x2C00u;   // 0.0625
+        const uint16_t dm = 0x2800u;  // 0.03125
+        std::memcpy(hw.data() + off, &d, 2);
+        std::memcpy(hw.data() + off + 2, &dm, 2);
+    }
+    DeviceBuf<uint8_t> dw(wbytes);
+    dw.upload(hw);
+    DeviceBuf<float> y_ref(static_cast<size_t>(T_max) * N);
+    DeviceBuf<float> y_got(static_cast<size_t>(T_max) * N);
+    DeviceBuf<float> scratch(static_cast<size_t>(T_max) * N * 8u);
+    for (int T : {4, 8, 12, 16, 24}) {
+        for (int bm : {16, 32, 64}) {
+            if (T > 16 && bm == 64) continue;
+            y_ref.poison_nan(); y_got.poison_nan();
+            CHECK_TRUE(strata::glimmer::tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_ref.ptr, K, N, T, 0, bm, false),
+                       "q4k wide baseline launch failed");
+            CHECK_TRUE(strata::glimmer::tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_got.ptr, K, N, T, 0, bm, true),
+                       "q4k wide gm launch failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            auto ref_h = y_ref.download();
+            auto got_h = y_got.download();
+            ref_h.resize(static_cast<size_t>(T) * N);
+            got_h.resize(static_cast<size_t>(T) * N);
+            check_zero_ulp_bits(ref_h, got_h, "q4k_wide_gm T=" + std::to_string(T) + " bm=" + std::to_string(bm));
+        }
+        y_ref.poison_nan(); y_got.poison_nan();
+        CHECK_TRUE(strata::glimmer::tc16::launch_tc16_q4k_splitk(dw.ptr, dq.ptr, y_ref.ptr, scratch.ptr, scratch.count, K, N, T, 0, 16, 4, false),
+                   "q4k splitk baseline launch failed");
+        CHECK_TRUE(strata::glimmer::tc16::launch_tc16_q4k_splitk(dw.ptr, dq.ptr, y_got.ptr, scratch.ptr, scratch.count, K, N, T, 0, 16, 4, true),
+                   "q4k splitk gm launch failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        auto ref_h = y_ref.download();
+        auto got_h = y_got.download();
+        ref_h.resize(static_cast<size_t>(T) * N);
+        got_h.resize(static_cast<size_t>(T) * N);
+        check_zero_ulp_bits(ref_h, got_h, "q4k_splitk_gm T=" + std::to_string(T));
+    }
+    std::printf("[PASS] test_q4k_gm_zero_ulp (0-ULP bit-exact)\n");
+}
+
+static void check_obs_parity(const std::vector<float>& ref, const std::vector<float>& got,
+                             double max_abs_lim, double rms_lim, double min_cos,
+                             const std::string& label) {
+    CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
+    check_all_finite(ref, (label + " ref").c_str());
+    check_all_finite(got, (label + " got").c_str());
+    double max_abs = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double a = static_cast<double>(ref[i]);
+        const double b = static_cast<double>(got[i]);
+        const double d = std::fabs(a - b);
+        if (d > max_abs) max_abs = d;
+        sq += d * d;
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, ref.size())));
+    const double cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    if (max_abs > max_abs_lim || rms > rms_lim || cos < min_cos) {
+        std::ostringstream oss;
+        oss << label << " parity fail: max_abs=" << max_abs << " (lim " << max_abs_lim
+            << ") rms=" << rms << " (lim " << rms_lim << ") cos=" << cos << " (lim " << min_cos << ")";
+        throw TestFailure(oss.str());
+    }
+}
+
+static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_kvq_tc_split_s1_parity (requires sm_80+)\n");
+        return;
+    }
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128, max_splits = 64;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_flash_tc_prefill_kvq_q8t_async<false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+
+    struct Case { int pos0; int sw_win; int kv_cap; int kv_rows; };
+    const Case cases[] = {
+        {37,   0,    0,    64},
+        {2555, 2048, 4096, 4096},
+        {2555, 2048, 2560, 2560},
+        {2555, 2048, 2304, 2304},
+    };
+    SplitMix64 rng(0x5090cafeULL);
+    std::vector<float> h_norm(head_dim, 1.0f);
+    DeviceBuf<float> d_norm(head_dim);
+    d_norm.upload(h_norm);
+
+    for (int is_q5_i = 0; is_q5_i <= 1; ++is_q5_i) {
+        const bool is_q5 = (is_q5_i != 0);
+        const int stride = kern::kvq_stride(n_kv, head_dim, is_q5);
+        for (const auto& c : cases) {
+            const int kv_len = c.pos0 + 24;
+            std::vector<float> h_k(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            std::vector<float> h_v(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+            for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_hk(h_k.size()), d_hv(h_v.size());
+            d_hk.upload(h_k);
+            d_hv.upload(h_v);
+            const int zero = 0;
+            DeviceBuf<int> d_pos0(1), d_pos(1);
+            d_pos0.upload(&zero, 1);
+            d_pos.upload(&c.pos0, 1);
+            DeviceBuf<uint8_t> d_ck(static_cast<size_t>(c.kv_rows) * stride);
+            DeviceBuf<uint8_t> d_cv(static_cast<size_t>(c.kv_rows) * stride);
+            d_ck.zero();
+            d_cv.zero();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+            for (int T : {4, 8, 12, 16}) {
+                std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
+                for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_q(h_q.size());
+                d_q.upload(h_q);
+                const size_t n_ml = static_cast<size_t>(T) * n_head * max_splits;
+                DeviceBuf<float> d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml);
+                DeviceBuf<float> d_out_ref(static_cast<size_t>(T) * n_head * head_dim);
+                DeviceBuf<float> d_out_tc(static_cast<size_t>(T) * n_head * head_dim);
+                for (int splits : {1, 8, 16, 42}) {
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_ref.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_split_s1<true, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_split_s1<false, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::launch_gqa_split_reduce(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_ref.ptr,
+                        T, n_head, head_dim, splits, splits, nullptr);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_tc.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::launch_gqa_split_reduce(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_tc.ptr,
+                        T, n_head, head_dim, splits, splits, nullptr);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    check_obs_parity(d_out_ref.download(), d_out_tc.download(), 5e-3, 1e-3, 0.99995,
+                                     std::string("kvq_tc_split_s1 ") + (is_q5 ? "Q5_0" : "Q4_0") +
+                                     " pos0=" + std::to_string(c.pos0) + " cap=" + std::to_string(c.kv_cap) +
+                                     " T=" + std::to_string(T) + " sp=" + std::to_string(splits));
+                }
+            }
+
+            constexpr int Tp = 24;
+            std::vector<float> h_qp(static_cast<size_t>(Tp) * n_head * head_dim);
+            for (float& x : h_qp) x = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_qp(h_qp.size());
+            d_qp.upload(h_qp);
+            DeviceBuf<float> d_pref_ref(h_qp.size()), d_pref_got(h_qp.size());
+            d_pref_ref.poison_nan(); d_pref_got.poison_nan();
+            if (is_q5) {
+                kern::k_gqa_flash_tc_prefill_kvq<true><<<dim3((Tp + 3) / 4, n_kv), 128>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_ref.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3((Tp + 7) / 8, n_kv), 256>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_got.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            } else {
+                kern::k_gqa_flash_tc_prefill_kvq<false><<<dim3((Tp + 3) / 4, n_kv), 128>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_ref.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                kern::k_gqa_flash_tc_prefill_kvq_q8t_async<false><<<dim3((Tp + 7) / 8, n_kv), 256>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_got.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_obs_parity(d_pref_ref.download(), d_pref_got.download(), 5e-3, 1e-3, 0.99995,
+                             std::string("prefill_kvq_q8t_async ") + (is_q5 ? "Q5_0" : "Q4_0") +
+                             " cap=" + std::to_string(c.kv_cap));
+        }
+    }
+    std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
+}
+
+static void test_batch_sync_consolidate_parity() {
+    constexpr int B = 4, vocab = 256;
+    SplitMix64 rng(0xba7c511cULL);
+    std::vector<float> h_logits(static_cast<size_t>(B) * vocab);
+    for (float& v : h_logits) v = rng.uniform(-5.0f, 5.0f);
+
+    const float rep[B]  = {1.0f, 1.4f, 1.25f, 1.7f};
+    const float freq[B] = {0.0f, 0.25f, 0.0f, 0.15f};
+    const float pres[B] = {0.0f, 0.15f, 0.35f, 0.05f};
+
+    std::vector<int32_t> h_rows, h_ids, h_cnts;
+    for (int r = 0; r < B; ++r) {
+        if (r == 0) continue; // inactive row
+        for (int k = 0; k < 24; ++k) {
+            const int32_t id = (r * 37 + k * 7) % vocab;
+            h_rows.push_back(r);
+            h_ids.push_back(id);
+            h_cnts.push_back(1 + (k % 4));
+        }
+    }
+    const int n_entries = static_cast<int>(h_ids.size());
+
+    DeviceBuf<float> d_ref(h_logits.size()), d_got(h_logits.size());
+    d_ref.upload(h_logits);
+    d_got.upload(h_logits);
+    DeviceBuf<int32_t> d_rows(n_entries), d_ids(n_entries), d_cnts(n_entries);
+    d_rows.upload(h_rows);
+    d_ids.upload(h_ids);
+    d_cnts.upload(h_cnts);
+    DeviceBuf<float> d_rep(B), d_freq(B), d_pres(B);
+    d_rep.upload(rep, B);
+    d_freq.upload(freq, B);
+    d_pres.upload(pres, B);
+
+    // Reference: per-row k_apply_penalties_sparse (matching upstream batch_step loop).
+    int off = 0;
+    for (int r = 0; r < B; ++r) {
+        int cnt = 0;
+        while (off + cnt < n_entries && h_rows[static_cast<size_t>(off + cnt)] == r) ++cnt;
+        if (cnt > 0) {
+            kern::k_apply_penalties_sparse<<<(cnt + 255) / 256, 256>>>(
+                d_ref.ptr, vocab, d_rows.ptr + off, d_ids.ptr + off, d_cnts.ptr + off,
+                cnt, rep[r], freq[r], pres[r]);
+        }
+        off += cnt;
+    }
+
+    // Batched: single k_apply_penalties_sparse_per_row launch across all rows.
+    kern::k_apply_penalties_sparse_per_row<<<(n_entries + 255) / 256, 256>>>(
+        d_got.ptr, vocab, d_rows.ptr, d_ids.ptr, d_cnts.ptr,
+        n_entries, d_rep.ptr, d_freq.ptr, d_pres.ptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    check_zero_ulp_bits(d_ref.download(), d_got.download(), "batch_sync_consolidate per_row_penalties");
+    std::printf("[PASS] test_batch_sync_consolidate_parity (0-ULP bit-exact)\n");
+}
+
+static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_sm86_tiled_kernels (requires SM80+)\n");
+        return;
+    }
+    SplitMix64 rng(0x5A8671EDULL);
+    constexpr int K = 512;
+    constexpr int N = 64;
+
+    std::vector<float> h_x_max(64 * K);
+    for (float& v : h_x_max) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x_max(h_x_max.size());
+    d_x_max.upload(h_x_max);
+    DeviceBuf<kern::Q81BlockRaw> d_q8_max(64 * (K / 32));
+    glimmer_quantize_q8_1(d_x_max.ptr, d_q8_max.ptr, K, 64, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto h_q8_all = d_q8_max.download();
+    const auto h_xq_f32_all = cpu_dequant_q8_1_mat(h_q8_all, 64, K);
+
+    DeviceBuf<float> d_y(64 * N);
+    DeviceBuf<float> d_y2(64 * N);
+    DeviceBuf<float> d_scratch(8 * 64 * N);
+    DeviceBuf<__half> d_f16(N * K);
+    DeviceBuf<__nv_bfloat16> d_bf16(N * K);
+    DeviceBuf<int8_t> d_i8(N * K);
+    DeviceBuf<float> d_sw(N);
+    DeviceBuf<kern::Q81BlockRaw> d_ffn_q8(64 * (N / 32));
+
+    // Part 1: All 5 zero-overhead in-place tiled formats (Q4_K, Q6_K, Q3_K, Q2_K, IQ4_XS)
+    const int kInplaceQtypes[] = {12, 14, 11, 10, 23};
+    for (int qt : kInplaceQtypes) {
+        const int kind = tiled86::tiled_kind_for_qtype(qt);
+        CHECK_TRUE(tiled86::is_inplace_tiled(kind), "tiled_kind_for_qtype invalid qt=" + std::to_string(qt));
+        auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        if (qt == 23) {
+            // Keep SwiGLU(g)*u within Q8_1 fp16 scale range (<= 65504*127)
+            for (size_t off = 0; off < w_raw.size(); off += 136) {
+                const __half hh = __float2half(rng.uniform(0.001f, 0.004f)); uint16_t hd; std::memcpy(&hd, &hh, 2);
+                std::memcpy(w_raw.data() + off, &hd, 2);
+            }
+        }
+        const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+        const size_t tbytes = static_cast<size_t>(N >> 4) * static_cast<size_t>(K >> 8) * tiled86::tiled_chunk_bytes(kind);
+        CHECK_TRUE(tbytes == w_raw.size(), "tiled86 0-byte invariant violated qt=" + std::to_string(qt));
+
+        DeviceBuf<uint8_t> d_raw(w_raw.size()), d_tiled(tbytes);
+        d_raw.upload(w_raw);
+        CHECK_TRUE(tiled86::launch_repack_to_tiled(kind, d_raw.ptr, d_tiled.ptr, K, N, nullptr),
+                   "launch_repack_to_tiled failed qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 1a. FP16 & BF16 coalesced dequant vs exact host dequant
+        CHECK_TRUE(tiled86::launch_dequant_tiled_fp16(kind, d_tiled.ptr, d_f16.ptr, 0, N, K, nullptr),
+                   "launch_dequant_tiled_fp16 failed qt=" + std::to_string(qt));
+        CHECK_TRUE(tiled86::launch_dequant_tiled_bf16(kind, d_tiled.ptr, d_bf16.ptr, 0, N, K, nullptr),
+                   "launch_dequant_tiled_bf16 failed qt=" + std::to_string(qt));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_f16 = d_f16.download();
+        const auto h_bf16 = d_bf16.download();
+        double max_f16 = 0.0, max_bf16 = 0.0;
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            max_f16  = std::max(max_f16,  std::fabs(static_cast<double>(__half2float(h_f16[i]))     - static_cast<double>(__half2float(__float2half(w_f32[i])))));
+            max_bf16 = std::max(max_bf16, std::fabs(static_cast<double>(__bfloat162float(h_bf16[i])) - static_cast<double>(__bfloat162float(__float2bfloat16(w_f32[i])))));
+        }
+        CHECK_TRUE(max_f16 <= 1e-4 && max_bf16 <= 1e-4,
+                   "tiled86 dequant mismatch qt=" + std::to_string(qt) +
+                   " f16=" + std::to_string(max_f16) + " bf16=" + std::to_string(max_bf16));
+
+        // 1b. Direct INT8 row-scale dequant for Q4_K
+        if (kind == tiled86::kQ4K) {
+            CHECK_TRUE(tiled86::launch_dequant_q4k_tiled_i8_rowscale(d_tiled.ptr, d_i8.ptr, d_sw.ptr, 0, N, K, nullptr),
+                       "launch_dequant_q4k_tiled_i8_rowscale failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto h_i8 = d_i8.download();
+            const auto h_sw = d_sw.download();
+            double max_rel = 0.0;
+            for (int r = 0; r < N; ++r) {
+                float rmax = 1e-6f;
+                for (int k = 0; k < K; ++k) rmax = std::max(rmax, std::fabs(w_f32[static_cast<size_t>(r) * K + k]));
+                for (int k = 0; k < K; ++k) {
+                    const float got = static_cast<float>(h_i8[static_cast<size_t>(r) * K + k]) * h_sw[r];
+                    max_rel = std::max(max_rel, std::fabs(static_cast<double>(got - w_f32[static_cast<size_t>(r) * K + k])) / rmax);
+                }
+            }
+            CHECK_TRUE(max_rel <= 0.015, "q4k tiled i8 rowscale mismatch max_rel=" + std::to_string(max_rel));
+        }
+
+        // 1c. DP4A GEMV (T = 1, 3)
+        for (int T : {1, 3}) {
+            d_y.poison_nan();
+            CHECK_TRUE(tiled86::launch_tiled_gemv(kind, d_tiled.ptr, d_q8_max.ptr, d_y.ptr, K, N, T, nullptr),
+                       "launch_tiled_gemv failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_got, "tiled86_gemv");
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                    "tiled86_gemv qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+        }
+
+        // 1d. INT8 TC GEMM (T = 4, 8, 16, 32, 64)
+        for (int T : {4, 8, 16, 32, 64}) {
+            d_y.poison_nan();
+            CHECK_TRUE(tiled86::launch_tiled_tc(kind, d_tiled.ptr, d_q8_max.ptr, d_y.ptr,
+                                                d_scratch.ptr, d_scratch.count, K, N, T, nullptr),
+                       "launch_tiled_tc failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_all_finite(y_got, "tiled86_tc");
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4,
+                                    "tiled86_tc qt=" + std::to_string(qt) + " T=" + std::to_string(T));
+        }
+
+        // 1e. Fused Pair TC & Fused FFN Gate+Up+SwiGLU->Q8_1 (Q4K, Q3K, Q2K, IQ4XS)
+        if (kind != tiled86::kQ6K) {
+            auto wu_raw = make_valid_quant_bytes(qt, K, N, rng);
+            if (qt == 23) {
+                for (size_t off = 0; off < wu_raw.size(); off += 136) {
+                    const __half hh = __float2half(rng.uniform(0.001f, 0.004f)); uint16_t hd; std::memcpy(&hd, &hh, 2);
+                    std::memcpy(wu_raw.data() + off, &hd, 2);
+                }
+            }
+            const auto wu_f32 = cpu_dequant_mat_all(qt, wu_raw, N, K);
+            DeviceBuf<uint8_t> d_raw_u(wu_raw.size()), d_tiled_u(tbytes);
+            d_raw_u.upload(wu_raw);
+            CHECK_TRUE(tiled86::launch_repack_to_tiled(kind, d_raw_u.ptr, d_tiled_u.ptr, K, N, nullptr),
+                       "launch_repack_to_tiled up failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            // Pair TC (T = 16)
+            d_y.poison_nan(); d_y2.poison_nan();
+            CHECK_TRUE(tiled86::launch_tiled_pair_tc(kind, d_tiled.ptr, d_y.ptr, N, d_tiled_u.ptr, d_y2.ptr, N,
+                                                     d_q8_max.ptr, K, 16, nullptr),
+                       "launch_tiled_pair_tc failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            {
+                const auto y0_full = d_y.download(), y1_full = d_y2.download();
+                std::vector<float> y0(y0_full.begin(), y0_full.begin() + 16 * N);
+                std::vector<float> y1(y1_full.begin(), y1_full.begin() + 16 * N);
+                check_matmul_parity_rel(w_f32,  h_xq_f32_all, y0, 16, N, K, 1e-3, 1e-4, "tiled86_pair0 qt=" + std::to_string(qt));
+                check_matmul_parity_rel(wu_f32, h_xq_f32_all, y1, 16, N, K, 1e-3, 1e-4, "tiled86_pair1 qt=" + std::to_string(qt));
+            }
+
+            // Fused FFN GU -> Q8_1 (T = 8, 16, 42)
+            for (int T : {8, 16, 42}) {
+                CHECK_TRUE(tiled86::launch_tiled_ffn_gu_tc(kind, d_tiled.ptr, d_tiled_u.ptr, d_q8_max.ptr, d_ffn_q8.ptr, K, N, T, nullptr),
+                           "launch_tiled_ffn_gu_tc failed qt=" + std::to_string(qt));
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got_q8 = d_ffn_q8.download();
+                std::vector<kern::Q81BlockRaw> got_sub(got_q8.begin(), got_q8.begin() + static_cast<size_t>(T) * (N / 32));
+                const auto got_f = cpu_dequant_q8_1_mat(got_sub, T, N);
+                double max_abs = 0.0, ref_max = 1e-6;
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < N; ++n) {
+                        double g = 0.0, u = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                            g += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) * xv;
+                            u += static_cast<double>(wu_f32[static_cast<size_t>(n) * K + k]) * xv;
+                        }
+                        const double ref = (g / (1.0 + std::exp(-g))) * u;
+                        ref_max = std::max(ref_max, std::fabs(ref));
+                        max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_f[static_cast<size_t>(t) * N + n]) - ref));
+                    }
+                }
+                CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3,
+                           "tiled86_ffn_gu_tc mismatch qt=" + std::to_string(qt) + " T=" + std::to_string(T) +
+                           " max_abs=" + std::to_string(max_abs) + " ref_max=" + std::to_string(ref_max));
+            }
+            if (kind == tiled86::kQ4K) {
+                // Q4_K T=1..3 fused FFN GU GEMV (both F32 and Q8_1) + multi GEMV
+                CHECK_TRUE(tiled86::launch_q4k_tiled_ffn_gu_gemv(d_tiled.ptr, d_tiled_u.ptr, d_q8_max.ptr, d_y.ptr, d_ffn_q8.ptr, K, N, 2, true, nullptr),
+                           "launch_q4k_tiled_ffn_gu_gemv q8 failed");
+                CHECK_TRUE(tiled86::launch_q4k_tiled_multi_gemv(d_tiled.ptr, d_y.ptr, N, d_tiled_u.ptr, d_y2.ptr, N,
+                                                                nullptr, nullptr, 0, nullptr, nullptr, 0, d_q8_max.ptr, K, 2, nullptr),
+                           "launch_q4k_tiled_multi_gemv failed");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto y0_full = d_y.download(), y1_full = d_y2.download();
+                std::vector<float> y0(y0_full.begin(), y0_full.begin() + 2 * N);
+                std::vector<float> y1(y1_full.begin(), y1_full.begin() + 2 * N);
+                check_matmul_parity_rel(w_f32,  h_xq_f32_all, y0, 2, N, K, 1e-3, 1e-4, "q4k_multi_gemv0");
+                check_matmul_parity_rel(wu_f32, h_xq_f32_all, y1, 2, N, K, 1e-3, 1e-4, "q4k_multi_gemv1");
+            }
+        }
+    }
+
+    // Part 2: All 7 IQ* formats via R4TiledChunk (all 6 R4 modes 0..5!)
+    const int kIqTypes[] = {16, 17, 18, 19, 21, 22, 29};
+    for (int qt : kIqTypes) {
+        const int mode = r4::repack_mode_for_qtype(qt);
+        const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+        const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+        DeviceBuf<uint8_t> d_raw(w_raw.size()), d_r4(r4::repack_r4_bytes(K, N));
+        const size_t r4t_bytes = static_cast<size_t>(N >> 4) * static_cast<size_t>(K >> 8) * sizeof(tiled86::R4TiledChunk);
+        DeviceBuf<uint8_t> d_r4t(r4t_bytes);
+        d_raw.upload(w_raw);
+        CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_raw.ptr, d_r4.ptr, K, N, nullptr), "r4 repack failed");
+        CHECK_TRUE(tiled86::launch_repack_r4_to_r4tiled(d_r4.ptr, d_r4t.ptr, K, N, nullptr), "r4t repack failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 2a. FP16 & BF16 dequant
+        CHECK_TRUE(tiled86::launch_dequant_r4_tiled_fp16(mode, d_r4t.ptr, d_f16.ptr, 0, N, K, nullptr), "r4t deq fp16 failed");
+        CHECK_TRUE(tiled86::launch_dequant_r4_tiled_bf16(mode, d_r4t.ptr, d_bf16.ptr, 0, N, K, nullptr), "r4t deq bf16 failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_f16 = d_f16.download(); const auto h_bf16 = d_bf16.download();
+        double max_f16 = 0.0, max_bf16 = 0.0;
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            max_f16  = std::max(max_f16,  std::fabs(static_cast<double>(__half2float(h_f16[i]))     - static_cast<double>(__half2float(__float2half(w_f32[i])))));
+            max_bf16 = std::max(max_bf16, std::fabs(static_cast<double>(__bfloat162float(h_bf16[i])) - static_cast<double>(__bfloat162float(__float2bfloat16(w_f32[i])))));
+        }
+        CHECK_TRUE(max_f16 <= 1e-4 && max_bf16 <= 1e-4, "r4t dequant mismatch qt=" + std::to_string(qt));
+
+        // 2b. T=1 GEMV + T=8,16,32 TC16 + Pair TC + Fused FFN GU
+        for (int T : {1, 3}) {
+            d_y.poison_nan();
+            CHECK_TRUE(tiled86::launch_r4_tiled_gemv(mode, d_r4t.ptr, d_q8_max.ptr, d_y.ptr, K, N, T, nullptr), "r4t gemv failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4, "r4t_gemv qt=" + std::to_string(qt));
+        }
+        for (int T : {8, 16, 32}) {
+            d_y.poison_nan();
+            CHECK_TRUE(tiled86::launch_r4_tiled_tc(mode, d_r4t.ptr, d_q8_max.ptr, d_y.ptr, d_scratch.ptr, d_scratch.count, K, N, T, nullptr),
+                       "r4t tc failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + static_cast<size_t>(T) * N);
+            check_matmul_parity_rel(w_f32, h_xq_f32_all, y_got, T, N, K, 1e-3, 1e-4, "r4t_tc qt=" + std::to_string(qt));
+        }
+        d_y.poison_nan(); d_y2.poison_nan();
+        CHECK_TRUE(tiled86::launch_r4_tiled_pair_tc(mode, d_r4t.ptr, d_y.ptr, N, d_r4t.ptr, d_y2.ptr, N, d_q8_max.ptr, K, 16, nullptr), "r4t pair failed");
+        CHECK_TRUE(tiled86::launch_r4_tiled_ffn_gu_tc(mode, d_r4t.ptr, d_r4t.ptr, d_q8_max.ptr, d_ffn_q8.ptr, K, N, 16, nullptr), "r4t ffn_gu failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto y0_full = d_y.download(), y1_full = d_y2.download();
+        std::vector<float> y0(y0_full.begin(), y0_full.begin() + 16 * N);
+        std::vector<float> y1(y1_full.begin(), y1_full.begin() + 16 * N);
+        check_matmul_parity_rel(w_f32, h_xq_f32_all, y0, 16, N, K, 1e-3, 1e-4, "r4t_pair0 qt=" + std::to_string(qt));
+        check_matmul_parity_rel(w_f32, h_xq_f32_all, y1, 16, N, K, 1e-3, 1e-4, "r4t_pair1 qt=" + std::to_string(qt));
+    }
+
+    // Part 3: Split-K path check (K = 12288 >= 48*256 triggers sk=4 Split-K!)
+    {
+        constexpr int K_SK = 12288, N_SK = 64, T_SK = 16;
+        std::vector<float> h_xk(T_SK * K_SK);
+        for (float& v : h_xk) v = rng.uniform(-0.5f, 0.5f);
+        DeviceBuf<float> d_xk(h_xk.size()); d_xk.upload(h_xk);
+        DeviceBuf<kern::Q81BlockRaw> d_q8k(T_SK * (K_SK / 32));
+        glimmer_quantize_q8_1(d_xk.ptr, d_q8k.ptr, K_SK, T_SK, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xkf = cpu_dequant_q8_1_mat(d_q8k.download(), T_SK, K_SK);
+
+        for (int qt : {12, 14, 11, 23}) {
+            const int kind = tiled86::tiled_kind_for_qtype(qt);
+            const auto w_raw = make_valid_quant_bytes(qt, K_SK, N_SK, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N_SK, K_SK);
+            DeviceBuf<uint8_t> d_raw(w_raw.size()), d_tiled(w_raw.size());
+            d_raw.upload(w_raw);
+            CHECK_TRUE(tiled86::launch_repack_to_tiled(kind, d_raw.ptr, d_tiled.ptr, K_SK, N_SK, nullptr), "sk repack failed");
+            d_y.poison_nan();
+            CHECK_TRUE(tiled86::launch_tiled_tc(kind, d_tiled.ptr, d_q8k.ptr, d_y.ptr, d_scratch.ptr, d_scratch.count, K_SK, N_SK, T_SK, nullptr),
+                       "sk tc failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_full = d_y.download();
+            std::vector<float> y_got(y_full.begin(), y_full.begin() + T_SK * N_SK);
+            check_matmul_parity_rel(w_f32, h_xkf, y_got, T_SK, N_SK, K_SK, 1e-3, 1e-4, "tiled86_sk4 qt=" + std::to_string(qt));
+        }
+    }
+    // Part 4: Heterogeneous R4Tiled Pair TC (IQ2_XS + IQ3_S) and Hetero FFN GU (IQ3_XXS + IQ3_S)
+    {
+        auto make_r4t = [&](int qt) {
+            const auto wr = make_valid_quant_bytes(qt, K, N, rng);
+            const auto wf = cpu_dequant_mat_all(qt, wr, N, K);
+            const size_t r4b = r4::repack_r4_bytes(K, N);
+            const size_t r4tb = static_cast<size_t>(N >> 4) * static_cast<size_t>(K >> 8) * sizeof(tiled86::R4TiledChunk);
+            DeviceBuf<uint8_t> d_raw(wr.size()), d_tmp(r4b), d_r4t(r4tb);
+            d_raw.upload(wr);
+            CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_raw.ptr, d_tmp.ptr, K, N, nullptr), "hetero repack r4 failed");
+            CHECK_TRUE(tiled86::launch_repack_r4_to_r4tiled(d_tmp.ptr, d_r4t.ptr, K, N, nullptr), "hetero repack r4t failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            return std::make_pair(std::move(d_r4t), wf);
+        };
+        auto [d_iq2xs, wf_iq2xs] = make_r4t(17); // R4_IQ2_16
+        auto [d_iq3s,  wf_iq3s]  = make_r4t(21); // R4_IQ3S_32
+        auto [d_iq3x,  wf_iq3x]  = make_r4t(18); // R4_IQ3XXS_32
+
+        d_y.poison_nan(); d_y2.poison_nan();
+        CHECK_TRUE(tiled86::launch_r4_tiled_hetero_pair_tc(
+                       r4::repack_mode_for_qtype(17), d_iq2xs.ptr, d_y.ptr, N,
+                       r4::repack_mode_for_qtype(21), d_iq3s.ptr,  d_y2.ptr, N,
+                       d_q8_max.ptr, K, 16, nullptr),
+                   "launch_r4_tiled_hetero_pair_tc failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        {
+            const auto y0_f = d_y.download(), y1_f = d_y2.download();
+            std::vector<float> y0(y0_f.begin(), y0_f.begin() + 16 * N);
+            std::vector<float> y1(y1_f.begin(), y1_f.begin() + 16 * N);
+            check_matmul_parity_rel(wf_iq2xs, h_xq_f32_all, y0, 16, N, K, 1e-3, 1e-4, "r4t_hetero_pair0");
+            check_matmul_parity_rel(wf_iq3s,  h_xq_f32_all, y1, 16, N, K, 1e-3, 1e-4, "r4t_hetero_pair1");
+        }
+
+        CHECK_TRUE(tiled86::launch_r4_tiled_ffn_gu_hetero_tc(
+                       r4::repack_mode_for_qtype(18), d_iq3x.ptr,
+                       r4::repack_mode_for_qtype(21), d_iq3s.ptr,
+                       d_q8_max.ptr, d_ffn_q8.ptr, K, N, 16, nullptr),
+                   "launch_r4_tiled_ffn_gu_hetero_tc failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        {
+            const auto got_q8 = d_ffn_q8.download();
+            std::vector<kern::Q81BlockRaw> got_sub(got_q8.begin(), got_q8.begin() + static_cast<size_t>(16) * (N / 32));
+            const auto got_f = cpu_dequant_q8_1_mat(got_sub, 16, N);
+            double max_abs = 0.0, ref_max = 1e-6;
+            for (int t = 0; t < 16; ++t) {
+                for (int n = 0; n < N; ++n) {
+                    double g = 0.0, u = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                        g += static_cast<double>(wf_iq3x[static_cast<size_t>(n) * K + k]) * xv;
+                        u += static_cast<double>(wf_iq3s[static_cast<size_t>(n) * K + k]) * xv;
+                    }
+                    const double ref = (g / (1.0 + std::exp(-g))) * u;
+                    ref_max = std::max(ref_max, std::fabs(ref));
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_f[static_cast<size_t>(t) * N + n]) - ref));
+                }
+            }
+            CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3, "r4t_hetero_ffn_gu mismatch");
+        }
+    }
+
+    std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string filter;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
+        }
+    }
+    try {
+        int dev_count = 0;
+        const cudaError_t err = cudaGetDeviceCount(&dev_count);
+        if (err == cudaErrorNoDevice || (err == cudaSuccess && dev_count <= 0)) {
+            std::fprintf(stderr, "SKIP: glimmer_unit_tests requires a CUDA GPU\n");
+            return 77;
+        }
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[glimmer_unit_tests] cudaGetDeviceCount failed: %s\n",
+                         cudaGetErrorString(err));
+            return 1;
+        }
+        cudaDeviceProp prop{};
+        GLIMMER_CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        std::printf("[glimmer_unit_tests] GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
+
+        TempDir tmp("run");
+        int ran = 0;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (!filter.empty() && std::string(name).find(filter) == std::string::npos) return;
+            ++ran;
+            fn();
+        };
+        run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
+        run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
+        run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
+        run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
+        run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
+        run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
+        run_if("test_kernel_cpu_reference_parity", [&]() { test_kernel_cpu_reference_parity(tmp, prop); });
+        run_if("test_all24_quants_nan_sentinel", [&]() { test_all24_quants_nan_sentinel(prop); });
+        run_if("test_qad_kv_q4_1_and_nvfp4", [&]() { test_qad_kv_q4_1_and_nvfp4(prop); });
+        run_if("test_host_selector_vs_gpu", [&]() { test_host_selector_vs_gpu(); });
+        run_if("test_suffix_peek_commit", [&]() { test_suffix_peek_commit(); });
+        run_if("test_cpu_ffn_and_shared_kv_pool", [&]() { test_cpu_ffn_and_shared_kv_pool(tmp); });
+        run_if("test_ada_sm89_kernels", [&]() { test_ada_sm89_kernels(prop); });
+        run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
+        run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
+        run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
+        run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
+        run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+
+        if (!filter.empty() && ran == 0) {
+            std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
+            return 1;
+        }
+        std::printf("[glimmer_unit_tests] ALL %d SELECTED TESTS PASSED\n", ran);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[glimmer_unit_tests] %s\n", e.what());
+        return 1;
+    }
+}

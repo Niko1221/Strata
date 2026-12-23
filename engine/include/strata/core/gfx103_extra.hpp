@@ -74,15 +74,13 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         {"STRATA_SMALL_UNR", "3"},
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
-        {"STRATA_PCIE_SIDE", "1"},
+        // STRATA_PCIE_SIDE, STRATA_VERIFY_ASYNC_LAUNCH, and GPU_ENABLE_PAL_SDMA stay opt-in:
+        // enabling them by default caused a -22%..-29% MTP decode regression on discrete RDNA2.
     };
+    (void) windows;
     if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1030")) {
         t.push_back({"STRATA_Q8_PACKED", "1"});
         t.push_back({"STRATA_Q6_PACKED", "1"});
-    }
-    if (windows) {
-        t.push_back({"STRATA_VERIFY_ASYNC_LAUNCH", "1"});
-        t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
     }
     return t;
 }

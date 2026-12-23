@@ -203,6 +203,13 @@ int main(int argc, char** argv) {
                   strata::model_family_from_arch(strata::model_family_arch(ModelFamily::Ling32Air)) == ModelFamily::Ling32Air &&
                   !strata::model_family_runs(ModelFamily::Ling32Air),
               "Ling32Air: title, arch round trip, not a family of Flash-Next's engine path (it has its own runner, strata-ling32)");
+        check(strata::model_family_from_arch("muse-glimmer") == ModelFamily::MuseGlimmer &&
+                  strata::model_family_from_arch("muse_glimmer") == ModelFamily::MuseGlimmer,
+              "Muse Glimmer's architecture names map to MuseGlimmer");
+        check(std::string(strata::model_family_title(ModelFamily::MuseGlimmer)) == "Muse Glimmer" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::MuseGlimmer)) == ModelFamily::MuseGlimmer &&
+                  !strata::model_family_runs(ModelFamily::MuseGlimmer),
+              "MuseGlimmer: title, arch round trip, not a family of Flash-Next's engine path");
         check(strata::model_family_from_arch("hy_v4_flash") == ModelFamily::Hy4Flash &&
                   strata::model_family_from_arch("inkling2") == ModelFamily::Inkling2Loop &&
                   strata::model_family_from_arch("qwen4exp") == ModelFamily::Qwen4Exp &&
@@ -235,6 +242,37 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+    }
+    {
+        // Muse Glimmer: the architecture guard reads its own keys, and the engine guard says it is not run yet
+        std::vector<Kv> kv = {fixture::str("general.architecture", "muse-glimmer"),
+                              fixture::u32("muse-glimmer.block_count", 52),
+                              fixture::u32("muse-glimmer.embedding_length", 6656),
+                              fixture::u32("muse-glimmer.feed_forward_length", 19968),
+                              fixture::u32("muse-glimmer.attention.head_count", 32),
+                              fixture::u32("muse-glimmer.attention.head_count_kv", 2),
+                              fixture::u32("muse-glimmer.attention.key_length", 128),
+                              fixture::u32("muse-glimmer.attention.value_length", 128),
+                              fixture::u32("muse-glimmer.rope.dimension_count", 128),
+                              fixture::u32("muse-glimmer.attention.sliding_window", 2048),
+                              fixture::f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f),
+                              fixture::f32("muse-glimmer.logit_scale", 0.196116f)};
+        const fs::path mg = d.path / "muse.gguf";
+        fixture::write(mg, kv, {});
+        check(strata::model_family(strata::GgufFile(mg.string())) == strata::ModelFamily::MuseGlimmer,
+              "model_family: muse-glimmer");
+        const std::string gate = strata::check_architecture(strata::GgufFile(mg.string()));
+        check(gate.empty(), "the architecture guard accepts muse-glimmer" + (gate.empty() ? std::string() : ": " + gate));
+        const std::string e = strata::check_engine_architecture(strata::GgufFile(mg.string()));
+        check(e.find("Muse Glimmer") != std::string::npos && e.find("does not run it yet") != std::string::npos,
+              "the engine guard refuses Muse Glimmer: recognised, not supported yet");
+        std::vector<Kv> shortkv = kv;
+        for (auto it = shortkv.begin(); it != shortkv.end(); ++it)
+            if (it->key == "muse-glimmer.attention.sliding_window") { shortkv.erase(it); break; }
+        const fs::path missing = d.path / "muse-missing.gguf";
+        fixture::write(missing, shortkv, {});
+        check(strata::check_architecture(strata::GgufFile(missing.string())).find("attention.sliding_window") != std::string::npos,
+              "a muse-glimmer file without attention.sliding_window is refused, naming the key");
     }
     {
         // Test architecture recognition separately from engine availability.
