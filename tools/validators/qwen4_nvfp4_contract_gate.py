@@ -287,6 +287,25 @@ def audit(repo: Path) -> tuple[list[str], list[str]]:
         f"prefill.cpp has {len(want_dm_hits)} want_dm_f16( call(s) (first lines: {want_dm_hits[:5]})",
     )
 
+    # 18. Zero orphaned deep-module headers: every campaign header must be included in engine/src/.
+    src_files = list((repo / "engine/src").rglob("*.cpp")) + list((repo / "engine/src").rglob("*.cu")) + list((repo / "engine/src").rglob("*.cuh")) + list((repo / "engine/src").rglob("*.hpp"))
+    src_blob = "\n".join(
+        read_text(p) for p in src_files
+        if "_test." not in p.name and "/tests/" not in p.as_posix()
+    )
+    campaign_headers = [
+        "strata/prefill/workspace_plan.hpp",
+        "strata/prefill/dispatch_plan.hpp",
+        "strata/prefill/moe_runner.hpp",
+        "strata/spec/speculative_controller.hpp",
+        "strata/execution/window_width_contract.hpp",
+    ]
+    for hdr in campaign_headers:
+        check(
+            f'#include "{hdr}"' in src_blob,
+            f"Orphaned deep-module header: {hdr} is not #include'd in any non-test file under engine/src/",
+        )
+
     return failures, stage1b_warnings
 
 
@@ -304,7 +323,7 @@ def main() -> int:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    print("qwen4_nvfp4_contract_gate: 17/17 checks PASS")
+    print("qwen4_nvfp4_contract_gate: 18/18 checks PASS")
     return 0
 
 

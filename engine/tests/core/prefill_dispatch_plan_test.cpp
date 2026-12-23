@@ -294,11 +294,11 @@ void test_all_exec_modes_and_dense_fp4_and_batch_width() {
         CHECK(p.layers[0].hc_fuse_inject);
     }
 
-    // Without allow_fp4_wide_batch, even W4A4 stays at 128.
+    // q4_lite has 256 experts and fused::kMaxBatch == 256; never cap W4A4 down to 128.
     auto r = base_req(&eng);
     r.allow_fp4_wide_batch = false;
     const auto p = plan_prefill_dispatch(r);
-    CHECK(p.valid && p.layers[0].moe_max_batch == 128 && !p.layers[0].moe_wide_batch);
+    CHECK(p.valid && p.layers[0].moe_max_batch == 256 && !p.layers[0].moe_wide_batch);
 }
 
 void test_sm100_w4a4_defense_in_depth_and_invalid_inputs() {

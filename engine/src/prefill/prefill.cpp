@@ -9,6 +9,9 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/workspace_plan.hpp"
+#include "strata/prefill/dispatch_plan.hpp"
+#include "strata/prefill/moe_runner.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -2318,8 +2321,8 @@ uint64_t gdn_set_bytes(size_t T) {
     if (pf_gdn_alias_on()) {
         a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
         a.take<float>(T * HV, ok); a.take<float>(T * C, ok);
-        const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
-        a.take<uint8_t>((size_t) ul.union_bytes, ok);
+        const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
+        a.take<uint8_t>((size_t) ul.total_bytes, ok);
         return a.used;
     }
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
@@ -3497,8 +3500,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (pf_gdn_alias_on()) {
             m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-            const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
-            uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.union_bytes, ok);
+            const auto ul = strata::prefill::gdn_alias_disjoint_y_layout(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
+            uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.total_bytes, ok);
             m.qkv = reinterpret_cast<float*>(u_gdn);
             m.y = u_gdn ? reinterpret_cast<float*>(u_gdn + ul.y_off) : nullptr;
             m.y_h = u_gdn ? reinterpret_cast<uint16_t*>(u_gdn + ul.y_h_off) : nullptr;
@@ -7739,7 +7742,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
                         }();
                         const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
-                        const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+                        const auto moe_kind = strata::prefill::classify_prefill_expert_kind(fp4_nat, fp8_nat, fused_nat);
+                        const bool req_dm16_cfg = pf_dm16() && rows_cpu == 0 && !peer_now &&
+                                                  ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
+                        strata::prefill::LayerDispatchPlan lp_cfg{};
+                        lp_cfg.layer_index = (int) l;
+                        lp_cfg.moe_kind = moe_kind;
+                        lp_cfg.moe_dm16 = req_dm16_cfg;
+                        lp_cfg.moe_max_batch = strata::prefill::select_moe_batch_limit(
+                            pf_batch, fused::kMaxBatch, fused::kBatchRoom, wide);
+                        const int per_launch = lp_cfg.moe_max_batch;
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)

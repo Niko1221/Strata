@@ -6378,7 +6378,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                             range_values<<<dim3(HV,(t+127)/128),128,0,cs>>>(history,qkv,conv_w,hbuf,T,eps,i);
                             conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
                             gdn_scan_double<4,3><<<HV*4,128,100464,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
-                            gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y+i*HV*S,y16+i*stride,stride);
+                            gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y,y16+i*stride,stride);
                         }
                         gdn_conv_hist_kernel<<<C/128,128,0,cs>>>(history,qkv,T);
                         check("ordered double-stage GDN");

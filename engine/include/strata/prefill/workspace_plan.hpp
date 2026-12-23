@@ -516,6 +516,27 @@ inline PrefillWorkspacePlan plan_prefill_workspace(const PrefillWorkspaceRequest
     return plan;
 }
 
+struct GdnAliasTileLayout {
+    std::uint64_t qkv_bytes = 0;
+    std::uint64_t y_bytes = 0;
+    std::uint64_t y_off = 0;
+    std::uint64_t y_h_bytes = 0;
+    std::uint64_t y_h_off = 0;
+    std::uint64_t total_bytes = 0;
+};
+
+// Disjoint 2048-row y tile layout so STRATA_PF_ALIAS=1 coexists cleanly with gdn_scan_double.
+inline constexpr GdnAliasTileLayout gdn_alias_disjoint_y_layout(
+    std::uint64_t T, std::uint64_t C, std::uint64_t ZV, std::uint64_t ZVP,
+    std::uint64_t tile_rows = 2048) noexcept {
+    constexpr std::uint64_t kA = 256ull;
+    const std::uint64_t tr = (tile_rows < T) ? tile_rows : T;
+    const std::uint64_t qkv_b = ((T * C * sizeof(float)) + (kA - 1)) & ~(kA - 1);
+    const std::uint64_t y_b = ((tr * ZV * sizeof(float)) + (kA - 1)) & ~(kA - 1);
+    const std::uint64_t yh_b = ((T * ZVP * sizeof(std::uint16_t)) + (kA - 1)) & ~(kA - 1);
+    return {qkv_b, y_b, qkv_b, yh_b, qkv_b + y_b, qkv_b + y_b + yh_b};
+}
+
 } // namespace strata::prefill
 
 #pragma pop_macro("max")

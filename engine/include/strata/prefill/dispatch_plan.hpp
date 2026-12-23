@@ -186,9 +186,12 @@ inline PrefillDispatchPlan plan_prefill_dispatch(const ChunkDispatchRequest& req
         }
 
         lp.moe_dm16 = req.allow_dm16 && mode_allows_dm16;
+        // q4_lite has 256 experts and fused::kMaxBatch == 256; never cap NVFP4 down to 128.
         lp.moe_wide_batch = req.allow_fp4_wide_batch &&
                             (lp.moe_kind == execution::PrefillExpertKind::nvfp4_w4a4_tc);
-        lp.moe_max_batch = lp.moe_wide_batch ? 256 : 128;
+        lp.moe_max_batch = (lp.moe_kind == execution::PrefillExpertKind::nvfp4_w4a4_tc)
+                               ? 256
+                               : (lp.moe_wide_batch ? 256 : 128);
         lp.moe_row_scale = req.allow_fp4_row_scale &&
                            (lp.moe_kind == execution::PrefillExpertKind::nvfp4_w4a4_tc);
         lp.gdn_path = gdn_path;

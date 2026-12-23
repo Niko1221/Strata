@@ -318,7 +318,7 @@ int main() {
     CHECK(!qualify_schedule(fast, {120, 170, 13000, true, true, false, 101376}).any());
     CHECK(!qualify_schedule(fast, {90, 170, 13000, true, false, false, 101376}).any());
     const auto alias = qualify_schedule({false, true, true, true, true}, {120, 170, 13000, true, false, true, 101376});
-    CHECK(alias.gdn_inline && !alias.gdn_inline_double_stage);
+    CHECK(alias.gdn_inline && alias.gdn_inline_double_stage);
     {
         ScheduleScope outer(fast);
         { ScheduleScope inner({}); CHECK(!active_schedule.any()); }

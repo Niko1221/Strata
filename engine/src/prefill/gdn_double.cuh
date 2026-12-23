@@ -240,12 +240,12 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
         for (int mt = 0; mt < 2; ++mt) {
             const int t0_ = 16 * mt + gid;
             if (t0_ < n) {
-                *reinterpret_cast<float2*>(oc_out + (c_t0 + t0_) * rs + (size_t) vh * S + ca + 2 * tig) =
+                *reinterpret_cast<float2*>(oc_out + (c_t0 - t0 + t0_) * rs + (size_t) vh * S + ca + 2 * tig) =
                     make_float2((o[mt][0] * sOi) * out_scale, (o[mt][1] * sOi) * out_scale);
             }
             const int t1_ = t0_ + 8;
             if (t1_ < n) {
-                *reinterpret_cast<float2*>(oc_out + (c_t0 + t1_) * rs + (size_t) vh * S + ca + 2 * tig) =
+                *reinterpret_cast<float2*>(oc_out + (c_t0 - t0 + t1_) * rs + (size_t) vh * S + ca + 2 * tig) =
                     make_float2((o[mt][2] * sOi) * out_scale, (o[mt][3] * sOi) * out_scale);
             }
         }

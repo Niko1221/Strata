@@ -145,6 +145,24 @@ inline MoeLaunchResult run_moe_experts(const MoeExpertAdapter& adapter,
     return out;
 }
 
+inline execution::PrefillExpertKind classify_prefill_expert_kind(bool fp4_nat,
+                                                                 bool fp8_nat,
+                                                                 bool fused_nat) noexcept {
+    if (fp4_nat) return execution::PrefillExpertKind::nvfp4_w4a4_tc;
+    if (fp8_nat) return execution::PrefillExpertKind::mxfp8_tc;
+    if (fused_nat) return execution::PrefillExpertKind::fused_int8;
+    return execution::PrefillExpertKind::fallback_reference;
+}
+
+inline int select_moe_batch_limit(int requested_batch, int default_batch, int max_room,
+                                  bool allow_wide) noexcept {
+    const int n = (requested_batch > 0)
+        ? ((requested_batch < max_room) ? requested_batch : max_room)
+        : default_batch;
+    if (allow_wide && n > default_batch) return n;
+    return (n < default_batch) ? n : default_batch;
+}
+
 } // namespace strata::prefill
 
 #pragma pop_macro("max")
