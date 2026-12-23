@@ -22375,7 +22375,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "core",
-   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it. On SYCL Flash-Next, opt in to the BMG BF16 prompt mix and the fused verifier for one to four rows.",
+   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it. SYCL Flash-Next enables the BF16 prompt mix and the fused verifier for one to four rows by default on eligible BMG-only AOT builds. Set to 0 to disable both.",
    "retire_after": "",
    "retired_in": ""
   },

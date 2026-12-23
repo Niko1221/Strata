@@ -14,7 +14,7 @@ inline Mode env_tri(const char* name) {
 }
 
 inline bool flash_next_hc() {
-    static const bool enabled = env_tri("STRATA_HC_UPMIX") == Mode::Enabled &&
+    static const bool enabled = env_tri("STRATA_HC_UPMIX") != Mode::Disabled &&
                                 !std::getenv("STRATA_HC_UPMIX_CHECK");
     return enabled;
 }
