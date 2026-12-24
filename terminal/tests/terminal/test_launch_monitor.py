@@ -47,6 +47,13 @@ class Connect(unittest.TestCase):
         app.latest = {"model": {"id": "different-model", "vision": True}}
         self.assertEqual(modalities("selected-model"), ["text"])
 
+    def test_connect_hides_the_whole_custom_key_until_revealed(self):
+        key = "0123456789abcdef" * 3
+        app = LaunchMonitor(Source(metrics("idle")), None, info={**INFO, "key": key})
+        self.assertNotIn("0123456789", app.connect_text(120, 40).plain)
+        app.show_key = True
+        self.assertIn(key, app.connect_text(120, 40).plain)
+
     def test_overview_first_and_connect_on_7(self):
         async def case(app, pilot):
             t = text_of(app)

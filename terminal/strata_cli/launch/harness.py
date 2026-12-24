@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from strata_cli.launch import access
+
 PLACEHOLDER_KEY = "strata-local"      # the tested configs' placeholder when the server has no key (not a secret)
 OUTPUT_CAP = 4096                     # the output cap every tested config used
 TESTED_CONTEXT = 32768                # the window every config below was tested on
@@ -441,4 +443,4 @@ def _merge(old, new):
 
 
 def mask(text: str, key: str) -> str:
-    return text.replace(key, key[:10] + "•" * 8) if key and key != PLACEHOLDER_KEY else text
+    return text.replace(key, access.mask_key(key)) if key and key != PLACEHOLDER_KEY else text
